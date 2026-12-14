@@ -272,6 +272,10 @@ impl WebView {
     pub fn close(self) {
         match self.never {}
     }
+
+    pub fn set_adblock_rules(&self, _json: Option<&str>) {
+        match self.never {}
+    }
 }
 
 impl webhost::WebEngine for WebView {
@@ -331,6 +335,7 @@ impl webhost::WebEngine for WebView {
     fn dispatch_key(&self, _e: &webhost::KeyEvent, _token: u64) { match self.never {} }
     fn dispatch_mouse(&self, _e: &webhost::MouseEvent, _token: u64) { match self.never {} }
     fn reset_navigation_history(&self) { match self.never {} }
+    fn set_adblock_rules(&self, _json: Option<&str>) { match self.never {} }
 }
 
 /// A popover window. Nothing makes one on Unix.

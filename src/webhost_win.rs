@@ -1294,6 +1294,8 @@ impl WebView {
         });
     }
 
+    pub fn set_adblock_rules(&self, _json: Option<&str>) {}
+
     /// Completes the deferral taken when `Event::ContextMenu { token, .. }` was posted: WebView2's own
     /// items minus `REMOVED_NATIVE`, the entries before `Native` in front of them and the rest behind
     /// (no `Native` entry: all in front). An empty list shows the native menu unchanged. A chosen
@@ -2198,6 +2200,10 @@ impl webhost::WebEngine for WebView {
 
     fn reset_navigation_history(&self) {
         devtools_call_in(&self.inner, None, browser_world::RESET_HISTORY, "{}", |_| {});
+    }
+
+    fn set_adblock_rules(&self, json: Option<&str>) {
+        WebView::set_adblock_rules(self, json);
     }
 }
 

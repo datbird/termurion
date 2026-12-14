@@ -1,11 +1,14 @@
 //! Embedded browser on macOS via `WKWebView` (`objc2-web-kit`).
 
+pub mod adblock;
 pub mod delegate;
 pub mod downloads;
 pub mod geometry;
 pub mod held;
 pub mod input;
 pub mod perms;
+pub mod popover;
+pub mod raster;
 pub mod resources;
 pub mod schemes;
 pub mod store;
@@ -13,33 +16,34 @@ pub mod world;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSResponder, NSView, NSWorkspace};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, sel};
+use objc2_app_kit::{
+    NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSColor,
+    NSImage, NSMenu, NSPrintInfo, NSResponder, NSView, NSWorkspace,
+};
 use objc2_foundation::{
-    NSBundle, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect,
-    NSSize, NSString, NSURL, NSURLRequest, NSURLSessionAuthChallengeDisposition,
+    NSBundle, NSCopying, NSData, NSDictionary, NSError, NSHTTPURLResponse,
+    NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSize,
+    NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
-    WKNavigationActionPolicy, WKNavigationDelegate, WKPreferences, WKUIDelegate, WKWebView,
-    WKWebViewConfiguration,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKPreferences, WKSnapshotConfiguration,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration,
 };
-use winit::event::WindowEvent;
-use winit::event_loop::ActiveEventLoop;
-use winit::window::WindowId;
 
 use super::super::Unsupported;
 use super::super::browser::{NoteReport, ViewSetup};
-use crate::layout::Rect;
-use crate::web_popover::{Act, Kind};
 use crate::webhost::{self, Answer, EnvOptions, Event, Sink, Store, ViewGate, ViewId};
+
+pub use popover::WebPopover;
+pub use raster::Rasterizer;
 
 use self::delegate::{BrowserDelegate, KvoObserver, TermurionWebView};
 use self::held::Held;
@@ -275,6 +279,8 @@ pub(crate) struct Inner {
     pub cert_failed: bool,
     pub auth_cancelled: bool,
     pub download_interrupted: bool,
+    pub local_doc_seq: u64,
+    pub pending_local_docs: HashMap<u64, String>,
 }
 
 pub(crate) fn finish_trust_evaluation(view_id: ViewId, token: u64, ok: bool) {
@@ -397,6 +403,7 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         i.world_scripts.clear();
         i.menu_probe = None;
         i.active_menu = None;
+        i.pending_local_docs.clear();
         let refusals = i.held_policy.drain_refusals();
         let scheme_refusals = i.held_schemes.drain_refusals();
         let menu_refusals = i.held_menus.drain_refusals();
@@ -544,6 +551,8 @@ impl WebView {
             cert_failed: false,
             auth_cancelled: false,
             download_interrupted: false,
+            local_doc_seq: 1 << 62,
+            pending_local_docs: HashMap::new(),
         }));
 
         let Some(mtm) = MainThreadMarker::new() else {
@@ -586,6 +595,13 @@ impl WebView {
             setup.permissions,
             mtm,
         );
+        if setup.adblock
+            && let Some(rule_list) = adblock::cached_active_list()
+        {
+            unsafe {
+                ucc.addContentRuleList(&rule_list);
+            }
+        }
         let scheme_handler = if schemes::enabled_schemes(&setup.resource_filters).is_empty() {
             None
         } else {
@@ -607,6 +623,11 @@ impl WebView {
         };
 
         let web_view = TermurionWebView::new(mtm, frame, &config, Rc::downgrade(&inner));
+        if setup.transparent {
+            unsafe {
+                web_view.setUnderPageBackgroundColor(Some(&NSColor::clearColor()));
+            }
+        }
 
         if let Some(ref setting) = setup.user_agent {
             let ua = webhost::user_agent(setting, &safari_user_agent());
@@ -696,6 +717,24 @@ impl WebView {
     }
 
     pub fn navigate_termurion(&self, url: &str) {
+        if is_local_doc_url(url) {
+            let (poster, view, token) = {
+                let mut i = self.inner.borrow_mut();
+                i.termurion_uri = Some((url.to_string(), Instant::now()));
+                i.local_doc_seq = i.local_doc_seq.wrapping_add(1).max(1 << 62);
+                let tok = i.local_doc_seq;
+                i.pending_local_docs.insert(tok, url.to_string());
+                (i.poster.clone(), i.id, tok)
+            };
+            poster.post(Event::Request {
+                view,
+                token,
+                url: url.to_string(),
+                context: webhost::CONTEXT_DOCUMENT,
+                top_url: url.to_string(),
+            });
+            return;
+        }
         self.inner.borrow_mut().termurion_uri = Some((url.to_string(), Instant::now()));
         self.navigate(url);
     }
@@ -900,17 +939,76 @@ impl WebView {
     }
 
     pub fn capture_png(&self, token: u64) {
-        self.post_script_unimplemented(token);
+        self.capture(token, false);
     }
 
-    pub fn capture(&self, token: u64, _jpeg: bool) {
-        self.post_script_unimplemented(token);
+    pub fn capture(&self, token: u64, jpeg: bool) {
+        let (wv, poster, view_id) = {
+            let i = self.inner.borrow();
+            (i.web_view.clone(), i.poster.clone(), i.id)
+        };
+        let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) else {
+            poster.post(Event::ScriptDone {
+                view: view_id,
+                token,
+                json: Err("view closed".to_string()),
+            });
+            return;
+        };
+        let cfg = unsafe { WKSnapshotConfiguration::new(mtm) };
+        let block = block2::RcBlock::new(move |image: *mut NSImage, err: *mut NSError| {
+            let json = if !err.is_null() {
+                let e = unsafe { &*err };
+                Err(e.localizedDescription().to_string())
+            } else if image.is_null() {
+                Err("snapshot produced no image".to_string())
+            } else {
+                encode_snapshot(unsafe { &*image }, jpeg)
+            };
+            poster.post(Event::ScriptDone {
+                view: view_id,
+                token,
+                json,
+            });
+        });
+        unsafe {
+            wv.takeSnapshotWithConfiguration_completionHandler(Some(&cfg), &block);
+        }
     }
 
     pub fn answer_request(&self, token: u64, answer: Answer) {
+        let local_doc = {
+            let mut i = self.inner.borrow_mut();
+            i.pending_local_docs
+                .remove(&token)
+                .map(|url| (url, i.web_view.clone(), i.poster.clone(), i.id))
+        };
+        if let Some((url, wv, poster, view_id)) = local_doc {
+            serve_local_doc(wv, poster, view_id, &url, answer);
+            return;
+        }
         schemes::answer_request(&self.inner, token, answer);
     }
-    pub fn print_ui(&self) {}
+
+    pub fn print_ui(&self) {
+        let Some(wv) = self.web_view() else { return };
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let Some(window) = wv.window() else { return };
+        let info = NSPrintInfo::sharedPrintInfo().copy();
+        let op = unsafe { wv.printOperationWithPrintInfo(&info) };
+        op.setShowsPrintPanel(true);
+        op.setShowsProgressPanel(true);
+        unsafe {
+            op.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+                &window,
+                None,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+    }
     pub fn answer_context_menu(&self, token: u64, entries: Vec<webhost::MenuEntry>) {
         input::answer_context_menu(&self.inner, token, entries);
     }
@@ -991,16 +1089,11 @@ impl WebView {
 
     pub fn close(self) {}
 
-    fn post_script_unimplemented(&self, token: u64) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
+    pub fn set_adblock_rules(&self, json: Option<&str>) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
         };
-        poster.post(Event::ScriptDone {
-            view,
-            token,
-            json: Err("not implemented on macOS yet".to_string()),
-        });
+        adblock::set_rules(json, mtm);
     }
 }
 
@@ -1316,68 +1409,100 @@ impl webhost::WebEngine for WebView {
     fn reset_navigation_history(&self) {
         self.inner.borrow_mut().history_back_stop = true;
     }
-}
-
-/// Temporary `WebPopover` stub until Task 13 implements native macOS popovers.
-pub struct WebPopover {
-    never: Infallible,
-    pub limiter: crate::web_popover::BridgeLimiter,
-}
-
-impl WebPopover {
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
-        _event_loop: &ActiveEventLoop,
-        _gpu: &crate::gpu_shared::GpuShared,
-        _kind: Kind,
-        _size: (f64, f64),
-        _at: (f64, f64),
-        _work: Option<Rect>,
-        _focus: bool,
-    ) -> Result<WebPopover, String> {
-        Err("Web popovers are not implemented on macOS yet".to_string())
+    fn set_adblock_rules(&self, json: Option<&str>) {
+        WebView::set_adblock_rules(self, json);
     }
-
-    pub fn id(&self) -> WindowId { match self.never {} }
-    pub fn hwnd(&self) -> Option<isize> { match self.never {} }
-    pub fn kind(&self) -> &Kind { match self.never {} }
-    pub fn view_id(&self) -> ViewId { match self.never {} }
-    pub fn has_view(&self) -> bool { match self.never {} }
-    pub fn view(&self) -> Option<&WebView> { match self.never {} }
-    pub fn age(&self) -> Duration { match self.never {} }
-    pub fn web_rect(&self) -> Rect { match self.never {} }
-    pub fn attach(&mut self, _view: WebView, _id: ViewId) { match self.never {} }
-    pub fn set_current(&mut self, _url: &str) { match self.never {} }
-    pub fn set_doc(&mut self, _doc: webhost::LocalDoc) { match self.never {} }
-    pub fn trusts(&self, _source: &str) -> bool { match self.never {} }
-    pub fn answer(&self, _token: u64, _url: &str) { match self.never {} }
-    pub fn open_in_target(&self) -> Option<String> { match self.never {} }
-    pub fn is_foreground(&self) -> bool { match self.never {} }
-    pub fn screen_rect(&self) -> Option<(i32, i32, i32, i32)> { match self.never {} }
-    pub fn lost_foreground(&mut self) -> bool { match self.never {} }
-    pub fn event(&mut self, _e: &WindowEvent) -> Act { match self.never {} }
 }
 
-/// Temporary `Rasterizer` stub until Task 13 implements offscreen SVG rendering on macOS.
-pub struct Rasterizer {
-    never: Infallible,
+fn is_local_doc_url(url: &str) -> bool {
+    let suffix = format!(".{}", webhost::LOCAL_HOST);
+    webhost::scheme_of(url) == "https"
+        && crate::toolbelt::url_host(url).is_some_and(|h| h.ends_with(&suffix))
 }
 
-impl Rasterizer {
-    pub fn start(
-        _env: &Env,
-        _svg: &str,
-        _id: ViewId,
-        _sink: Sink,
-    ) -> Result<Rasterizer, String> {
-        Err("Icon rasterizer is not implemented on macOS yet".to_string())
+fn serve_local_doc(
+    wv: Option<Retained<TermurionWebView>>,
+    poster: Poster,
+    view_id: ViewId,
+    url: &str,
+    answer: Answer,
+) {
+    let Some(wv) = wv else { return };
+    match answer {
+        Answer::Respond {
+            status,
+            mime,
+            body,
+            headers,
+        } => {
+            if body.len() > webhost::MAX_SCHEME_BODY {
+                poster.post(Event::Navigated {
+                    view: view_id,
+                    ok: false,
+                    status: -1,
+                    http: 0,
+                    url: url.to_string(),
+                    nav: 0,
+                });
+                return;
+            }
+            let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+                return;
+            };
+            let header_dict = schemes::build_header_dict(&mime, &headers);
+            let http_ver = NSString::from_str("HTTP/1.1");
+            let Some(http_resp) = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                <NSHTTPURLResponse as AnyThread>::alloc(),
+                &ns_url,
+                status as isize,
+                Some(&http_ver),
+                Some(&header_dict),
+            ) else {
+                return;
+            };
+            let req = NSURLRequest::requestWithURL(&ns_url);
+            let url_resp: &NSURLResponse = http_resp.as_ref();
+            let data = NSData::with_bytes(&body);
+            unsafe {
+                let _ = wv.loadSimulatedRequest_response_responseData(&req, url_resp, &data);
+            }
+        }
+        Answer::Block | Answer::Continue => {
+            poster.post(Event::Navigated {
+                view: view_id,
+                ok: false,
+                status: 403,
+                http: 403,
+                url: url.to_string(),
+                nav: 0,
+            });
+        }
     }
+}
 
-    pub fn id(&self) -> ViewId { match self.never {} }
-    pub fn started(&self) -> Instant { match self.never {} }
-    pub fn expired(&self) -> bool { match self.never {} }
-    pub fn on_event(&mut self, _e: &Event) -> Option<Result<Vec<u8>, ()>> { match self.never {} }
-    pub fn limit(&mut self) -> Option<Result<Vec<u8>, ()>> { match self.never {} }
+pub(crate) fn encode_snapshot(img: &NSImage, jpeg: bool) -> Result<String, String> {
+    let Some(tiff) = img.TIFFRepresentation() else {
+        return Err("snapshot produced no TIFF data".to_string());
+    };
+    let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff) else {
+        return Err("snapshot produced no bitmap representation".to_string());
+    };
+    let file_type = if jpeg {
+        NSBitmapImageFileType::JPEG
+    } else {
+        NSBitmapImageFileType::PNG
+    };
+    let props: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> = NSDictionary::new();
+    let Some(encoded) = (unsafe { rep.representationUsingType_properties(file_type, &props) })
+    else {
+        return Err("failed to encode snapshot".to_string());
+    };
+    let bytes = encoded.to_vec();
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("the capture is too large".to_string());
+    }
+    use base64::Engine as _;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 #[cfg(test)]
@@ -1491,7 +1616,18 @@ mod tests {
                 !before && !after
             })
         };
-        for file in ["delegate.rs", "downloads.rs", "input.rs", "world.rs", "schemes.rs", "resources.rs", "perms.rs"] {
+        for file in [
+            "delegate.rs",
+            "downloads.rs",
+            "input.rs",
+            "world.rs",
+            "schemes.rs",
+            "resources.rs",
+            "perms.rs",
+            "popover.rs",
+            "raster.rs",
+            "adblock.rs",
+        ] {
             let path = dir.join(file);
             let src = std::fs::read_to_string(&path).unwrap();
             let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
@@ -1623,6 +1759,8 @@ mod tests {
                 cert_failed: false,
                 auth_cancelled: false,
                 download_interrupted: false,
+                local_doc_seq: 1 << 62,
+                pending_local_docs: HashMap::new(),
             }
         };
 
@@ -2113,6 +2251,8 @@ mod tests {
             cert_failed: false,
             auth_cancelled: false,
             download_interrupted: false,
+            local_doc_seq: 1 << 62,
+            pending_local_docs: HashMap::new(),
         }));
         let target = input::MenuActionTarget::new(mtm, Rc::downgrade(&inner), 5);
         let menu = input::build_context_menu(
@@ -2262,5 +2402,25 @@ mod tests {
 
         let proxy_uri = downloads::format_auth_uri(true, Some("https://site.test/"), None, Some("http"), "127.0.0.1", 8118);
         assert_eq!(proxy_uri, "http://127.0.0.1:8118/");
+    }
+
+    #[test]
+    fn adblock_identifier_changes_with_the_list() {
+        let a = adblock::identifier_for_list(r#"[{"trigger":{"url-filter":"ads\\.test"},"action":{"type":"block"}}]"#);
+        let b = adblock::identifier_for_list(r#"[{"trigger":{"url-filter":"track\\.test"},"action":{"type":"block"}}]"#);
+        assert!(a.starts_with("termurion-adblock-"), "{a}");
+        assert!(b.starts_with("termurion-adblock-"), "{b}");
+        assert_ne!(a, b);
+        assert_eq!(a, adblock::identifier_for_list(r#"[{"trigger":{"url-filter":"ads\\.test"},"action":{"type":"block"}}]"#));
+    }
+
+    #[test]
+    fn print_uses_the_sheet_form() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let at = prod.find("pub fn print_ui(").expect("print_ui exists");
+        let body = &prod[at..at + prod[at..].find("\n    pub fn ").unwrap_or(prod.len() - at)];
+        assert!(body.contains("runOperationModalForWindow"), "print_ui must run as a sheet: {body}");
+        assert!(!body.contains("runOperation]"), "print_ui must never call blocking runOperation");
     }
 }

@@ -303,6 +303,85 @@ pub fn open_in_url(current: Option<&str>, original: &str) -> String {
     }
 }
 
+/// Paints the shared Quick Look / BrowserQuickLook header chrome inside `host`.
+pub fn paint_chrome(
+    host: &mut crate::egui_host::EguiHost,
+    kind: &Kind,
+    layout: Layout,
+    current: Option<&str>,
+    close_rect: &mut Option<egui::Rect>,
+) -> Act {
+    let mut act = Act::Keep;
+    let title = match kind {
+        Kind::QuickLook { browser, .. } => Some(open_in_title(browser.as_deref())),
+        Kind::Html { .. } | Kind::BrowserQuickLook { .. } => None,
+    };
+    let browser_bar = match kind {
+        Kind::BrowserQuickLook { url, buttons, .. } => {
+            let shown = crate::inert_files::display_text(&open_in_url(current, url), 512, false);
+            Some((shown, buttons.clone()))
+        }
+        _ => None,
+    };
+    let mut next_close_rect = *close_rect;
+    host.paint(|ui| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            if let (Some(b), Some(t)) = (layout.button, &title) {
+                let r = egui::Rect::from_min_size(egui::pos2(b.x, b.y), egui::vec2(b.w, b.h));
+                if ui.put(r, egui::Button::new(t.as_str())).clicked() {
+                    act = Act::OpenInBrowser;
+                }
+            } else if let Some((shown_url, buttons)) = &browser_bar {
+                let bar_rect = egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(ui.available_width(), BROWSER_BAR_HEIGHT as f32),
+                );
+                ui.allocate_ui_with_layout(
+                    bar_rect.size(),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(BUTTON_MARGIN as f32);
+                        let close_resp = ui.button("\u{00d7}").on_hover_text("Close preview");
+                        next_close_rect = Some(close_resp.rect);
+                        if close_resp.clicked() {
+                            act = Act::Close;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(BUTTON_MARGIN as f32);
+                            for b in buttons {
+                                if ui.button(b.title()).clicked() {
+                                    act = match b {
+                                        OpenButton::OpenInWindow => Act::OpenInWindow,
+                                        OpenButton::OpenInTab | OpenButton::OpenInTermurionBrowser => {
+                                            Act::OpenInTab
+                                        }
+                                        OpenButton::OpenInExternalBrowser(_) => Act::OpenInBrowser,
+                                    };
+                                }
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(shown_url)
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    },
+                );
+            }
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            act = Act::Close;
+        }
+    });
+    *close_rect = next_close_rect;
+    act
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

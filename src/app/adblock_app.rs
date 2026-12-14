@@ -34,9 +34,9 @@ const REBUILD_RETRY: Duration = Duration::from_millis(400);
 /// What a worker thread hands back.
 enum Done {
     /// The saved list (None: there is none, or it is not usable).
-    Disk(Option<Rules>),
+    Disk(Option<(Rules, String)>),
     /// A downloaded list, compiled and saved, or why not.
-    Fetched(Result<Rules, String>),
+    Fetched(Result<(Rules, String), String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -50,6 +50,7 @@ enum Disk {
 #[derive(Default)]
 pub(super) struct Adblock {
     rules: Option<Arc<Rules>>,
+    json: Option<Arc<String>>,
     call: Option<Box<dyn Call>>,
     chan: Option<(Sender<Done>, Receiver<Done>)>,
     disk: Disk,
@@ -170,11 +171,12 @@ impl App {
         }
         self.adblock_stats_poll();
         if !self.adblock_on() {
-            if self.adblock.rules.is_some() || self.adblock.call.is_some() || self.adblock.chan.is_some() || self.adblock.disk != Disk::Untried {
+            if self.adblock.rules.is_some() || self.adblock.json.is_some() || self.adblock.call.is_some() || self.adblock.chan.is_some() || self.adblock.disk != Disk::Untried {
                 let (stats, busy) = (self.adblock.stats.take(), self.adblock.stats_busy);
                 self.adblock = Adblock::default();
                 (self.adblock.stats, self.adblock.stats_busy) = (stats, busy);
                 self.banners.clear("adblock");
+                self.adblock_push_engine(None);
             }
             return due;
         }
@@ -198,7 +200,7 @@ impl App {
             let tx = self.adblock_sender();
             let notify = self.notify.clone();
             std::thread::spawn(move || {
-                let rules = data_dir().ok().and_then(|d| load_list(&d)).and_then(|json| adblock::compile(&json).ok());
+                let rules = data_dir().ok().and_then(|d| load_list(&d)).and_then(|json| adblock::compile(&json).ok().map(|r| (r, json)));
                 let _ = tx.send(Done::Disk(rules));
                 notify();
             });
@@ -254,7 +256,7 @@ impl App {
                         let notify = self.notify.clone();
                         std::thread::spawn(move || {
                             let result = adblock::compile(&body).and_then(|rules| match data_dir().and_then(|d| save_list(&d, &body)) {
-                                Ok(()) => Ok(rules),
+                                Ok(()) => Ok((rules, body)),
                                 Err(_) => Err("The adblock list could not be saved".to_string()),
                             });
                             let _ = tx.send(Done::Fetched(result));
@@ -270,15 +272,25 @@ impl App {
             match done {
                 Done::Disk(rules) => {
                     self.adblock.disk = Disk::Settled;
-                    if let Some(r) = rules {
+                    if let Some((r, json)) = rules {
                         crate::rlog!("adblock: saved rules loaded {}", r.len());
                         self.adblock.rules = Some(Arc::new(r));
+                        let json = Arc::new(json);
+                        self.adblock.json = Some(json.clone());
+                        if self.adblock_on() {
+                            self.adblock_push_engine(Some(&json));
+                        }
                     }
                 }
-                Done::Fetched(Ok(r)) => {
+                Done::Fetched(Ok((r, json))) => {
                     self.adblock.working = false;
                     crate::rlog!("adblock: rules updated {}", r.len());
                     self.adblock.rules = Some(Arc::new(r));
+                    let json = Arc::new(json);
+                    self.adblock.json = Some(json.clone());
+                    if self.adblock_on() {
+                        self.adblock_push_engine(Some(&json));
+                    }
                     self.globals.set(adblock::LAST_UPDATE_KEY, toml::Value::Integer(unix_now()));
                     let _ = self.globals.save();
                     self.banners.clear("adblock");
@@ -427,6 +439,32 @@ impl App {
             self.web_envs.retry_at = Some(Instant::now() + REBUILD_RETRY);
         }
     }
+
+    /// Hands the validated content-blocker JSON to a non-WebView2 engine (WebKit compiles its own
+    /// native `WKContentRuleList`, while WebView2 stays on its per-request `adblock_answer` path).
+    pub(super) fn adblock_push_to_view(&self, view: &dyn crate::webhost::WebEngine) {
+        let json = if self.adblock_on() {
+            self.adblock.json.as_deref().map(String::as_str)
+        } else {
+            None
+        };
+        push_adblock_rules_to_engine(view, json);
+    }
+
+    fn adblock_push_engine(&self, json: Option<&str>) {
+        for bv in self.browser_views.values() {
+            if let Some(v) = &bv.view {
+                push_adblock_rules_to_engine(v, json);
+            }
+        }
+    }
+}
+
+fn push_adblock_rules_to_engine(view: &dyn crate::webhost::WebEngine, json: Option<&str>) {
+    if view.caps().engine == "WebView2" {
+        return;
+    }
+    view.set_adblock_rules(json);
 }
 
 #[cfg(test)]
@@ -542,5 +580,95 @@ mod tests {
         let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         let f = &live[live.find("fn browser_local_request").unwrap()..];
         assert!(f.contains("scheme == \"iterm2-about\" { browser_pages::answer(url, context, top_url) } else { self.adblock_answer(url, context, top_url) }"));
+    }
+
+    #[test]
+    fn engine_switch_keeps_webview2_on_request_path() {
+        use std::cell::RefCell;
+        use crate::webhost::{Answer, EngineCaps, ExtensionSupport, FrameId, KeyEvent, KeyGate, MenuEntry, MouseEvent, PageEval, PageFrameId, PermAnswer, WebEngine};
+
+        struct MockEngine {
+            engine: &'static str,
+            pushed: RefCell<Vec<Option<String>>>,
+        }
+
+        impl WebEngine for MockEngine {
+            fn navigate(&self, _: &str) {}
+            fn navigate_model(&self, _: &str) {}
+            fn navigate_termurion(&self, _: &str) {}
+            fn set_bounds(&self, _: (i32, i32, i32, i32)) {}
+            fn set_visible(&self, _: bool) {}
+            fn set_parent(&self, _: isize) {}
+            fn set_key_gate(&self, _: KeyGate) {}
+            fn engine_autofill(&self) -> Option<(bool, bool)> { None }
+            fn focus(&self) {}
+            fn post_json(&self, _: &str) {}
+            fn go_back(&self) {}
+            fn go_forward(&self) {}
+            fn reload(&self) {}
+            fn stop(&self) {}
+            fn set_zoom(&self, _: f64) {}
+            fn delete_all_cookies(&self) {}
+            fn clear_browsing_data(&self) {}
+            fn set_local_root(&self, _: Option<crate::browser_pages::PageRoot>) {}
+            fn local_root(&self) -> Option<crate::browser_pages::PageRoot> { None }
+            fn add_extension(&self, _: &std::path::Path) {}
+            fn list_extensions(&self) {}
+            fn set_extension_enabled(&self, _: &str, _: bool) {}
+            fn remove_extension(&self, _: &str) {}
+            fn capture_png(&self, _: u64) {}
+            fn capture(&self, _: u64, _: bool) {}
+            fn answer_request(&self, _: u64, _: Answer) {}
+            fn print_ui(&self) {}
+            fn answer_context_menu(&self, _: u64, _: Vec<MenuEntry>) {}
+            fn answer_permission(&self, _: u64, _: PermAnswer) {}
+            fn answer_basic_auth(&self, _: u64, _: Option<(String, crate::pwm::Secret)>) {}
+            fn answer_download(&self, _: u64, _: u64, _: Option<&std::path::Path>) {}
+            fn cancel_download(&self, _: u64) {}
+            fn allow_script_dialogs(&self) {}
+            fn notification_report(&self, _: u64, _: crate::platform::browser::NoteReport) {}
+            fn set_muted(&self, _: bool) {}
+            fn is_muted(&self) -> bool { false }
+            fn set_permission_state(&self, _: u64, _: i32, _: &str, _: i32) {}
+            fn read_permission_states(&self) {}
+            fn workers_cleared(&self) -> bool { true }
+            fn watch_frames(&self) {}
+            fn caps(&self) -> EngineCaps {
+                EngineCaps {
+                    engine: self.engine,
+                    check_reload: false,
+                    native_mute: false,
+                    native_permission_store: false,
+                    extensions: ExtensionSupport::Unsupported("no"),
+                }
+            }
+            fn open_world(&self, _: u64) {}
+            fn install_world_script(&self, _: crate::browser_js::World, _: &str, _: bool, _: u64) {}
+            fn remove_world_script(&self, _: &str) {}
+            fn set_world_open(&self, _: bool) {}
+            fn eval_in_world(&self, _: Option<FrameId>, _: &str, _: u64) {}
+            fn eval_in_world_secret(&self, _: Option<FrameId>, _: &crate::pwm::Secret, _: u64) {}
+            fn eval_in_page(&self, _: Option<PageFrameId>, _: &str, _: PageEval, _: u64) {}
+            fn list_frames(&self) -> Vec<FrameId> { Vec::new() }
+            fn resource_tree(&self, _: u64) {}
+            fn read_frame_resource(&self, _: Option<FrameId>, _: &str, _: usize, _: u64) {}
+            fn insert_text(&self, _: &str, _: u64) {}
+            fn dispatch_key(&self, _: &KeyEvent, _: u64) {}
+            fn dispatch_mouse(&self, _: &MouseEvent, _: u64) {}
+            fn reset_navigation_history(&self) {}
+            fn set_adblock_rules(&self, json: Option<&str>) {
+                self.pushed.borrow_mut().push(json.map(str::to_string));
+            }
+        }
+
+        let wv2 = MockEngine { engine: "WebView2", pushed: RefCell::new(Vec::new()) };
+        push_adblock_rules_to_engine(&wv2, Some("[]"));
+        push_adblock_rules_to_engine(&wv2, None);
+        assert!(wv2.pushed.borrow().is_empty(), "WebView2 must stay on its request path");
+
+        let wk = MockEngine { engine: "WebKit", pushed: RefCell::new(Vec::new()) };
+        push_adblock_rules_to_engine(&wk, Some("[1]"));
+        push_adblock_rules_to_engine(&wk, None);
+        assert_eq!(*wk.pushed.borrow(), vec![Some("[1]".to_string()), None]);
     }
 }

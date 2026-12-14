@@ -38,7 +38,8 @@ mod macos {
     use termurion::browser_perms;
     use termurion::browser_world::{self, Check, ClientWorld, Setup, Step};
     use termurion::platform::browser::{
-        Env, NoteReport, ViewSetup, WebEngine, WebView, focus_window, foreground_root,
+        Env, NoteReport, Rasterizer, ViewSetup, WebEngine, WebPopover, WebView, focus_window,
+        foreground_root, html_setup,
     };
     use termurion::pwm::Secret;
     use termurion::webhost::{
@@ -2965,6 +2966,357 @@ srv.serve_forever()
         res
     }
 
+    fn test_capture_returns_png_of_the_page(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body style='margin:0;background:#11aa44'></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 43, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("capture page did not load".to_string());
+            }
+            let tok = h.tok();
+            view.capture_png(tok);
+            if !h.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&tok)) {
+                return Err("capture_png timed out".to_string());
+            }
+            let b64 = h.script_done.remove(&tok).unwrap()?;
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| format!("bad capture base64: {e}"))?;
+            let img = image::load_from_memory(&bytes)
+                .map_err(|e| format!("capture not a valid PNG: {e}"))?
+                .to_rgba8();
+            if (img.width(), img.height()) != (800, 600) {
+                return Err(format!("expected 800x600 capture, got {}x{}", img.width(), img.height()));
+            }
+            let c = img.get_pixel(400, 300).0;
+            if !(c[1] > 140 && c[0] < 40 && c[2] < 100 && c[3] == 255) {
+                return Err(format!("unexpected capture center pixel {c:?}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_adblock_rule_blocks_a_request(mtm: MainThreadMarker) -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let ad_requested = Arc::new(AtomicBool::new(false));
+        let ad_req_t = ad_requested.clone();
+        let srv = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let (ct, body) = if path == "/ad.js" {
+                            ad_req_t.store(true, Ordering::SeqCst);
+                            ("text/javascript", "window.__adRan = true;")
+                        } else {
+                            (
+                                "text/html; charset=utf-8",
+                                "<!doctype html><html><head><script src='/ad.js'></script></head><body>ok</body></html>",
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let rules_json = r#"[{"trigger":{"url-filter":"/ad\\.js"},"action":{"type":"block"}}]"#;
+
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                adblock: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 44, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.set_adblock_rules(Some(rules_json));
+            // Give WKContentRuleListStore compile handler a moment to apply to the configuration.
+            let _ = h.wait(Duration::from_millis(400), |_| false);
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("adblock test page did not load".to_string());
+            }
+            if h.eval_page("Boolean(window.__adRan)")? != json!(false) {
+                return Err("blocked /ad.js still executed".to_string());
+            }
+            if ad_requested.load(Ordering::SeqCst) {
+                return Err("/ad.js still hit the HTTP server despite content rule list".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_rasterizer_renders_svg(_mtm: MainThreadMarker) -> Result<(), String> {
+        let env = make_env()?;
+        let (tx, rx) = channel();
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><rect width='16' height='16' fill='#ff0000'/></svg>";
+        let mut rast = Rasterizer::start(&env, svg, 45, tx)?;
+        let mut result: Option<Result<Vec<u8>, ()>> = None;
+        let ok = pump_until(Duration::from_secs(10), || {
+            while let Ok(p) = rx.try_recv() {
+                if let Some(ev) = p.event {
+                    if let Some(res) = rast.on_event(&ev) {
+                        result = Some(res);
+                        return true;
+                    }
+                }
+            }
+            if let Some(res) = rast.limit() {
+                result = Some(res);
+                return true;
+            }
+            false
+        });
+        if !ok {
+            return Err("rasterizer timed out".to_string());
+        }
+        let png = result
+            .ok_or("no rasterizer result")?
+            .map_err(|_| "rasterizer returned Err(())".to_string())?;
+        let img = image::load_from_memory(&png)
+            .map_err(|e| format!("invalid PNG from rasterizer: {e}"))?
+            .to_rgba8();
+        if (img.width(), img.height()) != (128, 128) {
+            return Err(format!("expected 128x128 icon, got {}x{}", img.width(), img.height()));
+        }
+        let c = img.get_pixel(64, 64).0;
+        if !(c[0] > 240 && c[1] < 16 && c[2] < 16 && c[3] == 255) {
+            return Err(format!("expected red center pixel, got {c:?}"));
+        }
+        Ok(())
+    }
+
+    fn test_popover_shows_html_and_answers(mtm: MainThreadMarker) -> Result<(), String> {
+        use winit::application::ApplicationHandler;
+        use winit::event::WindowEvent;
+        use winit::event_loop::{ActiveEventLoop, EventLoop};
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+        use winit::window::WindowId;
+
+        struct PopoverApp {
+            gpu: termurion::gpu_shared::GpuShared,
+            popover: Option<WebPopover>,
+            err: Option<String>,
+            opened: bool,
+        }
+
+        impl ApplicationHandler for PopoverApp {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                if self.opened {
+                    return;
+                }
+                self.opened = true;
+                match WebPopover::open(
+                    event_loop,
+                    &self.gpu,
+                    termurion::web_popover::Kind::Html {
+                        html: "<p>hi</p>".to_string(),
+                    },
+                    (320.0, 200.0),
+                    (300.0, 400.0),
+                    None,
+                    false,
+                ) {
+                    Ok(p) => self.popover = Some(p),
+                    Err(e) => self.err = Some(e),
+                }
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+                if let Some(p) = self.popover.as_mut()
+                    && p.id() == id
+                {
+                    let _ = p.event(&event);
+                }
+            }
+        }
+
+        let metal = termurion::metal_backend::MetalShared::new(Default::default())?;
+        let gpu = termurion::gpu_shared::GpuShared::Metal(metal);
+        let mut el = EventLoop::builder()
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false)
+            .build()
+            .map_err(|e| format!("EventLoop build failed: {e}"))?;
+        let mut app = PopoverApp {
+            gpu,
+            popover: None,
+            err: None,
+            opened: false,
+        };
+        for _ in 0..10 {
+            el.pump_app_events(Some(Duration::from_millis(20)), &mut app);
+            if app.popover.is_some() || app.err.is_some() {
+                break;
+            }
+        }
+        if let Some(e) = app.err.take() {
+            return Err(format!("WebPopover::open failed: {e}"));
+        }
+        let mut popover = app.popover.take().ok_or("WebPopover::open did not run")?;
+        let hwnd = popover.hwnd().ok_or("popover.hwnd() returned None")?;
+        let app_ns = NSApplication::sharedApplication(mtm);
+        if app_ns.isActive() {
+            return Err("non-activating popover activated the application".to_string());
+        }
+
+        let env = make_env()?;
+        let (tx, rx) = channel();
+        let view = WebView::create(
+            &env,
+            hwnd,
+            46,
+            webhost::physical_bounds(popover.web_rect()),
+            html_setup(),
+            tx,
+        );
+        let html = "<!doctype html><html><body style='margin:0'>\
+            <a id='bridge' href='#' style='display:block;height:20px' onclick=\"iterm2Invoke('f()','cb');return false;\">bridge</a>\
+            <a id='ext' href='https://example.com/' style='display:block;width:200px;height:120px'>ext</a>\
+            </body></html>";
+        let doc = termurion::web_popover::popover_document(html)
+            .map_err(|e| e.to_string())?;
+        let doc_url = doc.url().to_string();
+        popover.set_doc(doc);
+        view.navigate_termurion(&doc_url);
+        popover.attach(view, 46);
+
+        let mut events = Vec::new();
+        let mut answered_doc = false;
+        let mut saw_nav = false;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            el.pump_app_events(Some(Duration::from_millis(15)), &mut app);
+            drain_events(&rx, &mut events);
+            for ev in &events {
+                match ev {
+                    Event::Request { token, url, .. } if !answered_doc => {
+                        answered_doc = true;
+                        popover.answer(*token, url);
+                    }
+                    Event::Source(_, u) => popover.set_current(u),
+                    Event::Navigated { ok: true, .. } => saw_nav = true,
+                    _ => {}
+                }
+            }
+            if answered_doc && saw_nav {
+                break;
+            }
+        }
+        if !answered_doc || !saw_nav {
+            return Err(format!("Html popover did not serve and load via answer: {events:?}"));
+        }
+
+        // Trigger the bridge link and verify trusts() accepts its source.
+        let v = popover.view().ok_or("popover missing view")?;
+        v.execute_script("document.getElementById('bridge').click(); 'ok'", 77);
+        let ev_len = events.len();
+        let mut got_msg = None;
+        let t_msg = Instant::now();
+        while t_msg.elapsed() < Duration::from_secs(5) {
+            el.pump_app_events(Some(Duration::from_millis(15)), &mut app);
+            drain_events(&rx, &mut events);
+            if let Some((src, json)) = events[ev_len..].iter().find_map(|e| match e {
+                Event::Message { source, json, .. } => Some((source.clone(), json.clone())),
+                _ => None,
+            }) {
+                got_msg = Some((src, json));
+                break;
+            }
+        }
+        let (msg_src, msg_json) = got_msg.ok_or("Html popover bridge message never arrived")?;
+        if !popover.trusts(&msg_src) {
+            return Err(format!("popover.trusts rejected own document source {msg_src:?}"));
+        }
+        if !msg_json.contains("invocation") {
+            return Err(format!("unexpected bridge message {msg_json:?}"));
+        }
+
+        // Click the external link and verify it is refused (never navigates away).
+        let ev_len2 = events.len();
+        v.dispatch_mouse(
+            &MouseEvent {
+                kind: MouseKind::Pressed,
+                x: 40.0,
+                y: 40.0,
+                button: MouseButton::Left,
+                clicks: 1,
+                mods: 0,
+            },
+            78,
+        );
+        v.dispatch_mouse(
+            &MouseEvent {
+                kind: MouseKind::Released,
+                x: 40.0,
+                y: 40.0,
+                button: MouseButton::Left,
+                clicks: 1,
+                mods: 0,
+            },
+            79,
+        );
+        let t_ref = Instant::now();
+        let mut refused = false;
+        while t_ref.elapsed() < Duration::from_secs(5) {
+            el.pump_app_events(Some(Duration::from_millis(15)), &mut app);
+            drain_events(&rx, &mut events);
+            if events[ev_len2..]
+                .iter()
+                .any(|e| matches!(e, Event::Refused { url, user: true, .. } if url.starts_with("https://example.com")))
+            {
+                refused = true;
+                break;
+            }
+        }
+        if !refused {
+            return Err(format!("external link click in Html popover was not refused: {:?}", &events[ev_len2..]));
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -2974,7 +3326,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 35] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 39] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3010,6 +3362,10 @@ srv.serve_forever()
             ("webkit_probe::basic_auth_round_trip", test_basic_auth_round_trip),
             ("webkit_probe::bad_certificate_fails_the_load", test_bad_certificate_fails_the_load),
             ("webkit_probe::clear_data_removes_cookies", test_clear_data_removes_cookies),
+            ("webkit_probe::capture_returns_png_of_the_page", test_capture_returns_png_of_the_page),
+            ("webkit_probe::adblock_rule_blocks_a_request", test_adblock_rule_blocks_a_request),
+            ("webkit_probe::rasterizer_renders_svg", test_rasterizer_renders_svg),
+            ("webkit_probe::popover_shows_html_and_answers", test_popover_shows_html_and_answers),
         ];
         let mut failed = 0;
         for (name, f) in tests {

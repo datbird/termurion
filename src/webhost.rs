@@ -155,6 +155,7 @@ pub trait WebEngine {
     fn dispatch_key(&self, e: &KeyEvent, token: u64);
     fn dispatch_mouse(&self, e: &MouseEvent, token: u64);
     fn reset_navigation_history(&self);
+    fn set_adblock_rules(&self, json: Option<&str>);
 }
 
 /// The key gate's table (13x2 Task 6): `take(vk, mods)` says whether Termurion takes a key the page

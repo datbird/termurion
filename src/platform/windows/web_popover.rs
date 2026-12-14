@@ -9,7 +9,7 @@ use winit::window::WindowId;
 
 use crate::egui_host::EguiHost;
 use crate::layout::Rect;
-use crate::web_popover::{Act, BROWSER_BAR_HEIGHT, BridgeLimiter, Kind, Layout, OpenButton, closes_for_foreground, layout, open_in_title, open_in_url};
+use crate::web_popover::{Act, BROWSER_BAR_HEIGHT, BridgeLimiter, Kind, Layout, closes_for_foreground, layout, open_in_url};
 use crate::webhost::{self, ViewId};
 use crate::webhost_win::WebView;
 
@@ -220,60 +220,7 @@ impl WebPopover {
     }
 
     fn redraw(&mut self) -> Act {
-        let mut act = Act::Keep;
-        let (layout, kind, current) = (self.layout, &self.kind, self.current.as_deref());
-        let title = match kind {
-            Kind::QuickLook { browser, .. } => Some(open_in_title(browser.as_deref())),
-            Kind::Html { .. } | Kind::BrowserQuickLook { .. } => None,
-        };
-        let browser_bar = match kind {
-            Kind::BrowserQuickLook { url, buttons, .. } => {
-                let shown = crate::inert_files::display_text(&open_in_url(current, url), 512, false);
-                Some((shown, buttons.clone()))
-            }
-            _ => None,
-        };
-        let mut close_rect = self.close_rect;
-        self.host.paint(|ui| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-                if let (Some(b), Some(t)) = (layout.button, &title) {
-                    let r = egui::Rect::from_min_size(egui::pos2(b.x, b.y), egui::vec2(b.w, b.h));
-                    if ui.put(r, egui::Button::new(t.as_str())).clicked() {
-                        act = Act::OpenInBrowser;
-                    }
-                } else if let Some((shown_url, buttons)) = &browser_bar {
-                    let bar_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(ui.available_width(), BROWSER_BAR_HEIGHT as f32));
-                    ui.allocate_ui_with_layout(bar_rect.size(), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add_space(crate::web_popover::BUTTON_MARGIN as f32);
-                        let close_resp = ui.button("\u{00d7}").on_hover_text("Close preview");
-                        close_rect = Some(close_resp.rect);
-                        if close_resp.clicked() {
-                            act = Act::Close;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(crate::web_popover::BUTTON_MARGIN as f32);
-                            for b in buttons {
-                                if ui.button(b.title()).clicked() {
-                                    act = match b {
-                                        OpenButton::OpenInWindow => Act::OpenInWindow,
-                                        OpenButton::OpenInTab | OpenButton::OpenInTermurionBrowser => Act::OpenInTab,
-                                        OpenButton::OpenInExternalBrowser(_) => Act::OpenInBrowser,
-                                    };
-                                }
-                            }
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(shown_url).small().color(ui.visuals().weak_text_color())).truncate());
-                            });
-                        });
-                    });
-                }
-            });
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                act = Act::Close;
-            }
-        });
-        self.close_rect = close_rect;
-        act
+        crate::web_popover::paint_chrome(&mut self.host, &self.kind, self.layout, self.current.as_deref(), &mut self.close_rect)
     }
 }
 

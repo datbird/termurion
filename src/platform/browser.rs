@@ -96,6 +96,8 @@ pub struct ViewSetup {
     /// Hover Quick Look interruption suppression flag (`true` until the user clicks inside the
     /// preview): suppresses JavaScript dialogs, popups, and off-allowlist navigations.
     pub suppress_interruptions: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Whether ad blocking is enabled for this browser-pane view.
+    pub adblock: bool,
 }
 
 /// The HTML popover's view: the bridge script, a message channel for it, no automatic windows, no

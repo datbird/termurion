@@ -246,6 +246,7 @@ pub(super) fn browser_setup(dev_null: bool, adblock: bool, page_scripts: Vec<Str
         main_responses: true,
         basic_auth: true,
         downloads: true,
+        adblock,
         ..Default::default()
     }
 }
@@ -387,6 +388,7 @@ impl App {
             let mut setup = browser_setup(io.dev_null, adblock, page_scripts);
             setup.nav_gate = Some(gate);
             let view = WebView::create(env, hwnd, id, webhost::physical_bounds(rect), setup, sink);
+            self.adblock_push_to_view(&view);
             view.set_zoom(if io.zoom > 0.0 { io.zoom / 100.0 } else { 1.0 });
             if focus_now {
                 view.focus();

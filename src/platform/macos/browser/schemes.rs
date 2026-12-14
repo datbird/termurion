@@ -86,7 +86,10 @@ fn parse_response_headers(mime: &str, headers: &[(String, String)]) -> Vec<(Stri
     out
 }
 
-fn build_header_dict(mime: &str, headers: &[(String, String)]) -> Retained<NSDictionary<NSString, NSString>> {
+pub(crate) fn build_header_dict(
+    mime: &str,
+    headers: &[(String, String)],
+) -> Retained<NSDictionary<NSString, NSString>> {
     let pairs = parse_response_headers(mime, headers);
     let owned: Vec<(Retained<NSString>, Retained<NSString>)> = pairs
         .into_iter()
