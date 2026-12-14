@@ -2440,7 +2440,7 @@ mod macos {
                 permissions: true,
                 ..Default::default()
             };
-            let view = WebView::create(&env, parent, 37, (0, 0, 800, 600), setup, tx);
+            let view = WebView::create(&env, parent, 37, (0, 0, 800, 600), setup.clone(), tx);
             let mut h = ProbeHarness::new(&view, &rx);
             h.drive_setup(&[])?;
             h.main_ready = false;
@@ -2465,6 +2465,30 @@ mod macos {
                 h.events.iter().any(|e| matches!(e, Event::AudioPlaying { playing: true, .. }))
             }) {
                 return Err(format!("expected Event::AudioPlaying(true): {:?}", h.events));
+            }
+            // Also verify Web Audio (AudioContext) in pageWorld fires AudioPlaying when wrapped after mute-audio.js.
+            let (_win2, parent2) = make_window(mtm)?;
+            let (tx2, rx2) = channel();
+            let view2 = WebView::create(&env, parent2, 38, (0, 0, 800, 600), setup, tx2);
+            let mut h2 = ProbeHarness::new(&view2, &rx2);
+            h2.drive_setup(&[])?;
+            h2.main_ready = false;
+            view2.navigate(&url);
+            if !h2.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("second audio page did not load".to_string());
+            }
+            let ac_res = h2.eval_page(
+                "(() => { const ctx = new AudioContext(); const g = ctx.createGain(); const d = Object.getOwnPropertyDescriptor(window, 'AudioContext'); return g && d && d.configurable === false ? 'ok' : 'bad'; })()",
+            )?;
+            if ac_res != json!("ok") {
+                return Err(format!("expected wrapped & frozen AudioContext + GainNode in pageWorld, got {ac_res}"));
+            }
+            if !h2.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::AudioPlaying { playing: true, .. }))
+            }) {
+                return Err(format!("expected AudioContext Event::AudioPlaying(true): {:?}", h2.events));
             }
             Ok(())
         })();

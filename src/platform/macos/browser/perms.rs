@@ -187,10 +187,47 @@ pub enum PendingPerm {
     },
 }
 
-pub struct HeldNote {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteFrameKey {
+    pub is_main: bool,
+    pub origin: String,
+}
+
+impl NoteFrameKey {
+    fn from_frame_info(frame_info: &WKFrameInfo, origin: String) -> Self {
+        Self {
+            is_main: unsafe { frame_info.isMainFrame() },
+            origin,
+        }
+    }
+}
+
+pub struct HeldNote<F = Retained<WKFrameInfo>> {
     pub js_id: String,
-    pub frame: Retained<WKFrameInfo>,
+    pub frame: F,
+    pub frame_key: NoteFrameKey,
+    pub commit_seq: u64,
     pub closed_posted: bool,
+}
+
+fn close_note_match<F>(
+    notes: &mut Held<HeldNote<F>>,
+    js_id: &str,
+    commit_seq: u64,
+    frame_key: &NoteFrameKey,
+) -> Option<u64> {
+    notes.find_mut(|h| {
+        if h.js_id == js_id
+            && h.commit_seq == commit_seq
+            && !h.closed_posted
+            && h.frame_key == *frame_key
+        {
+            h.closed_posted = true;
+            true
+        } else {
+            false
+        }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +294,7 @@ pub struct PermsState {
     pub note_limit: webhost::NotificationLimiter,
     pub held_perms: Held<PendingPerm>,
     pub held_notes: Held<HeldNote>,
+    pub commit_seq: u64,
     pub muted: bool,
     pub mirrored_states: HashMap<(i32, String), i32>,
     geo: GeoState,
@@ -273,6 +311,7 @@ impl PermsState {
             note_limit: webhost::NotificationLimiter::default(),
             held_perms: Held::new(),
             held_notes: Held::new(),
+            commit_seq: 0,
             muted: false,
             mirrored_states: HashMap::new(),
             geo: GeoState::default(),
@@ -352,7 +391,6 @@ pub fn install_handlers(
     let proto: &ProtocolObject<dyn WKScriptMessageHandlerWithReply> =
         ProtocolObject::from_ref(handler);
     let page = unsafe { WKContentWorld::pageWorld(mtm) };
-    let client = world::client_world(mtm);
     for name in [
         NOTIFICATION_HANDLER_NAME,
         GEOLOCATION_HANDLER_NAME,
@@ -366,13 +404,6 @@ pub fn install_handlers(
             );
         }
     }
-    unsafe {
-        ucc.addScriptMessageHandlerWithReply_contentWorld_name(
-            proto,
-            &client,
-            &NSString::from_str(AUDIO_HANDLER_NAME),
-        );
-    }
 }
 
 pub fn install_user_scripts(
@@ -381,17 +412,17 @@ pub fn install_user_scripts(
     mtm: MainThreadMarker,
 ) {
     let page = unsafe { WKContentWorld::pageWorld(mtm) };
-    let client = world::client_world(mtm);
 
     if let Some(deny_js) = pre_macos12_media_deny_script(cfg.macos_major) {
         world::add_user_script(mtm, ucc, deny_js, true, &page);
     }
 
+    let fill = |name: &str, secret: &str| -> String {
+        let src = browser_js::resource(name).unwrap_or_default();
+        browser_js::fill_template(src, &[("SECRET", secret)])
+    };
+
     if cfg.enabled {
-        let fill = |name: &str, secret: &str| -> String {
-            let src = browser_js::resource(name).unwrap_or_default();
-            browser_js::fill_template(src, &[("SECRET", secret)])
-        };
         world::add_user_script(
             mtm,
             ucc,
@@ -413,19 +444,17 @@ pub fn install_user_scripts(
             true,
             &page,
         );
-        world::add_user_script(
-            mtm,
-            ucc,
-            &fill("monitor-audio-context.js", &cfg.audio_secret),
-            true,
-            &client,
-        );
     }
 
     if cfg.enabled || cfg.muted {
-        let mute_src = browser_js::resource("mute-audio.js").unwrap_or_default();
-        let mute_js = browser_js::fill_template(mute_src, &[("SECRET", &cfg.audio_secret)]);
-        world::add_user_script(mtm, ucc, &mute_js, true, &page);
+        // mute-audio.js must wrap AudioContext before monitor-audio-context.js freezes it.
+        world::add_user_script(
+            mtm,
+            ucc,
+            &fill("mute-audio.js", &cfg.audio_secret),
+            true,
+            &page,
+        );
         if cfg.muted {
             let init_mute = format!(
                 "(function(){{if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute({});}})();",
@@ -433,6 +462,16 @@ pub fn install_user_scripts(
             );
             world::add_user_script(mtm, ucc, &init_mute, true, &page);
         }
+    }
+
+    if cfg.enabled {
+        world::add_user_script(
+            mtm,
+            ucc,
+            &fill("monitor-audio-context.js", &cfg.audio_secret),
+            true,
+            &page,
+        );
     }
 }
 
@@ -444,13 +483,10 @@ pub fn is_perms_handler(name: &str) -> bool {
 }
 
 pub fn message_world_allowed(name: &str, msg_world_name: Option<&str>) -> bool {
-    match name {
-        NOTIFICATION_HANDLER_NAME | GEOLOCATION_HANDLER_NAME => msg_world_name.is_none(),
-        AUDIO_HANDLER_NAME => {
-            msg_world_name.is_none() || msg_world_name == Some(crate::browser_world::WORLD_NAME)
-        }
-        _ => false,
-    }
+    matches!(
+        name,
+        NOTIFICATION_HANDLER_NAME | GEOLOCATION_HANDLER_NAME | AUDIO_HANDLER_NAME
+    ) && msg_world_name.is_none()
 }
 
 pub fn handle_script_message(
@@ -614,10 +650,14 @@ fn handle_notification_message(
                         None => ShowAction::Ignore,
                     }
                 } else {
+                    let commit_seq = i.perms.commit_seq;
+                    let frame_key = NoteFrameKey::from_frame_info(&frame_clone, origin.clone());
                     let tok = i.perms.held_notes.insert(
                         HeldNote {
                             js_id,
                             frame: frame_clone,
+                            frame_key,
+                            commit_seq,
                             closed_posted: false,
                         },
                         |_| {},
@@ -661,14 +701,14 @@ fn handle_notification_message(
                 if !i.perms.enabled || !secret_matches(&i.perms.note_secret, provided_secret) {
                     None
                 } else {
-                    let found_tok = i.perms.held_notes.find_mut(|h| {
-                        if h.js_id == js_id && !h.closed_posted {
-                            h.closed_posted = true;
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    let commit_seq = i.perms.commit_seq;
+                    let frame_key = NoteFrameKey::from_frame_info(&frame_info, origin);
+                    let found_tok = close_note_match(
+                        &mut i.perms.held_notes,
+                        js_id,
+                        commit_seq,
+                        &frame_key,
+                    );
                     found_tok.map(|token| {
                         (
                             i.poster.clone(),
@@ -1150,6 +1190,7 @@ pub fn on_commit(inner: &Rc<RefCell<Inner>>, current_url: Option<&str>) {
     let origin = current_url.and_then(browser_perms::normalize_origin);
     let (wv_opt, mgr_to_stop, enabled, note_secret, geo_secret, audio_secret, muted, states) = {
         let mut i = inner.borrow_mut();
+        i.perms.commit_seq = i.perms.commit_seq.wrapping_add(1);
         i.perms.geo.pending_auth.clear();
         i.perms.geo.pending_ops.clear();
         i.perms.geo.active_watches.clear();
@@ -1783,5 +1824,67 @@ mod tests {
         let mut got = 0;
         assert!(h.answer(t1, |v| got = v));
         assert_eq!(got, 20);
+    }
+
+    #[test]
+    fn note_close_requires_matching_frame_and_commit_seq() {
+        let main_a = NoteFrameKey {
+            is_main: true,
+            origin: "https://a.example".to_string(),
+        };
+        let sub_b = NoteFrameKey {
+            is_main: false,
+            origin: "https://b.example".to_string(),
+        };
+        let mut notes: Held<HeldNote<u32>> = Held::new();
+        let tok_a = notes.insert(
+            HeldNote {
+                js_id: "iterm_notification_1".to_string(),
+                frame: 100,
+                frame_key: main_a.clone(),
+                commit_seq: 1,
+                closed_posted: false,
+            },
+            |_| {},
+        );
+        let tok_b = notes.insert(
+            HeldNote {
+                js_id: "iterm_notification_1".to_string(),
+                frame: 200,
+                frame_key: sub_b.clone(),
+                commit_seq: 1,
+                closed_posted: false,
+            },
+            |_| {},
+        );
+
+        // Close from a later navigation commit_seq must not match either frame's earlier note.
+        assert_eq!(
+            close_note_match(&mut notes, "iterm_notification_1", 2, &main_a),
+            None
+        );
+        // Close from sub_b matches only tok_b, leaving tok_a untouched.
+        assert_eq!(
+            close_note_match(&mut notes, "iterm_notification_1", 1, &sub_b),
+            Some(tok_b)
+        );
+        assert_eq!(
+            close_note_match(&mut notes, "iterm_notification_1", 1, &sub_b),
+            None
+        );
+        // Close from main_a matches tok_a once.
+        assert_eq!(
+            close_note_match(&mut notes, "iterm_notification_1", 1, &main_a),
+            Some(tok_a)
+        );
+    }
+
+    #[test]
+    fn audio_context_runs_in_page_world_only() {
+        assert!(message_world_allowed(AUDIO_HANDLER_NAME, None));
+        assert!(!message_world_allowed(
+            AUDIO_HANDLER_NAME,
+            Some(crate::browser_world::WORLD_NAME)
+        ));
     }
 }
