@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn the_probe_script_runs_every_row_5_test() {
         let ps = include_str!("../scripts/probe-desktop.ps1");
-        assert!(ps.contains("[string[]]$Filters = @('webhost_win::probe::', 'webhost_win::tests::menu_gets_our_items')"));
+        assert!(ps.contains("[string[]]$Filters = @('webhost_win::probe::', 'webhost_win::probe::semantic_ops_round_trip', 'webhost_win::tests::menu_gets_our_items')"));
         assert!(ps.contains("cargo test --lib -- $filterText --ignored --test-threads=1 --nocapture"), "several filters after --");
         let host = include_str!("webhost_win.rs");
         let probe = &host[host.find("\nmod probe {").unwrap()..];

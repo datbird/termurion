@@ -5271,6 +5271,27 @@ mod probe {
     }
 
     #[test]
+    fn semantic_ops_round_trip_uses_web_engine_only() {
+        let src = include_str!("webhost_win.rs");
+        let probe_mod = &src[src.find("\nmod probe {").unwrap()..];
+        let fn_start = probe_mod.find("\n    fn semantic_ops_round_trip()").expect("semantic_ops_round_trip exists");
+        let rest = &probe_mod[fn_start..];
+        let fn_end = rest.find("\n    }\n").expect("end of semantic_ops_round_trip");
+        let body = &rest[..fn_end];
+        let harness_start = probe_mod.find("\n    struct SemanticProbe").expect("SemanticProbe exists");
+        let harness = &probe_mod[harness_start..fn_start];
+        for forbidden in ["devtools_post", "devtools_subscribe", "probe_devtools", "execute_script", "Runtime.evaluate", "Page.getResourceTree"] {
+            assert!(!body.contains(forbidden), "semantic_ops_round_trip must not use {forbidden}");
+            assert!(!harness.contains(forbidden), "SemanticProbe must not use {forbidden}");
+        }
+        for op in ["open_world(", "install_world_script(", "set_world_open(", "eval_in_world(", "eval_in_page(", "insert_text(", "dispatch_key(", "dispatch_mouse(", "resource_tree(", "read_frame_resource(", "reset_navigation_history("] {
+            assert!(body.contains(op), "semantic_ops_round_trip must exercise {op}");
+        }
+        let ps = include_str!("../scripts/probe-desktop.ps1");
+        assert!(ps.contains("webhost_win::probe::semantic_ops_round_trip"));
+    }
+
+    #[test]
     #[ignore]
     fn probe_page_cannot_read_the_secret() {
         let secret = hex32();
@@ -8602,5 +8623,410 @@ window.addEventListener('message', function (e) {
         p.view().answer_basic_auth(token, None);
         p.finish();
         proxy.stop();
+    }
+
+    struct SemanticProbe {
+        hwnd: HWND,
+        folder: PathBuf,
+        view: Option<WebView>,
+        env: Option<Env>,
+        rx: mpsc::Receiver<Posted>,
+        pages: HashMap<String, String>,
+        not_served: Vec<String>,
+        next_token: u64,
+        created: bool,
+        failed: Vec<String>,
+        navigated: Vec<(String, bool)>,
+        main_ready: bool,
+        world_frames: Vec<webhost::FrameId>,
+        world_messages: Vec<(Option<webhost::FrameId>, String, String)>,
+        page_messages: Vec<(String, String)>,
+        script_done: HashMap<u64, Result<String, String>>,
+        menus: Vec<(u64, webhost::MenuTarget)>,
+        resource_trees: HashMap<u64, Result<Vec<webhost::FrameResources>, String>>,
+        resource_reads: HashMap<u64, Result<Vec<u8>, String>>,
+        history: Vec<(bool, bool)>,
+    }
+
+    impl SemanticProbe {
+        fn start(pages: &[(&str, String)]) -> Option<SemanticProbe> {
+            if runtime_version(None).is_err() {
+                println!("SKIPPED (not a pass): WebView2 Runtime not installed; skipped");
+                return None;
+            }
+            let mut session = 0u32;
+            // SAFETY: plain out parameter.
+            unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) };
+            println!("probe: process session {session}");
+            if session == 0 {
+                println!("SKIPPED (not a pass): session 0 cannot host WebView2; skipped");
+                return None;
+            }
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let class = windows::core::w!("TermurionSemanticProbe");
+            let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: class, ..Default::default() };
+            unsafe { RegisterClassW(&wc) };
+            // Created, never shown: nothing appears on the desktop.
+            let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, class, windows::core::w!("termurion-semantic-probe"), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, None, None) }.expect("a window");
+            let td = TempDir::new("probe");
+            let folder = td.to_path_buf();
+            std::mem::forget(td);
+            let (tx, rx) = mpsc::channel::<Posted>();
+            let mut p = SemanticProbe {
+                hwnd,
+                folder: folder.clone(),
+                view: None,
+                env: None,
+                rx,
+                pages: pages.iter().map(|(u, b)| (u.to_string(), b.clone())).collect(),
+                not_served: Vec::new(),
+                next_token: 1,
+                created: false,
+                failed: Vec::new(),
+                navigated: Vec::new(),
+                main_ready: false,
+                world_frames: Vec::new(),
+                world_messages: Vec::new(),
+                page_messages: Vec::new(),
+                script_done: HashMap::new(),
+                menus: Vec::new(),
+                resource_trees: HashMap::new(),
+                resource_reads: HashMap::new(),
+                history: Vec::new(),
+            };
+            let cell: Rc<RefCell<Option<Result<Env, String>>>> = Rc::new(RefCell::new(None));
+            let c2 = cell.clone();
+            Env::create(Store::Default, &folder, None, &EnvOptions::default(), Box::new(move |r| *c2.borrow_mut() = Some(r)));
+            assert!(p.wait(20, |_| cell.borrow().is_some()), "an environment within 20 s");
+            let env = cell.borrow_mut().take().unwrap().expect("the environment");
+            let setup = ViewSetup { guard_local_schemes: true, web_message: true, context_menu: true, resource_filters: vec!["*".into()], ..Default::default() };
+            let view = WebView::create(&env, hwnd.0 as isize, 1, (0, 0, 400, 300), setup, tx);
+            p.env = Some(env);
+            p.view = Some(view);
+            assert!(p.wait(20, |p| p.created), "Created within 20 s");
+            Some(p)
+        }
+
+        fn engine(&self) -> &dyn webhost::WebEngine {
+            self.view.as_ref().expect("the view")
+        }
+
+        fn token(&mut self) -> u64 {
+            self.next_token += 1;
+            self.next_token
+        }
+
+        fn handle(&mut self, e: Event) {
+            match e {
+                Event::Created(_) => self.created = true,
+                Event::Failed(_, why) => self.failed.push(why),
+                Event::ProcessFailed { kind, .. } => self.failed.push(format!("process failed {kind}")),
+                Event::Navigated { ok, url, .. } => self.navigated.push((url, ok)),
+                Event::Request { token, url, .. } => {
+                    let key = url.split(['#', '?']).next().unwrap_or("").to_string();
+                    let answer = match self.pages.get(&key) {
+                        Some(body) => Answer::Respond { status: 200, mime: "text/html".into(), body: body.clone().into_bytes(), headers: vec![] },
+                        None => {
+                            if !key.ends_with("/favicon.ico") {
+                                self.not_served.push(url);
+                            }
+                            Answer::Respond { status: 404, mime: "text/plain".into(), body: b"not found".to_vec(), headers: vec![] }
+                        }
+                    };
+                    self.engine().answer_request(token, answer);
+                }
+                Event::WorldFrame { frame, alive, .. } => match frame {
+                    None => self.main_ready = alive,
+                    Some(f) if alive => {
+                        if !self.world_frames.contains(&f) {
+                            self.world_frames.push(f);
+                        }
+                    }
+                    Some(f) => self.world_frames.retain(|x| *x != f),
+                },
+                Event::WorldReset { .. } => {
+                    self.main_ready = false;
+                    self.world_frames.clear();
+                }
+                Event::WorldMessage { frame, origin, payload, .. } => self.world_messages.push((frame, origin, payload)),
+                Event::Message { json, source, .. } => self.page_messages.push((source, json)),
+                Event::ScriptDone { token, json, .. } => {
+                    self.script_done.insert(token, json);
+                }
+                Event::ContextMenu { token, target, .. } => self.menus.push((token, target)),
+                Event::ResourceTree { token, result, .. } => {
+                    self.resource_trees.insert(token, result);
+                }
+                Event::ResourceRead { token, result, .. } => {
+                    self.resource_reads.insert(token, result);
+                }
+                Event::History { back, forward, .. } => self.history.push((back, forward)),
+                _ => {}
+            }
+        }
+
+        fn wait(&mut self, secs: u64, mut cond: impl FnMut(&SemanticProbe) -> bool) -> bool {
+            let end = Instant::now() + Duration::from_secs(secs);
+            loop {
+                let mut msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                while let Ok(p) = self.rx.try_recv() {
+                    if let Some(e) = p.event {
+                        self.handle(e);
+                    }
+                }
+                assert!(self.failed.is_empty(), "the view failed: {:?}", self.failed);
+                if cond(self) {
+                    return true;
+                }
+                if Instant::now() >= end {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn settle(&mut self, ms: u64) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            self.wait(ms / 1000 + 1, |_| Instant::now() >= end);
+        }
+
+        fn eval_world(&mut self, frame: Option<webhost::FrameId>, script: &str) -> Result<Value, String> {
+            let t = self.token();
+            self.engine().eval_in_world(frame, script, t);
+            if !self.wait(10, |p| p.script_done.contains_key(&t)) {
+                return Err("eval_in_world: no answer in 10 s".into());
+            }
+            let raw = self.script_done.remove(&t).unwrap()?;
+            serde_json::from_str(&raw).map_err(|e| format!("bad eval JSON ({e}): {raw}"))
+        }
+
+        fn eval_page(&mut self, script: &str) -> Result<String, String> {
+            let t = self.token();
+            self.engine().eval_in_page(None, script, webhost::PageEval::default(), t);
+            if !self.wait(10, |p| p.script_done.contains_key(&t)) {
+                return Err("eval_in_page: no answer in 10 s".into());
+            }
+            self.script_done.remove(&t).unwrap()
+        }
+
+        fn world_becomes(&mut self, secs: u64, script: &str, want: &Value) -> bool {
+            let end = Instant::now() + Duration::from_secs(secs);
+            loop {
+                if self.eval_world(None, script).as_ref() == Ok(want) {
+                    return true;
+                }
+                if Instant::now() >= end {
+                    return false;
+                }
+                self.settle(100);
+            }
+        }
+    }
+
+    impl Drop for SemanticProbe {
+        fn drop(&mut self) {
+            self.view.take();
+            self.env.take();
+            let _ = unsafe { DestroyWindow(self.hwnd) };
+            if let Some(lp) = crate::localfs::LocalPath::judge(&self.folder) {
+                let _ = crate::localfs::remove_dir_all(&lp);
+            }
+        }
+    }
+
+    /// Wave G Task 6: exercises every semantic `WebEngine` operation end to end on live WebView2
+    /// without host-private CDP access. Needs the console session.
+    #[test]
+    #[ignore]
+    fn semantic_ops_round_trip() {
+        const SAME_FRAME: &str = "https://probe.termurion-probe.invalid/same";
+        const CROSS_FRAME: &str = "https://cross.termurion-probe.invalid/";
+        let secret = hex32();
+        let guess = hex32();
+        let body = format!(
+            "<div id=\"ctx\" style=\"position:fixed;left:0;top:0;width:120px;height:60px\">ctx</div>\
+             <form id=\"frm\" style=\"margin-top:70px\" onsubmit=\"event.preventDefault(); this.dataset.submitted = document.getElementById('inp').value;\">\
+             <input id=\"inp\" type=\"text\" autofocus>\
+             </form>\
+             <iframe id=\"same\" src=\"{SAME_FRAME}\"></iframe>\
+             <iframe id=\"cross\" src=\"{CROSS_FRAME}\"></iframe>"
+        );
+        let main_html = hostile_page(&body, &guess);
+        let pages = [
+            (PAGE, main_html.clone()),
+            (SAME_FRAME, "<!doctype html><html><head><title>same</title></head><body><p>same</p></body></html>".to_string()),
+            (CROSS_FRAME, "<!doctype html><html><head><title>cross</title></head><body><p>cross</p></body></html>".to_string()),
+        ];
+        let Some(mut p) = SemanticProbe::start(&pages) else { return };
+
+        // World setup through WebEngine methods only: open_world, two Client scripts, isolation checks.
+        let second_script = wrapped("globalThis.__probeInstalled = 1;");
+        let mut setup = browser_world::Setup::new(p.engine().caps(), &[second_script]);
+        let (mut open_calls, mut install_calls) = (0usize, 0usize);
+        while *setup.state() == ClientWorld::Setting {
+            if let Some(step) = setup.next_step() {
+                let t = p.token();
+                match step {
+                    browser_world::Step::Open => {
+                        open_calls += 1;
+                        p.engine().open_world(t);
+                    }
+                    browser_world::Step::Install(world, source) => {
+                        assert_eq!(world, crate::browser_js::World::Client);
+                        install_calls += 1;
+                        p.engine().install_world_script(world, &source, true, t);
+                    }
+                }
+                assert!(p.wait(15, |p| p.script_done.contains_key(&t)), "setup step answered within 15 s");
+                let r = p.script_done.remove(&t).unwrap();
+                setup.answered(r);
+                continue;
+            }
+            let Some(check) = setup.next_check() else { break };
+            match check {
+                browser_world::Check::Reload => {
+                    let n = p.navigated.len();
+                    p.main_ready = false;
+                    p.engine().navigate_termurion("about:blank");
+                    assert!(p.wait(15, |p| p.navigated.len() > n), "reload check navigated");
+                    let ok = p.navigated[n].1;
+                    setup.checked(if ok { Ok(String::new()) } else { Err("reload failed".into()) });
+                }
+                browser_world::Check::Page(expr) => {
+                    let t = p.token();
+                    p.engine().eval_in_page(None, expr, webhost::PageEval::default(), t);
+                    assert!(p.wait(10, |p| p.script_done.contains_key(&t)), "page check answered");
+                    let r = p.script_done.remove(&t).unwrap();
+                    setup.checked(r);
+                }
+                browser_world::Check::World(expr) => {
+                    assert!(p.wait(10, |p| p.main_ready), "main frame world ready for isolation check");
+                    let t = p.token();
+                    p.engine().eval_in_world(None, expr, t);
+                    assert!(p.wait(10, |p| p.script_done.contains_key(&t)), "world isolation check answered");
+                    let r = p.script_done.remove(&t).unwrap();
+                    setup.checked(r);
+                }
+            }
+        }
+        assert_eq!(open_calls, 1, "one open_world call");
+        assert_eq!(install_calls, 2, "two install_world_script(Client, ..) calls");
+        assert_eq!(*setup.state(), ClientWorld::Ready, "isolation checks passed: {:?}", setup.state());
+        p.engine().set_world_open(true);
+
+        // Load hostile page with same-origin + cross-origin iframes and reset navigation history.
+        let nav_n = p.navigated.len();
+        p.main_ready = false;
+        p.engine().navigate_termurion(PAGE);
+        assert!(p.wait(15, |p| p.navigated.len() > nav_n), "hostile page navigated within 15 s");
+        assert_eq!(p.navigated[nav_n], (PAGE.to_string(), true));
+        assert!(p.wait(10, |p| p.main_ready), "main frame world ready on hostile page");
+        assert!(p.wait(10, |p| p.history.iter().any(|&(back, _)| back)), "back history exists before reset: {:?}", p.history);
+        let hist_n = p.history.len();
+        p.engine().reset_navigation_history();
+        assert!(p.wait(10, |p| p.history[hist_n..].iter().any(|&(back, _)| !back)), "reset_navigation_history leaves History {{ back: false }}: {:?}", &p.history[hist_n..]);
+        assert!(p.history.last().is_some_and(|&(back, _)| !back), "last history has back: false: {:?}", p.history.last());
+
+        // Main-frame and cross-origin iframe evaluations in the isolated world.
+        assert_eq!(
+            p.eval_world(None, "(async () => { const a = 21; return await Promise.resolve(a).then(x => x * 2); })()"),
+            Ok(json!(42)),
+            "eval_in_world(None) returns 42 despite hostile prototypes"
+        );
+        assert_eq!(p.eval_world(None, "globalThis.__probeInstalled"), Ok(json!(1)));
+        assert_eq!(p.eval_page("typeof globalThis.__probeInstalled"), Ok("\"undefined\"".into()));
+
+        assert!(p.wait(10, |p| p.engine().list_frames().len() == 2), "both iframes entered the isolated world: {:?}", p.engine().list_frames());
+        let mut cross_frame = None;
+        let mut same_seen = false;
+        for f in p.engine().list_frames() {
+            let info = p.eval_world(Some(f), "location.origin + '|' + document.title + '|' + globalThis.__probeInstalled");
+            if info == Ok(json!("https://cross.termurion-probe.invalid|cross|1")) {
+                cross_frame = Some(f);
+            } else if info == Ok(json!("https://probe.termurion-probe.invalid|same|1")) {
+                same_seen = true;
+            }
+        }
+        assert!(same_seen, "same-origin iframe reached via eval_in_world");
+        let cross = cross_frame.expect("cross-origin iframe reached via eval_in_world(Some(frame))");
+        assert_eq!(p.eval_world(Some(cross), "21 * 2"), Ok(json!(42)));
+
+        // Page postMessage claiming World::Client arrives as Event::Message (page), never WorldMessage.
+        let wm_before = p.world_messages.len();
+        let pm_before = p.page_messages.len();
+        assert_eq!(
+            p.eval_page("window.__forge(); window.chrome.webview.postMessage({ world: 'Client', h: 'probeEcho', b: { forged: true } }); 'ok'"),
+            Ok("\"ok\"".into())
+        );
+        assert!(p.wait(5, |p| p.page_messages[pm_before..].iter().any(|(_, j)| j.contains("forged"))), "forged page postMessage arrived as Event::Message");
+        p.settle(500);
+        assert!(p.page_messages[pm_before..].iter().all(|(src, _)| src.starts_with(PAGE)), "page messages carry page source: {:?}", &p.page_messages[pm_before..]);
+        assert_eq!(p.world_messages.len(), wm_before, "page postMessage claiming World::Client never arrives as WorldMessage: {:?}", &p.world_messages[wm_before..]);
+
+        // Positive control: real Client-world call arrives as WorldMessage without leaking secret to page.
+        assert!(p.eval_world(None, &echo(&secret)).is_ok());
+        assert!(p.wait(5, |p| p.world_messages.len() > wm_before), "isolated-world post arrives as Event::WorldMessage");
+        assert!(p.world_messages[wm_before..].iter().any(|(f, o, body)| f.is_none() && o == "https://probe.termurion-probe.invalid" && body.contains(&secret)));
+        let report = p.eval_page("window.__report()").expect("hostile page report");
+        assert_eq!(page_saw_secret(&report, &secret), None, "secret never reached the hostile page");
+
+        // Input: insert_text("ab") lands in focused input, dispatch_key(Enter) submits the form.
+        p.engine().focus();
+        if !p.world_becomes(2, "document.activeElement && document.activeElement.id", &json!("inp")) {
+            assert_eq!(p.eval_page("document.getElementById('inp').focus(); document.activeElement.id"), Ok("\"inp\"".into()));
+        }
+        let ins_tok = p.token();
+        p.engine().insert_text("ab", ins_tok);
+        assert!(p.wait(5, |p| p.script_done.get(&ins_tok).is_some_and(Result::is_ok)), "insert_text answered");
+        assert_eq!(p.eval_world(None, "document.getElementById('inp').value"), Ok(json!("ab")));
+
+        let enter_steps = crate::browser_keys::replay_events(&crate::browser_keys::BroadcastEvent::Key { key: "Enter".into(), code: "Enter".into(), key_code: 13, mods: 0 });
+        for step in enter_steps {
+            let crate::browser_keys::ReplayStep::Key(k) = step else { continue };
+            let kt = p.token();
+            p.engine().dispatch_key(&k, kt);
+            assert!(p.wait(5, |p| p.script_done.get(&kt).is_some_and(Result::is_ok)), "dispatch_key(Enter) answered");
+        }
+        assert!(p.world_becomes(5, "document.getElementById('frm').dataset.submitted || ''", &json!("ab")), "Enter submitted the form");
+
+        // Mouse: dispatch_mouse(right press) raises Event::ContextMenu.
+        let menu_before = p.menus.len();
+        for kind in [webhost::MouseKind::Pressed, webhost::MouseKind::Released] {
+            let mt = p.token();
+            p.engine().dispatch_mouse(&webhost::MouseEvent { kind, x: 20.0, y: 20.0, button: webhost::MouseButton::Right, clicks: 1, mods: 0 }, mt);
+            assert!(p.wait(5, |p| p.script_done.get(&mt).is_some_and(Result::is_ok)), "dispatch_mouse answered");
+        }
+        assert!(p.wait(5, |p| p.menus.len() > menu_before), "dispatch_mouse(right press) raised Event::ContextMenu");
+        let (menu_tok, menu_target) = p.menus.last().unwrap().clone();
+        assert!(menu_target.page_uri.starts_with(PAGE), "menu target page_uri: {}", menu_target.page_uri);
+        p.engine().answer_context_menu(menu_tok, vec![]);
+
+        // Resource reads: resource_tree lists both frames, read_frame_resource returns the main document.
+        let rt_tok = p.token();
+        p.engine().resource_tree(rt_tok);
+        assert!(p.wait(10, |p| p.resource_trees.contains_key(&rt_tok)), "resource_tree answered within 10 s");
+        let tree = p.resource_trees.remove(&rt_tok).unwrap().expect("resource_tree ok");
+        assert!(tree.iter().any(|f| f.frame.is_none() && f.url == PAGE), "main frame in resource_tree: {tree:?}");
+        assert!(tree.iter().any(|f| f.frame.is_some() && f.url == SAME_FRAME), "same-origin iframe in resource_tree: {tree:?}");
+        assert!(tree.iter().any(|f| f.frame.is_some() && f.url == CROSS_FRAME), "cross-origin iframe in resource_tree: {tree:?}");
+
+        let rr_tok = p.token();
+        p.engine().read_frame_resource(None, PAGE, crate::devtools::MAX_RESOURCE, rr_tok);
+        assert!(p.wait(10, |p| p.resource_reads.contains_key(&rr_tok)), "read_frame_resource answered within 10 s");
+        let bytes = p.resource_reads.remove(&rr_tok).unwrap().expect("read_frame_resource ok");
+        assert_eq!(String::from_utf8(bytes).expect("utf8 main doc"), main_html);
+
+        assert!(p.not_served.is_empty(), "requests not served from memory: {:?}", p.not_served);
     }
 }

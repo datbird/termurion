@@ -13,7 +13,7 @@
 param(
     [string]$Repo = (Join-Path $env:USERPROFILE 'src\termurion'),
     [int]$TimeoutMinutes = 40,
-    [string[]]$Filters = @('webhost_win::probe::', 'webhost_win::tests::menu_gets_our_items')
+    [string[]]$Filters = @('webhost_win::probe::', 'webhost_win::probe::semantic_ops_round_trip', 'webhost_win::tests::menu_gets_our_items')
 )
 
 $ErrorActionPreference = 'Continue'
