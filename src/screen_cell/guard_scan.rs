@@ -22,7 +22,7 @@ pub(super) const PRODUCERS: [&str; 1] = ["access_screen"];
 
 /// Receivers of those calls that are other types: (file, the receiver's own name). The sanity
 /// test fails when an entry no longer matches a call.
-const NOT_PANES: [(&str, &str); 24] = [
+const NOT_PANES: [(&str, &str); 23] = [
     ("src/alt_infer.rs", "i"),
     ("src/app/browser_scripts_app.rs", "setup"),
     ("src/app/mod.rs", "flash"),
@@ -30,7 +30,6 @@ const NOT_PANES: [(&str, &str); 24] = [
     ("src/app/mod.rs", "tab_flash"),
     ("src/browser_world.rs", "d"),
     ("src/browser_world.rs", "f"),
-    ("src/browser_world.rs", "g"),
     ("src/browser_world.rs", "s"),
     ("src/browser_world.rs", "u"),
     ("src/conductor.rs", "c"),
