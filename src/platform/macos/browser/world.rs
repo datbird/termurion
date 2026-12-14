@@ -853,7 +853,12 @@ define_class!(
                 Drop,
             }
 
-            let kind = match handler_name.as_str() {
+            let kind = if super::extensions::is_extension_scheme(&source_url)
+                || super::extensions::is_extension_scheme(&origin)
+            {
+                Kind::Drop
+            } else {
+                match handler_name.as_str() {
                 CLIENT_HANDLER_NAME => {
                     if msg_world_name.as_deref() != Some(browser_world::WORLD_NAME) {
                         Kind::Drop
@@ -894,6 +899,7 @@ define_class!(
                     }
                 }
                 _ => Kind::Drop,
+            }
             };
 
             reply_handler.call((std::ptr::null_mut(), std::ptr::null_mut()));
@@ -1095,6 +1101,18 @@ pub fn eval_in_world(
         });
         return;
     };
+    let on_ext_page = frame.is_none()
+        && unsafe { wv.URL() }
+            .and_then(|u| u.absoluteString())
+            .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()));
+    if on_ext_page {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("isolated world unavailable".to_string()),
+        });
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         poster.post(Event::ScriptDone {
             view: view_id,
@@ -1156,6 +1174,18 @@ pub fn eval_in_world_secret(
         });
         return;
     };
+    let on_ext_page = frame.is_none()
+        && unsafe { wv.URL() }
+            .and_then(|u| u.absoluteString())
+            .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()));
+    if on_ext_page {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("isolated world unavailable".to_string()),
+        });
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         poster.post(Event::ScriptDone {
             view: view_id,
@@ -1218,6 +1248,18 @@ pub fn eval_in_page(
         });
         return;
     };
+    let on_ext_page = frame.is_none()
+        && unsafe { wv.URL() }
+            .and_then(|u| u.absoluteString())
+            .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()));
+    if on_ext_page {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("isolated world unavailable".to_string()),
+        });
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         poster.post(Event::ScriptDone {
             view: view_id,

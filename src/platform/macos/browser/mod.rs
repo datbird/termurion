@@ -3,6 +3,7 @@
 pub mod adblock;
 pub mod delegate;
 pub mod downloads;
+pub mod extensions;
 pub mod geometry;
 pub mod held;
 pub mod input;
@@ -281,6 +282,7 @@ pub(crate) struct Inner {
     pub download_interrupted: bool,
     pub local_doc_seq: u64,
     pub pending_local_docs: HashMap<u64, String>,
+    pub ext_store: Option<extensions::ControllerKey>,
 }
 
 pub(crate) fn finish_trust_evaluation(view_id: ViewId, token: u64, ok: bool) {
@@ -553,6 +555,7 @@ impl WebView {
             download_interrupted: false,
             local_doc_seq: 1 << 62,
             pending_local_docs: HashMap::new(),
+            ext_store: None,
         }));
 
         let Some(mtm) = MainThreadMarker::new() else {
@@ -586,6 +589,14 @@ impl WebView {
         unsafe {
             config.setWebsiteDataStore(&data_store);
         }
+        let ext_store = if let Some((key, ext_ctrl)) =
+            extensions::controller_for_view(env.store, setup.in_private, &data_store, mtm)
+        {
+            extensions::attach_to_config(&config, &ext_ctrl);
+            Some(key)
+        } else {
+            None
+        };
         let msg_handler = world::ScriptMessageHandler::new(mtm, Rc::downgrade(&inner));
         let ucc = unsafe { config.userContentController() };
         world::install_handlers(
@@ -690,6 +701,7 @@ impl WebView {
             i.parent_flipped = flipped;
             i.last_bounds = Some(bounds);
             i.visible = Some(true);
+            i.ext_store = ext_store;
         }
 
         poster.post(Event::Created(id));
@@ -886,30 +898,20 @@ impl WebView {
     }
 
     pub fn add_extension(&self, folder: &Path) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::ExtensionAdded {
-            view,
-            folder: folder.to_path_buf(),
-            result: Err("Browser extensions are not implemented on macOS yet".to_string()),
-        });
+        extensions::add_extension(&self.inner, folder);
     }
 
     pub fn list_extensions(&self) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::Extensions {
-            view,
-            list: Vec::new(),
-        });
+        extensions::list_extensions(&self.inner);
     }
 
-    pub fn set_extension_enabled(&self, _ext_id: &str, _on: bool) {}
-    pub fn remove_extension(&self, _ext_id: &str) {}
+    pub fn set_extension_enabled(&self, ext_id: &str, on: bool) {
+        extensions::set_extension_enabled(&self.inner, ext_id, on);
+    }
+
+    pub fn remove_extension(&self, ext_id: &str) {
+        extensions::remove_extension(&self.inner, ext_id);
+    }
 
     pub fn reload(&self) {
         if let Some(wv) = self.web_view() {
@@ -1225,9 +1227,7 @@ impl webhost::WebEngine for WebView {
             check_reload: false,
             native_mute: false,
             native_permission_store: false,
-            extensions: webhost::ExtensionSupport::Unsupported(
-                "Extensions not supported on this macOS version",
-            ),
+            extensions: extensions::support_for_version(store::macos_version()),
         }
     }
 
@@ -1627,6 +1627,7 @@ mod tests {
             "popover.rs",
             "raster.rs",
             "adblock.rs",
+            "extensions.rs",
         ] {
             let path = dir.join(file);
             let src = std::fs::read_to_string(&path).unwrap();
@@ -1761,6 +1762,7 @@ mod tests {
                 download_interrupted: false,
                 local_doc_seq: 1 << 62,
                 pending_local_docs: HashMap::new(),
+                ext_store: None,
             }
         };
 
@@ -2253,6 +2255,7 @@ mod tests {
             download_interrupted: false,
             local_doc_seq: 1 << 62,
             pending_local_docs: HashMap::new(),
+            ext_store: None,
         }));
         let target = input::MenuActionTarget::new(mtm, Rc::downgrade(&inner), 5);
         let menu = input::build_context_menu(
@@ -2422,5 +2425,21 @@ mod tests {
         let body = &prod[at..at + prod[at..].find("\n    pub fn ").unwrap_or(prod.len() - at)];
         assert!(body.contains("runOperationModalForWindow"), "print_ui must run as a sheet: {body}");
         assert!(!body.contains("runOperation]"), "print_ui must never call blocking runOperation");
+    }
+
+    #[test]
+    fn extension_support_by_version() {
+        assert_eq!(
+            extensions::support_for_version((15, 3)),
+            webhost::ExtensionSupport::Unsupported("Extensions not supported on this macOS version")
+        );
+        assert_eq!(
+            extensions::support_for_version((15, 4)),
+            webhost::ExtensionSupport::Supported
+        );
+        assert_eq!(
+            extensions::support_for_version((16, 0)),
+            webhost::ExtensionSupport::Supported
+        );
     }
 }

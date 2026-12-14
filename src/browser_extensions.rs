@@ -56,12 +56,22 @@ pub fn folders(names: &[(String, bool)]) -> Vec<String> {
     names.iter().filter(|(_, dir)| *dir).map(|(n, _)| n.clone()).take(MAX_FOLDERS).collect()
 }
 
-/// Whether a root may be touched at all: a drive path only. A network share, `\\?\`, `\\.\` and a
-/// relative path are refused before anything reads them (review I8).
+/// Whether a root may be touched at all: a drive path on Windows, or an absolute non-UNC path on
+/// macOS. A network share, `\\?\`, `\\.\`, NUL byte and a relative path are refused before anything
+/// reads them (review I8).
 pub fn root_ok(root: &Path) -> bool {
     let s = root.to_string_lossy();
-    let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !s.contains('\0')
+    if s.contains('\0') {
+        return false;
+    }
+    if crate::platform::IS_WINDOWS {
+        let b = s.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+    } else if crate::platform::OS_NAME == "macOS" {
+        s.starts_with('/') && !s.starts_with("//")
+    } else {
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -425,8 +435,11 @@ mod tests {
         assert!(!root_ok(Path::new(r"\\.\x")));
         assert!(!root_ok(Path::new(r"//srv/ext")));
         assert!(!root_ok(Path::new(r"ext")));
-        // The extensions root is a drive folder (the browser that loads them is the Windows one).
-        assert_eq!(root_ok(Path::new(crate::platform::w(r"D:\ext"))), crate::platform::IS_WINDOWS);
+        // The extensions root is a drive folder on Windows and an absolute non-UNC path on macOS.
+        assert_eq!(
+            root_ok(Path::new(crate::platform::w(r"D:\ext"))),
+            crate::platform::IS_WINDOWS || crate::platform::OS_NAME == "macOS"
+        );
     }
 
     #[test]

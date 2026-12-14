@@ -3317,6 +3317,136 @@ srv.serve_forever()
         Ok(())
     }
 
+    fn test_extension_loads_and_lists(mtm: MainThreadMarker) -> Result<(), String> {
+        let ver = termurion::platform::macos::browser::store::macos_version();
+        if ver < (15, 4) {
+            println!("  skipped webkit_probe::extension_loads_and_lists: macOS {}.{} < 15.4", ver.0, ver.1);
+            return Ok(());
+        }
+        let got: Rc<RefCell<Option<Result<Env, String>>>> = Rc::new(RefCell::new(None));
+        let g = got.clone();
+        Env::create(
+            Store::Browser,
+            std::path::Path::new("/tmp"),
+            None,
+            &EnvOptions::default(),
+            Box::new(move |r| *g.borrow_mut() = Some(r)),
+        );
+        let env = got.borrow_mut().take().unwrap_or_else(|| Err("Env::create did not run".to_string()))?;
+        let (_win, parent) = make_window(mtm)?;
+        let (tx, rx) = channel();
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            web_message: true,
+            ..Default::default()
+        };
+        let view = WebView::create(&env, parent, 47, (0, 0, 800, 600), setup, tx);
+        let dir = std::env::temp_dir().join(format!("termurion-ext-probe-{}", hex32()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+        let res = (|| {
+            std::fs::write(
+                dir.join("manifest.json"),
+                br#"{"manifest_version":3,"name":"Probe","version":"1.0"}"#,
+            )
+            .map_err(|e| format!("write manifest: {e}"))?;
+
+            view.add_extension(&dir);
+            let mut events = Vec::new();
+            let added = pump_events_until(&rx, &mut events, Duration::from_secs(10), |evs| {
+                evs.iter().any(|e| matches!(e, Event::ExtensionAdded { .. }))
+            });
+            if !added {
+                return Err(format!("timed out waiting for ExtensionAdded: {events:?}"));
+            }
+            let ext_id = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ExtensionAdded { result, .. } => Some(result.clone()),
+                    _ => None,
+                })
+                .unwrap()?;
+            if !termurion::browser_extensions::valid_id(&ext_id.0) || ext_id.1 != "Probe" {
+                return Err(format!("unexpected ExtensionAdded result: {ext_id:?}"));
+            }
+            let id = ext_id.0;
+
+            let ev_idx = events.len();
+            view.list_extensions();
+            if !pump_events_until(&rx, &mut events, Duration::from_secs(10), |evs| {
+                evs[ev_idx..].iter().any(|e| matches!(e, Event::Extensions { .. }))
+            }) {
+                return Err("timed out waiting for Extensions".to_string());
+            }
+            let listed = events[ev_idx..]
+                .iter()
+                .find_map(|e| match e {
+                    Event::Extensions { list, .. } => Some(list.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            if !listed.iter().any(|(i, n, on)| i == &id && n == "Probe" && *on) {
+                return Err(format!("loaded extension missing or disabled in list: {listed:?}"));
+            }
+
+            let ev_idx = events.len();
+            view.set_extension_enabled(&id, false);
+            if !pump_events_until(&rx, &mut events, Duration::from_secs(10), |evs| {
+                evs[ev_idx..].iter().any(|e| matches!(e, Event::Extensions { .. }))
+            }) {
+                return Err("timed out waiting for Extensions after disable".to_string());
+            }
+            let disabled_list = events[ev_idx..]
+                .iter()
+                .find_map(|e| match e {
+                    Event::Extensions { list, .. } => Some(list.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            if !disabled_list.iter().any(|(i, _, on)| i == &id && !on) {
+                return Err(format!("extension not disabled in list: {disabled_list:?}"));
+            }
+
+            let ev_idx = events.len();
+            view.set_extension_enabled(&id, true);
+            if !pump_events_until(&rx, &mut events, Duration::from_secs(10), |evs| {
+                evs[ev_idx..].iter().any(|e| matches!(e, Event::Extensions { .. }))
+            }) {
+                return Err("timed out waiting for Extensions after enable".to_string());
+            }
+            let enabled_list = events[ev_idx..]
+                .iter()
+                .find_map(|e| match e {
+                    Event::Extensions { list, .. } => Some(list.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            if !enabled_list.iter().any(|(i, _, on)| i == &id && *on) {
+                return Err(format!("extension not re-enabled in list: {enabled_list:?}"));
+            }
+
+            let ev_idx = events.len();
+            view.remove_extension(&id);
+            if !pump_events_until(&rx, &mut events, Duration::from_secs(10), |evs| {
+                evs[ev_idx..].iter().any(|e| matches!(e, Event::Extensions { .. }))
+            }) {
+                return Err("timed out waiting for Extensions after remove".to_string());
+            }
+            let removed_list = events[ev_idx..]
+                .iter()
+                .find_map(|e| match e {
+                    Event::Extensions { list, .. } => Some(list.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            if removed_list.iter().any(|(i, _, _)| i == &id) {
+                return Err(format!("extension still present after remove: {removed_list:?}"));
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -3326,7 +3456,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 39] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 40] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3365,6 +3495,7 @@ srv.serve_forever()
             ("webkit_probe::capture_returns_png_of_the_page", test_capture_returns_png_of_the_page),
             ("webkit_probe::adblock_rule_blocks_a_request", test_adblock_rule_blocks_a_request),
             ("webkit_probe::rasterizer_renders_svg", test_rasterizer_renders_svg),
+            ("webkit_probe::extension_loads_and_lists", test_extension_loads_and_lists),
             ("webkit_probe::popover_shows_html_and_answers", test_popover_shows_html_and_answers),
         ];
         let mut failed = 0;

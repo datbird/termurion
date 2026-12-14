@@ -167,6 +167,14 @@ pub(super) fn log_js_failure(err: &str) {
     }
 }
 
+/// A message from a file, ssh or extension page never reaches any handler or isolated-world script.
+pub(super) fn source_reaches_no_handler(source: &str) -> bool {
+    matches!(
+        crate::webhost::scheme_of(source).as_str(),
+        "iterm2-file" | "iterm2-ssh" | "chrome-extension" | "webkit-extension"
+    )
+}
+
 impl App {
     // --- Scripts ---
 
@@ -896,13 +904,10 @@ impl App {
     pub(super) fn browser_message(&mut self, pane: PaneId, r: Routed) {
         // A file or ssh page is a document of the person's files or a remote host, not a page of
         // the web and not Termurion's own: nothing it posts reaches a handler (13x8).
+        // An extension's own page (`chrome-extension:` / `webkit-extension:`) is code the person approved
+        // for its sites, not for Termurion: nothing it posts reaches a handler or an isolated-world script.
         // By pane state and by the message's own source (a leaving file page can still post).
-        if self.browser_views.get(&pane).is_some_and(|b| b.page_root.is_some()) || matches!(crate::webhost::scheme_of(&r.source).as_str(), "iterm2-file" | "iterm2-ssh") {
-            return;
-        }
-        // An extension's own page (`chrome-extension:`) is code the person approved for its sites, not
-        // for Termurion: nothing it posts reaches a handler or an isolated-world script (13x8 Task 10).
-        if crate::webhost::scheme_of(&r.source) == "chrome-extension" {
+        if self.browser_views.get(&pane).is_some_and(|b| b.page_root.is_some()) || source_reaches_no_handler(&r.source) {
             return;
         }
         match r.handler.as_str() {
@@ -1413,5 +1418,22 @@ mod tests {
         }
         assert_eq!(*with_reload.state(), ClientWorld::Ready);
         assert_eq!(saw.iter().filter(|c| matches!(c, Check::Reload)).count(), 1);
+    }
+
+    #[test]
+    fn extension_pages_reach_no_handler() {
+        for src in [
+            "webkit-extension://abcdefghijklmnopabcdefghijklmnop/popup.html",
+            "WEBKIT-EXTENSION://abc/options.html",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html",
+            "CHROME-EXTENSION://abc/p.html",
+        ] {
+            assert!(source_reaches_no_handler(src), "{src}");
+        }
+        assert!(!source_reaches_no_handler("https://example.com/"));
+        assert!(!source_reaches_no_handler("iterm2-about:settings"));
+        let p = prod();
+        let bm = &p[p.find("pub(super) fn browser_message").unwrap()..p.find("fn browser_always_on").unwrap()];
+        assert!(bm.find("source_reaches_no_handler(&r.source)").unwrap() < bm.find("match r.handler.as_str()").unwrap());
     }
 }

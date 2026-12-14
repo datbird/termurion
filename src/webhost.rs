@@ -983,12 +983,12 @@ fn local_scheme(s: &str) -> bool {
 
 /// The one owner of "a page that is not the web's" (13x AI browser tools seam S5, B4): a power page
 /// (`power_page`), a local page (`local_scheme`: `file:`, `iterm2-file:`, `iterm2-ssh:`), any other
-/// Termurion page (`iterm2-about:`) or an extension's own page (`chrome-extension:`). The nav judge's
+/// Termurion page (`iterm2-about:`) or an extension's own page (`chrome-extension:` / `webkit-extension:`). The nav judge's
 /// atoms are `power_page` and `local_scheme`; the AI browser tools never offer, read or drive such a
 /// page (`ai_browser::offerable`, `ai_browser::Page::open`). Schemes compare ignoring ASCII case.
 pub fn termurion_or_local_page(url: &str) -> bool {
     let s = scheme_of(url.trim_start_matches(|c: char| c <= ' '));
-    power_page(url) || local_scheme(&s) || matches!(s.as_str(), "iterm2-about" | "chrome-extension")
+    power_page(url) || local_scheme(&s) || matches!(s.as_str(), "iterm2-about" | "chrome-extension" | "webkit-extension")
 }
 
 /// Final review I3 (13x AI browser tools): whether `url` names this computer or the local network by
@@ -3066,13 +3066,18 @@ mod tests {
     /// an ssh page, by a script, a redirect or a click, and loading its own pages stays the engine's.
     #[test]
     fn an_extension_page_starts_no_local_page() {
-        let src = Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop/p.html");
-        for target in ["iterm2-about:settings", "iterm2-about:onboarding-setup", "iterm2-file:///C:/x", "iterm2-ssh://h/x"] {
-            for (user, redirect) in [(false, false), (true, false), (false, true)] {
-                assert!(!navigation_allowed(src, target, user, redirect, false, true), "{target} user={user} redirect={redirect}");
+        for src in [
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/p.html",
+            "webkit-extension://abcdefghijklmnopabcdefghijklmnop/p.html",
+        ] {
+            for target in ["iterm2-about:settings", "iterm2-about:onboarding-setup", "iterm2-file:///C:/x", "iterm2-ssh://h/x"] {
+                for (user, redirect) in [(false, false), (true, false), (false, true)] {
+                    assert!(!navigation_allowed(Some(src), target, user, redirect, false, true), "{src} -> {target} user={user} redirect={redirect}");
+                }
             }
+            assert!(!file_redirect_allowed(Some(src), false), "a click in an extension page does not open a local path: {src}");
+            assert!(termurion_or_local_page(src), "extension page is non-web: {src}");
         }
-        assert!(!file_redirect_allowed(src, false), "a click in an extension page does not open a local path");
     }
 
     /// 13x8 Task 10: the extension answers are never dropped and are weighed.

@@ -27,7 +27,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use super::*;
 use crate::browser_extensions::{self as be, Approvals, Manifest};
 use crate::localfs::{self, LocalPath};
-use crate::webhost::Store;
+use crate::webhost::{Store, WebEngine};
 use crate::platform::browser as browser_host;
 
 const FILE: &str = "browser-extensions.json";
@@ -176,6 +176,14 @@ impl App {
         self.panes.get(&pane).and_then(|p| p.browser_io()).is_some_and(|io| !io.dev_null) && self.browser_views.get(&pane).is_some_and(|b| b.view.is_some())
     }
 
+    fn browser_ext_unsupported(&self, pane: PaneId) -> Option<&'static str> {
+        let view = self.browser_views.get(&pane)?.view.as_ref()?;
+        match view.caps().extensions {
+            crate::webhost::ExtensionSupport::Supported => None,
+            crate::webhost::ExtensionSupport::Unsupported(msg) => Some(msg),
+        }
+    }
+
     /// What an approval belongs to: the shared browser data, the same for every Termurion browser profile
     /// (they share one WebView2 profile, so one extension list).
     fn browser_ext_profile(&self, pane: PaneId) -> Option<String> {
@@ -218,7 +226,7 @@ impl App {
     /// asked about (one window at a time). `report`: the settings page wants the list, and always gets
     /// an answer. With no chosen root the sync still runs for the approved set.
     pub(super) fn browser_extensions_request(&mut self, pane: PaneId, choose: bool, report: bool) {
-        if !self.browser_ext_pane_ok(pane) {
+        if !self.browser_ext_pane_ok(pane) || self.browser_ext_unsupported(pane).is_some() {
             if report {
                 self.browser_settings_run(pane, vec![be::ui_script("[]")]);
             }
@@ -409,8 +417,14 @@ impl App {
     /// The settings page toggled an extension. Only an id that was approved here counts.
     pub(super) fn browser_extension_set(&mut self, pane: PaneId, id: &str, enabled: bool) -> Vec<String> {
         use crate::browser_settings_page::status_script;
+        if !self.browser_ext_pane_ok(pane) {
+            return vec![status_script(be::NOT_AVAILABLE, "error")];
+        }
+        if let Some(msg) = self.browser_ext_unsupported(pane) {
+            return vec![status_script(msg, "error")];
+        }
         let known = self.browser_ext.known.contains(id) || self.browser_ext.ids.values().any(|v| v == id);
-        if !be::valid_id(id) || !known || !self.browser_ext_pane_ok(pane) {
+        if !be::valid_id(id) || !known {
             return vec![status_script(be::NOT_AVAILABLE, "error")];
         }
         // The switch lives with the approval, shared by every browser profile; the sync runs when it is saved.
@@ -429,6 +443,9 @@ impl App {
         use crate::browser_settings_page::status_script;
         if !self.browser_ext_pane_ok(pane) {
             return vec![status_script(be::NOT_ALLOWED, "error")];
+        }
+        if let Some(msg) = self.browser_ext_unsupported(pane) {
+            return vec![status_script(msg, "error")];
         }
         let value = self.browser_ext_value(pane, be::ROOT_KEY).and_then(|v| v.as_str().map(str::to_string));
         let root = match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -453,6 +470,9 @@ impl App {
         use crate::browser_settings_page::status_script;
         if !self.browser_ext_pane_ok(pane) {
             return vec![status_script(be::NOT_ALLOWED, "error")];
+        }
+        if let Some(msg) = self.browser_ext_unsupported(pane) {
+            return vec![status_script(msg, "error")];
         }
         let Some(folder) = localfs::pick_folder(rfd::FileDialog::new().set_title("Choose a browser extensions folder")) else { return Vec::new() };
         if !be::root_ok(folder.path()) {
@@ -569,11 +589,27 @@ mod tests {
         assert!(alerts.contains("Then::BrowserExtension { pane, folder, hash } => self.browser_extension_answered(pane, folder, hash, 1)"), "a question that cannot open is Cancel");
         assert!(include_str!("mod.rs").contains("self.browser_extensions_pane_gone(id);"));
         let router = include_str!("browser_scripts_app.rs");
-        assert!(router.contains("scheme_of(&r.source) == \"chrome-extension\""), "an extension page reaches no handler");
+        assert!(
+            router.contains("source_reaches_no_handler(&r.source)")
+                && router.contains("\"chrome-extension\"")
+                && router.contains("\"webkit-extension\""),
+            "an extension page reaches no handler"
+        );
         let page = include_str!("browser_pages_app.rs");
         for arm in ["sp::Msg::GetExtensions => self.browser_extensions_request(pane, false, true)", "self.browser_extension_set(pane, &id, enabled)", "self.browser_extensions_reveal(pane)", "self.browser_extensions_choose(pane)"] {
             assert!(page.contains(arm), "{arm}");
         }
         assert!(include_str!("browser_app.rs").contains("Event::Extensions { list, .. } => self.browser_extensions_listed(pane, list)"));
+    }
+
+    #[test]
+    fn unsupported_engine_shows_status_message() {
+        let l = live();
+        assert!(l.contains("fn browser_ext_unsupported"));
+        for fn_name in ["browser_extension_set", "browser_extensions_reveal", "browser_extensions_choose"] {
+            let start = l.find(&format!("pub(super) fn {fn_name}")).unwrap();
+            let body = &l[start..start + l[start..].find("\n    }\n").unwrap()];
+            assert!(body.contains("browser_ext_unsupported(") && body.contains("status_script(msg, \"error\")"), "{fn_name}");
+        }
     }
 }
