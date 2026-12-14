@@ -2941,6 +2941,203 @@ mod linux {
         res
     }
 
+    fn test_iframe_scheme_and_history_policy() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let body = "<!doctype html><html><head><title>main</title></head><body><iframe src=\"iterm2-about:history\"></iframe></body></html>";
+        let next_body = "<!doctype html><html><head><title>next</title></head><body>next</body></html>";
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                if let Ok(mut s) = stream {
+                    let mut req = [0u8; 2048];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let req_line = String::from_utf8_lossy(&req[..n]);
+                    let page = if req_line.starts_with("GET /next ") { next_body } else { body };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        page.len(),
+                        page
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        let setup = ViewSetupWire {
+            register_schemes: true,
+            resource_filters: vec!["iterm2-about:*".to_string()],
+            ..Default::default()
+        };
+        setup_env_and_view(&h, 1, setup)?;
+        let main_url = format!("http://127.0.0.1:{port}/");
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: main_url.clone() },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_iframe_policy = false;
+        let mut iframe_was_subframe = false;
+        let mut saw_iframe_scheme_req = false;
+        let mut got_nav = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, info } } => {
+                    let act = if info.target.starts_with(&main_url) {
+                        if !info.is_main_frame {
+                            return Err("main page policy had is_main_frame=false".to_string());
+                        }
+                        PolicyActWire::Use
+                    } else if info.target.starts_with("iterm2-about:history") {
+                        saw_iframe_policy = true;
+                        iframe_was_subframe = !info.is_main_frame;
+                        PolicyActWire::Ignore
+                    } else {
+                        PolicyActWire::Ignore
+                    };
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Request { token, url, .. } } => {
+                    if url.starts_with("iterm2-about:history") {
+                        saw_iframe_scheme_req = true;
+                    }
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::RequestBlock,
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if got_nav && saw_iframe_policy {
+                break;
+            }
+        }
+        let settle_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < settle_until {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                if let FromHelper::Event { view: 1, ev: EventWire::Request { token, url, .. } } = msg {
+                    if url.starts_with("iterm2-about:history") {
+                        saw_iframe_scheme_req = true;
+                    }
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::RequestBlock,
+                    })?;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !got_nav || !saw_iframe_policy {
+            return Err(format!("incomplete test (got_nav={got_nav}, saw_iframe_policy={saw_iframe_policy})"));
+        }
+        if !iframe_was_subframe {
+            return Err("iframe iterm2-about:history policy had is_main_frame=true".to_string());
+        }
+        if saw_iframe_scheme_req {
+            return Err("blocked iframe iterm2-about:history still reached scheme handler".to_string());
+        }
+
+        // Now navigate to /next, then GoBack and verify is_history=true and Starting { kind: 1 }.
+        let next_url = format!("http://127.0.0.1:{port}/next");
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 2,
+            op: Op::Navigate { url: next_url.clone() },
+        })?;
+        let deadline_next = Instant::now() + Duration::from_secs(5);
+        let mut got_next = false;
+        while Instant::now() < deadline_next {
+            let rem = deadline_next.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_next = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !got_next {
+            return Err("navigation to /next did not finish".to_string());
+        }
+
+        h.send_msg(&ToHelper::Call { view: 1, token: 3, op: Op::GoBack })?;
+        let deadline_back = Instant::now() + Duration::from_secs(5);
+        let mut saw_history_policy = false;
+        let mut saw_history_starting = false;
+        while Instant::now() < deadline_back {
+            let rem = deadline_back.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, info } } => {
+                    if info.target.starts_with(&main_url) {
+                        if !info.is_main_frame {
+                            return Err("GoBack policy had is_main_frame=false".to_string());
+                        }
+                        if info.is_history {
+                            saw_history_policy = true;
+                        }
+                    }
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Starting { kind, .. } } => {
+                    if kind == 1 {
+                        saw_history_starting = true;
+                    }
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    if saw_history_starting {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(srv);
+        if !saw_history_policy || !saw_history_starting {
+            return Err(format!(
+                "missing history markers on GoBack (policy={saw_history_policy}, starting={saw_history_starting})"
+            ));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
@@ -2950,7 +3147,7 @@ mod linux {
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 29] = [
+        let tests: [(&str, fn() -> Result<(), String>); 30] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
@@ -2980,6 +3177,7 @@ mod linux {
             ("web_gtk::live::dynamic_iframe_removal_triggers_frame_gone", test_dynamic_iframe_removal_triggers_frame_gone),
             ("web_gtk::live::world_open_false_blocks_non_canary_install_and_messages", test_world_open_false_blocks_non_canary_install_and_messages),
             ("web_gtk::live::fetch_subresource_enforces_same_origin_and_cap", test_fetch_subresource_enforces_same_origin_and_cap),
+            ("web_gtk::live::iframe_scheme_and_history_policy", test_iframe_scheme_and_history_policy),
         ];
         let mut failed = 0;
         for (name, f) in tests {

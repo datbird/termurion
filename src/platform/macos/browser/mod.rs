@@ -2513,4 +2513,55 @@ mod tests {
         assert!(fixed_runtime_check("x").is_err());
         assert!(local_appdata().is_some());
     }
+
+    #[test]
+    fn auth_challenge_cancels_negotiate_client_cert_and_unknown_methods() {
+        use downloads::AuthMethodAction;
+
+        for basic_auth in [false, true] {
+            for method in [
+                "NSURLAuthenticationMethodNegotiate",
+                "NSURLAuthenticationMethodClientCertificate",
+                "NSURLAuthenticationMethodCustomUnknown",
+                "",
+            ] {
+                assert_eq!(
+                    downloads::auth_method_action(method, false, basic_auth),
+                    AuthMethodAction::Cancel,
+                    "method={method} basic_auth={basic_auth}"
+                );
+                assert_eq!(
+                    downloads::auth_method_action(method, true, basic_auth),
+                    AuthMethodAction::Cancel,
+                    "method={method} basic_auth={basic_auth}"
+                );
+            }
+        }
+
+        assert_eq!(
+            downloads::auth_method_action("NSURLAuthenticationMethodServerTrust", false, false),
+            AuthMethodAction::ServerTrustDefaultHandling
+        );
+        assert_eq!(
+            downloads::auth_method_action("NSURLAuthenticationMethodServerTrust", true, false),
+            AuthMethodAction::ServerTrustEvaluate
+        );
+
+        for (method, word) in [
+            ("NSURLAuthenticationMethodHTTPBasic", "Basic"),
+            ("NSURLAuthenticationMethodHTTPDigest", "Digest"),
+            ("NSURLAuthenticationMethodNTLM", "NTLM"),
+        ] {
+            assert_eq!(
+                downloads::auth_method_action(method, false, false),
+                AuthMethodAction::Cancel,
+                "{method} must cancel when basic_auth=false"
+            );
+            assert_eq!(
+                downloads::auth_method_action(method, false, true),
+                AuthMethodAction::Prompt(word),
+                "{method} must prompt when basic_auth=true"
+            );
+        }
+    }
 }

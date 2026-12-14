@@ -24,7 +24,7 @@ use crate::platform::browser::ViewSetup;
 use crate::scene::ImageQuad;
 use crate::webhost::{
     self, Event, FrameResources, MenuTarget, NewWindowLimiter, NotificationLimiter, PageFrameId,
-    PermissionLimiter, Posted, Sink, ViewGate,
+    PermissionLimiter, Posted, Sink, ViewGate, WindowCount,
 };
 
 /// Maximum wall-clock wait for any unanswered helper request before killing the helper.
@@ -34,6 +34,10 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_PENDING_ACKS: usize = 128;
 const MAX_PENDING_BLOBS: usize = 256;
 const MAX_PENDING_CALLS: usize = 1024;
+const MAX_PENDING_REQUESTS: usize = 256;
+const WORLD_EVENTS_PER_SEC: usize = 300;
+const NON_DROPPABLE_EVENTS_PER_SEC: usize = 128;
+const ABUSE_EVENTS_PER_SEC: usize = 2048;
 pub(crate) const MAX_PRINT_THREADS: usize = 4;
 
 static PRINT_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -98,7 +102,7 @@ pub(crate) struct ViewEntry {
     pub scale: f64,
     pub local_root: Option<crate::browser_pages::PageRoot>,
     pub muted: bool,
-    pub frame_ids: Vec<webhost::FrameId>,
+    pub frame_ids: HashSet<u64>,
     pub perm_limiter: PermissionLimiter,
     pub pending_perms: HashSet<(PermKind, u64)>,
     pub note_limiter: NotificationLimiter,
@@ -106,6 +110,12 @@ pub(crate) struct ViewEntry {
     pub dl_limiter: PermissionLimiter,
     pub pending_downloads: HashMap<u64, String>,
     pub active_downloads: HashMap<u64, (PathBuf, String)>,
+    pub pending_menus: HashSet<u64>,
+    pub active_menus: VecDeque<u64>,
+    pub pending_requests: HashSet<u64>,
+    pub world_limiter: WindowCount,
+    pub non_droppable_limiter: WindowCount,
+    pub abuse_limiter: WindowCount,
     pub pending_clears: usize,
     pub pending_ext_lists: usize,
     pub setup: ViewSetup,
@@ -460,10 +470,27 @@ impl Helper {
         }
     }
 
-    fn remove_pending(&self, key: PendingKey) {
+    fn remove_pending(&self, key: PendingKey) -> bool {
         if let Ok(mut st) = self.state.lock() {
-            remove_pending_locked(&mut st, key);
+            remove_pending_locked(&mut st, key)
+        } else {
+            false
         }
+    }
+
+    fn take_pending_create(&self, view: u64) -> Result<bool, ()> {
+        let Ok(mut st) = self.state.lock() else {
+            return Ok(false);
+        };
+        if remove_pending_locked(&mut st, PendingKey::CreateView(view)) {
+            return Ok(st.views.contains_key(&view));
+        }
+        if let Some(entry) = st.views.get_mut(&view)
+            && !entry.record_abuse_or_ok(Instant::now())
+        {
+            return Err(());
+        }
+        Ok(false)
     }
 
     #[cfg(test)]
@@ -493,7 +520,7 @@ impl Helper {
                     scale: scale.max(1.0),
                     local_root,
                     muted: false,
-                    frame_ids: Vec::new(),
+                    frame_ids: HashSet::new(),
                     perm_limiter: PermissionLimiter::default(),
                     pending_perms: HashSet::new(),
                     note_limiter: NotificationLimiter::default(),
@@ -501,6 +528,12 @@ impl Helper {
                     dl_limiter: PermissionLimiter::default(),
                     pending_downloads: HashMap::new(),
                     active_downloads: HashMap::new(),
+                    pending_menus: HashSet::new(),
+                    active_menus: VecDeque::new(),
+                    pending_requests: HashSet::new(),
+                    world_limiter: WindowCount::default(),
+                    non_droppable_limiter: WindowCount::default(),
+                    abuse_limiter: WindowCount::default(),
                     pending_clears: 0,
                     pending_ext_lists: 0,
                     setup,
@@ -885,16 +918,32 @@ impl Helper {
         answer: AnswerWire,
         fd: Option<OwnedFd>,
     ) {
-        let perm_kind = match &answer {
-            AnswerWire::Permission { .. } => Some(PermKind::Permission),
-            AnswerWire::BasicAuth { .. } => Some(PermKind::BasicAuth),
-            _ => None,
-        };
-        if let Some(kind) = perm_kind {
-            if let Ok(mut st) = self.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    entry.pending_perms.remove(&(kind, token));
+        if let Ok(mut st) = self.state.lock()
+            && let Some(entry) = st.views.get_mut(&view)
+        {
+            match &answer {
+                AnswerWire::Permission { .. } => {
+                    entry.pending_perms.remove(&(PermKind::Permission, token));
                 }
+                AnswerWire::BasicAuth { .. } => {
+                    entry.pending_perms.remove(&(PermKind::BasicAuth, token));
+                }
+                AnswerWire::RequestContinue
+                | AnswerWire::RequestBlock
+                | AnswerWire::RequestRespond { .. } => {
+                    entry.pending_requests.remove(&token);
+                }
+                AnswerWire::ContextMenu { entries } => {
+                    if entry.pending_menus.remove(&token) && !entries.is_empty() {
+                        if entry.active_menus.len() >= webhost::MAX_PENDING_MENUS {
+                            entry.active_menus.pop_front();
+                        }
+                        if !entry.active_menus.contains(&token) {
+                            entry.active_menus.push_back(token);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         let _ = self.send_raw(
@@ -1115,9 +1164,29 @@ impl Drop for Helper {
     }
 }
 
-fn remove_pending_locked(st: &mut HelperState, key: PendingKey) {
+fn remove_pending_locked(st: &mut HelperState, key: PendingKey) -> bool {
     if let Some(pos) = st.pending.iter().position(|r| r.key == key) {
         st.pending.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+impl ViewEntry {
+    fn allow_world_event(&mut self, now: Instant) -> bool {
+        self.world_limiter
+            .allow(now, Duration::from_secs(1), WORLD_EVENTS_PER_SEC)
+    }
+
+    fn allow_non_droppable(&mut self, now: Instant) -> bool {
+        self.non_droppable_limiter
+            .allow(now, Duration::from_secs(1), NON_DROPPABLE_EVENTS_PER_SEC)
+    }
+
+    fn record_abuse_or_ok(&mut self, now: Instant) -> bool {
+        self.abuse_limiter
+            .allow(now, Duration::from_secs(1), ABUSE_EVENTS_PER_SEC)
     }
 }
 
@@ -1193,6 +1262,36 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
         return (PolicyActWire::Ignore, ev.into_iter().collect());
     }
 
+    if !info.is_main_frame {
+        let suppressed = entry
+            .setup
+            .suppress_interruptions
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst));
+        let by_model = entry.model_nav.is_some();
+        let scheme = webhost::scheme_of(&info.target);
+        let cancel = webhost::frame_nav_cancelled(&info.target)
+            || (entry.setup.guard_local_schemes && scheme == "file")
+            || entry
+                .setup
+                .allowed_schemes
+                .as_ref()
+                .is_some_and(|list| !webhost::scheme_ok(&info.target, list))
+            || ((by_model || suppressed) && webhost::private_host(&info.target))
+            || (suppressed
+                && entry
+                    .setup
+                    .hover_allowlist
+                    .as_ref()
+                    .is_some_and(|a| info.target != "about:blank" && !a.allows(&info.target)));
+        let act = if cancel {
+            PolicyActWire::Ignore
+        } else {
+            PolicyActWire::Use
+        };
+        return (act, Vec::new());
+    }
+
     let nav_id = info.nav;
     let mut by_termurion = false;
     if let Some((t_url, at)) = entry.termurion_uri.clone() {
@@ -1244,7 +1343,9 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
         by_termurion,
         by_model,
     };
-    let allowed = webhost::nav_verdict(&nav_info, &policy, &super::linux_file_url_local);
+    let kind = if info.is_history { webhost::NAV_KIND_HISTORY } else { 0 };
+    let allowed = !webhost::history_refused(kind, &info.target)
+        && webhost::nav_verdict(&nav_info, &policy, &super::linux_file_url_local);
     let (capped, over) = webhost::cap_url(&info.target);
 
     if !allowed {
@@ -1273,7 +1374,7 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
                 user: info.user,
                 redirect: info.redirect,
                 by_termurion,
-                history: false,
+                history: info.is_history,
                 source: info.source,
             }],
         ),
@@ -1418,30 +1519,71 @@ fn quarantine_finished(path: &Path, dl_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
+fn allow_non_droppable_view(helper: &Helper, view: u64) -> Result<bool, ()> {
+    let Ok(mut st) = helper.state.lock() else {
+        return Ok(false);
+    };
+    let Some(entry) = st.views.get_mut(&view) else {
+        return Ok(false);
+    };
+    let now = Instant::now();
+    if entry.allow_non_droppable(now) {
+        return Ok(true);
+    }
+    if !entry.record_abuse_or_ok(now) {
+        return Err(());
+    }
+    Ok(false)
+}
+
+fn record_view_abuse(helper: &Helper, view: u64) -> Result<(), ()> {
+    let Ok(mut st) = helper.state.lock() else {
+        return Ok(());
+    };
+    if let Some(entry) = st.views.get_mut(&view)
+        && !entry.record_abuse_or_ok(Instant::now())
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Event>, ()> {
     match ev {
         EventWire::Created => {
-            helper.remove_pending(PendingKey::CreateView(view));
-            Some(Event::Created(view))
+            if helper.take_pending_create(view)? {
+                Ok(Some(Event::Created(view)))
+            } else {
+                Ok(None)
+            }
         }
         EventWire::Failed { why } => {
-            helper.remove_pending(PendingKey::CreateView(view));
-            Some(Event::Failed(view, why))
+            if helper.take_pending_create(view)? {
+                Ok(Some(Event::Failed(view, why)))
+            } else {
+                Ok(None)
+            }
         }
-        EventWire::ProcessFailed { kind } => Some(Event::ProcessFailed { view, kind }),
-        EventWire::Navigated { ok, status, http, url, nav } => Some(Event::Navigated {
-            view,
-            ok,
-            status,
-            http,
-            url: webhost::cap_url(&url).0,
-            nav,
-        }),
-        EventWire::Source { url } => Some(Event::Source(view, webhost::cap_url(&url).0)),
-        EventWire::Title { title } => Some(Event::Title(view, webhost::clean_title(&title))),
-        EventWire::Favicon { bytes } => webhost::favicon_ok(&bytes).then_some(Event::Favicon(view, bytes)),
-        EventWire::Message { json, source } => (json.len() <= webhost::MAX_MESSAGE)
-            .then(|| Event::Message { view, json, source: webhost::cap_url(&source).0 }),
+        EventWire::ProcessFailed { kind } => {
+            Ok(allow_non_droppable_view(helper, view)?.then_some(Event::ProcessFailed { view, kind }))
+        }
+        EventWire::Navigated { ok, status, http, url, nav } => Ok(
+            allow_non_droppable_view(helper, view)?.then(|| Event::Navigated {
+                view,
+                ok,
+                status,
+                http,
+                url: webhost::cap_url(&url).0,
+                nav,
+            }),
+        ),
+        EventWire::Source { url } => Ok(Some(Event::Source(view, webhost::cap_url(&url).0))),
+        EventWire::Title { title } => Ok(Some(Event::Title(view, webhost::clean_title(&title)))),
+        EventWire::Favicon { bytes } => {
+            Ok(webhost::favicon_ok(&bytes).then_some(Event::Favicon(view, bytes)))
+        }
+        EventWire::Message { json, source } => Ok((json.len() <= webhost::MAX_MESSAGE)
+            .then(|| Event::Message { view, json, source: webhost::cap_url(&source).0 })),
         EventWire::ScriptDone { token, ok, text } => {
             enum ScriptMatch {
                 Script,
@@ -1467,43 +1609,85 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                 ScriptMatch::Unexpected
             };
             match matched {
-                ScriptMatch::Script => Some(Event::ScriptDone {
+                ScriptMatch::Script => Ok(Some(Event::ScriptDone {
                     view,
                     token,
                     json: if ok { Ok(text) } else { Err(text) },
-                }),
-                ScriptMatch::CaptureErr => Some(Event::ScriptDone {
+                })),
+                ScriptMatch::CaptureErr => Ok(Some(Event::ScriptDone {
                     view,
                     token,
                     json: Err(text),
-                }),
+                })),
                 ScriptMatch::Unexpected => {
                     crate::dlog!("webhost: dropped unsolicited script reply");
-                    None
+                    record_view_abuse(helper, view)?;
+                    Ok(None)
                 }
             }
         }
         EventWire::NewWindow { url } => {
-            let mut st = helper.state.lock().ok()?;
-            let entry = st.views.get_mut(&view)?;
-            maybe_new_window(entry, view, &url, true)
+            let Ok(mut st) = helper.state.lock() else { return Ok(None) };
+            let Some(entry) = st.views.get_mut(&view) else { return Ok(None) };
+            Ok(maybe_new_window(entry, view, &url, true))
         }
         EventWire::Key { .. } => {
             crate::dlog!("webhost: dropped spoofed helper event");
-            None
+            record_view_abuse(helper, view)?;
+            Ok(None)
         }
-        EventWire::Focus { gained } => Some(Event::Focus(view, gained)),
-        EventWire::History { back, forward } => Some(Event::History { view, back, forward }),
-        EventWire::Loading { loading } => Some(Event::Loading(view, loading)),
-        EventWire::Request { token, url, context, top_url } => Some(Event::Request {
-            view,
-            token,
-            url: webhost::cap_url(&url).0,
-            context,
-            top_url: webhost::cap_url(&top_url).0,
-        }),
-        EventWire::ExternalUri { url, user } => Some(Event::ExternalUri { view, url: webhost::cap_url(&url).0, user }),
-        EventWire::Refused { url, user } => Some(Event::Refused { view, url: webhost::cap_url(&url).0, user }),
+        EventWire::Focus { gained } => {
+            Ok(allow_non_droppable_view(helper, view)?.then_some(Event::Focus(view, gained)))
+        }
+        EventWire::History { back, forward } => Ok(Some(Event::History { view, back, forward })),
+        EventWire::Loading { loading } => Ok(Some(Event::Loading(view, loading))),
+        EventWire::Request { token, url, context, top_url } => {
+            let accepted = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                if entry.pending_requests.contains(&token)
+                    || entry.pending_requests.len() >= MAX_PENDING_REQUESTS
+                {
+                    if !entry.record_abuse_or_ok(Instant::now()) {
+                        return Err(());
+                    }
+                    Some(false)
+                } else {
+                    entry.pending_requests.insert(token);
+                    Some(true)
+                }
+            } else {
+                None
+            };
+            match accepted {
+                Some(true) => Ok(Some(Event::Request {
+                    view,
+                    token,
+                    url: webhost::cap_url(&url).0,
+                    context,
+                    top_url: webhost::cap_url(&top_url).0,
+                })),
+                Some(false) => {
+                    let _ = helper.send_raw(
+                        &ToHelper::Answer {
+                            view,
+                            token,
+                            answer: AnswerWire::RequestBlock,
+                        },
+                        None,
+                    );
+                    Ok(None)
+                }
+                None => Ok(None),
+            }
+        }
+        EventWire::ExternalUri { url, user } => {
+            Ok(Some(Event::ExternalUri { view, url: webhost::cap_url(&url).0, user }))
+        }
+        EventWire::Refused { url, user } => Ok(
+            allow_non_droppable_view(helper, view)?
+                .then(|| Event::Refused { view, url: webhost::cap_url(&url).0, user }),
+        ),
         EventWire::DataCleared { ok } => {
             let expected = if let Ok(mut st) = helper.state.lock()
                 && let Some(entry) = st.views.get_mut(&view)
@@ -1514,33 +1698,38 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             } else {
                 false
             };
-            expected.then_some(Event::DataCleared { view, ok })
+            if !expected {
+                record_view_abuse(helper, view)?;
+            }
+            Ok(expected.then_some(Event::DataCleared { view, ok }))
         }
         EventWire::FrameCreated { frame, name } => {
-            Some(Event::FrameCreated { view, frame: PageFrameId(frame), name })
+            Ok(Some(Event::FrameCreated { view, frame: PageFrameId(frame), name }))
         }
         EventWire::FrameGone { frame } => {
-            Some(Event::FrameGone { view, frame: PageFrameId(frame) })
+            Ok(Some(Event::FrameGone { view, frame: PageFrameId(frame) }))
         }
-        EventWire::FrameMessage { frame, json, source } => (json.len() <= webhost::MAX_MESSAGE)
+        EventWire::FrameMessage { frame, json, source } => Ok((json.len() <= webhost::MAX_MESSAGE)
             .then(|| Event::FrameMessage {
                 view,
                 frame: PageFrameId(frame),
                 json,
                 source: webhost::cap_url(&source).0,
+            })),
+        EventWire::Starting { url, kind, user, redirect, nav } => Ok(
+            allow_non_droppable_view(helper, view)?.then(|| Event::Starting {
+                view,
+                url: webhost::cap_url(&url).0,
+                kind,
+                user,
+                redirect,
+                nav,
             }),
-        EventWire::Starting { url, kind, user, redirect, nav } => Some(Event::Starting {
-            view,
-            url: webhost::cap_url(&url).0,
-            kind,
-            user,
-            redirect,
-            nav,
-        }),
+        ),
         EventWire::Policy { token, info } => {
             let decision = {
-                let mut st = helper.state.lock().ok()?;
-                let entry = st.views.get_mut(&view)?;
+                let Ok(mut st) = helper.state.lock() else { return Ok(None) };
+                let Some(entry) = st.views.get_mut(&view) else { return Ok(None) };
                 decide_policy(entry, view, info)
             };
             let (act, mut events) = decision;
@@ -1552,51 +1741,118 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                 },
                 None,
             );
-            let last = events.pop();
-            for ev in events {
+            let mut gated = Vec::with_capacity(events.len());
+            for ev in events.drain(..) {
+                let keep = match &ev {
+                    Event::Parked { .. } | Event::FileRedirect { .. } | Event::Refused { .. } => {
+                        allow_non_droppable_view(helper, view)?
+                    }
+                    _ => true,
+                };
+                if keep {
+                    gated.push(ev);
+                }
+            }
+            let last = gated.pop();
+            for ev in gated {
                 helper.post_event(view, ev);
             }
-            last
+            Ok(last)
         }
-        EventWire::DocumentMethod { nav, method } => {
-            Some(Event::DocumentMethod { view, nav, method: webhost::bounded_method(&method) })
-        }
+        EventWire::DocumentMethod { nav, method } => Ok(
+            allow_non_droppable_view(helper, view)?
+                .then(|| Event::DocumentMethod { view, nav, method: webhost::bounded_method(&method) }),
+        ),
         EventWire::ContextMenu { token, target } => {
-            let target = MenuTarget {
-                kind: target.kind,
-                editable: target.editable,
-                main_frame: target.main_frame,
-                page_uri: target.page_uri,
-                frame_uri: target.frame_uri,
-                link: target.link,
-                link_text: target.link_text,
-                source: target.source,
-                selection: target.selection,
-                x: target.x,
-                y: target.y,
+            let accepted = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                if !entry.setup.context_menu
+                    || entry.pending_menus.contains(&token)
+                    || entry.active_menus.contains(&token)
+                    || entry.pending_menus.len() >= webhost::MAX_PENDING_MENUS
+                {
+                    if !entry.record_abuse_or_ok(Instant::now()) {
+                        return Err(());
+                    }
+                    Some(false)
+                } else {
+                    entry.pending_menus.insert(token);
+                    Some(true)
+                }
+            } else {
+                None
+            };
+            match accepted {
+                Some(true) => {
+                    let target = MenuTarget {
+                        kind: target.kind,
+                        editable: target.editable,
+                        main_frame: target.main_frame,
+                        page_uri: target.page_uri,
+                        frame_uri: target.frame_uri,
+                        link: target.link,
+                        link_text: target.link_text,
+                        source: target.source,
+                        selection: target.selection,
+                        x: target.x,
+                        y: target.y,
+                    }
+                    .capped();
+                    Ok(Some(Event::ContextMenu { view, token, target }))
+                }
+                Some(false) => {
+                    let _ = helper.send_raw(
+                        &ToHelper::Answer {
+                            view,
+                            token,
+                            answer: AnswerWire::ContextMenu { entries: Vec::new() },
+                        },
+                        None,
+                    );
+                    Ok(None)
+                }
+                None => Ok(None),
             }
-            .capped();
-            Some(Event::ContextMenu { view, token, target })
         }
-        EventWire::ContextMenuPicked { token, id } => Some(Event::ContextMenuPicked { view, token, id }),
+        EventWire::ContextMenuPicked { token, id } => {
+            let tracked = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                if let Some(pos) = entry.active_menus.iter().position(|t| *t == token) {
+                    entry.active_menus.remove(pos);
+                    true
+                } else {
+                    if !entry.record_abuse_or_ok(Instant::now()) {
+                        return Err(());
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(tracked.then_some(Event::ContextMenuPicked { view, token, id }))
+        }
         EventWire::Permission { token, kind, uri } => {
             let Some(allowed) = check_and_record_perm(helper, view, PermKind::Permission, token) else {
-                return None;
+                return Ok(None);
             };
             if !allowed {
+                record_view_abuse(helper, view)?;
                 let _ = helper.send_raw(
                     &ToHelper::Answer { view, token, answer: AnswerWire::Permission { allow: false } },
                     None,
                 );
-                return None;
+                return Ok(None);
             }
-            Some(Event::Permission { view, token, kind, uri: webhost::cap_url(&uri).0 })
+            Ok(Some(Event::Permission { view, token, kind, uri: webhost::cap_url(&uri).0 }))
         }
         EventWire::NotificationShown { token, origin, title, body } => {
             let Some(allowed) = check_and_record_note(helper, view, token) else {
-                return None;
+                return Ok(None);
             };
             if !allowed {
+                record_view_abuse(helper, view)?;
                 let _ = helper.send_raw(
                     &ToHelper::Call {
                         view,
@@ -1608,32 +1864,46 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                     },
                     None,
                 );
-                return None;
+                return Ok(None);
             }
-            Some(Event::NotificationShown {
+            Ok(Some(Event::NotificationShown {
                 view,
                 token,
                 origin: webhost::cap_url(&origin).0,
                 title: webhost::cap_note_title(&title),
                 body: webhost::cap_note_body(&body),
-            })
+            }))
         }
         EventWire::NotificationClosed { token } => {
-            if let Ok(mut st) = helper.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    entry.held_notes.remove(&token);
+            let tracked = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                if entry.held_notes.remove(&token) {
+                    true
+                } else {
+                    if !entry.record_abuse_or_ok(Instant::now()) {
+                        return Err(());
+                    }
+                    false
                 }
-            }
-            Some(Event::NotificationClosed { view, token })
+            } else {
+                false
+            };
+            Ok(tracked.then_some(Event::NotificationClosed { view, token }))
         }
-        EventWire::AudioPlaying { playing } => Some(Event::AudioPlaying { view, playing }),
-        EventWire::Committed { nav } => Some(Event::Committed { view, nav }),
-        EventWire::Response { nav, status } => Some(Event::Response { view, nav, status }),
+        EventWire::AudioPlaying { playing } => Ok(Some(Event::AudioPlaying { view, playing })),
+        EventWire::Committed { nav } => {
+            Ok(allow_non_droppable_view(helper, view)?.then_some(Event::Committed { view, nav }))
+        }
+        EventWire::Response { nav, status } => Ok(
+            allow_non_droppable_view(helper, view)?.then_some(Event::Response { view, nav, status }),
+        ),
         EventWire::BasicAuth { token, uri, challenge } => {
             let Some(allowed) = check_and_record_perm(helper, view, PermKind::BasicAuth, token) else {
-                return None;
+                return Ok(None);
             };
             if !allowed {
+                record_view_abuse(helper, view)?;
                 let _ = helper.send_raw(
                     &ToHelper::Answer {
                         view,
@@ -1642,14 +1912,14 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                     },
                     None,
                 );
-                return None;
+                return Ok(None);
             }
-            Some(Event::BasicAuth {
+            Ok(Some(Event::BasicAuth {
                 view,
                 token,
                 uri: webhost::cap_url(&uri).0,
                 challenge: webhost::cap_note_body(&challenge),
-            })
+            }))
         }
         EventWire::DownloadStarting { token, url, total } => {
             let capped = webhost::cap_url(&url).0;
@@ -1671,10 +1941,10 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                     Ok(())
                 }
             } else {
-                return None;
+                return Ok(None);
             };
             match outcome {
-                Ok(()) => Some(Event::DownloadStarting { view, token, url: capped, total }),
+                Ok(()) => Ok(Some(Event::DownloadStarting { view, token, url: capped, total })),
                 Err(notify_refused) => {
                     let _ = helper.send_raw(
                         &ToHelper::Answer {
@@ -1684,7 +1954,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                         },
                         None,
                     );
-                    notify_refused.then_some(Event::DownloadRefused { view })
+                    if notify_refused && allow_non_droppable_view(helper, view)? {
+                        Ok(Some(Event::DownloadRefused { view }))
+                    } else {
+                        Ok(None)
+                    }
                 }
             }
         }
@@ -1694,7 +1968,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                     .get(&view)
                     .is_some_and(|e| e.active_downloads.contains_key(&id))
             });
-            active.then_some(Event::DownloadProgress { view, id, received, total })
+            Ok(active.then_some(Event::DownloadProgress { view, id, received, total }))
         }
         EventWire::DownloadDone { id, ok, why } => {
             let tracked = if let Ok(mut st) = helper.state.lock()
@@ -1705,16 +1979,27 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                 None
             };
             let Some((dest_path, dl_url)) = tracked else {
-                return None;
+                record_view_abuse(helper, view)?;
+                return Ok(None);
             };
             let result = if ok {
                 quarantine_finished(&dest_path, &dl_url)
             } else {
                 Err(why.unwrap_or_else(|| "download failed".to_string()))
             };
-            Some(Event::DownloadDone { view, id, result })
+            Ok(Some(Event::DownloadDone { view, id, result }))
         }
-        EventWire::DownloadRefused => Some(Event::DownloadRefused { view }),
+        EventWire::DownloadRefused => {
+            let enabled = helper
+                .state
+                .lock()
+                .is_ok_and(|st| st.views.get(&view).is_some_and(|e| e.setup.downloads));
+            if !enabled {
+                record_view_abuse(helper, view)?;
+                return Ok(None);
+            }
+            Ok(allow_non_droppable_view(helper, view)?.then_some(Event::DownloadRefused { view }))
+        }
         EventWire::Extensions { list } => {
             let expected = if let Ok(mut st) = helper.state.lock()
                 && let Some(entry) = st.views.get_mut(&view)
@@ -1725,7 +2010,10 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             } else {
                 false
             };
-            expected.then_some(Event::Extensions { view, list })
+            if !expected {
+                record_view_abuse(helper, view)?;
+            }
+            Ok(expected.then_some(Event::Extensions { view, list }))
         }
         EventWire::ExtensionAdded { token, ok, id, name, why } => {
             let folder = if let Ok(mut st) = helper.state.lock() {
@@ -1741,46 +2029,80 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             } else {
                 None
             };
-            let folder = folder?;
+            let Some(folder) = folder else {
+                record_view_abuse(helper, view)?;
+                return Ok(None);
+            };
             let result = if ok { Ok((id, name)) } else { Err(why) };
-            Some(Event::ExtensionAdded { view, folder, result })
+            Ok(Some(Event::ExtensionAdded { view, folder, result }))
         }
-        EventWire::WorldMessage { frame, origin, payload } => (payload.len() <= webhost::MAX_MESSAGE)
+        EventWire::WorldMessage { frame, origin, payload } => Ok((payload.len() <= webhost::MAX_MESSAGE)
             .then(|| Event::WorldMessage {
                 view,
                 frame: frame.map(webhost::FrameId),
                 origin: webhost::cap_url(&origin).0,
                 payload,
-            }),
+            })),
         EventWire::WorldFrame { frame, alive } => {
-            if let Some(fid) = frame
-                && let Ok(mut st) = helper.state.lock()
+            let emit = if let Ok(mut st) = helper.state.lock()
                 && let Some(entry) = st.views.get_mut(&view)
             {
-                let wf = webhost::FrameId(fid);
-                if alive {
-                    if !entry.frame_ids.contains(&wf)
-                        && entry.frame_ids.len() < crate::devtools::MAX_FRAMES
-                    {
-                        entry.frame_ids.push(wf);
+                let now = Instant::now();
+                let valid = match frame {
+                    Some(fid) if alive => {
+                        !entry.frame_ids.contains(&fid)
+                            && entry.frame_ids.len() < crate::devtools::MAX_FRAMES
                     }
+                    Some(fid) => entry.frame_ids.contains(&fid),
+                    None => true,
+                };
+                if !valid {
+                    if !entry.record_abuse_or_ok(now) {
+                        return Err(());
+                    }
+                    false
+                } else if !entry.allow_world_event(now) {
+                    if !entry.record_abuse_or_ok(now) {
+                        return Err(());
+                    }
+                    false
                 } else {
-                    entry.frame_ids.retain(|f| *f != wf);
+                    if let Some(fid) = frame {
+                        if alive {
+                            entry.frame_ids.insert(fid);
+                        } else {
+                            entry.frame_ids.remove(&fid);
+                        }
+                    }
+                    true
                 }
-            }
-            Some(Event::WorldFrame {
+            } else {
+                false
+            };
+            Ok(emit.then(|| Event::WorldFrame {
                 view,
                 frame: frame.map(webhost::FrameId),
                 alive,
-            })
+            }))
         }
         EventWire::WorldReset => {
-            if let Ok(mut st) = helper.state.lock()
+            let emit = if let Ok(mut st) = helper.state.lock()
                 && let Some(entry) = st.views.get_mut(&view)
             {
                 entry.frame_ids.clear();
-            }
-            Some(Event::WorldReset { view })
+                let now = Instant::now();
+                if entry.allow_world_event(now) {
+                    true
+                } else {
+                    if !entry.record_abuse_or_ok(now) {
+                        return Err(());
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(emit.then_some(Event::WorldReset { view }))
         }
         EventWire::ResourceTree { token, ok, frames, err } => {
             let expected = if let Ok(mut st) = helper.state.lock() {
@@ -1795,7 +2117,8 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             };
             if !expected {
                 crate::dlog!("webhost: dropped unsolicited tree");
-                return None;
+                record_view_abuse(helper, view)?;
+                return Ok(None);
             }
             let result = if ok {
                 Ok(frames
@@ -1809,7 +2132,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             } else {
                 Err(err.unwrap_or_else(|| "resource tree failed".to_string()))
             };
-            Some(Event::ResourceTree { view, token, result })
+            Ok(Some(Event::ResourceTree { view, token, result }))
         }
         EventWire::ResourceReadFailed { token, why } => {
             let kind = if let Ok(mut st) = helper.state.lock() {
@@ -1827,18 +2150,19 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             };
             match kind {
                 Some(BlobKind::ResourceRead(_)) => {
-                    Some(Event::ResourceRead { view, token, result: Err(why) })
+                    Ok(Some(Event::ResourceRead { view, token, result: Err(why) }))
                 }
                 Some(BlobKind::Capture) => {
-                    Some(Event::ScriptDone { view, token, json: Err(why) })
+                    Ok(Some(Event::ScriptDone { view, token, json: Err(why) }))
                 }
                 Some(BlobKind::PrintPdf) => {
                     crate::dlog!("webhost: browser print failed");
-                    None
+                    Ok(None)
                 }
                 None => {
                     crate::dlog!("webhost: dropped unsolicited blob failure");
-                    None
+                    record_view_abuse(helper, view)?;
+                    Ok(None)
                 }
             }
         }
@@ -1995,8 +2319,13 @@ pub(crate) fn process_helper_packet(
                 helper.fail_all_views("helper protocol order");
                 return false;
             }
-            if let Some(mapped) = map_event_wire(helper, view, ev) {
-                helper.post_event(view, mapped);
+            match map_event_wire(helper, view, ev) {
+                Ok(Some(mapped)) => helper.post_event(view, mapped),
+                Ok(None) => {}
+                Err(()) => {
+                    helper.fail_all_views("helper event flood");
+                    return false;
+                }
             }
             true
         }

@@ -1121,7 +1121,9 @@ impl WebEngine for WebView {
 
     fn list_frames(&self) -> Vec<FrameId> {
         let Ok(st) = self.helper.state.lock() else { return Vec::new() };
-        st.views.get(&self.id).map_or_else(Vec::new, |v| v.frame_ids.clone())
+        st.views.get(&self.id).map_or_else(Vec::new, |v| {
+            v.frame_ids.iter().copied().map(FrameId).collect()
+        })
     }
 
     fn resource_tree(&self, token: u64) {
@@ -1882,6 +1884,8 @@ mod tests {
                         redirect: false,
                         new_window: false,
                         nav: 10,
+                        is_history: false,
+                        is_main_frame: true,
                     },
                 },
             },
@@ -1919,6 +1923,8 @@ mod tests {
                         redirect: false,
                         new_window: false,
                         nav: 11,
+                        is_history: false,
+                        is_main_frame: true,
                     },
                 },
             },
@@ -1956,6 +1962,8 @@ mod tests {
                         redirect: false,
                         new_window: false,
                         nav: 12,
+                        is_history: false,
+                        is_main_frame: true,
                     },
                 },
             },
@@ -1993,6 +2001,8 @@ mod tests {
                         redirect: false,
                         new_window: false,
                         nav: 13,
+                        is_history: false,
+                        is_main_frame: true,
                     },
                 },
             },
@@ -2080,6 +2090,8 @@ mod tests {
                             redirect: false,
                             new_window: true,
                             nav: 0,
+                            is_history: false,
+                            is_main_frame: true,
                         },
                     },
                 },
@@ -2368,5 +2380,385 @@ mod tests {
         let after_panic = helper::try_acquire_print_slot().expect("slot released after panic");
         drop(after_panic);
         drop(slots);
+    }
+
+    #[test]
+    fn subframe_page_world_message_maps_to_frame_message() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let _view = WebView::for_test(helper.clone(), 21, tx);
+        let mut hello_ok = true;
+
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 21,
+                ev: termurion_web_ipc::EventWire::FrameMessage {
+                    frame: 7,
+                    json: "{\"x\":1}".into(),
+                    source: "https://sub.example/".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::FrameMessage {
+                view: 21,
+                frame: webhost::PageFrameId(7),
+                json: "{\"x\":1}".into(),
+                source: "https://sub.example/".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn policy_enforces_history_refused_and_subframe_nav_cancelled() {
+        use std::sync::atomic::AtomicBool;
+        use termurion_web_ipc::{
+            AnswerWire, EventWire, FromHelper, MAX_PACKET, NavInfoWire, PolicyActWire, ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let nav_gate = Arc::new(AtomicBool::new(false));
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            redirect_file_urls: true,
+            nav_gate: Some(Arc::clone(&nav_gate)),
+            ..Default::default()
+        };
+        let _view = WebView::for_test_with_setup(helper.clone(), 22, tx, KeyGate::default(), setup);
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        // 1. Back/forward history step targeting power page must be ignored.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 22,
+                ev: EventWire::Policy {
+                    token: 1,
+                    info: NavInfoWire {
+                        target: "iterm2-about:settings".into(),
+                        source: Some("iterm2-about:home".into()),
+                        user: true,
+                        redirect: false,
+                        new_window: false,
+                        nav: 1,
+                        is_history: true,
+                        is_main_frame: true,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 22, token: 1, answer: AnswerWire::Policy { act: PolicyActWire::Ignore } }
+        ));
+        assert!(matches!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::Refused { view: 22, .. })
+        ));
+
+        // 2. Back/forward history step targeting https under closed nav_gate propagates history=true.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 22,
+                ev: EventWire::Policy {
+                    token: 2,
+                    info: NavInfoWire {
+                        target: "https://example.test/back".into(),
+                        source: None,
+                        user: true,
+                        redirect: false,
+                        new_window: false,
+                        nav: 2,
+                        is_history: true,
+                        is_main_frame: true,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 22, token: 2, answer: AnswerWire::Policy { act: PolicyActWire::Park } }
+        ));
+        assert!(matches!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::Parked { view: 22, history: true, .. })
+        ));
+
+        // 3. Subframe navigations to local/internal schemes must be ignored and never emit Parked.
+        for (i, target) in [
+            "iterm2-about:history",
+            "iterm2-file:///etc/passwd",
+            "iterm2-ssh://h/p",
+            "file:///etc/passwd",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tok = 10 + i as u64;
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 22,
+                    ev: EventWire::Policy {
+                        token: tok,
+                        info: NavInfoWire {
+                            target: (*target).into(),
+                            source: Some("https://example.test/".into()),
+                            user: true,
+                            redirect: false,
+                            new_window: false,
+                            nav: tok,
+                            is_history: false,
+                            is_main_frame: false,
+                        },
+                    },
+                },
+                Vec::new(),
+            ));
+            let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+            assert!(
+                matches!(
+                    termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+                    ToHelper::Answer { view: 22, token: t, answer: AnswerWire::Policy { act: PolicyActWire::Ignore } } if t == tok
+                ),
+                "expected Ignore for subframe target {target}"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "subframe policy must not emit Parked/Refused/FileRedirect");
+    }
+
+    #[test]
+    fn helper_caps_and_rate_limits_non_droppable_events() {
+        use termurion_web_ipc::{
+            AnswerWire, EventWire, FromHelper, MAX_PACKET, MenuTargetWire, ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let setup = ViewSetup {
+            context_menu: true,
+            permissions: true,
+            downloads: true,
+            ..Default::default()
+        };
+        let view = WebView::for_test_with_setup(helper.clone(), 23, tx, KeyGate::default(), setup);
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        // 1. Unsolicited Created / NotificationClosed / ContextMenuPicked must be dropped.
+        for ev in [
+            EventWire::Created,
+            EventWire::NotificationClosed { token: 99 },
+            EventWire::ContextMenuPicked { token: 88, id: 1 },
+        ] {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event { view: 23, ev },
+                Vec::new(),
+            ));
+        }
+        assert!(rx.try_recv().is_err(), "unsolicited Created/NotificationClosed/ContextMenuPicked must drop");
+
+        // 2. ContextMenu cap at MAX_PENDING_MENUS (4); duplicate or excess tokens auto-dismiss.
+        for tok in 1..=(webhost::MAX_PENDING_MENUS as u64 + 3) {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::ContextMenu { token: tok, target: MenuTargetWire::default() },
+                },
+                Vec::new(),
+            ));
+        }
+        // Duplicate of still-pending token 1 also auto-dismisses.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 23,
+                ev: EventWire::ContextMenu { token: 1, target: MenuTargetWire::default() },
+            },
+            Vec::new(),
+        ));
+        let mut menu_events = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            if matches!(p.event, Some(Event::ContextMenu { .. })) {
+                menu_events += 1;
+            }
+        }
+        assert_eq!(menu_events, webhost::MAX_PENDING_MENUS);
+        let mut auto_dismissed = Vec::new();
+        while let Ok(Some((n, _))) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf) {
+            if let Ok(ToHelper::Answer {
+                view: 23,
+                token,
+                answer: AnswerWire::ContextMenu { entries },
+            }) = termurion_web_ipc::decode_to_helper(&buf[..n])
+            {
+                assert!(entries.is_empty());
+                auto_dismissed.push(token);
+            }
+        }
+        assert_eq!(auto_dismissed, vec![5, 6, 7, 1]);
+
+        // Answering token 1 frees a slot and lets ContextMenuPicked work once.
+        view.answer_context_menu(1, vec![webhost::MenuEntry::Native]);
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf);
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event { view: 23, ev: EventWire::ContextMenuPicked { token: 1, id: 2 } },
+            Vec::new(),
+        ));
+        assert!(matches!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ContextMenuPicked { view: 23, token: 1, id: 2 })
+        ));
+        // Replay of token 1 is dropped.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event { view: 23, ev: EventWire::ContextMenuPicked { token: 1, id: 2 } },
+            Vec::new(),
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // 3. Request cap at 256: excess tokens auto-block.
+        for tok in 1..=260u64 {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::Request {
+                        token: tok,
+                        url: "iterm2-about:home".into(),
+                        context: 1,
+                        top_url: "iterm2-about:home".into(),
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+        let mut req_events = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            if matches!(p.event, Some(Event::Request { .. })) {
+                req_events += 1;
+            }
+        }
+        assert_eq!(req_events, 256);
+        let mut auto_blocked = Vec::new();
+        while let Ok(Some((n, _))) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf) {
+            if let Ok(ToHelper::Answer {
+                view: 23,
+                token,
+                answer: AnswerWire::RequestBlock,
+            }) = termurion_web_ipc::decode_to_helper(&buf[..n])
+            {
+                auto_blocked.push(token);
+            }
+        }
+        assert_eq!(auto_blocked, vec![257, 258, 259, 260]);
+
+        // 4. WorldFrame / WorldReset burst stays strictly bounded and dedups alive/gone.
+        for i in 1..=200u64 {
+            let _ = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::WorldFrame { frame: Some(i), alive: true },
+                },
+                Vec::new(),
+            );
+            let _ = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::WorldFrame { frame: Some(i), alive: true },
+                },
+                Vec::new(),
+            );
+            let _ = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::WorldFrame { frame: Some(i), alive: false },
+                },
+                Vec::new(),
+            );
+            let _ = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::WorldFrame { frame: Some(i), alive: false },
+                },
+                Vec::new(),
+            );
+            let _ = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event { view: 23, ev: EventWire::WorldReset },
+                Vec::new(),
+            );
+        }
+        let mut world_events = 0usize;
+        while rx.try_recv().is_ok() {
+            world_events += 1;
+        }
+        assert!(world_events > 0 && world_events <= 300, "world burst not bounded: {world_events}");
+
+        // 5. Starting / Navigated flood is rate-limited, and hard abuse fails the helper.
+        let mut keep_going = true;
+        let mut nav_accepted = 0usize;
+        for i in 1..=3000u64 {
+            keep_going = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 23,
+                    ev: EventWire::Starting {
+                        url: "https://flood.test/".into(),
+                        kind: 0,
+                        user: false,
+                        redirect: false,
+                        nav: i,
+                    },
+                },
+                Vec::new(),
+            );
+            while let Ok(p) = rx.try_recv() {
+                if matches!(p.event, Some(Event::Starting { .. })) {
+                    nav_accepted += 1;
+                }
+            }
+            if !keep_going {
+                break;
+            }
+        }
+        assert!(nav_accepted <= 256, "Starting flood not bounded: {nav_accepted}");
+        assert!(!keep_going && helper.is_dead(), "hard abuse threshold must fail helper");
     }
 }

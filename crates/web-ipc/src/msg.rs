@@ -370,6 +370,10 @@ pub struct MenuTargetWire {
     pub y: i32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NavInfoWire {
@@ -379,6 +383,10 @@ pub struct NavInfoWire {
     pub redirect: bool,
     pub nav: u64,
     pub new_window: bool,
+    #[serde(default)]
+    pub is_history: bool,
+    #[serde(default = "default_true")]
+    pub is_main_frame: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

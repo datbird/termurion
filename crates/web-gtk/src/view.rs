@@ -474,6 +474,7 @@ impl View {
         webview: &WebView,
         data_manager: &WebsiteDataManager,
         frames: &Rc<RefCell<FrameBuffers>>,
+        policy: &Rc<RefCell<PolicyState>>,
         perms: &Rc<RefCell<PermsState>>,
         downloads: &Rc<RefCell<DownloadRegistry>>,
         adblock: &Rc<RefCell<AdblockState>>,
@@ -506,6 +507,7 @@ impl View {
                         None,
                     );
                 } else {
+                    policy.borrow_mut().note_app_navigate(&url);
                     webview.load_uri(&url);
                 }
             }
@@ -521,12 +523,15 @@ impl View {
                 webview.grab_focus();
             }
             Op::GoBack => {
+                policy.borrow_mut().note_app_bf_or_reload();
                 webview.go_back();
             }
             Op::GoForward => {
+                policy.borrow_mut().note_app_bf_or_reload();
                 webview.go_forward();
             }
             Op::Reload => {
+                policy.borrow_mut().note_app_bf_or_reload();
                 webview.reload();
             }
             Op::Stop => {
@@ -1133,37 +1138,27 @@ fn decode_ext_reply_msg(
     Ok((parsed, blob))
 }
 
-fn handle_ext_event(
-    webview: &WebView,
-    view: u64,
-    world: &Rc<RefCell<WorldState>>,
-    ev: ExtEvent,
-    conn: &Rc<RefCell<Conn>>,
-    main_loop: &glib::MainLoop,
-) {
+fn route_ext_event(ws: &mut WorldState, ev: ExtEvent) -> (Option<EventWire>, bool) {
     let mut resend_web_message = false;
     let out_ev: Option<EventWire> = match ev {
         ExtEvent::WorldReset {} => {
-            world.borrow_mut().reset();
+            ws.reset();
             Some(EventWire::WorldReset)
         }
         ExtEvent::FrameAlive { frame, main, .. } => {
-            let emit = {
-                let mut ws = world.borrow_mut();
-                if main {
-                    ws.main_frame_alive = true;
-                    if ws.web_message {
-                        resend_web_message = true;
-                    }
-                    true
-                } else if ws.live_subframes.contains(&frame) {
-                    false
-                } else if ws.live_subframes.len() < MAX_FRAME_KEYS {
-                    ws.live_subframes.insert(frame);
-                    true
-                } else {
-                    false
+            let emit = if main {
+                ws.main_frame_alive = true;
+                if ws.web_message {
+                    resend_web_message = true;
                 }
+                true
+            } else if ws.live_subframes.contains(&frame) {
+                false
+            } else if ws.live_subframes.len() < MAX_FRAME_KEYS {
+                ws.live_subframes.insert(frame);
+                true
+            } else {
+                false
             };
             emit.then_some(EventWire::WorldFrame {
                 frame: (!main).then_some(frame),
@@ -1171,7 +1166,7 @@ fn handle_ext_event(
             })
         }
         ExtEvent::FrameGone { frame } => {
-            let removed = world.borrow_mut().live_subframes.remove(&frame);
+            let removed = ws.live_subframes.remove(&frame);
             removed.then_some(EventWire::WorldFrame {
                 frame: Some(frame),
                 alive: false,
@@ -1192,10 +1187,8 @@ fn handle_ext_event(
                         if ext_proto::is_hello_payload(&payload) {
                             None
                         } else {
-                            let allowed = {
-                                let ws = world.borrow();
-                                ws.world_open && (main || ws.live_subframes.contains(&frame))
-                            };
+                            let allowed =
+                                ws.world_open && (main || ws.live_subframes.contains(&frame));
                             allowed.then(|| EventWire::WorldMessage {
                                 frame: (!main).then_some(frame),
                                 origin: ext_proto::origin_for_world_msg(&uri),
@@ -1204,15 +1197,39 @@ fn handle_ext_event(
                         }
                     }
                     ExtWorld::Page => {
-                        let allowed = world.borrow().web_message;
-                        allowed.then(|| EventWire::Message {
-                            json: payload,
-                            source: ext_proto::truncate_bytes(&uri, MAX_URL),
-                        })
+                        if !ws.web_message {
+                            None
+                        } else if main {
+                            Some(EventWire::Message {
+                                json: payload,
+                                source: ext_proto::truncate_bytes(&uri, MAX_URL),
+                            })
+                        } else {
+                            Some(EventWire::FrameMessage {
+                                frame,
+                                json: payload,
+                                source: ext_proto::truncate_bytes(&uri, MAX_URL),
+                            })
+                        }
                     }
                 }
             }
         }
+    };
+    (out_ev, resend_web_message)
+}
+
+fn handle_ext_event(
+    webview: &WebView,
+    view: u64,
+    world: &Rc<RefCell<WorldState>>,
+    ev: ExtEvent,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let (out_ev, resend_web_message) = {
+        let mut ws = world.borrow_mut();
+        route_ext_event(&mut ws, ev)
     };
 
     if resend_web_message {
@@ -1857,5 +1874,53 @@ mod tests {
         };
         let encoded = serde_json::to_vec(&pkt).unwrap();
         assert!(encoded.len() <= MAX_PACKET);
+    }
+
+    #[test]
+    fn page_world_subframe_message_emits_frame_message() {
+        let mut world = WorldState::new(true, None);
+        let (ev, resend) = route_ext_event(
+            &mut world,
+            ExtEvent::Msg {
+                world: ExtWorld::Page,
+                frame: 7,
+                main: false,
+                uri: "https://sub.example/".to_string(),
+                payload: "{\"a\":1}".to_string(),
+            },
+        );
+        assert!(!resend);
+        assert!(matches!(
+            ev,
+            Some(EventWire::FrameMessage { frame: 7, ref json, ref source })
+                if json == "{\"a\":1}" && source == "https://sub.example/"
+        ));
+        let (ev_main, _) = route_ext_event(
+            &mut world,
+            ExtEvent::Msg {
+                world: ExtWorld::Page,
+                frame: 0,
+                main: true,
+                uri: "https://main.example/".to_string(),
+                payload: "{\"b\":2}".to_string(),
+            },
+        );
+        assert!(matches!(
+            ev_main,
+            Some(EventWire::Message { ref json, ref source })
+                if json == "{\"b\":2}" && source == "https://main.example/"
+        ));
+        world.web_message = false;
+        let (ev_disabled, _) = route_ext_event(
+            &mut world,
+            ExtEvent::Msg {
+                world: ExtWorld::Page,
+                frame: 7,
+                main: false,
+                uri: "https://sub.example/".to_string(),
+                payload: "{\"c\":3}".to_string(),
+            },
+        );
+        assert!(ev_disabled.is_none());
     }
 }

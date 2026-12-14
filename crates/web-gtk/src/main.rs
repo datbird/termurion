@@ -364,6 +364,7 @@ mod linux {
                             v.data_manager.clone(),
                             v.host.clone(),
                             v.frames.clone(),
+                            v.policy.clone(),
                             v.perms.clone(),
                             v.downloads.clone(),
                             v.adblock.clone(),
@@ -372,10 +373,10 @@ mod linux {
                         )
                     })
                 };
-                if let Some((wv, dm, host, frames, perms, dl, ab, pr, world)) = target {
+                if let Some((wv, dm, host, frames, policy, perms, dl, ab, pr, world)) = target {
                     View::call(
-                        view, &host, &wv, &dm, &frames, &perms, &dl, &ab, &pr, &world, token, op,
-                        fd, conn, main_loop,
+                        view, &host, &wv, &dm, &frames, &policy, &perms, &dl, &ab, &pr, &world,
+                        token, op, fd, conn, main_loop,
                     );
                 }
                 true

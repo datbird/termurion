@@ -714,6 +714,37 @@ unsafe fn raw_nsstring(obj: *const AnyObject, selector: Sel) -> Option<String> {
     Some(s.to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMethodAction {
+    ServerTrustEvaluate,
+    ServerTrustDefaultHandling,
+    Prompt(&'static str),
+    Cancel,
+}
+
+/// Decides how `didReceiveAuthenticationChallenge` handles a protection space's authentication
+/// method. `Negotiate`, `ClientCertificate`, and any unrecognized method always cancel rather than
+/// falling back to `PerformDefaultHandling`.
+pub fn auth_method_action(method: &str, fail_cert_errors: bool, basic_auth: bool) -> AuthMethodAction {
+    if method == "NSURLAuthenticationMethodServerTrust" {
+        return if fail_cert_errors {
+            AuthMethodAction::ServerTrustEvaluate
+        } else {
+            AuthMethodAction::ServerTrustDefaultHandling
+        };
+    }
+    let scheme = match method {
+        "NSURLAuthenticationMethodHTTPBasic" => Some("Basic"),
+        "NSURLAuthenticationMethodHTTPDigest" => Some("Digest"),
+        "NSURLAuthenticationMethodNTLM" => Some("NTLM"),
+        _ => None,
+    };
+    match scheme {
+        Some(word) if basic_auth => AuthMethodAction::Prompt(word),
+        _ => AuthMethodAction::Cancel,
+    }
+}
+
 pub fn handle_auth_challenge(
     inner: &Rc<RefCell<Inner>>,
     challenge: &NSURLAuthenticationChallenge,
@@ -721,11 +752,14 @@ pub fn handle_auth_challenge(
         dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
     >,
 ) {
+    let (fail_certs, basic_auth_enabled, view_id) = {
+        let i = inner.borrow();
+        (i.setup.fail_cert_errors, i.setup.basic_auth, i.id)
+    };
     let chal_ptr: *const AnyObject = (challenge as *const NSURLAuthenticationChallenge).cast();
     let (
-        is_server_trust,
+        action,
         trust_ptr,
-        scheme_name,
         is_proxy,
         host,
         port,
@@ -737,13 +771,15 @@ pub fn handle_auth_challenge(
     ) = autoreleasepool(|_| {
         let ps_ptr = unsafe { raw_msg_ptr(chal_ptr, sel!(protectionSpace)) };
         let method = unsafe { raw_nsstring(ps_ptr, sel!(authenticationMethod)) }.unwrap_or_default();
-        let st_method = unsafe { NSURLAuthenticationMethodServerTrust }.to_string();
-        if method == st_method {
+        let action = auth_method_action(&method, fail_certs, basic_auth_enabled);
+        if matches!(
+            action,
+            AuthMethodAction::ServerTrustEvaluate | AuthMethodAction::ServerTrustDefaultHandling
+        ) {
             let trust_ptr = unsafe { raw_msg_ptr(ps_ptr, sel!(serverTrust)) }.cast::<c_void>();
             return (
-                true,
+                action,
                 trust_ptr,
-                None,
                 false,
                 String::new(),
                 0,
@@ -755,20 +791,10 @@ pub fn handle_auth_challenge(
             );
         }
 
-        let scheme_name = if method == unsafe { NSURLAuthenticationMethodHTTPBasic }.to_string() {
-            Some("Basic")
-        } else if method == unsafe { NSURLAuthenticationMethodHTTPDigest }.to_string() {
-            Some("Digest")
-        } else if method == unsafe { NSURLAuthenticationMethodNTLM }.to_string() {
-            Some("NTLM")
-        } else {
-            None
-        };
-        if scheme_name.is_none() {
+        if !matches!(action, AuthMethodAction::Prompt(_)) {
             return (
-                false,
+                action,
                 std::ptr::null_mut(),
-                None,
                 false,
                 String::new(),
                 0,
@@ -814,9 +840,8 @@ pub fn handle_auth_challenge(
             .map(|s| s.to_string());
 
         (
-            false,
+            action,
             std::ptr::null_mut(),
-            scheme_name,
             is_proxy,
             host,
             port,
@@ -828,57 +853,55 @@ pub fn handle_auth_challenge(
         )
     });
 
-    if is_server_trust {
-        let (fail_certs, view_id) = {
-            let i = inner.borrow();
-            (i.setup.fail_cert_errors, i.id)
-        };
-        if !fail_certs {
+    let scheme_word = match action {
+        AuthMethodAction::ServerTrustDefaultHandling => {
             completion_handler.call((
                 NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
                 std::ptr::null_mut(),
             ));
             return;
         }
-        if trust_ptr.is_null() {
-            {
-                inner.borrow_mut().cert_failed = true;
+        AuthMethodAction::ServerTrustEvaluate => {
+            if trust_ptr.is_null() {
+                {
+                    inner.borrow_mut().cert_failed = true;
+                }
+                completion_handler.call((
+                    NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
+                    std::ptr::null_mut(),
+                ));
+                return;
             }
+            let trust = unsafe { SecTrust::wrap_under_get_rule(trust_ptr.cast()) };
+            let block = completion_handler.copy();
+            let tok = {
+                let mut i = inner.borrow_mut();
+                i.held_trust.insert(PendingTrust { handler: block }, |t| {
+                    t.handler.call((
+                        NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
+                        std::ptr::null_mut(),
+                    ));
+                })
+            };
+            std::thread::spawn(move || {
+                let ok = trust.evaluate_with_error().is_ok();
+                let main_block = RcBlock::new(move || {
+                    super::finish_trust_evaluation(view_id, tok, ok);
+                });
+                unsafe {
+                    NSOperationQueue::mainQueue().addOperationWithBlock(&main_block);
+                }
+            });
+            return;
+        }
+        AuthMethodAction::Cancel => {
             completion_handler.call((
                 NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
                 std::ptr::null_mut(),
             ));
             return;
         }
-        let trust = unsafe { SecTrust::wrap_under_get_rule(trust_ptr.cast()) };
-        let block = completion_handler.copy();
-        let tok = {
-            let mut i = inner.borrow_mut();
-            i.held_trust.insert(PendingTrust { handler: block }, |t| {
-                t.handler.call((
-                    NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
-                    std::ptr::null_mut(),
-                ));
-            })
-        };
-        std::thread::spawn(move || {
-            let ok = trust.evaluate_with_error().is_ok();
-            let main_block = RcBlock::new(move || {
-                super::finish_trust_evaluation(view_id, tok, ok);
-            });
-            unsafe {
-                NSOperationQueue::mainQueue().addOperationWithBlock(&main_block);
-            }
-        });
-        return;
-    }
-
-    let Some(scheme_word) = scheme_name else {
-        completion_handler.call((
-            NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
-            std::ptr::null_mut(),
-        ));
-        return;
+        AuthMethodAction::Prompt(word) => word,
     };
 
     let raw_uri = format_auth_uri(

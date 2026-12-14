@@ -6,9 +6,10 @@ use glib::prelude::*;
 use termurion_web_ipc::msg::MAX_URL;
 use termurion_web_ipc::{EventWire, FromHelper, NavInfoWire, PolicyActWire};
 use webkit2gtk::{
-    LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, NetworkError,
-    PolicyDecision, PolicyDecisionExt, PolicyDecisionType, PolicyError, ResponsePolicyDecision,
-    ResponsePolicyDecisionExt, URIRequestExt, URIResponseExt, WebView, WebViewExt,
+    LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType,
+    NetworkError, PolicyDecision, PolicyDecisionExt, PolicyDecisionType, PolicyError,
+    ResponsePolicyDecision, ResponsePolicyDecisionExt, URIRequestExt, URIResponseExt, WebView,
+    WebViewExt,
 };
 
 use crate::conn::Conn;
@@ -24,6 +25,8 @@ pub struct HeldPolicy {
     pub redirect: bool,
     pub nav: u64,
     pub new_window: bool,
+    pub is_history: bool,
+    pub is_main_frame: bool,
 }
 
 #[derive(Clone)]
@@ -31,6 +34,7 @@ pub struct ApprovedNav {
     pub target: String,
     pub user: bool,
     pub nav: u64,
+    pub is_history: bool,
 }
 
 pub struct PolicyState {
@@ -39,6 +43,8 @@ pub struct PolicyState {
     pub current_nav: Option<u64>,
     pub in_main_provisional: bool,
     pub approved_navs: VecDeque<ApprovedNav>,
+    pub pending_app_uris: VecDeque<String>,
+    pub pending_app_bf_reload: usize,
     pub pending_doc_url: Option<String>,
     pub last_http_status: Option<i32>,
     pub load_failed: bool,
@@ -57,6 +63,8 @@ impl PolicyState {
             current_nav: None,
             in_main_provisional: false,
             approved_navs: VecDeque::new(),
+            pending_app_uris: VecDeque::new(),
+            pending_app_bf_reload: 0,
             pending_doc_url: None,
             last_http_status: None,
             load_failed: false,
@@ -66,6 +74,45 @@ impl PolicyState {
             last_history: None,
             held: HashMap::new(),
         }
+    }
+
+    pub fn note_app_navigate(&mut self, url: &str) {
+        if self.pending_app_uris.len() >= MAX_HELD_POLICY {
+            self.pending_app_uris.pop_front();
+        }
+        self.pending_app_uris.push_back(url.to_string());
+    }
+
+    pub fn note_app_bf_or_reload(&mut self) {
+        self.pending_app_bf_reload = (self.pending_app_bf_reload + 1).min(MAX_HELD_POLICY);
+    }
+
+    fn take_app_nav(&mut self, target: &str, nav_type: NavigationType) -> bool {
+        fn norm(u: &str) -> String {
+            let b = u.trim().split('#').next().unwrap_or(u);
+            match b.find("://").map(|i| i + 3) {
+                Some(a) if !b[a..].contains(['/', '?']) => format!("{b}/"),
+                _ => b.to_string(),
+            }
+        }
+        let want = norm(target);
+        if let Some(pos) = self
+            .pending_app_uris
+            .iter()
+            .position(|u| norm(u) == want)
+        {
+            self.pending_app_uris.remove(pos);
+            return true;
+        }
+        if matches!(
+            nav_type,
+            NavigationType::BackForward | NavigationType::Reload
+        ) && self.pending_app_bf_reload > 0
+        {
+            self.pending_app_bf_reload -= 1;
+            return true;
+        }
+        false
     }
 
     fn alloc_nav(&mut self) -> u64 {
@@ -123,29 +170,72 @@ pub fn connect_signals(
         webview.connect_decide_policy(move |wv, decision, dtype| match dtype {
             PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
                 let new_window = dtype == PolicyDecisionType::NewWindowAction;
-                let (target, user, redirect) = if let Some(nav_dec) =
-                    decision.downcast_ref::<NavigationPolicyDecision>()
-                    && let Some(mut action) = nav_dec.navigation_action()
-                {
-                    let target = action
-                        .request()
-                        .and_then(|r| r.uri())
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    let user = action.is_user_gesture();
-                    let redirect = !new_window && action.is_redirect();
-                    (target, user, redirect)
-                } else {
-                    (String::new(), false, false)
-                };
                 let source = wv.uri().map(|s| truncate_bytes(&s, MAX_URL));
+                let (target, user, redirect, is_history, nav_type, named_sub, dest_sub) =
+                    if let Some(nav_dec) = decision.downcast_ref::<NavigationPolicyDecision>()
+                        && let Some(mut action) = nav_dec.navigation_action()
+                    {
+                        let req = action.request();
+                        let target = req
+                            .as_ref()
+                            .and_then(|r| r.uri())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        let user = action.is_user_gesture();
+                        let redirect = !new_window && action.is_redirect();
+                        let nav_type = action.navigation_type();
+                        let is_history = !new_window && nav_type == NavigationType::BackForward;
+                        let fname = action.frame_name().or_else(|| {
+                            #[allow(deprecated)]
+                            nav_dec.frame_name()
+                        });
+                        let named_sub = fname.as_deref().is_some_and(|n| {
+                            !n.is_empty() && !matches!(n, "_self" | "_top" | "_parent")
+                        });
+                        let dest_sub = req
+                            .as_ref()
+                            .and_then(|r| r.http_headers())
+                            .and_then(|h| h.one("Sec-Fetch-Dest"))
+                            .is_some_and(|d| matches!(d.as_str(), "iframe" | "frame"));
+                        (target, user, redirect, is_history, nav_type, named_sub, dest_sub)
+                    } else {
+                        (
+                            String::new(),
+                            false,
+                            false,
+                            false,
+                            NavigationType::Other,
+                            false,
+                            false,
+                        )
+                    };
 
                 let held_entry = {
                     let mut st = st_cb.borrow_mut();
                     if st.held.len() >= MAX_HELD_POLICY {
                         None
                     } else {
-                        let nav = if new_window {
+                        let is_app_nav = !new_window && st.take_app_nav(&target, nav_type);
+                        let scheme_prefix = target
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let internal_or_file = matches!(
+                            scheme_prefix.as_str(),
+                            "iterm2-about" | "iterm2-file" | "iterm2-ssh" | "file"
+                        );
+                        let source_is_about = source
+                            .as_deref()
+                            .is_some_and(|s| s.len() >= 13 && s[..13].eq_ignore_ascii_case("iterm2-about:"));
+                        let implicit_subframe = !is_app_nav
+                            && ((redirect && !st.in_main_provisional)
+                                || (!user
+                                    && nav_type == NavigationType::Other
+                                    && internal_or_file
+                                    && !source_is_about));
+                        let is_main_frame = !(named_sub || dest_sub || implicit_subframe);
+                        let nav = if new_window || !is_main_frame {
                             0
                         } else if redirect && st.in_main_provisional {
                             st.current_nav.unwrap_or_else(|| st.alloc_nav())
@@ -162,13 +252,15 @@ pub fn connect_signals(
                                 redirect,
                                 nav,
                                 new_window,
+                                is_history,
+                                is_main_frame,
                             },
                         );
-                        Some((token, nav))
+                        Some((token, nav, is_main_frame))
                     }
                 };
 
-                let Some((token, nav)) = held_entry else {
+                let Some((token, nav, is_main_frame)) = held_entry else {
                     decision.ignore();
                     return true;
                 };
@@ -187,6 +279,8 @@ pub fn connect_signals(
                                 redirect,
                                 nav,
                                 new_window,
+                                is_history,
+                                is_main_frame,
                             },
                         },
                     },
@@ -238,7 +332,8 @@ pub fn connect_signals(
                         Some(a) => {
                             let url = truncate_bytes(&a.target, MAX_URL);
                             st.pending_doc_url = Some(a.target);
-                            (a.nav, Some((url, a.user, a.nav)))
+                            let kind = if a.is_history { 1 } else { 0 };
+                            (a.nav, Some((url, kind, a.user, a.nav)))
                         }
                         None => {
                             let nav = st.alloc_nav();
@@ -247,7 +342,7 @@ pub fn connect_signals(
                                 .map(|s| truncate_bytes(&s, MAX_URL))
                                 .filter(|s| !s.is_empty());
                             st.pending_doc_url = url.clone();
-                            (nav, url.map(|u| (u, false, nav)))
+                            (nav, url.map(|u| (u, 0, false, nav)))
                         }
                     };
                     st.current_nav = Some(nav);
@@ -259,7 +354,7 @@ pub fn connect_signals(
                     st.last_loading = Some(true);
                     (starting, changed)
                 };
-                if let Some((url, user, nav)) = starting {
+                if let Some((url, kind, user, nav)) = starting {
                     crate::send_packet(
                         &conn_cb,
                         &loop_cb,
@@ -267,7 +362,7 @@ pub fn connect_signals(
                             view: view_id,
                             ev: EventWire::Starting {
                                 url,
-                                kind: 0,
+                                kind,
                                 user,
                                 redirect: false,
                                 nav,
@@ -634,11 +729,17 @@ pub fn answer_policy(
         if let Some(ref h) = removed
             && act == PolicyActWire::Use
             && !h.new_window
+            && h.is_main_frame
         {
             if h.redirect {
                 if st.in_main_provisional {
                     st.pending_doc_url = Some(h.target.clone());
-                    redir_ev = Some((truncate_bytes(&h.target, MAX_URL), h.user, h.nav));
+                    redir_ev = Some((
+                        truncate_bytes(&h.target, MAX_URL),
+                        h.user,
+                        h.nav,
+                        h.is_history,
+                    ));
                 }
             } else {
                 if st.approved_navs.len() >= MAX_HELD_POLICY {
@@ -648,6 +749,7 @@ pub fn answer_policy(
                     target: h.target.clone(),
                     user: h.user,
                     nav: h.nav,
+                    is_history: h.is_history,
                 });
             }
         }
@@ -656,7 +758,7 @@ pub fn answer_policy(
     let Some(h) = held else {
         return;
     };
-    if let Some((url, user, nav)) = redirect_starting {
+    if let Some((url, user, nav, is_history)) = redirect_starting {
         crate::send_packet(
             conn,
             main_loop,
@@ -664,7 +766,7 @@ pub fn answer_policy(
                 view: view_id,
                 ev: EventWire::Starting {
                     url,
-                    kind: 0,
+                    kind: if is_history { 1 } else { 0 },
                     user,
                     redirect: true,
                     nav,
@@ -685,6 +787,8 @@ pub fn close_view(state: &Rc<RefCell<PolicyState>>) {
         st.in_main_provisional = false;
         st.pending_doc_url = None;
         st.approved_navs.clear();
+        st.pending_app_uris.clear();
+        st.pending_app_bf_reload = 0;
         st.held.drain().map(|(_, h)| h).collect()
     };
     for h in drained {

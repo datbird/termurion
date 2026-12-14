@@ -421,7 +421,16 @@ fn event_wire_has_no_path_or_command() {
         msg::EventWire::Starting { url: String::new(), kind: 0, user: false, redirect: false, nav: 0 },
         msg::EventWire::Policy {
             token: 0,
-            info: msg::NavInfoWire { target: String::new(), source: None, user: false, redirect: false, nav: 0, new_window: false },
+            info: msg::NavInfoWire {
+                target: String::new(),
+                source: None,
+                user: false,
+                redirect: false,
+                nav: 0,
+                new_window: false,
+                is_history: false,
+                is_main_frame: true,
+            },
         },
         msg::EventWire::DocumentMethod { nav: 0, method: String::new() },
         msg::EventWire::ContextMenu { token: 0, target: msg::MenuTargetWire::default() },
@@ -547,4 +556,34 @@ fn decode_never_panics_on_noise() {
         let _ = msg::decode_to_helper(slice);
         let _ = msg::decode_from_helper(slice);
     }
+}
+
+#[test]
+fn nav_info_wire_defaults_and_rejects_unknown_fields() {
+    let legacy = br#"{"t":"Event","view":1,"ev":{"t":"Policy","token":7,"info":{"target":"https://example.com","source":null,"user":true,"redirect":false,"nav":1,"new_window":false}}}"#;
+    match msg::decode_from_helper(legacy).expect("legacy NavInfoWire decodes") {
+        msg::FromHelper::Event {
+            view: 1,
+            ev: msg::EventWire::Policy { token: 7, info },
+        } => {
+            assert!(!info.is_history);
+            assert!(info.is_main_frame);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let explicit = br#"{"t":"Event","view":1,"ev":{"t":"Policy","token":8,"info":{"target":"iterm2-about:history","source":"https://example.com","user":false,"redirect":false,"nav":2,"new_window":false,"is_history":true,"is_main_frame":false}}}"#;
+    match msg::decode_from_helper(explicit).expect("explicit NavInfoWire decodes") {
+        msg::FromHelper::Event {
+            view: 1,
+            ev: msg::EventWire::Policy { token: 8, info },
+        } => {
+            assert!(info.is_history);
+            assert!(!info.is_main_frame);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
+    let unknown = br#"{"t":"Event","view":1,"ev":{"t":"Policy","token":9,"info":{"target":"https://example.com","source":null,"user":true,"redirect":false,"nav":1,"new_window":false,"extra":1}}}"#;
+    assert_eq!(msg::decode_from_helper(unknown), Err(msg::DecodeError::Json));
 }
