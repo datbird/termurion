@@ -625,11 +625,11 @@ mod macos {
             let c1_str = h.eval_page("window.__counts()")?;
             let c1: Value = serde_json::from_str(c1_str.as_str().ok_or("counts not string")?)
                 .map_err(|e| format!("bad counts JSON: {e}"))?;
-            // Reading c0 itself via callAsyncJavaScript triggers one page Promise.prototype.then;
-            // the 5 client-world .then() and JSON.stringify calls must not trigger any page recorder.
+            // Page's eval_in_page (!await_promise) uses evaluateJavaScript:inFrame:inContentWorld:,
+            // so reading c0 does not trigger Promise.prototype.then, and client eval must not either.
             let then0 = c0["then"].as_u64().unwrap_or(0);
             let then1 = c1["then"].as_u64().unwrap_or(0);
-            if then1 != then0 + 1 {
+            if then1 != then0 {
                 return Err(format!("client .then() leaked to page recorder: c0={c0}, c1={c1}"));
             }
             for k in ["slice", "join", "stringify", "toString", "indexOf", "toJSON", "getter", "setter"] {
@@ -960,6 +960,257 @@ mod macos {
         res
     }
 
+    fn test_page_shim_survives_webkit_replacement(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><head><title>shim</title></head><body>ok</body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 18, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            // Replace window.webkit (or window.webkit.messageHandlers when window.webkit is
+            // non-configurable in WebKit) with a Proxy calling window.chrome.webview.postMessage.
+            let got = h.eval_page(
+                "const post = window.chrome.webview.postMessage.bind(window.chrome.webview); \
+                 const proxyHandlers = new Proxy({}, { get: function(_t, n) { return { postMessage: function(b) { return post({ h: String(n), b: b }); } }; } }); \
+                 try { Object.defineProperty(window, 'webkit', { value: { messageHandlers: proxyHandlers }, configurable: true }); } \
+                 catch (_e) { Object.defineProperty(window.webkit, 'messageHandlers', { value: proxyHandlers, configurable: true }); } \
+                 window.webkit.messageHandlers.localTest.postMessage({ ok: 1 }); \
+                 'sent'",
+            )?;
+            if got != json!("sent") {
+                return Err(format!("shim replacement eval returned {got}"));
+            }
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.page_messages
+                    .iter()
+                    .any(|(_, j)| j.contains("localTest") && j.contains("\"ok\":1"))
+            }) {
+                return Err(format!("replaced webkit message did not arrive: {:?}", h.page_messages));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_world_open_gates_client_messages(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><head><title>gate</title></head><body>gate</body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 19, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+
+            let t0 = h.tok();
+            view.open_world(t0);
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t0)) {
+                return Err("open_world timed out".to_string());
+            }
+            let _ = h.script_done.remove(&t0);
+            if !h.wait(Duration::from_secs(5), |h| h.main_ready) {
+                return Err("hello did not fire on open_world".to_string());
+            }
+
+            // Install a secret-bearing script while world_open == false: it must NOT execute
+            // immediately on the unverified document.
+            let t1 = h.tok();
+            view.install_world_script(
+                World::Client,
+                &wrapped_client("globalThis.__ranSecret = 1; window.webkit.messageHandlers.probeEcho.postMessage({ secret: 'topsecret' });"),
+                true,
+                t1,
+            );
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t1)) {
+                return Err("install_world_script timed out".to_string());
+            }
+            let _ = h.script_done.remove(&t1);
+            if h.eval_world(None, "typeof globalThis.__ranSecret")? != json!("undefined") {
+                return Err("secret-bearing client script executed immediately while world_open=false".to_string());
+            }
+
+            // Non-hello client messages must be dropped while world_open == false.
+            let _ = h.eval_world(
+                None,
+                "globalThis.__termurionClient('{\"h\":\"probeEcho\",\"b\":{\"closed\":true}}'); 'ok'",
+            )?;
+            let _ = h.wait(Duration::from_millis(250), |_| false);
+            if !h.world_messages.is_empty() {
+                return Err(format!("WorldMessage arrived while world_open=false: {:?}", h.world_messages));
+            }
+
+            // Navigate while world_open == false: hello arrives, but non-hello script messages are dropped.
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let _ = h.wait(Duration::from_millis(250), |_| false);
+            if !h.world_messages.is_empty() {
+                return Err(format!("document-start WorldMessage arrived while world_open=false: {:?}", h.world_messages));
+            }
+
+            // Once set_world_open(true) is called, client messages are delivered.
+            view.set_world_open(true);
+            let _ = h.eval_world(
+                None,
+                "globalThis.__termurionClient('{\"h\":\"probeEcho\",\"b\":{\"open\":true}}'); 'ok'",
+            )?;
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.world_messages.iter().any(|(_, _, p)| p.contains("\"open\":true"))
+            }) {
+                return Err("WorldMessage did not arrive after set_world_open(true)".to_string());
+            }
+
+            // Removing the last script while !world_open also removes world-hello.js.
+            let (tx2, rx2) = channel();
+            let setup2 = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view2 = WebView::create(&env, parent, 20, (0, 0, 800, 600), setup2, tx2);
+            let mut h2 = ProbeHarness::new(&view2, &rx2);
+            let to = h2.tok();
+            view2.open_world(to);
+            h2.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&to));
+            let _ = h2.script_done.remove(&to);
+            let ti = h2.tok();
+            view2.install_world_script(World::Client, browser_world::CANARY, true, ti);
+            if !h2.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&ti)) {
+                return Err("canary install timed out".to_string());
+            }
+            let id_json = h2.script_done.remove(&ti).unwrap()?;
+            let id_val: Value = serde_json::from_str(&id_json).map_err(|e| e.to_string())?;
+            let id = id_val["id"].as_str().ok_or("missing id")?;
+            view2.remove_world_script(id);
+            h2.events.clear();
+            h2.main_ready = false;
+            view2.navigate(&url);
+            if !h2.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("view2 navigation did not finish".to_string());
+            }
+            let _ = h2.wait(Duration::from_millis(250), |_| false);
+            if h2.main_ready {
+                return Err("WORLD_HELLO_JS still ran after remove_world_script emptied scripts while !world_open".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_eval_handles_statements_and_promises(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><head><title>eval</title></head><body>ok</body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 21, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+
+            // eval_in_page with await_promise: false (evaluateJavaScript:inFrame:inContentWorld:).
+            if h.eval_page("const a = 20; let b = 22; a + b")? != json!(42) {
+                return Err("eval_in_page const/let failed".to_string());
+            }
+            if h.eval_page("window.__p1 = 10; window.__p2 = 32; window.__p1 + window.__p2")? != json!(42) {
+                return Err("eval_in_page multi-statement failed".to_string());
+            }
+
+            // eval_in_page with await_promise: true (callAsyncJavaScript:).
+            let t_async1 = h.tok();
+            view.eval_in_page(
+                None,
+                "const a = 21; return await Promise.resolve(a * 2);",
+                PageEval { await_promise: true, allow_unsafe_eval: true },
+                t_async1,
+            );
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_async1)) {
+                return Err("eval_in_page await_promise statement timed out".to_string());
+            }
+            if h.script_done.remove(&t_async1).unwrap()? != "42" {
+                return Err("eval_in_page await_promise statement failed".to_string());
+            }
+
+            let t_async2 = h.tok();
+            view.eval_in_page(
+                None,
+                "Promise.resolve(99)",
+                PageEval { await_promise: true, allow_unsafe_eval: false },
+                t_async2,
+            );
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_async2)) {
+                return Err("eval_in_page await_promise expr timed out".to_string());
+            }
+            if h.script_done.remove(&t_async2).unwrap()? != "99" {
+                return Err("eval_in_page await_promise expr failed".to_string());
+            }
+
+            // eval_in_world statements and async statements.
+            if h.eval_world(None, "const x = 19; let y = 23; x + y")? != json!(42) {
+                return Err("eval_in_world const/let failed".to_string());
+            }
+            if h.eval_world(None, "const x = 21; return await Promise.resolve(x * 2);")? != json!(42) {
+                return Err("eval_in_world async statement failed".to_string());
+            }
+
+            // execute_script.
+            let t_exec = h.tok();
+            view.execute_script("const s = 'exec'; s + 'ok'", t_exec);
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_exec)) {
+                return Err("execute_script timed out".to_string());
+            }
+            if h.script_done.remove(&t_exec).unwrap()? != "\"execok\"" {
+                return Err("execute_script statement failed".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -969,7 +1220,7 @@ mod macos {
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 12] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 15] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -982,6 +1233,9 @@ mod macos {
             ("webkit_probe::world_survives_navigation", test_world_survives_navigation),
             ("webkit_probe::isolation_check_reaches_ready", test_isolation_check_reaches_ready),
             ("webkit_probe::secret_eval_leaves_no_page_trace", test_secret_eval_leaves_no_page_trace),
+            ("webkit_probe::page_shim_survives_webkit_replacement", test_page_shim_survives_webkit_replacement),
+            ("webkit_probe::world_open_gates_client_messages", test_world_open_gates_client_messages),
+            ("webkit_probe::eval_handles_statements_and_promises", test_eval_handles_statements_and_promises),
         ];
         let mut failed = 0;
         for (name, f) in tests {

@@ -10,7 +10,7 @@ use std::rc::{Rc, Weak};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions, NSNull, NSNumber,
     NSString, NSUTF8StringEncoding,
@@ -31,11 +31,14 @@ pub const WORLD_HELLO_JS: &str = include_str!("../../../../resources/browser/wor
 pub const CLIENT_HANDLER_NAME: &str = "termurionClient";
 pub const PAGE_HANDLER_NAME: &str = "termurionPage";
 
-pub const CLIENT_SHIM: &str = "globalThis.__termurionClient = (p) => window.webkit.messageHandlers.termurionClient.postMessage(p);\n";
-pub const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){window.chrome.webview={postMessage:function(m){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;if(h)return h.postMessage(m===undefined?null:m);}};}})();\n";
+pub const CLIENT_SHIM: &str = "if(typeof globalThis.__termurionClient!=='function'){var _b=new Uint8Array(16);if(globalThis.crypto&&globalThis.crypto.getRandomValues){globalThis.crypto.getRandomValues(_b);}else{for(var _i=0;_i<16;_i++)_b[_i]=(Math.random()*256)|0;}var _ft='';for(var _i=0;_i<16;_i++)_ft+=(_b[_i]<16?'0':'')+_b[_i].toString(16);var _post=window.webkit.messageHandlers.termurionClient.postMessage.bind(window.webkit.messageHandlers.termurionClient);globalThis.__termurionClient=function(p){return _post(typeof p==='string'?JSON.stringify({_f:_ft,_p:p}):p);};}\n";
+pub const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;var send=h&&h.postMessage&&h.postMessage.bind(h);window.chrome.webview={postMessage:function(m){if(send)return send(m===undefined?null:m);}};}})();\n";
 
 const MAX_EVAL_WORLD_RESULT: usize = 4 * 1024 * 1024;
 const MAX_EVAL_PAGE_RESULT: usize = crate::page_saver::MAX_PAGE_RESULT;
+pub const MAX_JSON_NODES: usize = 65_536;
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_CLIENT_ENVELOPE: usize = webhost::MAX_MESSAGE * 2 + 128;
 
 #[derive(Clone, Debug)]
 pub struct InstalledScript {
@@ -51,18 +54,36 @@ pub enum FrameChange {
     Dead(Option<FrameId>),
 }
 
+pub trait FrameMatch {
+    fn is_same(&self, other: &Self) -> bool;
+}
+
+impl FrameMatch for Retained<WKFrameInfo> {
+    fn is_same(&self, other: &Self) -> bool {
+        self.isEqual(Some(&**other))
+    }
+}
+
+impl FrameMatch for u32 {
+    fn is_same(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
 struct FrameEntry<T> {
-    engine_key: Option<u64>,
+    token: Option<String>,
+    origin: String,
     info: T,
 }
 
 /// Maps `FrameId` to a retained `WKFrameInfo` (generic for pure unit testing), bounded by
-/// `browser_world::MAX_FRAME_KEYS`.
+/// `browser_world::MAX_FRAME_KEYS`. Correlates frames via per-frame client-world token plus
+/// `WKFrameInfo.securityOrigin`, with public `WKFrameInfo::isEqual:` fallback.
 pub struct FrameTable<T = Retained<WKFrameInfo>> {
     main_alive: bool,
     next_id: u64,
     frames: HashMap<FrameId, FrameEntry<T>>,
-    by_engine_key: HashMap<u64, FrameId>,
+    by_token: HashMap<(String, String), FrameId>,
 }
 
 impl<T> Default for FrameTable<T> {
@@ -77,44 +98,7 @@ impl<T> FrameTable<T> {
             main_alive: false,
             next_id: 1,
             frames: HashMap::new(),
-            by_engine_key: HashMap::new(),
-        }
-    }
-
-    pub fn hello(&mut self, is_main: bool, engine_key: Option<u64>, info: T) -> Vec<FrameChange> {
-        let mut changes = Vec::new();
-        if is_main {
-            if self.main_alive {
-                changes.push(FrameChange::Dead(None));
-            }
-            self.main_alive = true;
-            changes.push(FrameChange::Alive(None));
-            return changes;
-        }
-        if let Some(ek) = engine_key
-            && let Some(old_id) = self.by_engine_key.remove(&ek)
-        {
-            self.frames.remove(&old_id);
-            changes.push(FrameChange::Dead(Some(old_id)));
-        }
-        if self.frames.len() >= browser_world::MAX_FRAME_KEYS {
-            return changes;
-        }
-        let id = FrameId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.frames.insert(id, FrameEntry { engine_key, info });
-        if let Some(ek) = engine_key {
-            self.by_engine_key.insert(ek, id);
-        }
-        changes.push(FrameChange::Alive(Some(id)));
-        changes
-    }
-
-    pub fn lookup(&self, is_main: bool, engine_key: Option<u64>) -> Option<Option<FrameId>> {
-        if is_main {
-            Some(None)
-        } else {
-            engine_key.and_then(|ek| self.by_engine_key.get(&ek).copied()).map(Some)
+            by_token: HashMap::new(),
         }
     }
 
@@ -124,8 +108,8 @@ impl<T> FrameTable<T> {
 
     pub fn remove(&mut self, frame: FrameId) -> bool {
         if let Some(entry) = self.frames.remove(&frame) {
-            if let Some(ek) = entry.engine_key {
-                self.by_engine_key.remove(&ek);
+            if let Some(tok) = entry.token {
+                self.by_token.remove(&(entry.origin, tok));
             }
             true
         } else {
@@ -142,7 +126,75 @@ impl<T> FrameTable<T> {
     pub fn reset(&mut self) {
         self.main_alive = false;
         self.frames.clear();
-        self.by_engine_key.clear();
+        self.by_token.clear();
+    }
+}
+
+impl<T: FrameMatch> FrameTable<T> {
+    pub fn hello(
+        &mut self,
+        is_main: bool,
+        token: Option<String>,
+        origin: String,
+        info: T,
+    ) -> Vec<FrameChange> {
+        let mut changes = Vec::new();
+        if is_main {
+            if self.main_alive {
+                changes.push(FrameChange::Dead(None));
+            }
+            self.main_alive = true;
+            changes.push(FrameChange::Alive(None));
+            return changes;
+        }
+        if let Some(ref tok) = token {
+            if let Some(old_id) = self.by_token.remove(&(origin.clone(), tok.clone())) {
+                self.frames.remove(&old_id);
+                changes.push(FrameChange::Dead(Some(old_id)));
+            }
+        } else if let Some(old_id) = self
+            .frames
+            .iter()
+            .find(|(_, e)| e.origin == origin && e.info.is_same(&info))
+            .map(|(id, _)| *id)
+        {
+            self.remove(old_id);
+            changes.push(FrameChange::Dead(Some(old_id)));
+        }
+        if self.frames.len() >= browser_world::MAX_FRAME_KEYS {
+            return changes;
+        }
+        let id = FrameId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        if let Some(ref tok) = token {
+            self.by_token.insert((origin.clone(), tok.clone()), id);
+        }
+        self.frames.insert(id, FrameEntry { token, origin, info });
+        changes.push(FrameChange::Alive(Some(id)));
+        changes
+    }
+
+    pub fn lookup(
+        &self,
+        is_main: bool,
+        token: Option<&str>,
+        origin: &str,
+        info: &T,
+    ) -> Option<Option<FrameId>> {
+        if is_main {
+            return Some(None);
+        }
+        if let Some(tok) = token {
+            return self
+                .by_token
+                .get(&(origin.to_string(), tok.to_string()))
+                .copied()
+                .map(Some);
+        }
+        self.frames
+            .iter()
+            .find(|(_, e)| e.origin == origin && e.info.is_same(info))
+            .map(|(id, _)| Some(*id))
     }
 }
 
@@ -150,8 +202,7 @@ impl<T> FrameTable<T> {
 /// `browser_world::MAX_FRAME_KEYS`.
 pub struct PageFrameTable<T = Retained<WKFrameInfo>> {
     next_id: u64,
-    frames: HashMap<PageFrameId, FrameEntry<T>>,
-    by_engine_key: HashMap<u64, PageFrameId>,
+    frames: HashMap<PageFrameId, (String, T)>,
 }
 
 impl<T> Default for PageFrameTable<T> {
@@ -165,38 +216,34 @@ impl<T> PageFrameTable<T> {
         Self {
             next_id: 1,
             frames: HashMap::new(),
-            by_engine_key: HashMap::new(),
         }
     }
 
-    pub fn ensure(&mut self, engine_key: Option<u64>, info: T) -> Option<PageFrameId> {
-        if let Some(ek) = engine_key
-            && let Some(existing) = self.by_engine_key.get(&ek).copied()
+    pub fn get(&self, frame: PageFrameId) -> Option<&T> {
+        self.frames.get(&frame).map(|(_, info)| info)
+    }
+
+    pub fn reset(&mut self) {
+        self.frames.clear();
+    }
+}
+
+impl<T: FrameMatch> PageFrameTable<T> {
+    pub fn ensure(&mut self, origin: String, info: T) -> Option<PageFrameId> {
+        if let Some((&id, _)) = self
+            .frames
+            .iter()
+            .find(|(_, (o, existing))| *o == origin && existing.is_same(&info))
         {
-            if let Some(entry) = self.frames.get_mut(&existing) {
-                entry.info = info;
-            }
-            return Some(existing);
+            return Some(id);
         }
         if self.frames.len() >= browser_world::MAX_FRAME_KEYS {
             return None;
         }
         let id = PageFrameId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.frames.insert(id, FrameEntry { engine_key, info });
-        if let Some(ek) = engine_key {
-            self.by_engine_key.insert(ek, id);
-        }
+        self.frames.insert(id, (origin, info));
         Some(id)
-    }
-
-    pub fn get(&self, frame: PageFrameId) -> Option<&T> {
-        self.frames.get(&frame).map(|e| &e.info)
-    }
-
-    pub fn reset(&mut self) {
-        self.frames.clear();
-        self.by_engine_key.clear();
     }
 }
 
@@ -224,21 +271,21 @@ pub fn origin_of_frame_info(info: &WKFrameInfo) -> String {
     format_origin(&scheme, &host, port)
 }
 
-fn frame_engine_key(info: &WKFrameInfo) -> Option<u64> {
-    let has_handle: bool = unsafe { msg_send![info, respondsToSelector: sel!(_handle)] };
-    if !has_handle {
-        return None;
+fn unwrap_client_envelope(raw: &str) -> (Option<String>, String) {
+    if let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str::<serde_json::Value>(raw)
+        && obj.len() == 2
+        && let (Some(serde_json::Value::String(f)), Some(serde_json::Value::String(_))) =
+            (obj.get("_f"), obj.get("_p"))
+        && !f.is_empty()
+        && f.len() <= 64
+    {
+        let token = f.clone();
+        let Some(serde_json::Value::String(payload)) = obj.remove("_p") else {
+            return (None, raw.to_string());
+        };
+        return (Some(token), payload);
     }
-    let handle: Option<Retained<AnyObject>> = unsafe { msg_send![info, _handle] };
-    let handle = handle?;
-    let has_id: bool = unsafe { msg_send![&*handle, respondsToSelector: sel!(frameID)] };
-    if has_id {
-        let id: u64 = unsafe { msg_send![&*handle, frameID] };
-        Some(id)
-    } else {
-        let hash: usize = unsafe { msg_send![&*handle, hash] };
-        Some(hash as u64)
-    }
+    (None, raw.to_string())
 }
 
 fn is_hello_payload(json: &str) -> bool {
@@ -250,36 +297,74 @@ fn is_hello_payload(json: &str) -> bool {
     })
 }
 
-fn is_json_safe(obj: &AnyObject, depth: usize) -> bool {
-    if depth > 128 {
+pub struct JsonBudget {
+    pub nodes: usize,
+    pub bytes: usize,
+}
+
+impl JsonBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            nodes: MAX_JSON_NODES,
+            bytes: max_bytes,
+        }
+    }
+
+    pub fn take_node(&mut self, bytes: usize) -> bool {
+        if self.nodes == 0 || bytes > self.bytes {
+            return false;
+        }
+        self.nodes -= 1;
+        self.bytes -= bytes;
+        true
+    }
+}
+
+pub fn is_json_safe(obj: &AnyObject, depth: usize, budget: &mut JsonBudget) -> bool {
+    if depth > MAX_JSON_DEPTH {
         return false;
     }
-    if obj.downcast_ref::<NSNull>().is_some() || obj.downcast_ref::<NSString>().is_some() {
-        return true;
+    if obj.downcast_ref::<NSNull>().is_some() {
+        return budget.take_node(4);
+    }
+    if let Some(s) = obj.downcast_ref::<NSString>() {
+        if s.len_utf16() > budget.bytes {
+            return false;
+        }
+        return budget.take_node(s.len().saturating_add(2));
     }
     if let Some(num) = obj.downcast_ref::<NSNumber>() {
-        return num.doubleValue().is_finite();
+        return num.doubleValue().is_finite() && budget.take_node(1);
     }
     if let Some(arr) = obj.downcast_ref::<NSArray>() {
+        if !budget.take_node(2) {
+            return false;
+        }
         let count = arr.count();
         for idx in 0..count {
             let item = arr.objectAtIndex(idx);
-            if !is_json_safe(&item, depth + 1) {
+            if !is_json_safe(&item, depth + 1, budget) {
                 return false;
             }
         }
         return true;
     }
     if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
+        if !budget.take_node(2) {
+            return false;
+        }
         let keys = dict.allKeys();
         let count = keys.count();
         for idx in 0..count {
             let key = keys.objectAtIndex(idx);
-            if key.downcast_ref::<NSString>().is_none() {
+            let Some(ks) = key.downcast_ref::<NSString>() else {
+                return false;
+            };
+            if ks.len_utf16() > budget.bytes || !budget.take_node(ks.len().saturating_add(3)) {
                 return false;
             }
             if let Some(val) = dict.objectForKey(&*key)
-                && !is_json_safe(&val, depth + 1)
+                && !is_json_safe(&val, depth + 1, budget)
             {
                 return false;
             }
@@ -289,12 +374,13 @@ fn is_json_safe(obj: &AnyObject, depth: usize) -> bool {
     false
 }
 
-fn object_to_json(obj: &AnyObject, max_bytes: usize) -> Result<String, String> {
+pub fn object_to_json(obj: &AnyObject, max_bytes: usize) -> Result<String, String> {
     if obj.downcast_ref::<NSNull>().is_some() {
         return Ok("null".to_string());
     }
-    if !is_json_safe(obj, 0) {
-        return Err("result is not JSON-serializable".to_string());
+    let mut budget = JsonBudget::new(max_bytes);
+    if !is_json_safe(obj, 0, &mut budget) {
+        return Err("result is too large or not JSON-serializable".to_string());
     }
     let data = unsafe {
         NSJSONSerialization::dataWithJSONObject_options_error(
@@ -314,12 +400,153 @@ pub fn client_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
     unsafe { WKContentWorld::worldWithName(&name, mtm) }
 }
 
-pub fn wrap_eval_body(script: &str) -> String {
-    let stripped = crate::browser_js::strip_leading_comments(script).trim();
-    if stripped.is_empty() {
-        "return null;".to_string()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsKind {
+    Empty,
+    SingleExpr,
+    AsyncBody,
+    SyncProgram,
+}
+
+fn starts_with_keyword(s: &str, kw: &str) -> bool {
+    let Some(rest) = s.strip_prefix(kw) else {
+        return false;
+    };
+    rest.is_empty()
+        || !rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Classifies a JavaScript snippet after leading comments are stripped so single expressions can be
+/// returned from `callAsyncJavaScript`, statement bodies with `return`/`await` can run as an async
+/// function body, and plain statement programs can run via
+/// `evaluateJavaScript_inFrame_inContentWorld_completionHandler`.
+pub fn classify_js(script: &str) -> JsKind {
+    let trimmed = crate::browser_js::strip_leading_comments(script).trim();
+    if trimmed.is_empty() {
+        return JsKind::Empty;
+    }
+    let starts_stmt = [
+        "const", "let", "var", "if", "for", "while", "do", "switch", "try", "throw", "return",
+        "function", "class",
+    ]
+    .iter()
+    .any(|kw| starts_with_keyword(trimmed, kw))
+        || trimmed.starts_with('{')
+        || (starts_with_keyword(trimmed, "async")
+            && trimmed["async".len()..]
+                .trim_start()
+                .starts_with("function"));
+
+    let b = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut has_internal_semi = false;
+    let mut has_return = false;
+    let mut has_await = false;
+    let mut quote: Option<u8> = None;
+    let mut template_stack: Vec<usize> = Vec::new();
+    while i < b.len() {
+        if let Some(q) = quote {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'`' && b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                quote = None;
+                template_stack.push(depth);
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() {
+            if b[i + 1] == b'/' {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                continue;
+            }
+        }
+        match b[i] {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b[i]);
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if b[i] == b'}' && template_stack.last().is_some_and(|&d| d + 1 == depth) {
+                    template_stack.pop();
+                    depth -= 1;
+                    quote = Some(b'`');
+                } else {
+                    depth = depth.saturating_sub(1);
+                }
+                i += 1;
+            }
+            b';' if depth == 0 => {
+                let rest = trimmed[i + 1..].trim();
+                if !rest.is_empty() {
+                    has_internal_semi = true;
+                }
+                i += 1;
+            }
+            c if (c.is_ascii_alphabetic() || c == b'_' || c == b'$') => {
+                let start = i;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
+                {
+                    i += 1;
+                }
+                if depth == 0 {
+                    let word = &trimmed[start..i];
+                    if word == "return" {
+                        has_return = true;
+                    } else if word == "await" {
+                        has_await = true;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if !starts_stmt && !has_internal_semi {
+        JsKind::SingleExpr
+    } else if has_return || has_await {
+        JsKind::AsyncBody
     } else {
-        format!("return {stripped}")
+        JsKind::SyncProgram
+    }
+}
+
+pub fn wrap_async_body(script: &str) -> String {
+    let stripped = crate::browser_js::strip_leading_comments(script).trim();
+    match classify_js(script) {
+        JsKind::Empty => "return null;".to_string(),
+        JsKind::SingleExpr => format!("return {stripped}"),
+        JsKind::AsyncBody | JsKind::SyncProgram => stripped.to_string(),
     }
 }
 
@@ -327,14 +554,17 @@ pub fn wrap_eval_body(script: &str) -> String {
 /// creating an unzeroed Rust `String` copy of the secret.
 pub fn wrap_eval_secret_nsstring(script: &Secret) -> Option<Retained<NSString>> {
     let stripped = crate::browser_js::strip_leading_comments(script.expose()).trim();
-    let mut buf = Secret::new(String::with_capacity(
-        if stripped.is_empty() { 12 } else { 7 + stripped.len() },
-    ));
-    if stripped.is_empty() {
-        buf.push_str("return null;");
-    } else {
-        buf.push_str("return ");
-        buf.push_str(stripped);
+    let kind = classify_js(script.expose());
+    let mut buf = Secret::new(String::with_capacity(7 + stripped.len()));
+    match kind {
+        JsKind::Empty => buf.push_str("return null;"),
+        JsKind::SingleExpr => {
+            buf.push_str("return ");
+            buf.push_str(stripped);
+        }
+        JsKind::AsyncBody | JsKind::SyncProgram => {
+            buf.push_str(stripped);
+        }
     }
     let bytes = buf.expose().as_bytes();
     let ns = if bytes.is_empty() {
@@ -416,6 +646,7 @@ pub fn eval_js(
     frame_id_for_invalidation: Option<FrameId>,
     world: &WKContentWorld,
     body_ns: &NSString,
+    async_call: bool,
     max_result: usize,
     token: u64,
 ) {
@@ -463,27 +694,72 @@ pub fn eval_js(
         });
     });
     unsafe {
-        wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
-            body_ns,
-            None,
-            frame_info,
-            world,
-            Some(&block),
-        );
+        if async_call {
+            wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                body_ns,
+                None,
+                frame_info,
+                world,
+                Some(&block),
+            );
+        } else {
+            wv.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                body_ns,
+                frame_info,
+                world,
+                Some(&block),
+            );
+        }
     }
 }
 
 pub fn install_script_now(
+    inner: &Rc<RefCell<Inner>>,
     wv: &WKWebView,
     world: &WKContentWorld,
     source: &str,
-    poster: Poster,
-    view_id: u64,
     id: String,
     token: u64,
 ) {
+    let (poster, view_id) = {
+        let i = inner.borrow();
+        (i.poster.clone(), i.id)
+    };
+    let weak = Rc::downgrade(inner);
     let ns_body = NSString::from_str(source);
-    let block = RcBlock::new(move |_val: *mut AnyObject, _err: *mut NSError| {
+    let block = RcBlock::new(move |_val: *mut AnyObject, err: *mut NSError| {
+        if !err.is_null() {
+            let msg = unsafe { &*err }.localizedDescription().to_string();
+            if let Some(inner_rc) = weak.upgrade() {
+                let (wv_opt, setup_wm, setup_scripts, world_opened, world_scripts) = {
+                    let mut i = inner_rc.borrow_mut();
+                    i.world_scripts.retain(|s| s.id != id);
+                    (
+                        i.web_view.clone(),
+                        i.setup.web_message,
+                        i.setup.scripts.clone(),
+                        i.world_opened,
+                        i.world_scripts.clone(),
+                    )
+                };
+                if let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) {
+                    rebuild_user_scripts(
+                        &wv,
+                        mtm,
+                        setup_wm,
+                        &setup_scripts,
+                        world_opened,
+                        &world_scripts,
+                    );
+                }
+            }
+            poster.post(Event::ScriptDone {
+                view: view_id,
+                token,
+                json: Err(msg),
+            });
+            return;
+        }
         let json = serde_json::json!({ "id": id }).to_string();
         poster.post(Event::ScriptDone {
             view: view_id,
@@ -539,7 +815,6 @@ define_class!(
             let frame_info = unsafe { message.frameInfo() };
             let is_main = unsafe { frame_info.isMainFrame() };
             let origin = origin_of_frame_info(&frame_info);
-            let engine_key = frame_engine_key(&frame_info);
             let source_url = unsafe { frame_info.request() }
                 .URL()
                 .and_then(|u| u.absoluteString())
@@ -548,7 +823,7 @@ define_class!(
             let body_obj = unsafe { message.body() };
 
             enum Kind {
-                Client(String),
+                Client(Option<String>, String),
                 Page(String),
                 Drop,
             }
@@ -558,9 +833,19 @@ define_class!(
                     if msg_world_name.as_deref() != Some(browser_world::WORLD_NAME) {
                         Kind::Drop
                     } else if let Some(s) = body_obj.downcast_ref::<NSString>() {
-                        Kind::Client(s.to_string())
+                        if s.len_utf16() > MAX_CLIENT_ENVELOPE || s.len() > MAX_CLIENT_ENVELOPE {
+                            Kind::Drop
+                        } else {
+                            let raw = s.to_string();
+                            let (frame_token, payload) = unwrap_client_envelope(&raw);
+                            if payload.len() > webhost::MAX_MESSAGE {
+                                Kind::Drop
+                            } else {
+                                Kind::Client(frame_token, payload)
+                            }
+                        }
                     } else if let Ok(json) = object_to_json(&body_obj, webhost::MAX_MESSAGE) {
-                        Kind::Client(json)
+                        Kind::Client(None, json)
                     } else {
                         Kind::Drop
                     }
@@ -585,17 +870,19 @@ define_class!(
 
             match kind {
                 Kind::Drop => {
-                    inner_rc.borrow().poster.gate.note_dropped();
+                    let poster = inner_rc.borrow().poster.clone();
+                    poster.gate.note_dropped();
                 }
-                Kind::Client(payload) => {
-                    if payload.len() > webhost::MAX_MESSAGE {
-                        inner_rc.borrow().poster.gate.note_dropped();
-                        return;
-                    }
+                Kind::Client(frame_token, payload) => {
                     if is_hello_payload(&payload) {
                         let (poster, view_id, changes) = {
                             let mut i = inner_rc.borrow_mut();
-                            let changes = i.frames.hello(is_main, engine_key, frame_info);
+                            let changes = i.frames.hello(
+                                is_main,
+                                frame_token,
+                                origin,
+                                frame_info,
+                            );
                             (i.poster.clone(), i.id, changes)
                         };
                         for ch in changes {
@@ -623,17 +910,26 @@ define_class!(
                         }
                         let out = {
                             let i = inner_rc.borrow();
-                            match i.frames.lookup(is_main, engine_key) {
-                                Some(frame) => ClientOut::Post(
-                                    i.poster.clone(),
-                                    Event::WorldMessage {
-                                        view: i.id,
-                                        frame,
-                                        origin,
-                                        payload,
-                                    },
-                                ),
-                                None => ClientOut::Drop(i.poster.clone()),
+                            if !i.world_open {
+                                ClientOut::Drop(i.poster.clone())
+                            } else {
+                                match i.frames.lookup(
+                                    is_main,
+                                    frame_token.as_deref(),
+                                    &origin,
+                                    &frame_info,
+                                ) {
+                                    Some(frame) => ClientOut::Post(
+                                        i.poster.clone(),
+                                        Event::WorldMessage {
+                                            view: i.id,
+                                            frame,
+                                            origin,
+                                            payload,
+                                        },
+                                    ),
+                                    None => ClientOut::Drop(i.poster.clone()),
+                                }
                             }
                         };
                         match out {
@@ -644,7 +940,8 @@ define_class!(
                 }
                 Kind::Page(json) => {
                     if json.len() > webhost::MAX_MESSAGE {
-                        inner_rc.borrow().poster.gate.note_dropped();
+                        let poster = inner_rc.borrow().poster.clone();
+                        poster.gate.note_dropped();
                         return;
                     }
                     enum PageOut {
@@ -664,7 +961,7 @@ define_class!(
                                     source: source_url,
                                 },
                             )
-                        } else if let Some(frame) = i.page_frames.ensure(engine_key, frame_info) {
+                        } else if let Some(frame) = i.page_frames.ensure(origin, frame_info) {
                             PageOut::Post(
                                 i.poster.clone(),
                                 Event::FrameMessage {
@@ -762,7 +1059,15 @@ pub fn eval_in_world(
         return;
     };
     let world = client_world(mtm);
-    let body_ns = NSString::from_str(&wrap_eval_body(script));
+    let kind = classify_js(script);
+    let (async_call, body) = match kind {
+        JsKind::SyncProgram => (
+            false,
+            crate::browser_js::strip_leading_comments(script).trim().to_string(),
+        ),
+        _ => (true, wrap_async_body(script)),
+    };
+    let body_ns = NSString::from_str(&body);
     eval_js(
         inner,
         &wv,
@@ -770,6 +1075,7 @@ pub fn eval_in_world(
         frame,
         &world,
         &body_ns,
+        async_call,
         MAX_EVAL_WORLD_RESULT,
         token,
     );
@@ -829,6 +1135,7 @@ pub fn eval_in_world_secret(
         frame,
         &world,
         &body_ns,
+        true,
         MAX_EVAL_WORLD_RESULT,
         token,
     );
@@ -839,7 +1146,7 @@ pub fn eval_in_page(
     inner: &Rc<RefCell<Inner>>,
     frame: Option<PageFrameId>,
     script: &str,
-    _how: webhost::PageEval,
+    how: webhost::PageEval,
     token: u64,
 ) {
     let (wv, target_frame, poster, view_id) = {
@@ -875,7 +1182,17 @@ pub fn eval_in_page(
         return;
     };
     let world = unsafe { WKContentWorld::pageWorld(mtm) };
-    let body_ns = NSString::from_str(&wrap_eval_body(script));
+    let (async_call, body_ns) = if how.await_promise {
+        match classify_js(script) {
+            JsKind::SyncProgram => (
+                false,
+                NSString::from_str(crate::browser_js::strip_leading_comments(script).trim()),
+            ),
+            _ => (true, NSString::from_str(&wrap_async_body(script))),
+        }
+    } else {
+        (false, NSString::from_str(script))
+    };
     eval_js(
         inner,
         &wv,
@@ -883,6 +1200,7 @@ pub fn eval_in_page(
         None,
         &world,
         &body_ns,
+        async_call,
         MAX_EVAL_PAGE_RESULT,
         token,
     );

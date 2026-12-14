@@ -970,7 +970,7 @@ impl webhost::WebEngine for WebView {
         all_frames: bool,
         token: u64,
     ) {
-        let (wv, poster, view_id, id, effective_source) = {
+        let (wv, poster, view_id, id, effective_source, world_open) = {
             let mut i = self.inner.borrow_mut();
             i.script_seq = i.script_seq.wrapping_add(1).max(1);
             let id = format!("wk-{}", i.script_seq);
@@ -984,7 +984,14 @@ impl webhost::WebEngine for WebView {
                 source: effective_source.clone(),
                 all_frames,
             });
-            (i.web_view.clone(), i.poster.clone(), i.id, id, effective_source)
+            (
+                i.web_view.clone(),
+                i.poster.clone(),
+                i.id,
+                id,
+                effective_source,
+                i.world_open,
+            )
         };
         let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) else {
             poster.post(Event::ScriptDone {
@@ -1003,20 +1010,31 @@ impl webhost::WebEngine for WebView {
         let config = unsafe { wv.configuration() };
         let ucc = unsafe { config.userContentController() };
         world::add_user_script(mtm, &ucc, &effective_source, all_frames, &target_world);
-        world::install_script_now(
-            &wv,
-            &target_world,
-            &effective_source,
-            poster,
-            view_id,
-            id,
-            token,
-        );
+        if source == crate::browser_world::CANARY || world_open {
+            world::install_script_now(
+                &self.inner,
+                &wv,
+                &target_world,
+                &effective_source,
+                id,
+                token,
+            );
+        } else {
+            let json = serde_json::json!({ "id": id }).to_string();
+            poster.post(Event::ScriptDone {
+                view: view_id,
+                token,
+                json: Ok(json),
+            });
+        }
     }
     fn remove_world_script(&self, id: &str) {
         let (wv, setup_web_message, setup_scripts, world_opened, world_scripts) = {
             let mut i = self.inner.borrow_mut();
             i.world_scripts.retain(|s| s.id != id);
+            if i.world_scripts.is_empty() && !i.world_open {
+                i.world_opened = false;
+            }
             (
                 i.web_view.clone(),
                 i.setup.web_message,
@@ -1251,6 +1269,7 @@ mod tests {
             "block_on",
             "waitUntilDone",
             "evaluateJavaScript:",
+            "evaluateJavaScript_completionHandler",
         ];
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
@@ -1266,9 +1285,7 @@ mod tests {
 
     #[test]
     fn delegates_only_post_to_the_sink() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/macos/browser/delegate.rs");
-        let src = std::fs::read_to_string(&path).unwrap();
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/macos/browser");
         let has_word = |haystack: &str, word: &str| {
             haystack.match_indices(word).any(|(idx, _)| {
                 let before = haystack[..idx].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -1276,62 +1293,73 @@ mod tests {
                 !before && !after
             })
         };
-        assert!(!has_word(prod, "App"), "delegate.rs must never name App");
-        for (i, line) in prod.lines().enumerate() {
-            if line.contains("borrow_mut()") {
-                assert!(!line.contains("msg_send!"), "delegate.rs:{}: borrow_mut on same line as msg_send!", i + 1);
-            }
-        }
-        let mut pos = 0;
-        while let Some(fn_off) = prod[pos..].find("fn ") {
-            let fn_start = pos + fn_off;
-            let Some(brace_off) = prod[fn_start..].find('{') else { break };
-            let mut depth = 0usize;
-            let mut body_end = prod.len();
-            for (rel, ch) in prod[fn_start + brace_off..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            body_end = fn_start + brace_off + rel + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
+        for file in ["delegate.rs", "world.rs"] {
+            let path = dir.join(file);
+            let src = std::fs::read_to_string(&path).unwrap();
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            assert!(!has_word(prod, "App"), "{file} must never name App");
+            for (i, line) in prod.lines().enumerate() {
+                if line.contains("borrow_mut()") || line.contains(".borrow()") {
+                    assert!(!line.contains("msg_send!"), "{file}:{}: RefCell borrow on same line as msg_send!", i + 1);
                 }
             }
-            let body = &prod[fn_start..body_end];
-            let mut open_depth: Option<usize> = None;
-            let mut cur_depth = 0usize;
-            for line in body.lines() {
-                let trimmed = line.trim();
-                for ch in trimmed.chars() {
-                    if ch == '{' {
-                        cur_depth += 1;
-                    } else if ch == '}' {
-                        cur_depth = cur_depth.saturating_sub(1);
-                        if open_depth.is_some_and(|d| cur_depth < d) {
-                            open_depth = None;
+            let mut pos = 0;
+            while let Some(fn_off) = prod[pos..].find("fn ") {
+                let fn_start = pos + fn_off;
+                let Some(brace_off) = prod[fn_start..].find('{') else { break };
+                let mut depth = 0usize;
+                let mut body_end = prod.len();
+                for (rel, ch) in prod[fn_start + brace_off..].char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                body_end = fn_start + brace_off + rel + 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let body = &prod[fn_start..body_end];
+                let mut open_depth: Option<usize> = None;
+                let mut cur_depth = 0usize;
+                for line in body.lines() {
+                    let trimmed = line.trim();
+                    for ch in trimmed.chars() {
+                        if ch == '{' {
+                            cur_depth += 1;
+                        } else if ch == '}' {
+                            cur_depth = cur_depth.saturating_sub(1);
+                            if open_depth.is_some_and(|d| cur_depth < d) {
+                                open_depth = None;
+                            }
+                        }
+                    }
+                    if !trimmed.starts_with("//") {
+                        if trimmed.contains("borrow_mut()") || trimmed.contains(".borrow()") {
+                            if !trimmed.ends_with(';') || trimmed.starts_with("let ") {
+                                open_depth = Some(cur_depth);
+                            }
+                        } else if let Some(d) = open_depth {
+                            let touches_webkit = trimmed.contains("msg_send!")
+                                || (trimmed.contains("web_view.") && !trimmed.contains("i.web_view."))
+                                || trimmed.contains("wv.")
+                                || trimmed.contains("ucc.")
+                                || trimmed.contains("frame_info.")
+                                || trimmed.contains("decision_handler.")
+                                || trimmed.contains("reply_handler.")
+                                || trimmed.contains("navigation_action.")
+                                || trimmed.contains("navigation_response.")
+                                || trimmed.contains("callAsyncJavaScript")
+                                || trimmed.contains("evaluateJavaScript");
+                            assert!(!touches_webkit || cur_depth < d, "{file}: RefCell borrow still held at WebKit call in `{trimmed}`");
                         }
                     }
                 }
-                if !trimmed.starts_with("//") {
-                    if trimmed.contains("borrow_mut()") {
-                        if !trimmed.ends_with(';') || trimmed.starts_with("let ") {
-                            open_depth = Some(cur_depth);
-                        }
-                    } else if let Some(d) = open_depth {
-                        let touches_webkit = trimmed.contains("msg_send!")
-                            || trimmed.contains("web_view.")
-                            || trimmed.contains("decision_handler.")
-                            || trimmed.contains("navigation_action.")
-                            || trimmed.contains("navigation_response.");
-                        assert!(!touches_webkit || cur_depth < d, "borrow_mut still held at WebKit call in `{trimmed}`");
-                    }
-                }
+                pos = body_end;
             }
-            pos = body_end;
         }
     }
 
@@ -1424,14 +1452,22 @@ mod tests {
     #[test]
     fn frame_table_is_bounded() {
         let mut table = world::FrameTable::<u32>::new();
-        assert_eq!(table.hello(true, None, 0), vec![world::FrameChange::Alive(None)]);
         assert_eq!(
-            table.hello(true, None, 1),
+            table.hello(true, None, String::new(), 0),
+            vec![world::FrameChange::Alive(None)]
+        );
+        assert_eq!(
+            table.hello(true, None, String::new(), 1),
             vec![world::FrameChange::Dead(None), world::FrameChange::Alive(None)]
         );
         let mut ids = Vec::new();
-        for i in 1..=(crate::browser_world::MAX_FRAME_KEYS as u64) {
-            let changes = table.hello(false, Some(i), i as u32);
+        for i in 1..=(crate::browser_world::MAX_FRAME_KEYS as u32) {
+            let changes = table.hello(
+                false,
+                Some(format!("t{i}")),
+                "https://sub.invalid".to_string(),
+                i,
+            );
             assert_eq!(changes.len(), 1);
             let world::FrameChange::Alive(Some(fid)) = changes[0] else {
                 panic!("expected Alive subframe id for {i}");
@@ -1439,11 +1475,26 @@ mod tests {
             ids.push(fid);
         }
         assert_eq!(table.list().len(), crate::browser_world::MAX_FRAME_KEYS);
-        assert!(table.hello(false, Some(99_999), 99_999).is_empty(), "1025th distinct frame is dropped");
+        assert!(
+            table
+                .hello(
+                    false,
+                    Some("t99999".to_string()),
+                    "https://sub.invalid".to_string(),
+                    99_999
+                )
+                .is_empty(),
+            "1025th distinct frame is dropped"
+        );
         assert_eq!(table.list().len(), crate::browser_world::MAX_FRAME_KEYS);
 
         // Replacing an existing frame emits Dead(old) then Alive(new) without exceeding the cap.
-        let replaced = table.hello(false, Some(1), 4242);
+        let replaced = table.hello(
+            false,
+            Some("t1".to_string()),
+            "https://sub.invalid".to_string(),
+            4242,
+        );
         assert_eq!(replaced.len(), 2);
         assert_eq!(replaced[0], world::FrameChange::Dead(Some(ids[0])));
         let world::FrameChange::Alive(Some(new_id)) = replaced[1] else {
@@ -1452,9 +1503,75 @@ mod tests {
         assert_ne!(new_id, ids[0]);
         assert_eq!(table.get(new_id), Some(&4242));
         assert_eq!(table.list().len(), crate::browser_world::MAX_FRAME_KEYS);
+        // Origin mismatch never looks up another origin's token.
+        assert_eq!(
+            table.lookup(false, Some("t1"), "https://evil.invalid", &4242),
+            None
+        );
+        assert_eq!(
+            table.lookup(false, Some("t1"), "https://sub.invalid", &4242),
+            Some(Some(new_id))
+        );
 
         table.reset();
         assert!(table.list().is_empty());
+    }
+
+    #[test]
+    fn json_budget_rejects_oversized_deep_and_high_node_inputs() {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::{NSArray, NSMutableArray, NSNumber, NSString};
+
+        let s_ok = NSString::from_str("hello");
+        assert_eq!(world::object_to_json(&s_ok, 64), Ok("\"hello\"".to_string()));
+
+        // Oversized NSString rejected by budget before serialization.
+        let big = "a".repeat(200);
+        let s_big = NSString::from_str(&big);
+        assert!(world::object_to_json(&s_big, 128).is_err());
+
+        // Deep nesting (> 128) rejected before NSJSONSerialization.
+        let mut deep: Retained<NSArray<AnyObject>> = NSArray::array();
+        for _ in 0..132 {
+            let next: Retained<NSMutableArray<AnyObject>> = NSMutableArray::arrayWithCapacity(1);
+            next.addObject(deep.as_ref());
+            deep = Retained::into_super(next);
+        }
+        assert!(world::object_to_json(&deep, 1024 * 1024).is_err());
+
+        // High node count (> MAX_JSON_NODES) rejected before NSJSONSerialization.
+        let many: Retained<NSMutableArray<AnyObject>> =
+            NSMutableArray::arrayWithCapacity(world::MAX_JSON_NODES + 5);
+        let one = NSNumber::numberWithInt(1);
+        for _ in 0..(world::MAX_JSON_NODES + 5) {
+            many.addObject(one.as_ref());
+        }
+        assert!(world::object_to_json(&many, 10 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn classify_js_distinguishes_expressions_statements_and_async_bodies() {
+        assert_eq!(world::classify_js("  // c\n  1 + 1 "), world::JsKind::SingleExpr);
+        assert_eq!(
+            world::classify_js("(async () => { const a = 1; return await a; })()"),
+            world::JsKind::SingleExpr
+        );
+        assert_eq!(
+            world::classify_js("__termurionGate = Object.freeze({keys: []});"),
+            world::JsKind::SingleExpr
+        );
+        assert_eq!(
+            world::classify_js("const a = 1; let b = 2; a + b"),
+            world::JsKind::SyncProgram
+        );
+        assert_eq!(
+            world::classify_js("window.__forge(); 'ok'"),
+            world::JsKind::SyncProgram
+        );
+        assert_eq!(
+            world::classify_js("const a = 1; return await Promise.resolve(a);"),
+            world::JsKind::AsyncBody
+        );
     }
 
     #[test]
