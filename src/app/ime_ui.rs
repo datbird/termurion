@@ -37,6 +37,7 @@ impl App {
             Step::Store(p) => {
                 self.ime_handback = None;
                 if self.browser_page_owns_key(id) {
+                    self.ime.input_started();
                     return;
                 }
                 self.ime.store(id, p);

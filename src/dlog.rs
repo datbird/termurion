@@ -292,7 +292,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("perm_queue.rs", 1),
     ("platform/linux/app_entry.rs", 4),
     ("platform/linux/browser/frames.rs", 10),
-    ("platform/linux/browser/helper.rs", 5),
+    ("platform/linux/browser/helper.rs", 13),
     ("platform/linux/hotkey.rs", 1),
     ("platform/linux/notify.rs", 1),
     ("platform/linux/quarantine.rs", 2),

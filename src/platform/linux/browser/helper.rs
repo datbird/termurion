@@ -1,7 +1,7 @@
 //! Lifecycle, scrubbed spawning, non-blocking IPC, timeout watchdog, and probe runner for
 //! `termurion-web-gtk`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
@@ -13,15 +13,17 @@ use std::time::{Duration, Instant};
 use termurion_web_ipc::msg::MAX_INLINE_BYTES;
 use termurion_web_ipc::{
     AnswerWire, BytesWire, EncodeError, EventWire, FromHelper, InputWire, MAX_BLOB, MAX_PACKET,
-    Op, PROTO, PayloadWire, SendError, StoreWire, ToHelper, ViewSetupWire, check_hello,
-    decode_from_helper, encode_to_helper,
+    NoteReportWire, Op, PROTO, PayloadWire, SendError, StoreWire, ToHelper, ViewSetupWire,
+    check_hello, decode_from_helper, encode_to_helper,
 };
 
 use super::frames::ViewFrames;
 use crate::layout::Rect;
+use crate::localfs::LocalPath;
 use crate::scene::ImageQuad;
 use crate::webhost::{
-    self, Event, FrameResources, MenuTarget, PageFrameId, Posted, Sink, ViewGate,
+    self, Event, FrameResources, MenuTarget, NotificationLimiter, PageFrameId, PermissionLimiter,
+    Posted, Sink, ViewGate,
 };
 
 /// Maximum wall-clock wait for any unanswered helper request before killing the helper.
@@ -29,6 +31,8 @@ pub(crate) const HELPER_REPLY_BUDGET: Duration = Duration::from_secs(10);
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_PENDING_ACKS: usize = 128;
+const MAX_PENDING_BLOBS: usize = 256;
+const MAX_PENDING_CALLS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingKey {
@@ -50,12 +54,19 @@ pub(crate) struct ViewEntry {
     pub local_root: Option<crate::browser_pages::PageRoot>,
     pub muted: bool,
     pub frame_ids: Vec<webhost::FrameId>,
+    pub perm_limiter: PermissionLimiter,
+    pub pending_perms: HashSet<u64>,
+    pub note_limiter: NotificationLimiter,
+    pub held_notes: HashSet<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct HelperState {
     pub views: HashMap<u64, ViewEntry>,
     pending: VecDeque<PendingReq>,
+    pending_blobs: HashMap<(u64, u64), usize>,
+    pending_trees: HashSet<(u64, u64)>,
+    pending_scripts: HashSet<(u64, u64)>,
     pending_acks: VecDeque<(u64, u8)>,
     pending_closes: VecDeque<u64>,
 }
@@ -64,6 +75,9 @@ pub(crate) struct Helper {
     sock: OwnedFd,
     pid: u32,
     child: Mutex<Option<Child>>,
+    #[cfg(test)]
+    kill_external_pid: bool,
+    env_dropped: AtomicBool,
     dead: AtomicBool,
     congested: AtomicBool,
     congested_probes: AtomicU32,
@@ -191,13 +205,24 @@ impl Helper {
         bin: &Path,
         env_id: u32,
         store: StoreWire,
-        data_dir: Option<&Path>,
+        data_dir: Option<&LocalPath>,
         ephemeral: bool,
         proxy: Option<(String, u16)>,
         gdk_scale: u32,
     ) -> Result<Arc<Self>, String> {
+        let data_str = match data_dir {
+            Some(p) => Some(
+                p.path()
+                    .to_str()
+                    .ok_or_else(|| "browser data folder is not valid UTF-8".to_string())?
+                    .to_string(),
+            ),
+            None => None,
+        };
         let (parent_fd, child_fd) =
             termurion_web_ipc::pair().map_err(|e| format!("ipc pair failed: {e}"))?;
+        let (wake_read, wake_write) =
+            pipe_nonblock_cloexec().map_err(|e| format!("wake pipe failed: {e}"))?;
         let raw_child_fd = child_fd.as_raw_fd();
 
         let mut cmd = build_helper_command(bin, gdk_scale, &current_env_pairs());
@@ -229,7 +254,7 @@ impl Helper {
             });
         }
 
-        let mut child = cmd.spawn().map_err(|e| format!("spawn helper failed: {e}"))?;
+        let child = cmd.spawn().map_err(|e| format!("spawn helper failed: {e}"))?;
         drop(child_fd);
 
         let pid = child.id();
@@ -240,17 +265,17 @@ impl Helper {
                     libc::kill(pid as libc::pid_t, libc::SIGKILL);
                 }
             }
-            let _ = child.try_wait();
+            reap_child_detached(child);
             return Err("helper socket peer verification failed".to_string());
         }
-
-        let (wake_read, wake_write) =
-            pipe_nonblock_cloexec().map_err(|e| format!("wake pipe failed: {e}"))?;
 
         let helper = Arc::new(Self {
             sock: parent_fd,
             pid,
             child: Mutex::new(Some(child)),
+            #[cfg(test)]
+            kill_external_pid: false,
+            env_dropped: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             congested: AtomicBool::new(false),
             congested_probes: AtomicU32::new(0),
@@ -261,11 +286,13 @@ impl Helper {
         // Handshake + CreateEnv are non-blocking; if either cannot send, abort cleanly.
         if let Err(why) = helper.send_raw(&ToHelper::Hello { proto: PROTO }, None) {
             helper.fail_all_views(why);
+            if let Some(c) = helper.child.lock().ok().and_then(|mut g| g.take()) {
+                reap_child_detached(c);
+            }
             return Err(why.to_string());
         }
         helper.push_pending(PendingKey::Hello);
 
-        let data_str = data_dir.and_then(|p| p.to_str()).map(str::to_string);
         if let Err(why) = helper.send_raw(
             &ToHelper::CreateEnv {
                 env: env_id,
@@ -278,6 +305,9 @@ impl Helper {
             None,
         ) {
             helper.fail_all_views(why);
+            if let Some(c) = helper.child.lock().ok().and_then(|mut g| g.take()) {
+                reap_child_detached(c);
+            }
             return Err(why.to_string());
         }
 
@@ -307,6 +337,8 @@ impl Helper {
             sock,
             pid,
             child: Mutex::new(None),
+            kill_external_pid: true,
+            env_dropped: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             congested: AtomicBool::new(false),
             congested_probes: AtomicU32::new(0),
@@ -381,19 +413,36 @@ impl Helper {
                     local_root,
                     muted: false,
                     frame_ids: Vec::new(),
+                    perm_limiter: PermissionLimiter::default(),
+                    pending_perms: HashSet::new(),
+                    note_limiter: NotificationLimiter::default(),
+                    held_notes: HashSet::new(),
                 },
             );
         }
     }
 
+    pub(crate) fn on_env_drop(&self) {
+        self.env_dropped.store(true, Ordering::SeqCst);
+        let empty = self.state.lock().is_ok_and(|st| st.views.is_empty());
+        if empty {
+            self.fail_all_views("env dropped");
+        }
+    }
+
     pub(crate) fn unregister_view(&self, view: u64) {
+        let mut empty = false;
         if let Ok(mut st) = self.state.lock() {
             st.views.remove(&view);
             st.pending.retain(|r| match r.key {
                 PendingKey::CreateView(v) | PendingKey::Call(v, _) => v != view,
                 PendingKey::Hello => true,
             });
+            st.pending_blobs.retain(|(v, _), _| *v != view);
+            st.pending_trees.retain(|(v, _)| *v != view);
+            st.pending_scripts.retain(|(v, _)| *v != view);
             st.pending_acks.retain(|(v, _)| *v != view);
+            empty = st.views.is_empty();
         }
         if !self.is_dead() {
             if let Err("browser helper is busy") = self.send_raw(&ToHelper::CloseView { view }, None)
@@ -404,6 +453,9 @@ impl Helper {
                     }
                 }
             }
+        }
+        if empty && self.env_dropped.load(Ordering::SeqCst) {
+            self.fail_all_views("env dropped");
         }
     }
 
@@ -462,9 +514,26 @@ impl Helper {
         expects_reply: bool,
         direct: Option<(&Sink, &Arc<ViewGate>)>,
     ) {
-        let kind_for_err = match &op {
-            Op::ResourceTree => 1,
-            Op::ReadFrameResource { .. } => 2,
+        enum Track {
+            None,
+            Script,
+            Tree,
+            Blob(usize),
+        }
+        if let Op::NotificationReport {
+            report_token,
+            report: NoteReportWire::Closed | NoteReportWire::Release,
+        } = &op
+        {
+            if let Ok(mut st) = self.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    entry.held_notes.remove(report_token);
+                }
+            }
+        }
+        let (kind_for_err, track) = match &op {
+            Op::ResourceTree => (1, Track::Tree),
+            Op::ReadFrameResource { cap, .. } => (2, Track::Blob((*cap).min(MAX_BLOB))),
             Op::AddExtension { folder } => {
                 let path = std::path::PathBuf::from(folder);
                 let msg = ToHelper::Call { view, token, op };
@@ -477,13 +546,76 @@ impl Helper {
                 }
                 return;
             }
-            _ => 0,
+            _ => (0, if expects_reply { Track::Script } else { Track::None }),
         };
+        match &track {
+            Track::Blob(_) | Track::Tree => {
+                if let Ok(st) = self.state.lock() {
+                    let full = match &track {
+                        Track::Blob(_) => st.pending_blobs.len() >= MAX_PENDING_BLOBS,
+                        Track::Tree => st.pending_trees.len() >= MAX_PENDING_BLOBS,
+                        _ => false,
+                    };
+                    if full {
+                        drop(st);
+                        let ev = match kind_for_err {
+                            1 => Event::ResourceTree {
+                                view,
+                                token,
+                                result: Err("browser helper is busy".to_string()),
+                            },
+                            _ => Event::ResourceRead {
+                                view,
+                                token,
+                                result: Err("browser helper is busy".to_string()),
+                            },
+                        };
+                        self.post_event_direct(view, direct, ev);
+                        return;
+                    }
+                }
+            }
+            Track::Script => {
+                if let Ok(st) = self.state.lock() {
+                    if st.pending_scripts.len() >= MAX_PENDING_CALLS {
+                        drop(st);
+                        self.post_event_direct(
+                            view,
+                            direct,
+                            Event::ScriptDone {
+                                view,
+                                token,
+                                json: Err("browser helper is busy".to_string()),
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+            Track::None => {}
+        }
         let msg = ToHelper::Call { view, token, op };
         match self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())) {
             Ok(()) => {
                 if expects_reply {
-                    self.push_pending(PendingKey::Call(view, token));
+                    if let Ok(mut st) = self.state.lock() {
+                        st.pending.push_back(PendingReq {
+                            at: Instant::now(),
+                            key: PendingKey::Call(view, token),
+                        });
+                        match track {
+                            Track::Blob(cap) => {
+                                st.pending_blobs.insert((view, token), cap);
+                            }
+                            Track::Tree => {
+                                st.pending_trees.insert((view, token));
+                            }
+                            Track::Script => {
+                                st.pending_scripts.insert((view, token));
+                            }
+                            Track::None => {}
+                        }
+                    }
                 }
             }
             Err(why) => {
@@ -525,6 +657,13 @@ impl Helper {
         answer: AnswerWire,
         fd: Option<OwnedFd>,
     ) {
+        if matches!(answer, AnswerWire::Permission { .. } | AnswerWire::BasicAuth { .. }) {
+            if let Ok(mut st) = self.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    entry.pending_perms.remove(&token);
+                }
+            }
+        }
         let _ = self.send_raw(
             &ToHelper::Answer { view, token, answer },
             fd.as_ref().map(|f| f.as_fd()),
@@ -562,9 +701,9 @@ impl Helper {
                 return;
             }
         }
-        // Test-only path where `Helper::for_test` holds a child pid owned outside `Helper`.
-        if self.pid > 0 && self.pid <= i32::MAX as u32 {
-            // SAFETY: called at most once before `self.dead` prevents re-entry.
+        #[cfg(test)]
+        if self.kill_external_pid && self.pid > 0 && self.pid <= i32::MAX as u32 {
+            // SAFETY: test-only path where `Helper::for_test` holds a child pid owned outside `Helper`.
             unsafe {
                 libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
             }
@@ -583,6 +722,9 @@ impl Helper {
         }
         let targets: Vec<(u64, Sink, Arc<ViewGate>)> = if let Ok(mut st) = self.state.lock() {
             st.pending.clear();
+            st.pending_blobs.clear();
+            st.pending_trees.clear();
+            st.pending_scripts.clear();
             st.pending_acks.clear();
             st.pending_closes.clear();
             st.views
@@ -621,6 +763,21 @@ impl Helper {
         Some((cur.w, cur.h, Arc::clone(&cur.pixels)))
     }
 
+    pub(crate) fn record_pending_ack(&self, view: u64, slot: u8) {
+        if let Ok(mut st) = self.state.lock() {
+            if !st.pending_acks.contains(&(view, slot)) && st.pending_acks.len() < MAX_PENDING_ACKS {
+                st.pending_acks.push_back((view, slot));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_acks_snapshot(&self) -> Vec<(u64, u8)> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |st| st.pending_acks.iter().copied().collect())
+    }
+
     fn flush_pending(&self) {
         loop {
             let ack = if let Ok(mut st) = self.state.lock() {
@@ -631,7 +788,9 @@ impl Helper {
             let Some((view, buf)) = ack else { break };
             if let Err("browser helper is busy") = self.send_raw(&ToHelper::FrameAck { view, buf }, None) {
                 if let Ok(mut st) = self.state.lock() {
-                    st.pending_acks.push_front((view, buf));
+                    if !st.pending_acks.contains(&(view, buf)) {
+                        st.pending_acks.push_front((view, buf));
+                    }
                 }
                 break;
             }
@@ -667,13 +826,13 @@ impl Drop for Helper {
         }
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
-                if matches!(child.try_wait(), Ok(None)) {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
                     if self.pid > 0 && self.pid <= i32::MAX as u32 {
                         unsafe {
                             libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
                         }
                     }
-                    let _ = child.try_wait();
+                    reap_child_detached(child);
                 }
             }
         }
@@ -824,6 +983,15 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             .then(|| Event::Message { view, json, source: webhost::cap_url(&source).0 }),
         EventWire::ScriptDone { token, ok, text } => {
             helper.remove_pending(PendingKey::Call(view, token));
+            let expected = if let Ok(mut st) = helper.state.lock() {
+                st.views.contains_key(&view) && st.pending_scripts.remove(&(view, token))
+            } else {
+                false
+            };
+            if !expected {
+                crate::dlog!("webhost: dropped unsolicited script reply");
+                return None;
+            }
             Some(Event::ScriptDone {
                 view,
                 token,
@@ -831,7 +999,10 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             })
         }
         EventWire::NewWindow { url } => Some(Event::NewWindow { view, url: webhost::cap_url(&url).0 }),
-        EventWire::Key { vk, mods, taken } => Some(Event::Key { view, vk, mods, taken }),
+        EventWire::Key { .. } => {
+            crate::dlog!("webhost: dropped spoofed helper event");
+            None
+        }
         EventWire::Focus { gained } => Some(Event::Focus(view, gained)),
         EventWire::History { back, forward } => Some(Event::History { view, back, forward }),
         EventWire::Loading { loading } => Some(Event::Loading(view, loading)),
@@ -901,25 +1072,113 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         }
         EventWire::ContextMenuPicked { token, id } => Some(Event::ContextMenuPicked { view, token, id }),
         EventWire::Permission { token, kind, uri } => {
+            let allowed = if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    let pending = entry.pending_perms.len();
+                    if entry.perm_limiter.allow(Instant::now(), pending) {
+                        entry.pending_perms.insert(token);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            if !allowed {
+                let _ = helper.send_raw(
+                    &ToHelper::Answer { view, token, answer: AnswerWire::Permission { allow: false } },
+                    None,
+                );
+                return None;
+            }
             Some(Event::Permission { view, token, kind, uri: webhost::cap_url(&uri).0 })
         }
-        EventWire::NotificationShown { token, origin, title, body } => Some(Event::NotificationShown {
-            view,
-            token,
-            origin: webhost::cap_url(&origin).0,
-            title: webhost::cap_note_title(&title),
-            body: webhost::cap_note_body(&body),
-        }),
-        EventWire::NotificationClosed { token } => Some(Event::NotificationClosed { view, token }),
+        EventWire::NotificationShown { token, origin, title, body } => {
+            let allowed = if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    let held = entry.held_notes.len();
+                    if entry.note_limiter.allow(Instant::now(), held) {
+                        entry.held_notes.insert(token);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            if !allowed {
+                let _ = helper.send_raw(
+                    &ToHelper::Call {
+                        view,
+                        token: 0,
+                        op: Op::NotificationReport {
+                            report_token: token,
+                            report: NoteReportWire::Release,
+                        },
+                    },
+                    None,
+                );
+                return None;
+            }
+            Some(Event::NotificationShown {
+                view,
+                token,
+                origin: webhost::cap_url(&origin).0,
+                title: webhost::cap_note_title(&title),
+                body: webhost::cap_note_body(&body),
+            })
+        }
+        EventWire::NotificationClosed { token } => {
+            if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    entry.held_notes.remove(&token);
+                }
+            }
+            Some(Event::NotificationClosed { view, token })
+        }
         EventWire::AudioPlaying { playing } => Some(Event::AudioPlaying { view, playing }),
         EventWire::Committed { nav } => Some(Event::Committed { view, nav }),
         EventWire::Response { nav, status } => Some(Event::Response { view, nav, status }),
-        EventWire::BasicAuth { token, uri, challenge } => Some(Event::BasicAuth {
-            view,
-            token,
-            uri: webhost::cap_url(&uri).0,
-            challenge: webhost::cap_note_body(&challenge),
-        }),
+        EventWire::BasicAuth { token, uri, challenge } => {
+            let allowed = if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    let pending = entry.pending_perms.len();
+                    if entry.perm_limiter.allow(Instant::now(), pending) {
+                        entry.pending_perms.insert(token);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            };
+            if !allowed {
+                let _ = helper.send_raw(
+                    &ToHelper::Answer {
+                        view,
+                        token,
+                        answer: AnswerWire::BasicAuth { credentials: None },
+                    },
+                    None,
+                );
+                return None;
+            }
+            Some(Event::BasicAuth {
+                view,
+                token,
+                uri: webhost::cap_url(&uri).0,
+                challenge: webhost::cap_note_body(&challenge),
+            })
+        }
         EventWire::DownloadStarting { token, url, total } => Some(Event::DownloadStarting {
             view,
             token,
@@ -954,6 +1213,15 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         EventWire::WorldReset => Some(Event::WorldReset { view }),
         EventWire::ResourceTree { token, ok, frames, err } => {
             helper.remove_pending(PendingKey::Call(view, token));
+            let expected = if let Ok(mut st) = helper.state.lock() {
+                st.views.contains_key(&view) && st.pending_trees.remove(&(view, token))
+            } else {
+                false
+            };
+            if !expected {
+                crate::dlog!("webhost: dropped unsolicited tree");
+                return None;
+            }
             let result = if ok {
                 Ok(frames
                     .into_iter()
@@ -970,12 +1238,176 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         }
         EventWire::ResourceReadFailed { token, why } => {
             helper.remove_pending(PendingKey::Call(view, token));
+            let expected = if let Ok(mut st) = helper.state.lock() {
+                st.views.contains_key(&view) && st.pending_blobs.remove(&(view, token)).is_some()
+            } else {
+                false
+            };
+            if !expected {
+                crate::dlog!("webhost: dropped unsolicited blob failure");
+                return None;
+            }
             Some(Event::ResourceRead { view, token, result: Err(why) })
         }
     }
 }
 
+/// Processes one decoded helper packet and its attached file descriptors.
+/// Returns `false` when the helper violated protocol/FD invariants and was torn down.
+pub(crate) fn process_helper_packet(
+    helper: &Helper,
+    hello_ok: &mut bool,
+    msg: FromHelper,
+    fds: Vec<OwnedFd>,
+) -> bool {
+    match msg {
+        FromHelper::Hello { proto, webkit } => {
+            if !fds.is_empty() {
+                crate::dlog!("webhost: unexpected fd from helper");
+                helper.fail_all_views("unexpected fd");
+                return false;
+            }
+            helper.remove_pending(PendingKey::Hello);
+            if check_hello(proto).is_err()
+                || !(webkit.0 > 2 || (webkit.0 == 2 && webkit.1 >= 40))
+            {
+                helper.fail_all_views("incompatible helper");
+                return false;
+            }
+            *hello_ok = true;
+            true
+        }
+        FromHelper::Frame { view, buf: slot, w, h, stride, damage } => {
+            if !*hello_ok {
+                helper.fail_all_views("helper protocol order");
+                return false;
+            }
+            let mut wake_sink = None;
+            let applied = if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    let ok = entry.frames.apply_frame(
+                        view,
+                        slot,
+                        w,
+                        h,
+                        stride,
+                        damage,
+                        fds.first().map(|f| f.as_fd()),
+                    );
+                    if ok {
+                        wake_sink = Some(entry.sink.clone());
+                    }
+                    ok
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if applied {
+                if let Err("browser helper is busy") =
+                    helper.send_raw(&ToHelper::FrameAck { view, buf: slot }, None)
+                {
+                    helper.record_pending_ack(view, slot);
+                }
+                if let Some(sink) = wake_sink {
+                    sink.wake_now();
+                }
+            }
+            true
+        }
+        FromHelper::Blob { view, token, len } => {
+            if !*hello_ok {
+                helper.fail_all_views("helper protocol order");
+                return false;
+            }
+            helper.remove_pending(PendingKey::Call(view, token));
+            let cap = if let Ok(mut st) = helper.state.lock() {
+                if !st.views.contains_key(&view) {
+                    None
+                } else {
+                    st.pending_blobs.remove(&(view, token))
+                }
+            } else {
+                None
+            };
+            let Some(cap) = cap else {
+                crate::dlog!("web blob dropped: view {} unexpected", view);
+                return true;
+            };
+            if len > cap || len > MAX_BLOB {
+                crate::dlog!("web blob dropped: view {} over cap", view);
+                return true;
+            }
+            let result = if let Some(fd) = fds.first() {
+                match termurion_web_ipc::map_ro(fd.as_fd(), len) {
+                    Ok(mapping) => Ok(mapping.as_slice()[..len].to_vec()),
+                    Err(_) => {
+                        crate::dlog!("web blob dropped: view {} unmapped", view);
+                        Err("bad resource blob".to_string())
+                    }
+                }
+            } else {
+                crate::dlog!("web blob dropped: view {} missing fd", view);
+                Err("missing resource blob".to_string())
+            };
+            helper.post_event(view, Event::ResourceRead { view, token, result });
+            true
+        }
+        FromHelper::Event { view, ev } => {
+            if !fds.is_empty() {
+                crate::dlog!("webhost: unexpected fd from helper");
+                helper.fail_all_views("unexpected fd");
+                return false;
+            }
+            if !*hello_ok {
+                helper.fail_all_views("helper protocol order");
+                return false;
+            }
+            if let Some(mapped) = map_event_wire(helper, view, ev) {
+                helper.post_event(view, mapped);
+            }
+            true
+        }
+        FromHelper::Fatal { why } => {
+            if !fds.is_empty() {
+                crate::dlog!("webhost: unexpected fd from helper");
+                helper.fail_all_views("unexpected fd");
+                return false;
+            }
+            helper.fail_all_views(&why);
+            false
+        }
+    }
+}
+
 // --- reader_thread ---
+
+fn reap_child_detached(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("web-gtk-reap".into())
+        .spawn(move || {
+            let pid = child.id();
+            if matches!(child.try_wait(), Ok(None)) && pid > 0 && pid <= i32::MAX as u32 {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+            let _ = child.wait();
+        });
+}
+
+fn reap_child_on_exit(helper: &Helper) {
+    let child = helper.child.lock().ok().and_then(|mut g| g.take());
+    if let Some(mut child) = child {
+        if matches!(child.try_wait(), Ok(None)) && helper.pid > 0 && helper.pid <= i32::MAX as u32 {
+            unsafe {
+                libc::kill(helper.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = child.wait();
+    }
+}
 
 fn run_probe_with_deadline(bin: &Path) -> Result<String, i32> {
     let mut cmd = build_helper_command(bin, 1, &current_env_pairs());
@@ -1084,6 +1516,11 @@ fn spawn_reader(helper: Arc<Helper>, wake_read: OwnedFd) {
 }
 
 fn reader_loop(helper: &Helper, wake_read: OwnedFd) {
+    run_reader_loop(helper, wake_read);
+    reap_child_on_exit(helper);
+}
+
+fn run_reader_loop(helper: &Helper, wake_read: OwnedFd) {
     let mut buf = Box::new([0u8; MAX_PACKET]);
     let mut hello_ok = false;
     loop {
@@ -1135,95 +1572,8 @@ fn reader_loop(helper: &Helper, wake_read: OwnedFd) {
                     return;
                 }
             };
-            match msg {
-                FromHelper::Hello { proto, webkit } => {
-                    helper.remove_pending(PendingKey::Hello);
-                    if check_hello(proto).is_err()
-                        || !(webkit.0 > 2 || (webkit.0 == 2 && webkit.1 >= 40))
-                    {
-                        helper.fail_all_views("incompatible helper");
-                        return;
-                    }
-                    hello_ok = true;
-                }
-                FromHelper::Frame { view, buf: slot, w, h, stride, damage } => {
-                    if !hello_ok {
-                        helper.fail_all_views("helper protocol order");
-                        return;
-                    }
-                    let mut wake_sink = None;
-                    let applied = if let Ok(mut st) = helper.state.lock() {
-                        if let Some(entry) = st.views.get_mut(&view) {
-                            let ok = entry.frames.apply_frame(
-                                view,
-                                slot,
-                                w,
-                                h,
-                                stride,
-                                damage,
-                                pkt.1.first().map(|f| f.as_fd()),
-                            );
-                            if ok {
-                                wake_sink = Some(entry.sink.clone());
-                            }
-                            ok
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if applied {
-                        if let Err("browser helper is busy") =
-                            helper.send_raw(&ToHelper::FrameAck { view, buf: slot }, None)
-                        {
-                            if let Ok(mut st) = helper.state.lock() {
-                                if st.pending_acks.len() < MAX_PENDING_ACKS {
-                                    st.pending_acks.push_back((view, slot));
-                                }
-                            }
-                        }
-                        if let Some(sink) = wake_sink {
-                            sink.wake_now();
-                        }
-                    }
-                }
-                FromHelper::Blob { view, token, len } => {
-                    if !hello_ok {
-                        helper.fail_all_views("helper protocol order");
-                        return;
-                    }
-                    helper.remove_pending(PendingKey::Call(view, token));
-                    let result = if len > MAX_BLOB {
-                        crate::dlog!("web blob dropped: view {} oversized", view);
-                        Err("resource blob oversized".to_string())
-                    } else if let Some(fd) = pkt.1.first() {
-                        match termurion_web_ipc::map_ro(fd.as_fd(), len) {
-                            Ok(mapping) => Ok(mapping.as_slice()[..len].to_vec()),
-                            Err(_) => {
-                                crate::dlog!("web blob dropped: view {} unmapped", view);
-                                Err("bad resource blob".to_string())
-                            }
-                        }
-                    } else {
-                        crate::dlog!("web blob dropped: view {} missing fd", view);
-                        Err("missing resource blob".to_string())
-                    };
-                    helper.post_event(view, Event::ResourceRead { view, token, result });
-                }
-                FromHelper::Event { view, ev } => {
-                    if !hello_ok {
-                        helper.fail_all_views("helper protocol order");
-                        return;
-                    }
-                    if let Some(mapped) = map_event_wire(helper, view, ev) {
-                        helper.post_event(view, mapped);
-                    }
-                }
-                FromHelper::Fatal { why } => {
-                    helper.fail_all_views(&why);
-                    return;
-                }
+            if !process_helper_packet(helper, &mut hello_ok, msg, pkt.1) {
+                return;
             }
         }
     }

@@ -216,7 +216,12 @@ impl WebPopover {
                 return Act::Keep;
             }
             WindowEvent::Focused(gained) => {
-                super::note_foreground_window(if *gained { self.hwnd() } else { None });
+                let own = self.hwnd();
+                if *gained {
+                    super::note_foreground_window(own);
+                } else if own.is_some() && own == super::foreground_root() {
+                    super::note_foreground_window(None);
+                }
                 if let Some(v) = &self.view {
                     super::input::forward_focus(v, *gained);
                 }

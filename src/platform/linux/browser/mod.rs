@@ -201,6 +201,22 @@ pub struct Env {
     env_id: u32,
 }
 
+pub(crate) fn validate_data_dir(
+    ephemeral: bool,
+    folder: &Path,
+) -> Result<Option<crate::localfs::LocalPath>, String> {
+    if ephemeral {
+        return Ok(None);
+    }
+    let Some(judged) = crate::localfs::LocalPath::judge(folder) else {
+        return Err("browser data folder refused".to_string());
+    };
+    if judged.path().to_str().is_none() {
+        return Err("browser data folder is not valid UTF-8".to_string());
+    }
+    Ok(Some(judged))
+}
+
 impl Env {
     pub fn create(
         store: Store,
@@ -219,7 +235,13 @@ impl Env {
             Store::BrowserDevNull => StoreWire::BrowserDevNull,
         };
         let ephemeral = store == Store::BrowserDevNull;
-        let data_dir = (!ephemeral).then_some(folder);
+        let data_dir = match validate_data_dir(ephemeral, folder) {
+            Ok(d) => d,
+            Err(why) => {
+                done(Err(why));
+                return;
+            }
+        };
         let proxy = if store == Store::Default {
             None
         } else {
@@ -227,10 +249,24 @@ impl Env {
         };
         let env_id = NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed);
         let scale = current_scale();
-        match helper::Helper::spawn(&bin, env_id, store_wire, data_dir, ephemeral, proxy, scale) {
+        match helper::Helper::spawn(
+            &bin,
+            env_id,
+            store_wire,
+            data_dir.as_ref(),
+            ephemeral,
+            proxy,
+            scale,
+        ) {
             Ok(helper) => done(Ok(Env { helper, env_id })),
             Err(_) => done(Err(LINUX_WEBKIT_HINT.to_string())),
         }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.helper.on_env_drop();
     }
 }
 
@@ -1306,5 +1342,204 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn helper_key_event_is_dropped() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let _view = WebView::for_test(helper.clone(), 1, tx);
+        let mut hello_ok = true;
+        let ok = helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 1,
+                ev: termurion_web_ipc::EventWire::Key { vk: 0x41, mods: 0, taken: true },
+            },
+            Vec::new(),
+        );
+        assert!(ok);
+        assert!(rx.try_recv().is_err(), "helper EventWire::Key must never reach Sink");
+    }
+
+    #[test]
+    fn unsolicited_and_overcap_blob_are_rejected() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper.clone(), 1, tx);
+        let mut hello_ok = true;
+
+        // 1. Unsolicited Blob (no pending ReadFrameResource for token 999).
+        let fd_unsolicited = termurion_web_ipc::memfd_unsealed("unsolicited", 4).expect("memfd");
+        termurion_web_ipc::seal_ro(fd_unsolicited.as_fd()).expect("seal_ro");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Blob { view: 1, token: 999, len: 4 },
+            vec![fd_unsolicited],
+        ));
+        assert!(rx.try_recv().is_err(), "unsolicited Blob must not post Event::ResourceRead");
+
+        // 2. Over-cap Blob (solicited cap = 4, helper claims len = 100).
+        view.read_frame_resource(None, "https://example.test/a", 4, 42);
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv");
+        let fd_over = termurion_web_ipc::memfd_unsealed("overcap", 100).expect("memfd");
+        termurion_web_ipc::seal_ro(fd_over.as_fd()).expect("seal_ro");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Blob { view: 1, token: 42, len: 100 },
+            vec![fd_over],
+        ));
+        assert!(rx.try_recv().is_err(), "over-cap Blob must not post Event::ResourceRead");
+
+        // 3. Valid solicited Blob within cap succeeds.
+        view.read_frame_resource(None, "https://example.test/b", 16, 43);
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv");
+        let fd_ok = termurion_web_ipc::memfd_unsealed("okblob", 4).expect("memfd");
+        let payload = [1u8, 2, 3, 4];
+        unsafe {
+            libc::write(std::os::fd::AsRawFd::as_raw_fd(&fd_ok), payload.as_ptr().cast(), 4);
+        }
+        termurion_web_ipc::seal_ro(fd_ok.as_fd()).expect("seal_ro");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Blob { view: 1, token: 43, len: 4 },
+            vec![fd_ok],
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ResourceRead { view: 1, token: 43, result: Ok(payload.to_vec()) })
+        );
+    }
+
+    #[test]
+    fn unexpected_fd_on_event_fails_helper() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let _view = WebView::for_test(helper.clone(), 1, tx);
+        let mut hello_ok = true;
+        let stray_fd = termurion_web_ipc::memfd("stray", 16).expect("memfd");
+        let ok = helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 1,
+                ev: termurion_web_ipc::EventWire::Title { title: "x".into() },
+            },
+            vec![stray_fd],
+        );
+        assert!(!ok, "unexpected fd on Event must fail helper");
+        assert!(helper.is_dead());
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ProcessFailed { view: 1, kind: webhost::PROCESS_BROWSER_EXITED })
+        );
+    }
+
+    #[test]
+    fn unsolicited_resource_tree_and_script_done_are_dropped() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let _view = WebView::for_test(helper.clone(), 1, tx);
+        let mut hello_ok = true;
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 1,
+                ev: termurion_web_ipc::EventWire::ResourceTree {
+                    token: 555,
+                    ok: true,
+                    frames: Vec::new(),
+                    err: None,
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 1,
+                ev: termurion_web_ipc::EventWire::ScriptDone {
+                    token: 556,
+                    ok: true,
+                    text: "1".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(rx.try_recv().is_err(), "unsolicited non-droppable replies must be dropped");
+    }
+
+    #[test]
+    fn permission_and_notification_limiters_cap_flood() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let _view = WebView::for_test(helper.clone(), 1, tx);
+        let mut hello_ok = true;
+        for tok in 1..=(webhost::PERMISSIONS_PER_SECOND as u64 + 1) {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                termurion_web_ipc::FromHelper::Event {
+                    view: 1,
+                    ev: termurion_web_ipc::EventWire::Permission {
+                        token: tok,
+                        kind: 1,
+                        uri: "https://example.test/".into(),
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+        let mut queued_perms = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            if matches!(p.event, Some(Event::Permission { .. })) {
+                queued_perms += 1;
+            }
+        }
+        assert_eq!(queued_perms, webhost::PERMISSIONS_PER_SECOND);
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        let got = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("auto-deny answer");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..got.0]).expect("decode"),
+            termurion_web_ipc::ToHelper::Answer {
+                view: 1,
+                answer: termurion_web_ipc::AnswerWire::Permission { allow: false },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pending_acks_are_deduplicated() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        helper.record_pending_ack(1, 0);
+        helper.record_pending_ack(1, 0);
+        helper.record_pending_ack(1, 1);
+        helper.record_pending_ack(1, 0);
+        let all = helper.pending_acks_snapshot();
+        assert_eq!(all, vec![(1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn non_utf8_and_refused_data_dir_fail_explicitly() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xffdir"));
+        assert!(validate_data_dir(false, bad_utf8).is_err());
+        assert!(validate_data_dir(true, bad_utf8).is_ok());
     }
 }
