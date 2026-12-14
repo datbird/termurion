@@ -1234,3 +1234,369 @@ mod tests {
         }
     }
 }
+
+/// Pure CDP translation tables for `WebEngine` semantic operations (Phase 4A).
+pub mod cdp {
+    use serde_json::{Value, json};
+
+    use super::{Call, Contexts, WORLD_NAME};
+    use crate::browser_js::World;
+    use crate::webhost::{Event, FrameId, FrameResources, KeyEvent, KeyKind, MouseButton, MouseEvent, MouseKind, PageEval};
+
+    /// The calls that open Termurion's isolated world for a view's main target, in order.
+    pub fn open_world_calls() -> Vec<Call> {
+        super::setup_calls(&[])
+    }
+
+    /// `Page.addScriptToEvaluateOnNewDocument` for `world` (`worldName` only for `World::Client`).
+    pub fn install_calls(world: World, source: &str) -> Call {
+        let params = match world {
+            World::Client => json!({"source": source, "worldName": WORLD_NAME}),
+            World::Page => json!({"source": source}),
+        };
+        ("Page.addScriptToEvaluateOnNewDocument", params)
+    }
+
+    /// `Runtime.evaluate` parameters for an isolated world context (`uniqueContextId`).
+    pub fn eval_world_params(unique: &str, script: &str) -> Value {
+        super::evaluate_params(unique, script)
+    }
+
+    /// Secret-buffered `Runtime.evaluate` parameters for an isolated world context.
+    pub fn eval_world_params_secret(unique: &str, script: &crate::pwm::Secret) -> crate::pwm::Secret {
+        super::evaluate_params_secret(unique, script)
+    }
+
+    /// `Runtime.evaluate` parameters in the page world with explicit CSP override flag.
+    pub fn eval_page_params(script: &str, how: PageEval) -> Value {
+        json!({
+            "expression": script,
+            "awaitPromise": how.await_promise,
+            "returnByValue": true,
+            "userGesture": false,
+            "allowUnsafeEvalBlockedByCSP": how.allow_unsafe_eval,
+        })
+    }
+
+    /// `Input.dispatchKeyEvent` parameters for `e`.
+    pub fn key_params(e: &KeyEvent) -> Value {
+        let kind = match e.kind {
+            KeyKind::Down => "keyDown",
+            KeyKind::RawDown => "rawKeyDown",
+            KeyKind::Up => "keyUp",
+        };
+        let mut v = json!({
+            "type": kind,
+            "key": e.key,
+            "code": e.code,
+            "windowsVirtualKeyCode": e.vk,
+            "nativeVirtualKeyCode": e.vk,
+            "modifiers": crate::browser_keys::devtools_modifiers(e.mods),
+        });
+        if let Some(text) = &e.text {
+            v["text"] = json!(text);
+            v["unmodifiedText"] = json!(text);
+        }
+        v
+    }
+
+    /// `Input.dispatchMouseEvent` parameters for `e`.
+    pub fn mouse_params(e: &MouseEvent) -> Value {
+        let kind = match e.kind {
+            MouseKind::Pressed => "mousePressed",
+            MouseKind::Released => "mouseReleased",
+            MouseKind::Moved => "mouseMoved",
+        };
+        let button = match e.button {
+            MouseButton::None => "none",
+            MouseButton::Left => "left",
+            MouseButton::Middle => "middle",
+            MouseButton::Right => "right",
+        };
+        json!({
+            "type": kind,
+            "x": e.x,
+            "y": e.y,
+            "button": button,
+            "clickCount": e.clicks,
+            "modifiers": crate::browser_keys::devtools_modifiers(e.mods),
+        })
+    }
+
+    /// `Input.insertText` parameters.
+    pub fn insert_params(text: &str) -> Value {
+        json!({ "text": text })
+    }
+
+    /// Decodes one CDP lifecycle or binding event into semantic `Event`s using `contexts`.
+    pub fn world_events(contexts: &mut Contexts, session: Option<&str>, name: &str, json: &str) -> Vec<Event> {
+        match name {
+            "Runtime.executionContextCreated" => {
+                if !contexts.created(session, json) {
+                    return Vec::new();
+                }
+                if session.is_none() && contexts.is_main_context(json) {
+                    return vec![Event::WorldFrame { view: 0, frame: None, alive: true }];
+                }
+                let frame_id = serde_json::from_str::<Value>(json)
+                    .ok()
+                    .and_then(|v| v.pointer("/context/auxData/frameId").and_then(Value::as_str).map(str::to_string));
+                if let Some(fid) = frame_id
+                    && let Some(k) = contexts.frame_key(session, &fid) {
+                        return vec![Event::WorldFrame { view: 0, frame: Some(FrameId(k)), alive: true }];
+                    }
+                Vec::new()
+            }
+            "Runtime.executionContextDestroyed" => {
+                let had_main = contexts.unique_for(None).is_some();
+                let before = contexts.frames();
+                contexts.destroyed(session, json);
+                let now = contexts.frames();
+                let mut events = Vec::new();
+                if had_main && contexts.unique_for(None).is_none() {
+                    events.push(Event::WorldFrame { view: 0, frame: None, alive: false });
+                }
+                for lost in before {
+                    if !now.contains(&lost) {
+                        events.push(Event::WorldFrame { view: 0, frame: Some(FrameId(lost)), alive: false });
+                    }
+                }
+                events
+            }
+            "Runtime.executionContextsCleared" => {
+                let before = contexts.frames();
+                contexts.cleared(session);
+                if session.is_none() {
+                    return vec![Event::WorldReset { view: 0 }];
+                }
+                let now = contexts.frames();
+                before
+                    .into_iter()
+                    .filter(|k| !now.contains(k))
+                    .map(|k| Event::WorldFrame { view: 0, frame: Some(FrameId(k)), alive: false })
+                    .collect()
+            }
+            "Page.frameNavigated" => {
+                contexts.navigated(session, json);
+                Vec::new()
+            }
+            "Target.detachedFromTarget" => {
+                let Some(s) = serde_json::from_str::<Value>(json)
+                    .ok()
+                    .and_then(|v| v.get("sessionId").and_then(Value::as_str).map(str::to_string)) else {
+                    return Vec::new();
+                };
+                let before = contexts.frames();
+                contexts.detached(&s);
+                let now = contexts.frames();
+                before
+                    .into_iter()
+                    .filter(|k| !now.contains(k))
+                    .map(|k| Event::WorldFrame { view: 0, frame: Some(FrameId(k)), alive: false })
+                    .collect()
+            }
+            "Runtime.bindingCalled" => {
+                // Frame and origin always come from the context table, never from the payload JSON.
+                if let Some((frame, origin, payload)) = contexts.binding_called(session, json) {
+                    vec![Event::WorldMessage {
+                        view: 0,
+                        frame: frame.map(FrameId),
+                        origin,
+                        payload,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Decodes a `Page.getResourceTree` answer into bounded frame resource entries.
+    pub fn resource_tree(json: &str) -> Result<Vec<FrameResources>, String> {
+        crate::devtools::parse_resource_tree(json)
+    }
+
+    /// Decodes a `Page.getResourceContent` answer, enforcing `cap`.
+    pub fn resource_body(json: &str, cap: usize) -> Result<Vec<u8>, String> {
+        crate::devtools::decode_resource_body(json, cap)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::browser_keys::{ALT, BROADCAST_KEYS, BroadcastEvent, CTRL, ReplayStep, SHIFT, WIN, devtools_modifiers, replay_events};
+
+        fn legacy_replay_calls(e: &BroadcastEvent) -> Vec<(&'static str, Value)> {
+            match e {
+                BroadcastEvent::Insert(text) => vec![("Input.insertText", json!({ "text": text }))],
+                BroadcastEvent::Key { key, code, key_code, mods } => {
+                    let event = |kind: &str| {
+                        json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": key_code, "nativeVirtualKeyCode": key_code, "modifiers": devtools_modifiers(*mods) })
+                    };
+                    let mut down = event(if *key == "Enter" { "keyDown" } else { "rawKeyDown" });
+                    if *key == "Enter" {
+                        down["text"] = json!("\r");
+                        down["unmodifiedText"] = json!("\r");
+                    }
+                    vec![("Input.dispatchKeyEvent", down), ("Input.dispatchKeyEvent", event("keyUp"))]
+                }
+            }
+        }
+
+        #[test]
+        fn setup_plan_matches_the_1_1_17_order() {
+            let open: Vec<&'static str> = open_world_calls().into_iter().map(|(m, _)| m).collect();
+            assert_eq!(open, ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Target.setAutoAttach", "Page.getFrameTree"]);
+            let (m1, p1) = install_calls(World::Client, "A");
+            let (m2, p2) = install_calls(World::Client, "B");
+            let (mp, pp) = install_calls(World::Page, "P");
+            assert_eq!(m1, "Page.addScriptToEvaluateOnNewDocument");
+            assert_eq!(p1, json!({"source": "A", "worldName": WORLD_NAME}));
+            assert_eq!(p2, json!({"source": "B", "worldName": WORLD_NAME}));
+            assert_eq!(mp, "Page.addScriptToEvaluateOnNewDocument");
+            assert_eq!(pp, json!({"source": "P"}));
+            let (mc, _) = super::super::create_world_call("M");
+            let mut plan = open;
+            plan.splice(3..3, [m1, m2]);
+            plan.push(mc);
+            assert_eq!(plan, ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Page.addScriptToEvaluateOnNewDocument", "Target.setAutoAttach", "Page.getFrameTree", "Page.createIsolatedWorld"]);
+            assert_eq!(eval_world_params("U5", "1"), super::super::evaluate_params("U5", "1"));
+            assert_eq!(eval_world_params_secret("U5", &crate::pwm::Secret::new("1".into())).expose(), super::super::evaluate_params_secret("U5", &crate::pwm::Secret::new("1".into())).expose());
+            assert_eq!(insert_params("hi"), json!({"text": "hi"}));
+            assert_eq!(mouse_params(&MouseEvent { kind: MouseKind::Pressed, x: 10.0, y: 20.0, button: MouseButton::Right, clicks: 1, mods: SHIFT }), json!({"type": "mousePressed", "x": 10.0, "y": 20.0, "button": "right", "clickCount": 1, "modifiers": 8}));
+        }
+
+        #[test]
+        fn page_eval_sets_csp_override_only_when_asked() {
+            let with_csp = eval_page_params("1", PageEval { await_promise: true, allow_unsafe_eval: true });
+            assert_eq!(with_csp["allowUnsafeEvalBlockedByCSP"], true);
+            assert_eq!(with_csp["awaitPromise"], true);
+            assert_eq!(with_csp["returnByValue"], true);
+            assert_eq!(with_csp["userGesture"], false);
+            assert_eq!(with_csp["expression"], "1");
+            let default_eval = eval_page_params("1", PageEval::default());
+            assert_eq!(default_eval["allowUnsafeEvalBlockedByCSP"], false);
+            assert_eq!(default_eval["awaitPromise"], false);
+        }
+
+        #[test]
+        fn key_params_match_replay_calls() {
+            let mut events = vec![BroadcastEvent::Insert("hello".into())];
+            for (key, key_code) in BROADCAST_KEYS {
+                for mods in [0, SHIFT, CTRL, ALT, WIN, SHIFT | CTRL | ALT | WIN] {
+                    events.push(BroadcastEvent::Key { key: (*key).to_string(), code: (*key).to_string(), key_code: *key_code, mods });
+                }
+            }
+            for e in &events {
+                let expected = legacy_replay_calls(e);
+                let actual: Vec<Call> = replay_events(e)
+                    .into_iter()
+                    .map(|step| match step {
+                        ReplayStep::Insert(text) => ("Input.insertText", insert_params(&text)),
+                        ReplayStep::Key(k) => ("Input.dispatchKeyEvent", key_params(&k)),
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "{e:?}");
+            }
+        }
+
+        #[test]
+        fn binding_call_from_page_context_is_not_a_world_message() {
+            let mut c = Contexts::default();
+            c.set_main_frame("M");
+            let default_ctx = json!({"context": {"id": 4, "origin": "https://page.invalid", "name": WORLD_NAME, "uniqueId": "u4", "auxData": {"frameId": "M", "isDefault": true, "type": "default"}}}).to_string();
+            assert!(world_events(&mut c, None, "Runtime.executionContextCreated", &default_ctx).is_empty());
+            let call = json!({"name": super::super::BINDING, "payload": "{\"t\":\"x\"}", "executionContextId": 4}).to_string();
+            assert!(world_events(&mut c, None, "Runtime.bindingCalled", &call).is_empty());
+        }
+
+        #[test]
+        fn binding_call_from_client_context_carries_table_origin() {
+            let mut c = Contexts::default();
+            c.set_main_frame("M");
+            let client_ctx = json!({"context": {"id": 3, "origin": "https://real.invalid", "name": WORLD_NAME, "uniqueId": "u3", "auxData": {"frameId": "M", "isDefault": false, "type": "isolated"}}}).to_string();
+            assert_eq!(
+                world_events(&mut c, None, "Runtime.executionContextCreated", &client_ctx),
+                vec![Event::WorldFrame { view: 0, frame: None, alive: true }]
+            );
+            let payload = r#"{"origin":"https://evil","t":"hi"}"#;
+            let call = json!({"name": super::super::BINDING, "payload": payload, "executionContextId": 3}).to_string();
+            assert_eq!(
+                world_events(&mut c, None, "Runtime.bindingCalled", &call),
+                vec![Event::WorldMessage { view: 0, frame: None, origin: "https://real.invalid".into(), payload: payload.into() }]
+            );
+            let child_ctx = json!({"context": {"id": 7, "origin": "https://sub.invalid", "name": WORLD_NAME, "uniqueId": "u7", "auxData": {"frameId": "C", "isDefault": false, "type": "isolated"}}}).to_string();
+            let created = world_events(&mut c, Some("S1"), "Runtime.executionContextCreated", &child_ctx);
+            let Some(Event::WorldFrame { frame: Some(fid), alive: true, .. }) = created.first().cloned() else {
+                panic!("expected child WorldFrame, got {created:?}");
+            };
+            let child_call = json!({"name": super::super::BINDING, "payload": payload, "executionContextId": 7}).to_string();
+            assert_eq!(
+                world_events(&mut c, Some("S1"), "Runtime.bindingCalled", &child_call),
+                vec![Event::WorldMessage { view: 0, frame: Some(fid), origin: "https://sub.invalid".into(), payload: payload.into() }]
+            );
+        }
+
+        #[test]
+        fn context_cleared_is_world_reset() {
+            let mut c = Contexts::default();
+            c.set_main_frame("M");
+            let client_ctx = json!({"context": {"id": 3, "origin": "https://real.invalid", "name": WORLD_NAME, "uniqueId": "u3", "auxData": {"frameId": "M", "isDefault": false, "type": "isolated"}}}).to_string();
+            world_events(&mut c, None, "Runtime.executionContextCreated", &client_ctx);
+            assert_eq!(
+                world_events(&mut c, None, "Runtime.executionContextsCleared", "{}"),
+                vec![Event::WorldReset { view: 0 }]
+            );
+            assert_eq!(c.unique_for(None), None);
+        }
+
+        #[test]
+        fn resource_tree_is_bounded() {
+            let kids: Vec<Value> = (1..300)
+                .map(|i| json!({"frame": {"id": format!("F{i}"), "url": format!("https://x.invalid/{i}")}}))
+                .collect();
+            let tree = json!({"frameTree": {"frame": {"id": "F0", "url": "https://x.invalid/", "mimeType": "text/html"}, "childFrames": kids}}).to_string();
+            let frames = resource_tree(&tree).expect("valid tree");
+            assert_eq!(frames.len(), crate::devtools::MAX_FRAMES);
+            assert_eq!(frames[0].frame, None);
+            assert_eq!(frames[1].frame, Some(FrameId(1)));
+        }
+
+        #[test]
+        fn resource_body_decodes_base64_and_caps() {
+            let b64 = json!({"content": "aGk=", "base64Encoded": true}).to_string();
+            assert_eq!(resource_body(&b64, 1024), Ok(b"hi".to_vec()));
+            let plain = json!({"content": "hello", "base64Encoded": false}).to_string();
+            assert_eq!(resource_body(&plain, 1024), Ok(b"hello".to_vec()));
+            let over = json!({"content": "a".repeat(200), "base64Encoded": false}).to_string();
+            assert!(resource_body(&over, 100).is_err());
+            let bad_b64 = json!({"content": "!!", "base64Encoded": true}).to_string();
+            assert!(resource_body(&bad_b64, 1024).is_err());
+        }
+
+        #[test]
+        fn world_events_cover_destroy_detach_and_navigated() {
+            let mut c = Contexts::default();
+            assert!(world_events(&mut c, None, "Page.frameNavigated", r#"{"frame":{"id":"M"}}"#).is_empty());
+            let main_ctx = json!({"context": {"id": 1, "origin": "https://a.invalid", "name": WORLD_NAME, "uniqueId": "u1", "auxData": {"frameId": "M", "isDefault": false, "type": "isolated"}}}).to_string();
+            assert_eq!(
+                world_events(&mut c, None, "Runtime.executionContextCreated", &main_ctx),
+                vec![Event::WorldFrame { view: 0, frame: None, alive: true }]
+            );
+            let child_ctx = json!({"context": {"id": 2, "origin": "https://b.invalid", "name": WORLD_NAME, "uniqueId": "u2", "auxData": {"frameId": "C", "isDefault": false, "type": "isolated"}}}).to_string();
+            let created = world_events(&mut c, Some("S1"), "Runtime.executionContextCreated", &child_ctx);
+            let Some(Event::WorldFrame { frame: Some(fid), alive: true, .. }) = created.first().cloned() else {
+                panic!("expected child frame, got {created:?}");
+            };
+            assert_eq!(
+                world_events(&mut c, None, "Runtime.executionContextDestroyed", r#"{"executionContextId":1,"executionContextUniqueId":"u1"}"#),
+                vec![Event::WorldFrame { view: 0, frame: None, alive: false }]
+            );
+            assert_eq!(
+                world_events(&mut c, Some("S1"), "Target.detachedFromTarget", r#"{"sessionId":"S1"}"#),
+                vec![Event::WorldFrame { view: 0, frame: Some(fid), alive: false }]
+            );
+        }
+    }
+}

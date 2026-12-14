@@ -145,14 +145,73 @@ pub fn content_bytes(reply: &Value) -> Option<Vec<u8>> {
 }
 
 /// The decoding alone; the caller has weighed the reply against its own cap (`Budget::take`).
-fn decode_content(reply: &Value) -> Option<Vec<u8>> {
+fn decode_body_value(reply: &Value) -> Result<Vec<u8>, &'static str> {
     use base64::Engine;
-    let content = reply.get("content")?.as_str()?;
+    let content = reply.get("content").and_then(Value::as_str).ok_or("no content")?;
     if reply.get("base64Encoded").and_then(Value::as_bool).unwrap_or(false) {
-        base64::engine::general_purpose::STANDARD.decode(content).ok()
+        base64::engine::general_purpose::STANDARD.decode(content).map_err(|_| "bad base64")
     } else {
-        Some(content.as_bytes().to_vec())
+        Ok(content.as_bytes().to_vec())
     }
+}
+
+fn decode_content(reply: &Value) -> Option<Vec<u8>> {
+    decode_body_value(reply).ok()
+}
+
+/// Parses a `Page.getResourceTree` reply into bounded frame resource entries, main frame first.
+pub fn parse_resource_tree(json: &str) -> Result<Vec<crate::webhost::FrameResources>, String> {
+    let tree: Value = serde_json::from_str(json).map_err(|_| "the answer is not JSON".to_string())?;
+    let nodes = frames(&tree);
+    let Some(&root) = nodes.first() else {
+        return Err("the resource tree did not parse".to_string());
+    };
+    if frame_id(root).is_none() || root.pointer("/frame/url").and_then(Value::as_str).is_none() {
+        return Err("the resource tree did not parse".to_string());
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    for (idx, n) in nodes.into_iter().enumerate() {
+        if frame_id(n).is_none() {
+            continue;
+        }
+        let Some(url) = n.pointer("/frame/url").and_then(Value::as_str) else { continue };
+        let mut res = Vec::new();
+        let doc_mime = n.pointer("/frame/mimeType").and_then(Value::as_str).filter(|m| !m.is_empty());
+        if let Some(m) = doc_mime {
+            res.push((url.to_string(), m.to_string()));
+        }
+        for r in resources(n) {
+            if let Some(ru) = r.get("url").and_then(Value::as_str) {
+                if ru == url && doc_mime.is_some() {
+                    continue;
+                }
+                let mime = r.get("mimeType").and_then(Value::as_str).unwrap_or_default();
+                res.push((ru.to_string(), mime.to_string()));
+            }
+        }
+        out.push(crate::webhost::FrameResources {
+            frame: if idx == 0 { None } else { Some(crate::webhost::FrameId(idx as u64)) },
+            url: url.to_string(),
+            resources: res,
+        });
+    }
+    Ok(out)
+}
+
+/// Parses and decodes a `Page.getResourceContent` reply, enforcing `cap` on its JSON weight.
+pub fn decode_resource_body(json: &str, cap: usize) -> Result<Vec<u8>, String> {
+    if json.len() > cap {
+        return Err(TOO_LARGE.to_string());
+    }
+    let reply: Value = serde_json::from_str(json).map_err(|_| "the answer is not JSON".to_string())?;
+    if reply_weight(&reply) > cap {
+        return Err(TOO_LARGE.to_string());
+    }
+    let bytes = decode_body_value(&reply).map_err(str::to_string)?;
+    if bytes.len() > cap {
+        return Err(TOO_LARGE.to_string());
+    }
+    Ok(bytes)
 }
 
 /// The running total of one read job (View Source reads one body, Save Page As reads many).

@@ -376,7 +376,7 @@ pub enum BroadcastEvent {
 
 /// The editing keys that are broadcast, with their virtual key codes (Decision: iTerm2's selectors
 /// are these editing commands; shortcut chords are not broadcast).
-const BROADCAST_KEYS: &[(&str, i64)] = &[
+pub(crate) const BROADCAST_KEYS: &[(&str, i64)] = &[
     ("Backspace", 8),
     ("Tab", 9),
     ("Enter", 13),
@@ -414,29 +414,58 @@ pub fn broadcast_of(body: &serde_json::Value) -> Option<BroadcastEvent> {
 }
 
 /// DevTools' `modifiers` for Termurion's key bits (Alt 1, Ctrl 2, Meta 4, Shift 8).
-fn devtools_modifiers(mods: u8) -> u8 {
+pub fn devtools_modifiers(mods: u8) -> u8 {
     (if mods & ALT != 0 { 1 } else { 0 }) | (if mods & CTRL != 0 { 2 } else { 0 }) | (if mods & WIN != 0 { 4 } else { 0 }) | (if mods & SHIFT != 0 { 8 } else { 0 })
 }
 
-/// The DevTools calls that replay `e` in a target page, in order.
-pub fn replay_calls(e: &BroadcastEvent) -> Vec<(&'static str, serde_json::Value)> {
-    use serde_json::json;
+/// Engine-neutral broadcast replay steps produced from a `BroadcastEvent`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayStep {
+    Insert(String),
+    Key(crate::webhost::KeyEvent),
+}
+
+/// Translates `e` into engine-neutral replay steps, in order.
+pub fn replay_events(e: &BroadcastEvent) -> Vec<ReplayStep> {
+    use crate::webhost::{KeyEvent, KeyKind};
     match e {
-        BroadcastEvent::Insert(text) => vec![("Input.insertText", json!({ "text": text }))],
+        BroadcastEvent::Insert(text) => vec![ReplayStep::Insert(text.clone())],
         BroadcastEvent::Key { key, code, key_code, mods } => {
-            let event = |kind: &str| {
-                json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": key_code, "nativeVirtualKeyCode": key_code, "modifiers": devtools_modifiers(*mods) })
-            };
+            let vk = u32::try_from(*key_code).unwrap_or(0);
             // Enter is a keyDown with text "\r" (Blink makes the char that submits a form or breaks a
             // line); the other editing keys are raw keys, as before.
-            let mut down = event(if *key == "Enter" { "keyDown" } else { "rawKeyDown" });
-            if *key == "Enter" {
-                down["text"] = json!("\r");
-                down["unmodifiedText"] = json!("\r");
-            }
-            vec![("Input.dispatchKeyEvent", down), ("Input.dispatchKeyEvent", event("keyUp"))]
+            let is_enter = key == "Enter";
+            vec![
+                ReplayStep::Key(KeyEvent {
+                    kind: if is_enter { KeyKind::Down } else { KeyKind::RawDown },
+                    key: key.clone(),
+                    code: code.clone(),
+                    vk,
+                    text: is_enter.then(|| "\r".to_string()),
+                    mods: *mods,
+                }),
+                ReplayStep::Key(KeyEvent {
+                    kind: KeyKind::Up,
+                    key: key.clone(),
+                    code: code.clone(),
+                    vk,
+                    text: None,
+                    mods: *mods,
+                }),
+            ]
         }
     }
+}
+
+/// Forwarding shim for callers migrating to `WebEngine` in Tasks 5 and 6.
+pub(crate) fn replay_calls(e: &BroadcastEvent) -> Vec<(&'static str, serde_json::Value)> {
+    replay_events(e)
+        .into_iter()
+        .map(|step| match step {
+            ReplayStep::Insert(text) => ("Input.insertText", crate::browser_world::cdp::insert_params(&text)),
+            ReplayStep::Key(k) => ("Input.dispatchKeyEvent", crate::browser_world::cdp::key_params(&k)),
+        })
+        .collect()
 }
 
 /// What the app knows of a pane that could receive a broadcast.
@@ -989,6 +1018,28 @@ mod tests {
             assert_eq!(replay_calls(&e)[1].1["modifiers"], want, "{mods}");
         }
         assert_eq!(BROADCAST_HANDLER, "termurionBroadcastInput");
+    }
+
+    #[test]
+    fn enter_replays_with_carriage_return() {
+        use crate::webhost::{KeyEvent, KeyKind};
+        let enter = BroadcastEvent::Key { key: "Enter".into(), code: "Enter".into(), key_code: 13, mods: SHIFT };
+        assert_eq!(
+            replay_events(&enter),
+            vec![
+                ReplayStep::Key(KeyEvent { kind: KeyKind::Down, key: "Enter".into(), code: "Enter".into(), vk: 13, text: Some("\r".into()), mods: SHIFT }),
+                ReplayStep::Key(KeyEvent { kind: KeyKind::Up, key: "Enter".into(), code: "Enter".into(), vk: 13, text: None, mods: SHIFT }),
+            ]
+        );
+        let tab = BroadcastEvent::Key { key: "Tab".into(), code: "Tab".into(), key_code: 9, mods: 0 };
+        assert_eq!(
+            replay_events(&tab),
+            vec![
+                ReplayStep::Key(KeyEvent { kind: KeyKind::RawDown, key: "Tab".into(), code: "Tab".into(), vk: 9, text: None, mods: 0 }),
+                ReplayStep::Key(KeyEvent { kind: KeyKind::Up, key: "Tab".into(), code: "Tab".into(), vk: 9, text: None, mods: 0 }),
+            ]
+        );
+        assert_eq!(replay_events(&BroadcastEvent::Insert("ab".into())), vec![ReplayStep::Insert("ab".into())]);
     }
 
     fn peer(browser: bool, dev_null: bool) -> Option<Peer> {
