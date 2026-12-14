@@ -330,14 +330,12 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         let wv = i.web_view.take();
         let kvo = i.kvo.take();
         i.delegate.take();
-        i.scheme_handler.take();
         i.msg_handler.take();
         i.active_navs.clear();
         i.pending_main = None;
         i.frames.reset();
         i.page_frames.reset();
         i.world_scripts.clear();
-        i.scheme_tasks_by_ptr.clear();
         let refusals = i.held_policy.drain_refusals();
         let scheme_refusals = i.held_schemes.drain_refusals();
         (wv, kvo, refusals, scheme_refusals)
@@ -345,10 +343,13 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
     for refuse in refusals {
         refuse();
     }
-    for refuse in scheme_refusals {
-        refuse();
-    }
     let Some(wv) = web_view else {
+        for refuse in scheme_refusals {
+            refuse();
+        }
+        let mut i = inner.borrow_mut();
+        i.scheme_tasks_by_ptr.clear();
+        i.scheme_handler.take();
         return false;
     };
     if let Some(kvo) = kvo {
@@ -372,6 +373,14 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         wv.setNavigationDelegate(None);
         wv.setUIDelegate(None);
         wv.stopLoading();
+    }
+    for refuse in scheme_refusals {
+        refuse();
+    }
+    {
+        let mut i = inner.borrow_mut();
+        i.scheme_tasks_by_ptr.clear();
+        i.scheme_handler.take();
     }
     wv.removeFromSuperview();
     true
@@ -1690,5 +1699,128 @@ mod tests {
 
         let bad_bytes = NSData::with_bytes(b"not a plist at all");
         assert!(resources::decode_web_archive(&bad_bytes, "https://example.com/", 1024).is_err());
+    }
+
+    #[test]
+    fn archive_decode_reads_main_subresource_miss_and_cap() {
+        use base64::Engine as _;
+        use objc2_foundation::NSData;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>WebMainResource</key>
+  <dict>
+    <key>WebResourceURL</key>
+    <string>https://example.com/</string>
+    <key>WebResourceData</key>
+    <data>{}</data>
+  </dict>
+  <key>WebSubresources</key>
+  <array>
+    <dict>
+      <key>WebResourceURL</key>
+      <string>https://example.com/app.css</string>
+      <key>WebResourceData</key>
+      <data>{}</data>
+    </dict>
+    <dict>
+      <key>WebResourceURL</key>
+      <string>https://example.com/dot.png</string>
+      <key>WebResourceData</key>
+      <data>{}</data>
+    </dict>
+  </array>
+</dict>
+</plist>"#,
+            b64(b"<html>main</html>"),
+            b64(b"body{}"),
+            b64(b"\x89PNG")
+        );
+        let data = NSData::with_bytes(xml.as_bytes());
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/", 1024),
+            Ok(Some(b"<html>main</html>".to_vec()))
+        );
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/#frag", 1024),
+            Ok(Some(b"<html>main</html>".to_vec()))
+        );
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/app.css", 1024),
+            Ok(Some(b"body{}".to_vec()))
+        );
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/dot.png", 1024),
+            Ok(Some(b"\x89PNG".to_vec()))
+        );
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/missing.js", 1024),
+            Ok(None)
+        );
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/", 4),
+            Err(crate::devtools::TOO_LARGE.to_string())
+        );
+        assert_eq!(
+            resources::decode_web_archive(&data, "https://example.com/app.css", 4),
+            Err(crate::devtools::TOO_LARGE.to_string())
+        );
+    }
+
+    #[test]
+    fn shut_clears_stopped_scheme_tasks_without_double_failing() {
+        let src = include_str!("mod.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let shut_fn = &prod[prod.find("fn shut(").unwrap()..prod.find("fn back_item_is_first_about_blank").unwrap()];
+        let stop_pos = shut_fn.find("wv.stopLoading()").expect("stopLoading in shut");
+        let refuse_pos = shut_fn.rfind("for refuse in scheme_refusals").expect("scheme_refusals loop in shut");
+        let clear_pos = shut_fn.rfind("scheme_tasks_by_ptr.clear()").expect("clear after scheme_refusals");
+        assert!(stop_pos < refuse_pos, "stopLoading must run before scheme_refusals");
+        assert!(refuse_pos < clear_pos, "scheme_tasks_by_ptr.clear() must run after scheme_refusals");
+
+        // Simulate stopURLSchemeTask: firing while refusals are drained (during stopLoading)
+        // and verifying the stopped task is never failed twice.
+        let mut held: Held<Rc<Cell<bool>>> = Held::new();
+        let mut by_ptr: HashMap<usize, (u64, Rc<Cell<bool>>)> = HashMap::new();
+        let failed: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let s1 = Rc::new(Cell::new(false));
+        let s1_ref = s1.clone();
+        let f1 = failed.clone();
+        let t1 = held.insert(s1.clone(), move |stopped| {
+            if !stopped.get() {
+                stopped.set(true);
+                f1.borrow_mut().push(1);
+            }
+        });
+        by_ptr.insert(101, (t1, s1_ref));
+
+        let s2 = Rc::new(Cell::new(false));
+        let s2_ref = s2.clone();
+        let f2 = failed.clone();
+        let t2 = held.insert(s2.clone(), move |stopped| {
+            if !stopped.get() {
+                stopped.set(true);
+                f2.borrow_mut().push(2);
+            }
+        });
+        by_ptr.insert(202, (t2, s2_ref));
+
+        let refusals = held.drain_refusals();
+        // Simulated stopURLSchemeTask: for task 101 during stopLoading() while by_ptr is still populated.
+        if let Some((tok, stopped)) = by_ptr.remove(&101) {
+            stopped.set(true);
+            held.answer(tok, |_| {});
+        }
+        for refuse in refusals {
+            refuse();
+        }
+        by_ptr.clear();
+        assert_eq!(*failed.borrow(), vec![2]);
+        assert!(!held.answer(t1, |_| {}));
+        assert!(!held.answer(t2, |_| {}));
     }
 }

@@ -1548,7 +1548,7 @@ mod macos {
         let css_srv = css_body.clone();
         let png_srv = png_body.clone();
         let html_srv = html_body.clone();
-        let srv = thread::spawn(move || {
+        let mut srv = Some(thread::spawn(move || {
             while !stop_t.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -1574,7 +1574,7 @@ mod macos {
                     Err(_) => break,
                 }
             }
-        });
+        }));
         let base_url = format!("http://127.0.0.1:{}/", addr.port());
         let css_url = format!("{base_url}app.css");
         let img_url = format!("{base_url}dot.png");
@@ -1600,6 +1600,13 @@ mod macos {
             }
             if h.eval_page("document.getElementById('im').complete && document.getElementById('im').naturalWidth === 1")? != json!(true) {
                 return Err("subresource image did not finish loading".to_string());
+            }
+
+            // Stop the HTTP server before reading subresources so read_frame_resource must serve
+            // /app.css and /dot.png from the loaded WebArchive, not a live network fetch fallback.
+            stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = srv.take() {
+                let _ = handle.join();
             }
 
             let rt_tok = h.tok();
@@ -1652,7 +1659,9 @@ mod macos {
             Ok(())
         })();
         stop.store(true, Ordering::Relaxed);
-        let _ = srv.join();
+        if let Some(handle) = srv {
+            let _ = handle.join();
+        }
         res
     }
 
