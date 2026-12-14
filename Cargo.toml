@@ -7,7 +7,8 @@ publish = false
 
 # glyphon and cosmic-text are members so their own tests run (`cargo test -p glyphon`, `-p cosmic-text`); the other vendored crates are not.
 [workspace]
-members = ["crates/glyphon", "crates/cosmic-text"]
+members = ["crates/glyphon", "crates/cosmic-text", "crates/web-ipc"]
+default-members = ["."]
 exclude = ["tools/protogen"]
 
 [dependencies]
@@ -94,6 +95,8 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "std", "aws-lc-rs"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"
+# Browser helper IPC protocol for Linux WebKitGTK process isolation.
+termurion-web-ipc = { path = "crates/web-ipc" }
 
 # The user's locale on macOS (CFLocaleCopyCurrent); already in the tree through winit.
 [target.'cfg(target_os = "macos")'.dependencies]

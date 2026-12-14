@@ -168,6 +168,15 @@ fn registry_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Resolves a workspace/path crate under `crates/` by exact folder or `termurion-<dir>`.
+fn local_crate_dir(name: &str) -> Option<PathBuf> {
+    let direct = Path::new("crates").join(name);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    name.strip_prefix("termurion-").map(|short| Path::new("crates").join(short)).filter(|d| d.is_dir())
+}
+
 /// Gathers the list. Reads only Cargo.lock, the registry sources, the path crates under crates/
 /// and resources/; a crate whose folder is absent (a dependency for another target that cargo
 /// never downloaded here) is skipped without an error.
@@ -186,7 +195,7 @@ fn write_licenses(out: &Path) {
         let dir = if registry {
             roots.iter().map(|r| r.join(format!("{name}-{version}"))).find(|d| d.is_dir())
         } else {
-            Some(Path::new("crates").join(&name)).filter(|d| d.is_dir())
+            local_crate_dir(&name)
         };
         let Some(dir) = dir else { continue };
         let files = license_files(&dir);

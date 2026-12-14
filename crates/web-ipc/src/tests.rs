@@ -1,0 +1,481 @@
+use super::*;
+
+#[test]
+fn hello_round_trips() {
+    let req = msg::ToHelper::Hello { proto: PROTO };
+    let bytes = msg::encode_to_helper(&req).expect("encode ToHelper::Hello");
+    assert_eq!(msg::decode_to_helper(&bytes).expect("decode ToHelper::Hello"), req);
+    assert!(msg::check_hello(PROTO).is_ok());
+
+    let rsp = msg::FromHelper::Hello { proto: PROTO, webkit: (2, 44, 1) };
+    let rbytes = msg::encode_from_helper(&rsp).expect("encode FromHelper::Hello");
+    assert_eq!(msg::decode_from_helper(&rbytes).expect("decode FromHelper::Hello"), rsp);
+
+    #[cfg(target_os = "linux")]
+    {
+        let (a, b) = sock::pair().expect("pair");
+        sock::send(std::os::fd::AsFd::as_fd(&a), &bytes, &[]).expect("send hello");
+        let mut buf = [0u8; MAX_PACKET];
+        let (len, fds) = sock::recv(std::os::fd::AsFd::as_fd(&b), &mut buf)
+            .expect("recv")
+            .expect("packet");
+        assert!(fds.is_empty());
+        assert_eq!(msg::decode_to_helper(&buf[..len]).expect("decode"), req);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn oversize_packet_is_malformed() {
+    use std::os::fd::AsRawFd;
+
+    let (a, b) = sock::pair().expect("pair");
+    let big = vec![0x41u8; MAX_PACKET + 1];
+    assert_eq!(sock::send(std::os::fd::AsFd::as_fd(&a), &big, &[]), Err(sock::SendError::TooBig));
+    assert_eq!(msg::decode_from_helper(&big), Err(msg::DecodeError::TooBig));
+    assert_eq!(msg::decode_to_helper(&big), Err(msg::DecodeError::TooBig));
+
+    // Bypass sock::send to deliver MAX_PACKET + 1 directly on the SEQPACKET socket.
+    let mut iov = libc::iovec {
+        iov_base: big.as_ptr() as *mut libc::c_void,
+        iov_len: big.len(),
+    };
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_iov = &mut iov;
+    hdr.msg_iovlen = 1;
+    let sent = unsafe { libc::sendmsg(a.as_raw_fd(), &hdr, libc::MSG_NOSIGNAL) };
+    assert_eq!(sent as usize, big.len(), "raw sendmsg should send oversize packet");
+
+    let mut buf = [0u8; MAX_PACKET];
+    let err = sock::recv(std::os::fd::AsFd::as_fd(&b), &mut buf).unwrap_err();
+    assert_eq!(err, sock::RecvError::Malformed);
+}
+
+#[test]
+fn unknown_type_is_refused() {
+    assert_eq!(msg::decode_to_helper(br#"{"t":"Exec","cmd":"sh"}"#), Err(msg::DecodeError::Json));
+    assert_eq!(msg::decode_from_helper(br#"{"t":"Exec","cmd":"sh"}"#), Err(msg::DecodeError::Json));
+    assert_eq!(
+        msg::decode_from_helper(br#"{"t":"Event","view":1,"ev":{"t":"ReadFile","path":"/etc/passwd"}}"#),
+        Err(msg::DecodeError::Json)
+    );
+}
+
+#[test]
+fn unknown_field_is_refused() {
+    assert_eq!(
+        msg::decode_to_helper(br#"{"t":"Hello","proto":1,"extra":1}"#),
+        Err(msg::DecodeError::Json)
+    );
+    assert_eq!(
+        msg::decode_from_helper(br#"{"t":"Hello","proto":1,"webkit":[2,40,0],"extra":1}"#),
+        Err(msg::DecodeError::Json)
+    );
+    assert_eq!(
+        msg::decode_from_helper(br#"{"t":"Frame","view":1,"buf":0,"w":10,"h":10,"stride":40,"damage":[0,0,10,10],"extra":true}"#),
+        Err(msg::DecodeError::Json)
+    );
+}
+
+#[test]
+fn wrong_proto_is_refused() {
+    let to = msg::decode_to_helper(br#"{"t":"Hello","proto":2}"#).expect("wire decode succeeds");
+    assert_eq!(to, msg::ToHelper::Hello { proto: 2 });
+    assert_eq!(
+        msg::check_hello(2),
+        Err(msg::ProtoError::WrongVersion { got: 2, expected: PROTO })
+    );
+
+    let from = msg::decode_from_helper(br#"{"t":"Hello","proto":2,"webkit":[2,40,0]}"#).expect("wire decode succeeds");
+    assert_eq!(from, msg::FromHelper::Hello { proto: 2, webkit: (2, 40, 0) });
+    assert_eq!(
+        msg::check_hello(2),
+        Err(msg::ProtoError::WrongVersion { got: 2, expected: PROTO })
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_fds_are_refused_and_closed() {
+    use std::os::fd::{AsFd, AsRawFd, RawFd};
+
+    fn open_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd").count()
+    }
+
+    let (a, b) = sock::pair().expect("pair");
+    let m1 = sock::memfd("fd1", 64).expect("memfd1");
+    let m2 = sock::memfd("fd2", 64).expect("memfd2");
+
+    assert_eq!(
+        sock::send(a.as_fd(), b"{}", &[m1.as_fd(), m2.as_fd()]),
+        Err(sock::SendError::TooBig)
+    );
+
+    let before = open_fd_count();
+
+    // Send two fds via raw sendmsg.
+    let fds_raw: [RawFd; 2] = [m1.as_raw_fd(), m2.as_raw_fd()];
+    let mut cmsg_buf = vec![0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of_val(&fds_raw) as u32) } as usize];
+    let payload = br#"{"t":"Quit"}"#;
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr() as *mut libc::c_void,
+        iov_len: payload.len(),
+    };
+    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+    hdr.msg_iov = &mut iov;
+    hdr.msg_iovlen = 1;
+    hdr.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    hdr.msg_controllen = cmsg_buf.len() as _;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds_raw) as u32) as _;
+        std::ptr::copy_nonoverlapping(
+            fds_raw.as_ptr() as *const u8,
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of_val(&fds_raw),
+        );
+    }
+    let sent = unsafe { libc::sendmsg(a.as_raw_fd(), &hdr, libc::MSG_NOSIGNAL) };
+    assert_eq!(sent as usize, payload.len());
+
+    let mut buf = [0u8; MAX_PACKET];
+    let err = sock::recv(b.as_fd(), &mut buf).unwrap_err();
+    assert_eq!(err, sock::RecvError::Malformed);
+
+    let after = open_fd_count();
+    assert_eq!(after, before, "received fds must be closed on Malformed");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn send_never_blocks_when_full() {
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+
+    let (a, _b) = sock::pair().expect("pair");
+    let chunk = [0x55u8; 4096];
+    let mut hit_full = false;
+    for _ in 0..20_000 {
+        let t0 = Instant::now();
+        match sock::send(a.as_fd(), &chunk, &[]) {
+            Ok(()) => {}
+            Err(sock::SendError::Full) => {
+                assert!(t0.elapsed() < Duration::from_millis(10), "SendError::Full must return immediately");
+                hit_full = true;
+                break;
+            }
+            Err(e) => panic!("unexpected send error: {e:?}"),
+        }
+    }
+    assert!(hit_full, "filling unread socketpair must hit SendError::Full");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn peer_check_rejects_a_stranger() {
+    use std::os::fd::AsFd;
+
+    let (a, _b) = sock::pair().expect("pair");
+    let me = unsafe { libc::getpid() } as u32;
+    assert_eq!(sock::peer_pid(a.as_fd()).expect("peer_pid"), me);
+    assert!(sock::peer_is(a.as_fd(), me));
+    assert!(!sock::peer_is(a.as_fd(), me + 1));
+    assert!(!sock::peer_is(a.as_fd(), 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn short_memfd_is_refused() {
+    use std::os::fd::AsFd;
+
+    let fd = sock::memfd("short", 100).expect("memfd");
+    assert_eq!(sock::map_ro(fd.as_fd(), 101).unwrap_err(), sock::MapError::Short);
+    let m = sock::map_ro(fd.as_fd(), 100).expect("exact size maps");
+    assert_eq!(m.len(), 100);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unsealed_memfd_is_refused() {
+    use std::ffi::CString;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+
+    let name = CString::new("unsealed").unwrap();
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    assert!(raw >= 0);
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 100) }, 0);
+    assert_eq!(sock::map_ro(fd.as_fd(), 100).unwrap_err(), sock::MapError::Unsealed);
+
+    // Sealing only GROW without SHRINK is still refused.
+    assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_GROW) }, 0);
+    assert_eq!(sock::map_ro(fd.as_fd(), 100).unwrap_err(), sock::MapError::Unsealed);
+}
+
+#[test]
+fn frame_bounds_are_checked() {
+    let bad_stride = br#"{"t":"Frame","view":1,"buf":0,"w":100,"h":100,"stride":399,"damage":[0,0,100,100]}"#;
+    assert!(matches!(msg::decode_from_helper(bad_stride), Err(msg::DecodeError::Bound(_))));
+
+    let bad_w = br#"{"t":"Frame","view":1,"buf":0,"w":16385,"h":1,"stride":65540,"damage":[0,0,16385,1]}"#;
+    assert!(matches!(msg::decode_from_helper(bad_w), Err(msg::DecodeError::Bound(_))));
+
+    let bad_h = br#"{"t":"Frame","view":1,"buf":0,"w":1,"h":16385,"stride":4,"damage":[0,0,1,16385]}"#;
+    assert!(matches!(msg::decode_from_helper(bad_h), Err(msg::DecodeError::Bound(_))));
+
+    let bad_damage = br#"{"t":"Frame","view":1,"buf":0,"w":100,"h":100,"stride":400,"damage":[50,0,51,10]}"#;
+    assert!(matches!(msg::decode_from_helper(bad_damage), Err(msg::DecodeError::Bound(_))));
+
+    let bad_view = br#"{"t":"Frame","view":4294967296,"buf":0,"w":100,"h":100,"stride":400,"damage":[0,0,100,100]}"#;
+    assert!(matches!(msg::decode_from_helper(bad_view), Err(msg::DecodeError::Bound(_))));
+
+    let ok = br#"{"t":"Frame","view":1,"buf":0,"w":100,"h":100,"stride":400,"damage":[0,0,100,100]}"#;
+    assert!(msg::decode_from_helper(ok).is_ok());
+}
+
+#[test]
+fn event_wire_has_no_path_or_command() {
+    const ALLOWED: &[&str] = &[
+        "Created",
+        "Failed",
+        "ProcessFailed",
+        "Navigated",
+        "Source",
+        "Title",
+        "Favicon",
+        "Message",
+        "ScriptDone",
+        "NewWindow",
+        "Key",
+        "Focus",
+        "History",
+        "Loading",
+        "Request",
+        "ExternalUri",
+        "Refused",
+        "DataCleared",
+        "FrameCreated",
+        "FrameGone",
+        "FrameMessage",
+        "Starting",
+        "Policy",
+        "DocumentMethod",
+        "ContextMenu",
+        "ContextMenuPicked",
+        "Permission",
+        "NotificationShown",
+        "NotificationClosed",
+        "AudioPlaying",
+        "Committed",
+        "Response",
+        "BasicAuth",
+        "DownloadStarting",
+        "DownloadProgress",
+        "DownloadDone",
+        "DownloadRefused",
+        "WorldMessage",
+        "WorldFrame",
+        "WorldReset",
+        "ResourceTree",
+        "ResourceReadFailed",
+    ];
+
+    fn name(ev: &msg::EventWire) -> &'static str {
+        use msg::EventWire::*;
+        match ev {
+            Created => "Created",
+            Failed { .. } => "Failed",
+            ProcessFailed { .. } => "ProcessFailed",
+            Navigated { .. } => "Navigated",
+            Source { .. } => "Source",
+            Title { .. } => "Title",
+            Favicon { .. } => "Favicon",
+            Message { .. } => "Message",
+            ScriptDone { .. } => "ScriptDone",
+            NewWindow { .. } => "NewWindow",
+            Key { .. } => "Key",
+            Focus { .. } => "Focus",
+            History { .. } => "History",
+            Loading { .. } => "Loading",
+            Request { .. } => "Request",
+            ExternalUri { .. } => "ExternalUri",
+            Refused { .. } => "Refused",
+            DataCleared { .. } => "DataCleared",
+            FrameCreated { .. } => "FrameCreated",
+            FrameGone { .. } => "FrameGone",
+            FrameMessage { .. } => "FrameMessage",
+            Starting { .. } => "Starting",
+            Policy { .. } => "Policy",
+            DocumentMethod { .. } => "DocumentMethod",
+            ContextMenu { .. } => "ContextMenu",
+            ContextMenuPicked { .. } => "ContextMenuPicked",
+            Permission { .. } => "Permission",
+            NotificationShown { .. } => "NotificationShown",
+            NotificationClosed { .. } => "NotificationClosed",
+            AudioPlaying { .. } => "AudioPlaying",
+            Committed { .. } => "Committed",
+            Response { .. } => "Response",
+            BasicAuth { .. } => "BasicAuth",
+            DownloadStarting { .. } => "DownloadStarting",
+            DownloadProgress { .. } => "DownloadProgress",
+            DownloadDone { .. } => "DownloadDone",
+            DownloadRefused => "DownloadRefused",
+            WorldMessage { .. } => "WorldMessage",
+            WorldFrame { .. } => "WorldFrame",
+            WorldReset => "WorldReset",
+            ResourceTree { .. } => "ResourceTree",
+            ResourceReadFailed { .. } => "ResourceReadFailed",
+        }
+    }
+
+    let samples = [
+        msg::EventWire::Created,
+        msg::EventWire::Failed { why: String::new() },
+        msg::EventWire::ProcessFailed { kind: 0 },
+        msg::EventWire::Navigated { ok: true, status: 200, http: 200, url: String::new(), nav: 0 },
+        msg::EventWire::Source { url: String::new() },
+        msg::EventWire::Title { title: String::new() },
+        msg::EventWire::Favicon { bytes: Vec::new() },
+        msg::EventWire::Message { json: String::new(), source: String::new() },
+        msg::EventWire::ScriptDone { token: 0, ok: true, text: String::new() },
+        msg::EventWire::NewWindow { url: String::new() },
+        msg::EventWire::Key { vk: 0, mods: 0, taken: false },
+        msg::EventWire::Focus { gained: false },
+        msg::EventWire::History { back: false, forward: false },
+        msg::EventWire::Loading { loading: false },
+        msg::EventWire::Request { token: 0, url: String::new(), context: 0, top_url: String::new() },
+        msg::EventWire::ExternalUri { url: String::new(), user: false },
+        msg::EventWire::Refused { url: String::new(), user: false },
+        msg::EventWire::DataCleared { ok: false },
+        msg::EventWire::FrameCreated { frame: 0, name: String::new() },
+        msg::EventWire::FrameGone { frame: 0 },
+        msg::EventWire::FrameMessage { frame: 0, json: String::new(), source: String::new() },
+        msg::EventWire::Starting { url: String::new(), kind: 0, user: false, redirect: false, nav: 0 },
+        msg::EventWire::Policy {
+            token: 0,
+            info: msg::NavInfoWire { target: String::new(), source: None, user: false, redirect: false, nav: 0, new_window: false },
+        },
+        msg::EventWire::DocumentMethod { nav: 0, method: String::new() },
+        msg::EventWire::ContextMenu { token: 0, target: msg::MenuTargetWire::default() },
+        msg::EventWire::ContextMenuPicked { token: 0, id: 0 },
+        msg::EventWire::Permission { token: 0, kind: 0, uri: String::new() },
+        msg::EventWire::NotificationShown { token: 0, origin: String::new(), title: String::new(), body: String::new() },
+        msg::EventWire::NotificationClosed { token: 0 },
+        msg::EventWire::AudioPlaying { playing: false },
+        msg::EventWire::Committed { nav: 0 },
+        msg::EventWire::Response { nav: 0, status: 0 },
+        msg::EventWire::BasicAuth { token: 0, uri: String::new(), challenge: String::new() },
+        msg::EventWire::DownloadStarting { token: 0, url: String::new(), total: None },
+        msg::EventWire::DownloadProgress { id: 0, received: 0, total: None },
+        msg::EventWire::DownloadDone { id: 0, ok: true, why: None },
+        msg::EventWire::DownloadRefused,
+        msg::EventWire::WorldMessage { frame: None, origin: String::new(), payload: String::new() },
+        msg::EventWire::WorldFrame { frame: None, alive: false },
+        msg::EventWire::WorldReset,
+        msg::EventWire::ResourceTree { token: 0, ok: true, frames: Vec::new(), err: None },
+        msg::EventWire::ResourceReadFailed { token: 0, why: String::new() },
+    ];
+    assert_eq!(samples.len(), ALLOWED.len());
+    for ev in &samples {
+        let n = name(ev);
+        assert!(ALLOWED.contains(&n), "unreviewed EventWire variant: {n}");
+    }
+    for &variant in ALLOWED {
+        let lower = variant.to_ascii_lowercase();
+        assert!(!lower.contains("path"));
+        assert!(!lower.contains("command"));
+        assert!(!lower.contains("exec"));
+        assert!(!lower.contains("shell"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn peer_close_and_sealed_fd_passing_work_safely() {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let (a, b) = sock::pair().expect("pair");
+    // Verify FD_CLOEXEC and O_NONBLOCK on pair ends.
+    for fd in [a.as_raw_fd(), b.as_raw_fd()] {
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert_ne!(fl_flags & libc::O_NONBLOCK, 0);
+    }
+
+    // Pass one sealed memfd alongside a Frame message and verify CLOEXEC + read-only mapping.
+    let frame_fd = sock::memfd("frame", 400).expect("memfd");
+    assert_eq!(unsafe { libc::pwrite(frame_fd.as_raw_fd(), [0xABu8; 4].as_ptr() as *const _, 4, 0) }, 4);
+    assert_eq!(unsafe { libc::ftruncate(frame_fd.as_raw_fd(), 10) }, -1, "shrinking sealed memfd must fail");
+
+    let frame_msg = msg::FromHelper::Frame { view: 1, buf: 0, w: 10, h: 10, stride: 40, damage: [0, 0, 10, 10] };
+    let wire = msg::encode_from_helper(&frame_msg).expect("encode");
+    sock::send(a.as_fd(), &wire, &[frame_fd.as_fd()]).expect("send frame");
+    drop(frame_fd);
+
+    let mut buf = [0u8; MAX_PACKET];
+    let (n, fds) = sock::recv(b.as_fd(), &mut buf).expect("recv").expect("frame");
+    assert_eq!(fds.len(), 1);
+    assert_ne!(unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+    assert_eq!(msg::decode_from_helper(&buf[..n]).expect("decode"), frame_msg);
+
+    let mapped = sock::map_ro(fds[0].as_fd(), 400).expect("map_ro");
+    assert_eq!(&mapped[..4], &[0xAB; 4]);
+
+    // Peer close yields RecvError::Closed and SendError::Closed without SIGPIPE.
+    drop(a);
+    assert_eq!(sock::recv(b.as_fd(), &mut buf).unwrap_err(), sock::RecvError::Closed);
+    assert_eq!(sock::send(b.as_fd(), &wire, &[]), Err(sock::SendError::Closed));
+}
+
+#[test]
+fn deep_nesting_and_bounds_are_refused() {
+    let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+    assert_eq!(msg::decode_to_helper(deep.as_bytes()), Err(msg::DecodeError::Json));
+    assert_eq!(msg::decode_from_helper(deep.as_bytes()), Err(msg::DecodeError::Json));
+
+    let bad_zoom = br#"{"t":"Call","view":1,"token":1,"op":{"t":"SetZoom","factor":-1.0}}"#;
+    assert!(matches!(msg::decode_to_helper(bad_zoom), Err(msg::DecodeError::Bound(_))));
+
+    let bad_buf = br#"{"t":"FrameAck","view":1,"buf":2}"#;
+    assert!(matches!(msg::decode_to_helper(bad_buf), Err(msg::DecodeError::Bound(_))));
+
+    let bad_blob = br#"{"t":"Blob","view":1,"token":1,"len":67108865}"#;
+    assert!(matches!(msg::decode_from_helper(bad_blob), Err(msg::DecodeError::Bound(_))));
+
+    let long_method = br#"{"t":"Event","view":1,"ev":{"t":"DocumentMethod","nav":1,"method":"ABCDEFGHIJKLMNOPQ"}}"#;
+    assert!(matches!(msg::decode_from_helper(long_method), Err(msg::DecodeError::Bound(_))));
+}
+
+#[test]
+fn decode_never_panics_on_noise() {
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let mut buf = vec![0u8; MAX_PACKET + 32];
+    for i in 0..100_000usize {
+        let len = if i % 500 == 0 {
+            (next_u64() as usize) % (MAX_PACKET + 32)
+        } else {
+            (next_u64() as usize) % 256
+        };
+        let slice = &mut buf[..len];
+        for chunk in slice.chunks_mut(8) {
+            let v = next_u64().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+        if i % 10 == 0 && len >= 6 {
+            slice[..6].copy_from_slice(br#"{"t":""#);
+        }
+        let _ = msg::decode_to_helper(slice);
+        let _ = msg::decode_from_helper(slice);
+    }
+}
