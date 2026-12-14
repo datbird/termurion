@@ -4,8 +4,10 @@
 
 use super::Unsupported;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use super::unix::browser as imp;
+#[cfg(target_os = "macos")]
+use super::macos::browser as imp;
 #[cfg(windows)]
 use super::windows::browser as imp;
 

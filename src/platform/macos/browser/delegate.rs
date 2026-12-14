@@ -1,0 +1,714 @@
+//! `TermurionWebView` (`WKWebView` subclass), `BrowserDelegate` (`WKNavigationDelegate` +
+//! `WKUIDelegate`), and `KvoObserver`. Delegate methods never touch the app; they only update
+//! local backend state and post semantic events to the view's `Sink`.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Weak;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{DefinedClass, MainThreadOnly, define_class};
+use objc2_foundation::{
+    NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSString,
+};
+use objc2_web_kit::{
+    WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+};
+
+use super::{Inner, NavRecord, PendingNav, Poster};
+use crate::webhost::{self, Event};
+
+pub struct DelegateIvars {
+    pub inner: Weak<RefCell<Inner>>,
+}
+
+define_class!(
+    #[unsafe(super(WKWebView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TermurionWebView"]
+    pub struct TermurionWebView;
+
+    impl TermurionWebView {}
+);
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TermurionWebDelegate"]
+    #[ivars = DelegateIvars]
+    pub struct BrowserDelegate;
+
+    unsafe impl NSObjectProtocol for BrowserDelegate {}
+
+    unsafe impl WKNavigationDelegate for BrowserDelegate {
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        unsafe fn decide_policy_for_navigation_action(
+            &self,
+            web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            };
+
+            let target_frame = unsafe { navigation_action.targetFrame() };
+            let req = unsafe { navigation_action.request() };
+            let uri = req
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let nav_type = unsafe { navigation_action.navigationType() };
+            let source_url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+
+            let user = matches!(
+                nav_type,
+                WKNavigationType::LinkActivated
+                    | WKNavigationType::FormSubmitted
+                    | WKNavigationType::FormResubmitted
+                    | WKNavigationType::BackForward
+            );
+            let kind = if nav_type == WKNavigationType::BackForward {
+                webhost::NAV_KIND_HISTORY
+            } else {
+                0
+            };
+
+            if target_frame.is_none() {
+                let to_post = {
+                    let mut i = inner_rc.borrow_mut();
+                    let suppressed = i
+                        .setup
+                        .suppress_interruptions
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst));
+                    if i.setup.new_windows
+                        && !suppressed
+                        && webhost::new_window_scheme_ok(&uri)
+                        && !i.new_window_already_posted(&uri)
+                    {
+                        let pending = i.poster.gate.new_windows_pending();
+                        if i.new_windows.allow(Instant::now(), user, pending) {
+                            Some((
+                                i.poster.clone(),
+                                Event::NewWindow {
+                                    view: i.id,
+                                    url: webhost::cap_url(&uri).0,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((poster, ev)) = to_post {
+                    poster.post(ev);
+                }
+                decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
+
+            let is_main = target_frame.as_ref().is_some_and(|f| unsafe { f.isMainFrame() });
+            if !is_main {
+                let cancel_sub = {
+                    let i = inner_rc.borrow();
+                    let by_model = i.current_main_nav.is_some_and(|n| i.model_nav == Some(n));
+                    webhost::frame_nav_cancelled(&uri) || (by_model && webhost::private_host(&uri))
+                };
+                let policy = if cancel_sub {
+                    WKNavigationActionPolicy::Cancel
+                } else {
+                    WKNavigationActionPolicy::Allow
+                };
+                decision_handler.call((policy,));
+                return;
+            }
+
+            enum Outcome {
+                Cancel(Option<(Poster, Event)>),
+                Allow(Poster, Vec<Event>),
+            }
+
+            let outcome = {
+                let mut i = inner_rc.borrow_mut();
+                let redirect = std::mem::take(&mut i.in_redirect);
+                let nav_id = if redirect {
+                    i.redirect_nav
+                        .or(i.current_main_nav)
+                        .unwrap_or_else(|| {
+                            i.nav_counter += 1;
+                            i.nav_counter
+                        })
+                } else {
+                    i.nav_counter += 1;
+                    i.nav_counter
+                };
+
+                let mut by_termurion = false;
+                if let Some((t_url, at)) = i.termurion_uri.clone() {
+                    if at.elapsed() > Duration::from_secs(30) {
+                        i.termurion_uri = None;
+                    } else if webhost::same_navigation_uri(&t_url, &uri) {
+                        i.termurion_uri = None;
+                        by_termurion = true;
+                    }
+                }
+                if by_termurion {
+                    i.termurion_nav = Some(nav_id);
+                } else if !redirect {
+                    i.termurion_nav = None;
+                }
+                let termurion_chain = redirect && i.termurion_nav == Some(nav_id);
+
+                if !redirect {
+                    let model = !by_termurion
+                        && i.model_load
+                            .take()
+                            .is_some_and(|at| at.elapsed() <= Duration::from_secs(30));
+                    i.model_nav = model.then_some(nav_id);
+                }
+                let by_model = i.model_nav == Some(nav_id);
+
+                let suppressed = i
+                    .setup
+                    .suppress_interruptions
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::SeqCst));
+                let hover_allowlist = if suppressed {
+                    i.setup.hover_allowlist.clone()
+                } else {
+                    None
+                };
+                let policy = webhost::NavPolicy {
+                    guard_local_schemes: i.setup.guard_local_schemes,
+                    allowed_schemes: i.setup.allowed_schemes.clone(),
+                    local_root: i.poster.gate.local_root(),
+                    hover_allowlist,
+                };
+                let info = webhost::NavInfo {
+                    target: &uri,
+                    source: webhost::redirect_source(source_url.as_deref(), termurion_chain),
+                    user,
+                    redirect,
+                    by_termurion,
+                    by_model,
+                };
+                let allowed = !webhost::history_refused(kind, &uri)
+                    && webhost::nav_verdict(&info, &policy, &super::macos_file_url_local);
+                let (capped, over) = webhost::cap_url(&uri);
+
+                if !allowed {
+                    let ev = (!suppressed && webhost::refused_click(&info, allowed)).then(|| {
+                        (
+                            i.poster.clone(),
+                            Event::Refused {
+                                view: i.id,
+                                url: capped,
+                                user,
+                            },
+                        )
+                    });
+                    Outcome::Cancel(ev)
+                } else {
+                    let gate = i
+                        .setup
+                        .nav_gate
+                        .as_ref()
+                        .map(|g| g.load(Ordering::SeqCst));
+                    match webhost::nav_gate(gate, &uri, by_termurion, over) {
+                        webhost::GateAct::Cancel => Outcome::Cancel(None),
+                        webhost::GateAct::Park => Outcome::Cancel(Some((
+                            i.poster.clone(),
+                            Event::Parked {
+                                view: i.id,
+                                url: capped,
+                                user,
+                                redirect,
+                                by_termurion,
+                                history: kind == webhost::NAV_KIND_HISTORY,
+                                source: source_url,
+                            },
+                        ))),
+                        webhost::GateAct::Open => {
+                            if i.setup.redirect_file_urls && webhost::scheme_of(&uri) == "file" {
+                                let ev = (!over
+                                    && webhost::file_redirect_allowed(
+                                        source_url.as_deref(),
+                                        by_termurion,
+                                    ))
+                                .then(|| {
+                                    (
+                                        i.poster.clone(),
+                                        Event::FileRedirect {
+                                            view: i.id,
+                                            uri: capped,
+                                        },
+                                    )
+                                });
+                                Outcome::Cancel(ev)
+                            } else {
+                                if redirect {
+                                    if let Some(rec) = i
+                                        .active_navs
+                                        .values_mut()
+                                        .find(|r| r.nav == nav_id)
+                                    {
+                                        rec.url = capped.clone();
+                                    }
+                                } else {
+                                    i.pending_main = Some(PendingNav {
+                                        nav: nav_id,
+                                        url: capped.clone(),
+                                    });
+                                }
+                                let poster = i.poster.clone();
+                                let view = i.id;
+                                Outcome::Allow(
+                                    poster,
+                                    vec![
+                                        Event::Starting {
+                                            view,
+                                            url: capped,
+                                            kind,
+                                            user,
+                                            redirect,
+                                            nav: nav_id,
+                                        },
+                                        Event::Loading(view, true),
+                                    ],
+                                )
+                            }
+                        }
+                    }
+                }
+            };
+
+            match outcome {
+                Outcome::Cancel(ev) => {
+                    if let Some((poster, event)) = ev {
+                        poster.post(event);
+                    }
+                    decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                }
+                Outcome::Allow(poster, events) => {
+                    for event in events {
+                        poster.post(event);
+                    }
+                    decision_handler.call((WKNavigationActionPolicy::Allow,));
+                }
+            }
+        }
+
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        unsafe fn decide_policy_for_navigation_response(
+            &self,
+            _web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            let is_main = unsafe { navigation_response.isForMainFrame() };
+            if is_main {
+                let resp = unsafe { navigation_response.response() };
+                let http_status = resp
+                    .downcast_ref::<NSHTTPURLResponse>()
+                    .map(|h| h.statusCode() as i32)
+                    .unwrap_or(0);
+                if let Some(inner_rc) = self.ivars().inner.upgrade() {
+                    let mut i = inner_rc.borrow_mut();
+                    if let Some(nav) = i.current_main_nav {
+                        i.main_response = Some((nav, http_status));
+                    }
+                }
+            }
+            decision_handler.call((WKNavigationResponsePolicy::Allow,));
+        }
+
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        unsafe fn did_start_provisional_navigation(
+            &self,
+            _web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+            let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
+            let mut i = inner_rc.borrow_mut();
+            let pending = i.pending_main.take();
+            let (nav, url) = match pending {
+                Some(p) => (p.nav, p.url),
+                None => {
+                    i.nav_counter += 1;
+                    (i.nav_counter, String::new())
+                }
+            };
+            i.current_main_nav = Some(nav);
+            if key != 0 {
+                i.active_navs.insert(key, NavRecord { nav, url });
+            }
+        }
+
+        #[unsafe(method(webView:didReceiveServerRedirectForProvisionalNavigation:))]
+        unsafe fn did_receive_server_redirect_for_provisional_navigation(
+            &self,
+            _web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+            let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
+            let mut i = inner_rc.borrow_mut();
+            i.in_redirect = true;
+            i.redirect_nav = if key != 0 {
+                i.active_navs.get(&key).map(|r| r.nav).or(i.current_main_nav)
+            } else {
+                i.current_main_nav
+            };
+        }
+
+        #[unsafe(method(webView:didCommitNavigation:))]
+        unsafe fn did_commit_navigation(
+            &self,
+            web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+            let current_url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
+            let to_post = {
+                let mut i = inner_rc.borrow_mut();
+                i.in_redirect = false;
+                i.redirect_nav = None;
+                let nav = if key != 0 {
+                    i.active_navs
+                        .get(&key)
+                        .map(|r| r.nav)
+                        .or(i.current_main_nav)
+                } else {
+                    i.current_main_nav
+                };
+                nav.map(|nav_id| {
+                    let mut evs = vec![Event::Committed {
+                        view: i.id,
+                        nav: nav_id,
+                    }];
+                    if let Some(u) = current_url {
+                        evs.push(Event::Source(i.id, webhost::cap_url(&u).0));
+                    }
+                    (i.poster.clone(), evs)
+                })
+            };
+            if let Some((poster, evs)) = to_post {
+                for ev in evs {
+                    poster.post(ev);
+                }
+            }
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        unsafe fn did_finish_navigation(
+            &self,
+            web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+            let fallback_url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| webhost::cap_url(&s.to_string()).0)
+                .unwrap_or_default();
+            let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
+            let to_post = {
+                let mut i = inner_rc.borrow_mut();
+                let rec = if key != 0 {
+                    i.active_navs.remove(&key)
+                } else {
+                    i.current_main_nav.map(|nav| NavRecord {
+                        nav,
+                        url: fallback_url.clone(),
+                    })
+                };
+                rec.map(|r| {
+                    if i.current_main_nav == Some(r.nav) {
+                        i.current_main_nav = None;
+                    }
+                    if i.redirect_nav == Some(r.nav) {
+                        i.redirect_nav = None;
+                        i.in_redirect = false;
+                    }
+                    let http = webhost::completed_http(0, i.main_response, r.nav);
+                    if i.main_response.is_some_and(|(n, _)| n == r.nav) {
+                        i.main_response = None;
+                    }
+                    let ok = http == 0 || http < 400;
+                    let url = if r.url.is_empty() { fallback_url } else { r.url };
+                    (
+                        i.poster.clone(),
+                        i.id,
+                        Event::Navigated {
+                            view: i.id,
+                            ok,
+                            status: http,
+                            http,
+                            url,
+                            nav: r.nav,
+                        },
+                    )
+                })
+            };
+            if let Some((poster, view, ev)) = to_post {
+                poster.post(ev);
+                poster.post(Event::Loading(view, false));
+            }
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        unsafe fn did_fail_navigation(
+            &self,
+            _web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            post_nav_failure(&self.ivars().inner, navigation, error);
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        unsafe fn did_fail_provisional_navigation(
+            &self,
+            _web_view: &WKWebView,
+            navigation: Option<&WKNavigation>,
+            error: &NSError,
+        ) {
+            post_nav_failure(&self.ivars().inner, navigation, error);
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        unsafe fn web_view_web_content_process_did_terminate(&self, _web_view: &WKWebView) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+            let (poster, view) = {
+                let mut i = inner_rc.borrow_mut();
+                i.active_navs.clear();
+                i.pending_main = None;
+                i.current_main_nav = None;
+                i.in_redirect = false;
+                i.redirect_nav = None;
+                (i.poster.clone(), i.id)
+            };
+            poster.post(Event::ProcessFailed {
+                view,
+                kind: webhost::PROCESS_RENDER_EXITED,
+            });
+        }
+    }
+
+    unsafe impl WKUIDelegate for BrowserDelegate {
+        #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        unsafe fn create_web_view_with_configuration(
+            &self,
+            _web_view: &WKWebView,
+            _configuration: &WKWebViewConfiguration,
+            navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> Option<Retained<WKWebView>> {
+            if let Some(inner_rc) = self.ivars().inner.upgrade() {
+                let req = unsafe { navigation_action.request() };
+                let uri = req
+                    .URL()
+                    .and_then(|u| u.absoluteString())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let nav_type = unsafe { navigation_action.navigationType() };
+                let user = matches!(
+                    nav_type,
+                    WKNavigationType::LinkActivated
+                        | WKNavigationType::FormSubmitted
+                        | WKNavigationType::FormResubmitted
+                );
+
+                let to_post = {
+                    let mut i = inner_rc.borrow_mut();
+                    let suppressed = i
+                        .setup
+                        .suppress_interruptions
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst));
+                    if i.setup.new_windows && !suppressed && webhost::new_window_scheme_ok(&uri) {
+                        let pending = i.poster.gate.new_windows_pending();
+                        if i.new_windows.allow(Instant::now(), user, pending) {
+                            let capped = webhost::cap_url(&uri).0;
+                            i.record_new_window(&capped);
+                            Some((
+                                i.poster.clone(),
+                                Event::NewWindow {
+                                    view: i.id,
+                                    url: capped,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((poster, ev)) = to_post {
+                    poster.post(ev);
+                }
+            }
+            None
+        }
+    }
+);
+
+fn post_nav_failure(
+    weak: &Weak<RefCell<Inner>>,
+    navigation: Option<&WKNavigation>,
+    error: &NSError,
+) {
+    let Some(inner_rc) = weak.upgrade() else {
+        return;
+    };
+    let code = error.code() as i32;
+    let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
+    let to_post = {
+        let mut i = inner_rc.borrow_mut();
+        let rec = if key != 0 {
+            i.active_navs.remove(&key)
+        } else {
+            None
+        };
+        rec.map(|r| {
+            if i.current_main_nav == Some(r.nav) {
+                i.current_main_nav = None;
+            }
+            if i.redirect_nav == Some(r.nav) {
+                i.redirect_nav = None;
+                i.in_redirect = false;
+            }
+            let http = webhost::completed_http(0, i.main_response, r.nav);
+            if i.main_response.is_some_and(|(n, _)| n == r.nav) {
+                i.main_response = None;
+            }
+            (
+                i.poster.clone(),
+                i.id,
+                Event::Navigated {
+                    view: i.id,
+                    ok: false,
+                    status: code,
+                    http,
+                    url: r.url,
+                    nav: r.nav,
+                },
+            )
+        })
+    };
+    if let Some((poster, view, ev)) = to_post {
+        poster.post(ev);
+        poster.post(Event::Loading(view, false));
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TermurionWebKvoObserver"]
+    #[ivars = DelegateIvars]
+    pub struct KvoObserver;
+
+    unsafe impl NSObjectProtocol for KvoObserver {}
+
+    impl KvoObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        unsafe fn observe_value(
+            &self,
+            key_path: Option<&NSString>,
+            object: Option<&AnyObject>,
+            _change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
+            _context: *mut c_void,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+            let Some(kp) = key_path.map(|s| s.to_string()) else {
+                return;
+            };
+            let Some(wv) = object.and_then(|o| o.downcast_ref::<WKWebView>()) else {
+                return;
+            };
+
+            let (poster, view) = {
+                let i = inner_rc.borrow();
+                (i.poster.clone(), i.id)
+            };
+
+            match kp.as_str() {
+                "title" => {
+                    let raw = unsafe { wv.title() }.map(|s| s.to_string()).unwrap_or_default();
+                    let clean = webhost::clean_title(&raw);
+                    let changed = {
+                        let mut i = inner_rc.borrow_mut();
+                        if i.last_title.as_deref() == Some(clean.as_str()) {
+                            false
+                        } else {
+                            i.last_title = Some(clean.clone());
+                            true
+                        }
+                    };
+                    if changed {
+                        poster.post(Event::Title(view, clean));
+                    }
+                }
+                "URL" => {
+                    if let Some(u) = unsafe { wv.URL() }.and_then(|u| u.absoluteString()) {
+                        let capped = webhost::cap_url(&u.to_string()).0;
+                        poster.post(Event::Source(view, capped));
+                    }
+                }
+                "canGoBack" | "canGoForward" => {
+                    let back = unsafe { wv.canGoBack() };
+                    let forward = unsafe { wv.canGoForward() };
+                    poster.post(Event::History {
+                        view,
+                        back,
+                        forward,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+);
+
+impl BrowserDelegate {
+    pub fn new(mtm: objc2::MainThreadMarker, inner: Weak<RefCell<Inner>>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { inner });
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
+impl KvoObserver {
+    pub fn new(mtm: objc2::MainThreadMarker, inner: Weak<RefCell<Inner>>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { inner });
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}

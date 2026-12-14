@@ -1,0 +1,1174 @@
+//! Embedded browser on macOS via `WKWebView` (`objc2-web-kit`).
+
+pub mod delegate;
+pub mod geometry;
+pub mod held;
+pub mod store;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
+use objc2_app_kit::{NSApplication, NSResponder, NSView, NSWorkspace};
+use objc2_foundation::{
+    NSBundle, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect,
+    NSSize, NSString, NSURL, NSURLRequest,
+};
+use objc2_web_kit::{
+    WKNavigationActionPolicy, WKNavigationDelegate, WKPreferences, WKUIDelegate, WKWebView,
+    WKWebViewConfiguration,
+};
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::window::WindowId;
+
+use super::super::Unsupported;
+use super::super::browser::{NoteReport, ViewSetup};
+use crate::layout::Rect;
+use crate::web_popover::{Act, Kind};
+use crate::webhost::{self, Answer, EnvOptions, Event, Sink, Store, ViewGate, ViewId};
+
+use self::delegate::{BrowserDelegate, KvoObserver, TermurionWebView};
+use self::held::Held;
+
+const KVO_KEYS: [&str; 4] = ["title", "URL", "canGoBack", "canGoForward"];
+
+thread_local! {
+    static LIVE: RefCell<Vec<Weak<RefCell<Inner>>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn available() -> Result<(), Unsupported> {
+    Ok(())
+}
+
+/// WebKit bundle version from `WebKit.framework`.
+pub fn runtime_version(_fixed: Option<&Path>) -> Result<String, i32> {
+    let bundle = unsafe { NSBundle::bundleForClass(WKWebView::class()) };
+    if let Some(info) = bundle.infoDictionary() {
+        for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+            let k = NSString::from_str(key);
+            if let Some(val) = info.objectForKey(&k)
+                && let Some(s) = val.downcast_ref::<NSString>()
+            {
+                let text = s.to_string();
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+            }
+        }
+    }
+    Err(-1)
+}
+
+/// Fixed-version runtime overrides are Windows-only; macOS uses the system WebKit.
+pub fn fixed_runtime_check(_hint: &str) -> Result<PathBuf, String> {
+    Err("WebKit is built into macOS.".to_string())
+}
+
+/// Base Application Support folder, judged local (callers apply `suite::app_dir`).
+pub fn local_appdata() -> Option<PathBuf> {
+    let base = crate::platform::paths::data_base();
+    crate::localfs::judged(&base).then_some(base)
+}
+
+pub fn prepare_folder(folder: &Path) -> Result<(), String> {
+    let judged = crate::localfs::LocalPath::judge(folder)
+        .ok_or_else(|| format!("{} is on a share or behind a link", folder.display()))?;
+    crate::localfs::create_dir_all(&judged).map_err(|e| format!("{}: {e}", folder.display()))
+}
+
+pub fn cleanup_files() {}
+
+pub fn close_all() -> usize {
+    let live: Vec<Rc<RefCell<Inner>>> = LIVE.with(|list| {
+        let Ok(mut list) = list.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let out: Vec<Rc<RefCell<Inner>>> = list.iter().filter_map(Weak::upgrade).collect();
+        list.clear();
+        out
+    });
+    let mut closed = 0;
+    for inner in live {
+        if shut(&inner) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// Native `NSView` handle of the key window's content view, matching `platform::window::view_of`.
+pub fn foreground_root() -> Option<isize> {
+    let mtm = MainThreadMarker::new()?;
+    let win = NSApplication::sharedApplication(mtm).keyWindow()?;
+    let content = win.contentView()?;
+    Some(Retained::as_ptr(&content) as isize)
+}
+
+/// Returns first-responder focus to `parent_view` (the winit content `NSView`).
+pub fn focus_window(parent_view: isize) {
+    if parent_view == 0 || MainThreadMarker::new().is_none() {
+        return;
+    }
+    let view: &NSView = unsafe { &*(parent_view as *const NSView) };
+    if let Some(win) = view.window() {
+        let resp: &NSResponder = view;
+        let _ = win.makeFirstResponder(Some(resp));
+    }
+}
+
+fn handler_name_for(url_str: &str) -> Option<String> {
+    let url = NSURL::URLWithString(&NSString::from_str(url_str))?;
+    let app_url = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
+    if let Some(bundle) = NSBundle::bundleWithURL(&app_url)
+        && let Some(info) = bundle.infoDictionary()
+    {
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            let k = NSString::from_str(key);
+            if let Some(val) = info.objectForKey(&k)
+                && let Some(s) = val.downcast_ref::<NSString>()
+            {
+                let trimmed = s.to_string().trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    let last = app_url.lastPathComponent()?.to_string();
+    let stripped = last.strip_suffix(".app").unwrap_or(&last).trim().to_string();
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+pub fn default_browser_name() -> Option<String> {
+    handler_name_for("http://example.com")
+}
+
+pub fn https_handler_name() -> Option<String> {
+    handler_name_for("https://example.com")
+}
+
+pub fn default_view_in_private() -> bool {
+    ViewSetup::default().in_private
+}
+
+fn safari_user_agent() -> String {
+    let path = NSString::from_str("/Applications/Safari.app");
+    let url = NSURL::fileURLWithPath(&path);
+    if let Some(bundle) = NSBundle::bundleWithURL(&url)
+        && let Some(info) = bundle.infoDictionary()
+        && let Some(val) = info.objectForKey(&NSString::from_str("CFBundleShortVersionString"))
+        && let Some(ver) = val.downcast_ref::<NSString>()
+    {
+        let v = ver.to_string();
+        if !v.trim().is_empty() {
+            return format!(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{v} Safari/605.1.15"
+            );
+        }
+    }
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Safari/605.1.15".to_string()
+}
+
+pub(crate) fn macos_file_url_local(url: &str) -> bool {
+    if webhost::scheme_of(url) != "file" {
+        return false;
+    }
+    let Some(path) = crate::semantic::file_url_path(url) else {
+        return false;
+    };
+    if path.chars().any(|c| c.is_control()) || !path.starts_with('/') {
+        return false;
+    }
+    crate::localfs::LocalPath::judge(Path::new(&path)).is_some()
+}
+
+#[derive(Clone)]
+pub struct Poster {
+    pub view: ViewId,
+    pub tx: Sink,
+    pub gate: Arc<ViewGate>,
+}
+
+impl Poster {
+    pub fn post(&self, event: Event) {
+        if let Ok(charge) = self.gate.admit(&event) {
+            let _ = self.tx.send(webhost::Posted::event(event, Some(charge)));
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingNav {
+    pub nav: u64,
+    pub url: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NavRecord {
+    pub nav: u64,
+    pub url: String,
+}
+
+pub(crate) struct Inner {
+    pub id: ViewId,
+    pub poster: Poster,
+    pub setup: ViewSetup,
+    pub web_view: Option<Retained<TermurionWebView>>,
+    pub delegate: Option<Retained<BrowserDelegate>>,
+    pub kvo: Option<Retained<KvoObserver>>,
+    pub parent_flipped: bool,
+    pub last_bounds: Option<(i32, i32, i32, i32)>,
+    pub visible: Option<bool>,
+    pub key_gate: webhost::KeyGate,
+    pub nav_counter: u64,
+    pub pending_main: Option<PendingNav>,
+    pub active_navs: HashMap<usize, NavRecord>,
+    pub current_main_nav: Option<u64>,
+    pub in_redirect: bool,
+    pub redirect_nav: Option<u64>,
+    pub main_response: Option<(u64, i32)>,
+    pub termurion_uri: Option<(String, Instant)>,
+    pub termurion_nav: Option<u64>,
+    pub model_load: Option<Instant>,
+    pub model_nav: Option<u64>,
+    pub new_windows: webhost::NewWindowLimiter,
+    pub last_new_window: Option<(String, Instant)>,
+    pub last_title: Option<String>,
+    pub held_policy: Held<block2::RcBlock<dyn Fn(WKNavigationActionPolicy)>>,
+}
+
+impl Inner {
+    pub fn record_new_window(&mut self, url: &str) {
+        self.last_new_window = Some((url.to_string(), Instant::now()));
+    }
+
+    pub fn new_window_already_posted(&mut self, url: &str) -> bool {
+        if let Some((ref prev, at)) = self.last_new_window
+            && at.elapsed() <= Duration::from_millis(250)
+            && prev == url
+        {
+            self.last_new_window = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone)]
+pub struct Env {
+    pub store: Store,
+}
+
+impl Env {
+    pub fn create(
+        store: Store,
+        _folder: &Path,
+        _fixed: Option<&Path>,
+        _opts: &EnvOptions,
+        done: Box<dyn FnOnce(Result<Env, String>)>,
+    ) {
+        done(Ok(Env { store }));
+    }
+}
+
+pub struct WebView {
+    inner: Rc<RefCell<Inner>>,
+}
+
+fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
+    let (web_view, kvo, refusals) = {
+        let mut i = inner.borrow_mut();
+        let wv = i.web_view.take();
+        let kvo = i.kvo.take();
+        i.delegate.take();
+        i.active_navs.clear();
+        i.pending_main = None;
+        let refusals = i.held_policy.drain_refusals();
+        (wv, kvo, refusals)
+    };
+    for refuse in refusals {
+        refuse();
+    }
+    let Some(wv) = web_view else {
+        return false;
+    };
+    if let Some(kvo) = kvo {
+        let wk: &WKWebView = &wv;
+        let wv_obj: &NSObject = wk.as_ref();
+        let kvo_obj: &NSObject = kvo.as_ref();
+        for key in KVO_KEYS {
+            unsafe {
+                wv_obj.removeObserver_forKeyPath_context(
+                    kvo_obj,
+                    &NSString::from_str(key),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+    unsafe {
+        wv.setNavigationDelegate(None);
+        wv.setUIDelegate(None);
+        wv.stopLoading();
+    }
+    wv.removeFromSuperview();
+    true
+}
+
+impl Drop for WebView {
+    fn drop(&mut self) {
+        shut(&self.inner);
+    }
+}
+
+impl WebView {
+    pub fn create(
+        env: &Env,
+        parent_view: isize,
+        id: ViewId,
+        bounds: (i32, i32, i32, i32),
+        setup: ViewSetup,
+        sink: impl Into<Sink>,
+    ) -> WebView {
+        let poster = Poster {
+            view: id,
+            tx: sink.into(),
+            gate: ViewGate::new(),
+        };
+        let inner = Rc::new(RefCell::new(Inner {
+            id,
+            poster: poster.clone(),
+            setup: setup.clone(),
+            web_view: None,
+            delegate: None,
+            kvo: None,
+            parent_flipped: false,
+            last_bounds: None,
+            visible: None,
+            key_gate: webhost::KeyGate::default(),
+            nav_counter: 0,
+            pending_main: None,
+            active_navs: HashMap::new(),
+            current_main_nav: None,
+            in_redirect: false,
+            redirect_nav: None,
+            main_response: None,
+            termurion_uri: None,
+            termurion_nav: None,
+            model_load: None,
+            model_nav: None,
+            new_windows: webhost::NewWindowLimiter::default(),
+            last_new_window: None,
+            last_title: None,
+            held_policy: Held::new(),
+        }));
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            poster.post(Event::Failed(
+                id,
+                "web views can only be created on the main thread".to_string(),
+            ));
+            return WebView { inner };
+        };
+
+        LIVE.with(|l| {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                l.retain(|w| w.strong_count() > 0);
+                l.push(Rc::downgrade(&inner));
+            }
+        });
+
+        let config = unsafe { WKWebViewConfiguration::new(mtm) };
+        let prefs = unsafe { WKPreferences::new(mtm) };
+        unsafe {
+            prefs.setJavaScriptCanOpenWindowsAutomatically(false);
+            config.setPreferences(&prefs);
+        }
+        let data_store = store::website_data_store(env.store, setup.in_private, mtm);
+        unsafe {
+            config.setWebsiteDataStore(&data_store);
+        }
+
+        let (frame, flipped) = if parent_view != 0 {
+            let parent: &NSView = unsafe { &*(parent_view as *const NSView) };
+            let flipped = parent.isFlipped();
+            let frame = geometry::frame_for_parent(parent, bounds, setup.scale, flipped);
+            (frame, flipped)
+        } else {
+            (
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+                false,
+            )
+        };
+
+        let web_view: Retained<TermurionWebView> = unsafe {
+            msg_send![TermurionWebView::alloc(mtm), initWithFrame: frame, configuration: &*config]
+        };
+
+        if let Some(ref setting) = setup.user_agent {
+            let ua = webhost::user_agent(setting, &safari_user_agent());
+            unsafe {
+                web_view.setCustomUserAgent(Some(&NSString::from_str(&ua)));
+            }
+        }
+        unsafe {
+            web_view.setAllowsBackForwardNavigationGestures(true);
+            if web_view.respondsToSelector(sel!(setInspectable:)) {
+                web_view.setInspectable(setup.devtools);
+            }
+        }
+
+        let delegate = BrowserDelegate::new(mtm, Rc::downgrade(&inner));
+        let kvo = KvoObserver::new(mtm, Rc::downgrade(&inner));
+        unsafe {
+            let nav_del: &ProtocolObject<dyn WKNavigationDelegate> =
+                ProtocolObject::from_ref(&*delegate);
+            let ui_del: &ProtocolObject<dyn WKUIDelegate> = ProtocolObject::from_ref(&*delegate);
+            web_view.setNavigationDelegate(Some(nav_del));
+            web_view.setUIDelegate(Some(ui_del));
+
+            let wk: &WKWebView = &web_view;
+            let wv_obj: &NSObject = wk.as_ref();
+            let kvo_obj: &NSObject = kvo.as_ref();
+            for key in KVO_KEYS {
+                wv_obj.addObserver_forKeyPath_options_context(
+                    kvo_obj,
+                    &NSString::from_str(key),
+                    NSKeyValueObservingOptions::New,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+
+        if parent_view != 0 {
+            let parent: &NSView = unsafe { &*(parent_view as *const NSView) };
+            parent.addSubview(&web_view);
+        }
+
+        {
+            let mut i = inner.borrow_mut();
+            i.web_view = Some(web_view);
+            i.delegate = Some(delegate);
+            i.kvo = Some(kvo);
+            i.parent_flipped = flipped;
+            i.last_bounds = Some(bounds);
+            i.visible = Some(true);
+        }
+
+        poster.post(Event::Created(id));
+        WebView { inner }
+    }
+
+    fn web_view(&self) -> Option<Retained<TermurionWebView>> {
+        self.inner.borrow().web_view.clone()
+    }
+
+    pub fn navigate(&self, url: &str) {
+        let Some(wv) = self.web_view() else { return };
+        let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+            return;
+        };
+        let req = NSURLRequest::requestWithURL(&ns_url);
+        unsafe {
+            let _ = wv.loadRequest(&req);
+        }
+    }
+
+    pub fn navigate_model(&self, url: &str) {
+        self.inner.borrow_mut().model_load = Some(Instant::now());
+        self.navigate(url);
+    }
+
+    pub fn navigate_termurion(&self, url: &str) {
+        self.inner.borrow_mut().termurion_uri = Some((url.to_string(), Instant::now()));
+        self.navigate(url);
+    }
+
+    pub fn set_bounds(&self, b: (i32, i32, i32, i32)) {
+        let (wv, scale_override, flipped) = {
+            let mut i = self.inner.borrow_mut();
+            if i.last_bounds == Some(b) {
+                return;
+            }
+            i.last_bounds = Some(b);
+            (i.web_view.clone(), i.setup.scale, i.parent_flipped)
+        };
+        let Some(wv) = wv else { return };
+        if let Some(parent) = unsafe { wv.superview() } {
+            let frame = geometry::frame_for_parent(&parent, b, scale_override, flipped);
+            wv.setFrame(frame);
+        }
+    }
+
+    pub fn set_visible(&self, on: bool) {
+        let wv = {
+            let mut i = self.inner.borrow_mut();
+            if i.visible == Some(on) {
+                return;
+            }
+            i.visible = Some(on);
+            i.web_view.clone()
+        };
+        if let Some(wv) = wv {
+            wv.setHidden(!on);
+        }
+    }
+
+    pub fn set_parent(&self, parent_view: isize) {
+        let (wv, bounds, scale_override) = {
+            let i = self.inner.borrow();
+            (i.web_view.clone(), i.last_bounds, i.setup.scale)
+        };
+        let Some(wv) = wv else { return };
+        wv.removeFromSuperview();
+        if parent_view == 0 || MainThreadMarker::new().is_none() {
+            return;
+        }
+        let parent: &NSView = unsafe { &*(parent_view as *const NSView) };
+        let flipped = parent.isFlipped();
+        self.inner.borrow_mut().parent_flipped = flipped;
+        if let Some(b) = bounds {
+            let frame = geometry::frame_for_parent(parent, b, scale_override, flipped);
+            wv.setFrame(frame);
+        }
+        parent.addSubview(&wv);
+    }
+
+    pub fn set_key_gate(&self, gate: webhost::KeyGate) {
+        self.inner.borrow_mut().key_gate = gate;
+    }
+
+    pub fn engine_autofill(&self) -> Option<(bool, bool)> {
+        None
+    }
+
+    pub fn focus(&self) {
+        let Some(wv) = self.web_view() else { return };
+        if let Some(win) = wv.window() {
+            let resp: &NSResponder = &wv;
+            let _ = win.makeFirstResponder(Some(resp));
+        }
+    }
+
+    pub fn execute_script(&self, _js: &str, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+
+    pub fn watch_frames(&self) {}
+
+    pub fn execute_script_in_frame(&self, _frame: u64, _js: &str, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+
+    pub fn post_json(&self, _json: &str) {}
+
+    pub fn go_back(&self) {
+        if let Some(wv) = self.web_view()
+            && unsafe { wv.canGoBack() }
+        {
+            unsafe {
+                let _ = wv.goBack();
+            }
+        }
+    }
+
+    pub fn go_forward(&self) {
+        if let Some(wv) = self.web_view()
+            && unsafe { wv.canGoForward() }
+        {
+            unsafe {
+                let _ = wv.goForward();
+            }
+        }
+    }
+
+    pub fn delete_all_cookies(&self) {}
+
+    pub fn clear_browsing_data(&self) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::DataCleared { view, ok: false });
+    }
+
+    pub fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>) {
+        self.inner.borrow().poster.gate.set_local_root(root);
+    }
+
+    pub fn local_root(&self) -> Option<crate::browser_pages::PageRoot> {
+        self.inner.borrow().poster.gate.local_root()
+    }
+
+    pub fn add_extension(&self, folder: &Path) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ExtensionAdded {
+            view,
+            folder: folder.to_path_buf(),
+            result: Err("Browser extensions are not implemented on macOS yet".to_string()),
+        });
+    }
+
+    pub fn list_extensions(&self) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::Extensions {
+            view,
+            list: Vec::new(),
+        });
+    }
+
+    pub fn set_extension_enabled(&self, _ext_id: &str, _on: bool) {}
+    pub fn remove_extension(&self, _ext_id: &str) {}
+
+    pub fn reload(&self) {
+        if let Some(wv) = self.web_view() {
+            unsafe {
+                let _ = wv.reload();
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        if let Some(wv) = self.web_view() {
+            unsafe {
+                wv.stopLoading();
+            }
+        }
+    }
+
+    pub fn set_zoom(&self, factor: f64) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if let Some(wv) = self.web_view() {
+            unsafe {
+                wv.setPageZoom(factor);
+            }
+        }
+    }
+
+    pub fn capture_png(&self, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+
+    pub fn capture(&self, token: u64, _jpeg: bool) {
+        self.post_script_unimplemented(token);
+    }
+
+    pub fn answer_request(&self, _token: u64, _answer: Answer) {}
+    pub fn print_ui(&self) {}
+    pub fn answer_context_menu(&self, _token: u64, _entries: Vec<webhost::MenuEntry>) {}
+    pub fn answer_permission(&self, _token: u64, _answer: webhost::PermAnswer) {}
+    pub fn answer_basic_auth(&self, _token: u64, _answer: Option<(String, crate::pwm::Secret)>) {}
+    pub fn answer_download(&self, _token: u64, _id: u64, _path: Option<&Path>) {}
+    pub fn cancel_download(&self, _id: u64) {}
+    pub fn allow_script_dialogs(&self) {}
+    pub fn notification_report(&self, _token: u64, _r: NoteReport) {}
+    pub fn set_muted(&self, _on: bool) {}
+
+    pub fn is_muted(&self) -> bool {
+        false
+    }
+
+    pub fn set_permission_state(&self, seq: u64, _kind: i32, _origin: &str, _state: i32) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::PermissionWritten {
+            view,
+            seq,
+            ok: false,
+        });
+    }
+
+    pub fn read_permission_states(&self) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::PermissionStates {
+            view,
+            states: Vec::new(),
+            complete: false,
+            workers_cleared: true,
+        });
+    }
+
+    pub fn workers_cleared(&self) -> bool {
+        true
+    }
+
+    pub fn close(self) {}
+
+    fn post_script_unimplemented(&self, token: u64) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ScriptDone {
+            view,
+            token,
+            json: Err("not implemented on macOS yet".to_string()),
+        });
+    }
+}
+
+impl webhost::WebEngine for WebView {
+    fn navigate(&self, url: &str) {
+        WebView::navigate(self, url);
+    }
+    fn navigate_model(&self, url: &str) {
+        WebView::navigate_model(self, url);
+    }
+    fn navigate_termurion(&self, url: &str) {
+        WebView::navigate_termurion(self, url);
+    }
+    fn set_bounds(&self, b: (i32, i32, i32, i32)) {
+        WebView::set_bounds(self, b);
+    }
+    fn set_visible(&self, on: bool) {
+        WebView::set_visible(self, on);
+    }
+    fn set_parent(&self, hwnd: isize) {
+        WebView::set_parent(self, hwnd);
+    }
+    fn set_key_gate(&self, gate: webhost::KeyGate) {
+        WebView::set_key_gate(self, gate);
+    }
+    fn engine_autofill(&self) -> Option<(bool, bool)> {
+        WebView::engine_autofill(self)
+    }
+    fn focus(&self) {
+        WebView::focus(self);
+    }
+    fn post_json(&self, json: &str) {
+        WebView::post_json(self, json);
+    }
+    fn go_back(&self) {
+        WebView::go_back(self);
+    }
+    fn go_forward(&self) {
+        WebView::go_forward(self);
+    }
+    fn reload(&self) {
+        WebView::reload(self);
+    }
+    fn stop(&self) {
+        WebView::stop(self);
+    }
+    fn set_zoom(&self, factor: f64) {
+        WebView::set_zoom(self, factor);
+    }
+    fn delete_all_cookies(&self) {
+        WebView::delete_all_cookies(self);
+    }
+    fn clear_browsing_data(&self) {
+        WebView::clear_browsing_data(self);
+    }
+    fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>) {
+        WebView::set_local_root(self, root);
+    }
+    fn local_root(&self) -> Option<crate::browser_pages::PageRoot> {
+        WebView::local_root(self)
+    }
+    fn add_extension(&self, folder: &Path) {
+        WebView::add_extension(self, folder);
+    }
+    fn list_extensions(&self) {
+        WebView::list_extensions(self);
+    }
+    fn set_extension_enabled(&self, ext_id: &str, on: bool) {
+        WebView::set_extension_enabled(self, ext_id, on);
+    }
+    fn remove_extension(&self, ext_id: &str) {
+        WebView::remove_extension(self, ext_id);
+    }
+    fn capture_png(&self, token: u64) {
+        WebView::capture_png(self, token);
+    }
+    fn capture(&self, token: u64, jpeg: bool) {
+        WebView::capture(self, token, jpeg);
+    }
+    fn answer_request(&self, token: u64, answer: Answer) {
+        WebView::answer_request(self, token, answer);
+    }
+    fn print_ui(&self) {
+        WebView::print_ui(self);
+    }
+    fn answer_context_menu(&self, token: u64, entries: Vec<webhost::MenuEntry>) {
+        WebView::answer_context_menu(self, token, entries);
+    }
+    fn answer_permission(&self, token: u64, answer: webhost::PermAnswer) {
+        WebView::answer_permission(self, token, answer);
+    }
+    fn answer_basic_auth(&self, token: u64, answer: Option<(String, crate::pwm::Secret)>) {
+        WebView::answer_basic_auth(self, token, answer);
+    }
+    fn answer_download(&self, token: u64, id: u64, path: Option<&Path>) {
+        WebView::answer_download(self, token, id, path);
+    }
+    fn cancel_download(&self, id: u64) {
+        WebView::cancel_download(self, id);
+    }
+    fn allow_script_dialogs(&self) {
+        WebView::allow_script_dialogs(self);
+    }
+    fn notification_report(&self, token: u64, r: NoteReport) {
+        WebView::notification_report(self, token, r);
+    }
+    fn set_muted(&self, on: bool) {
+        WebView::set_muted(self, on);
+    }
+    fn is_muted(&self) -> bool {
+        WebView::is_muted(self)
+    }
+    fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) {
+        WebView::set_permission_state(self, seq, kind, origin, state);
+    }
+    fn read_permission_states(&self) {
+        WebView::read_permission_states(self);
+    }
+    fn workers_cleared(&self) -> bool {
+        WebView::workers_cleared(self)
+    }
+    fn watch_frames(&self) {
+        WebView::watch_frames(self);
+    }
+
+    fn caps(&self) -> webhost::EngineCaps {
+        webhost::EngineCaps {
+            engine: "WebKit",
+            check_reload: false,
+            native_mute: false,
+            native_permission_store: false,
+            extensions: webhost::ExtensionSupport::Unsupported(
+                "Extensions not supported on this macOS version",
+            ),
+        }
+    }
+
+    fn open_world(&self, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+    fn install_world_script(
+        &self,
+        _world: crate::browser_js::World,
+        _source: &str,
+        _all_frames: bool,
+        token: u64,
+    ) {
+        self.post_script_unimplemented(token);
+    }
+    fn remove_world_script(&self, _id: &str) {}
+    fn set_world_open(&self, _open: bool) {}
+    fn eval_in_world(&self, _frame: Option<webhost::FrameId>, _script: &str, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+    fn eval_in_world_secret(
+        &self,
+        _frame: Option<webhost::FrameId>,
+        _script: &crate::pwm::Secret,
+        token: u64,
+    ) {
+        self.post_script_unimplemented(token);
+    }
+    fn eval_in_page(
+        &self,
+        _frame: Option<webhost::PageFrameId>,
+        _script: &str,
+        _how: webhost::PageEval,
+        token: u64,
+    ) {
+        self.post_script_unimplemented(token);
+    }
+    fn list_frames(&self) -> Vec<webhost::FrameId> {
+        Vec::new()
+    }
+    fn resource_tree(&self, token: u64) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ResourceTree {
+            view,
+            token,
+            result: Err("resource_tree is not implemented on macOS yet".to_string()),
+        });
+    }
+    fn read_frame_resource(
+        &self,
+        _frame: Option<webhost::FrameId>,
+        _url: &str,
+        _cap: usize,
+        token: u64,
+    ) {
+        let (poster, view) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ResourceRead {
+            view,
+            token,
+            result: Err("read_frame_resource is not implemented on macOS yet".to_string()),
+        });
+    }
+    fn insert_text(&self, _text: &str, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+    fn dispatch_key(&self, _e: &webhost::KeyEvent, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+    fn dispatch_mouse(&self, _e: &webhost::MouseEvent, token: u64) {
+        self.post_script_unimplemented(token);
+    }
+    fn reset_navigation_history(&self) {}
+}
+
+/// Temporary `WebPopover` stub until Task 13 implements native macOS popovers.
+pub struct WebPopover {
+    never: Infallible,
+    pub limiter: crate::web_popover::BridgeLimiter,
+}
+
+impl WebPopover {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        _event_loop: &ActiveEventLoop,
+        _gpu: &crate::gpu_shared::GpuShared,
+        _kind: Kind,
+        _size: (f64, f64),
+        _at: (f64, f64),
+        _work: Option<Rect>,
+        _focus: bool,
+    ) -> Result<WebPopover, String> {
+        Err("Web popovers are not implemented on macOS yet".to_string())
+    }
+
+    pub fn id(&self) -> WindowId { match self.never {} }
+    pub fn hwnd(&self) -> Option<isize> { match self.never {} }
+    pub fn kind(&self) -> &Kind { match self.never {} }
+    pub fn view_id(&self) -> ViewId { match self.never {} }
+    pub fn has_view(&self) -> bool { match self.never {} }
+    pub fn view(&self) -> Option<&WebView> { match self.never {} }
+    pub fn age(&self) -> Duration { match self.never {} }
+    pub fn web_rect(&self) -> Rect { match self.never {} }
+    pub fn attach(&mut self, _view: WebView, _id: ViewId) { match self.never {} }
+    pub fn set_current(&mut self, _url: &str) { match self.never {} }
+    pub fn set_doc(&mut self, _doc: webhost::LocalDoc) { match self.never {} }
+    pub fn trusts(&self, _source: &str) -> bool { match self.never {} }
+    pub fn answer(&self, _token: u64, _url: &str) { match self.never {} }
+    pub fn open_in_target(&self) -> Option<String> { match self.never {} }
+    pub fn is_foreground(&self) -> bool { match self.never {} }
+    pub fn screen_rect(&self) -> Option<(i32, i32, i32, i32)> { match self.never {} }
+    pub fn lost_foreground(&mut self) -> bool { match self.never {} }
+    pub fn event(&mut self, _e: &WindowEvent) -> Act { match self.never {} }
+}
+
+/// Temporary `Rasterizer` stub until Task 13 implements offscreen SVG rendering on macOS.
+pub struct Rasterizer {
+    never: Infallible,
+}
+
+impl Rasterizer {
+    pub fn start(
+        _env: &Env,
+        _svg: &str,
+        _id: ViewId,
+        _sink: Sink,
+    ) -> Result<Rasterizer, String> {
+        Err("Icon rasterizer is not implemented on macOS yet".to_string())
+    }
+
+    pub fn id(&self) -> ViewId { match self.never {} }
+    pub fn started(&self) -> Instant { match self.never {} }
+    pub fn expired(&self) -> bool { match self.never {} }
+    pub fn on_event(&mut self, _e: &Event) -> Option<Result<Vec<u8>, ()>> { match self.never {} }
+    pub fn limit(&mut self) -> Option<Result<Vec<u8>, ()>> { match self.never {} }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::webhost::Store;
+
+    #[test]
+    fn browser_store_follows_iterm2_and_suite() {
+        assert_eq!(store::data_store(Store::Browser, None, (14, 0)), store::StoreChoice::Identified(store::BROWSER_STORE_ID));
+        assert_eq!(store::data_store(Store::Browser, None, (13, 6)), store::StoreChoice::Default);
+        assert_eq!(
+            store::data_store(Store::Browser, Some("qa"), (14, 0)),
+            store::StoreChoice::Identified(store::suite_store_id("qa"))
+        );
+        assert_eq!(store::data_store(Store::Browser, Some("qa"), (13, 6)), store::StoreChoice::NonPersistent);
+        assert_eq!(store::data_store(Store::BrowserDevNull, None, (14, 0)), store::StoreChoice::NonPersistent);
+        assert_eq!(store::data_store(Store::BrowserDevNull, Some("qa"), (14, 0)), store::StoreChoice::NonPersistent);
+        assert_eq!(store::data_store(Store::Default, None, (14, 0)), store::StoreChoice::NonPersistent);
+        assert_eq!(store::data_store(Store::Default, Some("qa"), (13, 6)), store::StoreChoice::NonPersistent);
+    }
+
+    #[test]
+    fn suite_store_id_is_stable_and_v4() {
+        let a = store::suite_store_id("work");
+        let b = store::suite_store_id("work");
+        assert_eq!(a, b);
+        assert_eq!(a[6] >> 4, 4, "RFC 4122 version 4");
+        assert_eq!(a[8] >> 6, 2, "RFC 4122 variant 1");
+        assert_ne!(a, store::suite_store_id("personal"));
+        assert_eq!(store::BROWSER_STORE_ID[6] >> 4, 4);
+        assert_eq!(store::BROWSER_STORE_ID[8] >> 6, 2);
+    }
+
+    #[test]
+    fn bounds_flip_and_scale() {
+        let r = geometry::to_view_frame((10, 20, 300, 200), 2.0, 600.0);
+        assert_eq!((r.origin.x, r.origin.y, r.size.width, r.size.height), (5.0, 500.0, 145.0, 90.0));
+        let rf = geometry::to_view_frame_flipped((10, 20, 300, 200), 2.0, 600.0, true);
+        assert_eq!((rf.origin.x, rf.origin.y, rf.size.width, rf.size.height), (5.0, 10.0, 145.0, 90.0));
+    }
+
+    #[test]
+    fn held_decisions_are_answered_once_on_close() {
+        let calls: Rc<RefCell<Vec<(&'static str, i32)>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let mut h = held::Held::new();
+            for i in 1..=3 {
+                let c = calls.clone();
+                let t = h.insert(i, move |v| c.borrow_mut().push(("refuse", v)));
+                assert_eq!(t, i as u64);
+            }
+        }
+        let mut got = calls.borrow().clone();
+        got.sort_by_key(|x| x.1);
+        assert_eq!(got, vec![("refuse", 1), ("refuse", 2), ("refuse", 3)]);
+
+        calls.borrow_mut().clear();
+        {
+            let mut h = held::Held::new();
+            let c1 = calls.clone();
+            let t1 = h.insert(10, move |v| c1.borrow_mut().push(("refuse", v)));
+            let c2 = calls.clone();
+            let _t2 = h.insert(20, move |v| c2.borrow_mut().push(("refuse", v)));
+            let c_ans = calls.clone();
+            assert!(h.answer(t1, |v| c_ans.borrow_mut().push(("answer", v))));
+            assert!(!h.answer(t1, |_| {}));
+        }
+        assert_eq!(*calls.borrow(), vec![("answer", 10), ("refuse", 20)]);
+    }
+
+    #[test]
+    fn never_blocks_the_main_thread() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/macos/browser");
+        let banned = [
+            "runUntilDate",
+            "CFRunLoopRun",
+            "runModal",
+            "runOperation]",
+            "dispatch_semaphore_wait",
+            ".recv()",
+            "thread::sleep",
+            "block_on",
+            "waitUntilDone",
+            "evaluateJavaScript:",
+        ];
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                for tok in banned {
+                    assert!(!prod.contains(tok), "{}: found banned blocking token {tok}", path.display());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delegates_only_post_to_the_sink() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/macos/browser/delegate.rs");
+        let src = std::fs::read_to_string(&path).unwrap();
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let has_word = |haystack: &str, word: &str| {
+            haystack.match_indices(word).any(|(idx, _)| {
+                let before = haystack[..idx].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let after = haystack[idx + word.len()..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                !before && !after
+            })
+        };
+        assert!(!has_word(prod, "App"), "delegate.rs must never name App");
+        for (i, line) in prod.lines().enumerate() {
+            if line.contains("borrow_mut()") {
+                assert!(!line.contains("msg_send!"), "delegate.rs:{}: borrow_mut on same line as msg_send!", i + 1);
+            }
+        }
+        let mut pos = 0;
+        while let Some(fn_off) = prod[pos..].find("fn ") {
+            let fn_start = pos + fn_off;
+            let Some(brace_off) = prod[fn_start..].find('{') else { break };
+            let mut depth = 0usize;
+            let mut body_end = prod.len();
+            for (rel, ch) in prod[fn_start + brace_off..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            body_end = fn_start + brace_off + rel + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let body = &prod[fn_start..body_end];
+            let mut open_depth: Option<usize> = None;
+            let mut cur_depth = 0usize;
+            for line in body.lines() {
+                let trimmed = line.trim();
+                for ch in trimmed.chars() {
+                    if ch == '{' {
+                        cur_depth += 1;
+                    } else if ch == '}' {
+                        cur_depth = cur_depth.saturating_sub(1);
+                        if open_depth.is_some_and(|d| cur_depth < d) {
+                            open_depth = None;
+                        }
+                    }
+                }
+                if !trimmed.starts_with("//") {
+                    if trimmed.contains("borrow_mut()") {
+                        if !trimmed.ends_with(';') || trimmed.starts_with("let ") {
+                            open_depth = Some(cur_depth);
+                        }
+                    } else if let Some(d) = open_depth {
+                        let touches_webkit = trimmed.contains("msg_send!")
+                            || trimmed.contains("web_view.")
+                            || trimmed.contains("decision_handler.")
+                            || trimmed.contains("navigation_action.")
+                            || trimmed.contains("navigation_response.");
+                        assert!(!touches_webkit || cur_depth < d, "borrow_mut still held at WebKit call in `{trimmed}`");
+                    }
+                }
+            }
+            pos = body_end;
+        }
+    }
+}

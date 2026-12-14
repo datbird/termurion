@@ -12,19 +12,28 @@
 # here); under CHECK_UNIX_MIN_FREE_GIB (default 15) the stale termurion test binaries and incremental
 # caches in target/debug are pruned first and one line says how much that freed. ENOSPC in the output
 # is reported as "<os>: disk full on <free> after prune" and fails the run; it is never an error count.
-# Usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]]   (flags in any order; FILTER words follow --test)
+# Usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]   (flags in any order; FILTER words follow --test)
 set -uo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
 [ -f "$repo/scripts/mac.local" ] && . "$repo/scripts/mac.local"  # gitignored: TERMURION_MAC_HOST
-do_linux=1; do_mac=1; do_test=0; filter=""
+do_linux=1; do_mac=1; do_test=0; probe=""; filter=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --linux-only) do_mac=0 ;;
         --mac-only) do_linux=0 ;;
         --test) do_test=1 ;;
-        -*) echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]]" >&2; exit 2 ;;
-        *) [ "$do_test" = 1 ] || { echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]]" >&2; exit 2; }; filter="$filter${filter:+ }$1" ;;
+        --probe)
+            shift
+            [ $# -gt 0 ] || { echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2; }
+            probe="$1"
+            case "$probe" in
+                webkit) ;;
+                *) echo "unknown probe: $probe" >&2; exit 2 ;;
+            esac
+            ;;
+        -*) echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2 ;;
+        *) [ "$do_test" = 1 ] || { echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2; }; filter="$filter${filter:+ }$1" ;;
     esac
     shift
 done
@@ -141,6 +150,38 @@ test_report() {
     fi
     return 0
 }
+# Runs a live probe test binary, failing on stall, non-zero exit, FAIL line, or SKIP line.
+probe_report() {
+    local os="$1"; shift
+    local out rc log
+    log=$(mktemp)
+    run_watched "$log" "$os" "$@"
+    rc=$?
+    if [ "$rc" -eq 3 ]; then
+        echo "$os: probe stalled, no output for $stall minutes; stopped"
+        tail -20 "$log" >&2
+        rm -f "$log"
+        bad=1
+        return 0
+    fi
+    out=$(cat "$log"); rm -f "$log"
+    disk_full "$os" "$(os_host "$os")" "$out" "$(os_target "$os")"
+    if grep -qE '^SKIP\b' <<<"$out"; then
+        echo "$os: probe skipped (counted as failure)"
+        printf '%s\n' "$out"
+        bad=1
+        return 0
+    fi
+    if [ "$rc" -ne 0 ] || grep -qE '^FAIL\b' <<<"$out"; then
+        echo "$os: probe failed (exit $rc)"
+        printf '%s\n' "$out" | tail -40 >&2
+        bad=1
+        return 0
+    fi
+    printf '%s\n' "$out" | grep -E '^PASS\b' || true
+    echo "$os: probe $probe passed"
+    return 0
+}
 [ "$do_linux" = 1 ] && heal_disk linux "" "$repo/target"
 if [ "$do_linux" = 1 ] && [ "$do_test" = 1 ]; then
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
@@ -168,7 +209,10 @@ if [ "$do_mac" = 1 ]; then
         printf '%s\n' "$wgpu_paths" | head -20 | sed 's/^/  /'
         bad=1
     fi
-    if [ "$do_test" = 1 ]; then
+    if [ "$probe" = webkit ]; then
+        heal_disk macos "$host" "$rdir/target"
+        probe_report macos ssh "$host" "launchctl asuser \"\$(id -u)\" /bin/zsh -lc \"cd '$rdir' && ~/.cargo/bin/cargo test --test webkit_probe\""
+    elif [ "$do_test" = 1 ]; then
         # TERMURION_RECORD_METAL=1 records the Metal tests' frame hashes there and brings them back.
         record=""; [ "${TERMURION_RECORD_METAL:-}" = 1 ] && record="TERMURION_RECORD_METAL=1 "
         heal_disk macos "$host" "$rdir/target"
