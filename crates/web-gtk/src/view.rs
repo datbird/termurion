@@ -34,10 +34,52 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+pub fn use_offscreen_window_for_display_type(type_name: &str) -> bool {
+    type_name == "GdkWaylandDisplay"
+}
+
+fn is_wayland_display() -> bool {
+    gdk::Display::default().is_some_and(|d| use_offscreen_window_for_display_type(d.type_().name()))
+}
+
+#[derive(Clone)]
+pub enum HostWindow {
+    Offscreen(gtk::OffscreenWindow),
+    X11 {
+        window: gtk::Window,
+        surface: Rc<RefCell<Option<cairo::ImageSurface>>>,
+    },
+}
+
+impl HostWindow {
+    fn resize(&self, w: u32, h: u32) {
+        match self {
+            Self::Offscreen(win) => {
+                win.set_size_request(w as i32, h as i32);
+                win.resize(w as i32, h as i32);
+                win.queue_draw();
+            }
+            Self::X11 { window, .. } => {
+                window.set_size_request(w as i32, h as i32);
+                window.resize(w as i32, h as i32);
+                window.queue_draw();
+            }
+        }
+    }
+
+    fn destroy(&self) {
+        unsafe {
+            match self {
+                Self::Offscreen(win) => win.destroy(),
+                Self::X11 { window, .. } => window.destroy(),
+            }
+        }
+    }
+}
+
 pub struct View {
     pub id: u64,
-    pub window: gtk::Window,
-    pub surface: Rc<RefCell<Option<cairo::ImageSurface>>>,
+    pub host: HostWindow,
     pub webview: WebView,
     pub frames: Rc<RefCell<FrameBuffers>>,
     pub policy: Rc<RefCell<PolicyState>>,
@@ -94,34 +136,67 @@ impl View {
             webview.set_zoom_level(scale);
         }
 
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
-        window.set_decorated(false);
-        window.set_skip_taskbar_hint(true);
-        window.set_skip_pager_hint(true);
-        window.set_accept_focus(false);
-        window.set_type_hint(gdk::WindowTypeHint::Utility);
-        window.set_default_size(w as i32, h as i32);
-        window.set_size_request(w as i32, h as i32);
-        window.move_(-10000, -10000);
-        window.connect_realize(|win| {
-            if let Some(gw) = win.window() {
-                gw.set_override_redirect(true);
-            }
-            win.move_(-10000, -10000);
-        });
-        webview.set_size_request(w as i32, h as i32);
-        window.add(&webview);
-
         let frames = Rc::new(RefCell::new(FrameBuffers::new(id, w, h)));
-        let surface: Rc<RefCell<Option<cairo::ImageSurface>>> = Rc::new(RefCell::new(None));
-        let in_draw = Rc::new(Cell::new(false));
         let policy = Rc::new(RefCell::new(PolicyState::new()));
         let perms = Rc::new(RefCell::new(PermsState::new()));
         let schemes = env.schemes.clone();
 
         schemes::register_view(&schemes, webview.as_ptr() as usize, id, policy.clone());
+        webview.set_size_request(w as i32, h as i32);
 
-        {
+        let host = if is_wayland_display() {
+            let offscreen = gtk::OffscreenWindow::new();
+            offscreen.set_default_size(w as i32, h as i32);
+            offscreen.set_size_request(w as i32, h as i32);
+            offscreen.add(&webview);
+
+            let frames_cb = frames.clone();
+            let conn_cb = conn.clone();
+            let loop_cb = main_loop.clone();
+            offscreen.connect_damage_event(move |win, ev| {
+                let Some(surface) = win.surface() else {
+                    return glib::Propagation::Proceed.into();
+                };
+                let area = ev.area();
+                let (vw, vh) = frames_cb.borrow().size();
+                let x0 = area.x().max(0) as u32;
+                let y0 = area.y().max(0) as u32;
+                let x1 = area.x().saturating_add(area.width()).max(0) as u32;
+                let y1 = area.y().saturating_add(area.height()).max(0) as u32;
+                let x0 = x0.min(vw);
+                let y0 = y0.min(vh);
+                let x1 = x1.min(vw);
+                let y1 = y1.min(vh);
+                if x1 > x0 && y1 > y0 {
+                    let rect = [x0, y0, x1 - x0, y1 - y0];
+                    frames_cb.borrow_mut().on_damage(&surface, rect, |msg, fd| {
+                        crate::send_packet(&conn_cb, &loop_cb, msg, fd)
+                    });
+                }
+                glib::Propagation::Proceed.into()
+            });
+            offscreen.show_all();
+            HostWindow::Offscreen(offscreen)
+        } else {
+            let window = gtk::Window::new(gtk::WindowType::Toplevel);
+            window.set_decorated(false);
+            window.set_skip_taskbar_hint(true);
+            window.set_skip_pager_hint(true);
+            window.set_accept_focus(false);
+            window.set_type_hint(gdk::WindowTypeHint::Utility);
+            window.set_default_size(w as i32, h as i32);
+            window.set_size_request(w as i32, h as i32);
+            window.move_(-10000, -10000);
+            window.connect_realize(|win| {
+                if let Some(gw) = win.window() {
+                    gw.set_override_redirect(true);
+                }
+                win.move_(-10000, -10000);
+            });
+            window.add(&webview);
+
+            let surface: Rc<RefCell<Option<cairo::ImageSurface>>> = Rc::new(RefCell::new(None));
+            let in_draw = Rc::new(Cell::new(false));
             let frames_cb = frames.clone();
             let surf_cb = surface.clone();
             let in_draw_cb = in_draw.clone();
@@ -186,7 +261,9 @@ impl View {
                 }
                 glib::Propagation::Proceed
             });
-        }
+            window.show_all();
+            HostWindow::X11 { window, surface }
+        };
 
         policy::connect_signals(id, &webview, &policy, &conn, &main_loop);
         perms::connect_signals(id, &webview, &perms, &policy, &conn, &main_loop);
@@ -227,8 +304,6 @@ impl View {
             });
         }
 
-        window.show_all();
-
         crate::send_packet(
             &conn,
             &main_loop,
@@ -241,8 +316,7 @@ impl View {
 
         Self {
             id,
-            window,
-            surface,
+            host,
             webview,
             frames,
             policy,
@@ -254,7 +328,7 @@ impl View {
 
     pub fn call(
         id: u64,
-        window: &gtk::Window,
+        host: &HostWindow,
         webview: &WebView,
         frames: &Rc<RefCell<FrameBuffers>>,
         perms: &Rc<RefCell<PermsState>>,
@@ -289,10 +363,8 @@ impl View {
             }
             Op::Resize { w, h } => {
                 frames.borrow_mut().resize(w, h);
-                window.set_size_request(w as i32, h as i32);
                 webview.set_size_request(w as i32, h as i32);
-                window.resize(w as i32, h as i32);
-                window.queue_draw();
+                host.resize(w, h);
             }
             Op::SetVisible { on } => {
                 webview.set_visible(on);
@@ -340,18 +412,28 @@ impl View {
     }
 
     pub fn frame_ack(
-        surface: &Rc<RefCell<Option<cairo::ImageSurface>>>,
+        host: &HostWindow,
         frames: &Rc<RefCell<FrameBuffers>>,
         buf: u8,
         conn: &Rc<RefCell<Conn>>,
         main_loop: &glib::MainLoop,
     ) {
-        let img = surface.borrow().clone();
-        frames.borrow_mut().on_ack(
-            buf,
-            img.as_deref(),
-            |msg, fd| crate::send_packet(conn, main_loop, msg, fd),
-        );
+        match host {
+            HostWindow::Offscreen(offscreen) => {
+                let surface = offscreen.surface();
+                frames.borrow_mut().on_ack(buf, surface.as_ref(), |msg, fd| {
+                    crate::send_packet(conn, main_loop, msg, fd)
+                });
+            }
+            HostWindow::X11 { surface, .. } => {
+                let img = surface.borrow().clone();
+                frames.borrow_mut().on_ack(
+                    buf,
+                    img.as_deref(),
+                    |msg, fd| crate::send_packet(conn, main_loop, msg, fd),
+                );
+            }
+        }
     }
 
     fn cleanup(&mut self) {
@@ -362,9 +444,7 @@ impl View {
         policy::close_view(&self.policy);
         schemes::close_view(&self.schemes, self.webview.as_ptr() as usize, self.id);
         perms::close_view(&self.perms);
-        unsafe {
-            self.window.destroy();
-        }
+        self.host.destroy();
     }
 
     pub fn close(mut self) {

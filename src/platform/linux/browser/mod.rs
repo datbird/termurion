@@ -1966,7 +1966,8 @@ mod tests {
             Some(Event::FileRedirect { view: 7, .. })
         ));
 
-        // 4. Normal https navigation under open nav_gate answers Use + Starting + Loading(true).
+        // 4. Normal https navigation under open nav_gate answers Use without emitting premature
+        //    Loading(true) or Starting (LoadEvent::Started emits those for main-frame loads only).
         assert!(helper::process_helper_packet(
             &helper,
             &mut hello_ok,
@@ -1997,13 +1998,38 @@ mod tests {
                 answer: AnswerWire::Policy { act: PolicyActWire::Use },
             }
         ));
+        assert!(rx.try_recv().is_err(), "decide_policy Use must not emit Event::Loading(true)");
+
+        // Helper's LoadEvent::Started / Finished forward Starting and Loading(true/false).
+        for ev in [
+            EventWire::Starting {
+                url: "https://example.test/ok".into(),
+                kind: 0,
+                user: false,
+                redirect: false,
+                nav: 13,
+            },
+            EventWire::Loading { loading: true },
+            EventWire::Loading { loading: false },
+        ] {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event { view: 7, ev },
+                Vec::new(),
+            ));
+        }
         assert!(matches!(
             rx.try_recv().expect("starting event").event,
             Some(Event::Starting { view: 7, nav: 13, .. })
         ));
         assert!(matches!(
-            rx.try_recv().expect("loading event").event,
+            rx.try_recv().expect("loading true event").event,
             Some(Event::Loading(7, true))
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("loading false event").event,
+            Some(Event::Loading(7, false))
         ));
         drop(view);
     }

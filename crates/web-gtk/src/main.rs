@@ -324,14 +324,14 @@ mod linux {
                     st.views.get(&view).map(|v| {
                         (
                             v.webview.clone(),
-                            v.window.clone(),
+                            v.host.clone(),
                             v.frames.clone(),
                             v.perms.clone(),
                         )
                     })
                 };
-                if let Some((wv, window, frames, perms)) = target {
-                    View::call(view, &window, &wv, &frames, &perms, token, op, conn, main_loop);
+                if let Some((wv, host, frames, perms)) = target {
+                    View::call(view, &host, &wv, &frames, &perms, token, op, conn, main_loop);
                 }
                 true
             }
@@ -351,7 +351,9 @@ mod linux {
                 };
                 if let Some((pol, prms, sch)) = target {
                     match answer {
-                        AnswerWire::Policy { act } => policy::answer_policy(&pol, token, act),
+                        AnswerWire::Policy { act } => {
+                            policy::answer_policy(view, &pol, token, act, conn, main_loop);
+                        }
                         AnswerWire::RequestContinue
                         | AnswerWire::RequestBlock
                         | AnswerWire::RequestRespond { .. } => {
@@ -373,10 +375,10 @@ mod linux {
                     let st = state.borrow();
                     st.views
                         .get(&view)
-                        .map(|v| (v.surface.clone(), v.frames.clone()))
+                        .map(|v| (v.host.clone(), v.frames.clone()))
                 };
-                if let Some((surface, frames)) = target {
-                    View::frame_ack(&surface, &frames, buf, conn, main_loop);
+                if let Some((host, frames)) = target {
+                    View::frame_ack(&host, &frames, buf, conn, main_loop);
                 }
                 true
             }
@@ -573,6 +575,12 @@ mod linux {
             assert_eq!(format_proxy_uri("bad:host", 8080), None);
             assert_eq!(format_proxy_uri("host\0evil", 8080), None);
             assert_eq!(format_proxy_uri("bad host", 8080), None);
+        }
+
+        #[test]
+        fn display_backend_selects_offscreen_on_wayland() {
+            assert!(super::view::use_offscreen_window_for_display_type("GdkWaylandDisplay"));
+            assert!(!super::view::use_offscreen_window_for_display_type("GdkX11Display"));
         }
     }
 }

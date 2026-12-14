@@ -1271,12 +1271,129 @@ mod linux {
         Ok(())
     }
 
+    fn test_iframe_navigation_does_not_stick_loading() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let (sub2_tx, sub2_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                if let Ok(mut s) = stream {
+                    let mut req = [0u8; 2048];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    let body = if line.starts_with("GET /sub1 ") {
+                        "<!doctype html><script>setTimeout(()=>location='/sub2',50)</script>"
+                    } else if line.starts_with("GET /sub2 ") {
+                        let _ = sub2_tx.send(());
+                        "<!doctype html><p>sub2</p>"
+                    } else {
+                        "<!doctype html><title>main</title><iframe src=\"/sub1\"></iframe>"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+        let main_url = format!("http://127.0.0.1:{port}/");
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: main_url.clone() },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut starting_urls = Vec::new();
+        let mut last_loading: Option<bool> = None;
+        let mut got_nav = false;
+        let mut saw_sub2_policy = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, info } } => {
+                    if info.target.ends_with("/sub2") {
+                        saw_sub2_policy = true;
+                    }
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Starting { url, .. } } => {
+                    starting_urls.push(url);
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Loading { loading } } => {
+                    last_loading = Some(loading);
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if got_nav && saw_sub2_policy && sub2_rx.try_recv().is_ok() {
+                break;
+            }
+        }
+        let settle_until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < settle_until {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                match msg {
+                    FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                        h.send_msg(&ToHelper::Answer {
+                            view: 1,
+                            token,
+                            answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                        })?;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::Starting { url, .. } } => {
+                        starting_urls.push(url);
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::Loading { loading } } => {
+                        last_loading = Some(loading);
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(srv);
+
+        if !got_nav || !saw_sub2_policy {
+            return Err(format!("incomplete iframe test (got_nav={got_nav}, sub2={saw_sub2_policy})"));
+        }
+        if starting_urls != vec![main_url] {
+            return Err(format!("expected Starting only for main page, got {starting_urls:?}"));
+        }
+        if last_loading != Some(false) {
+            return Err(format!("expected Loading to end at Some(false), got {last_loading:?}"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 13] = [
+        let tests: [(&str, fn() -> Result<(), String>); 14] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
@@ -1290,6 +1407,7 @@ mod linux {
             ("web_gtk::live::camera_request_waits_for_the_app", test_camera_request_waits_for_the_app),
             ("web_gtk::live::mute_silences_media", test_mute_silences_media),
             ("web_gtk::live::web_process_crash_is_reported", test_web_process_crash_is_reported),
+            ("web_gtk::live::iframe_navigation_does_not_stick_loading", test_iframe_navigation_does_not_stick_loading),
         ];
         let mut failed = 0;
         for (name, f) in tests {

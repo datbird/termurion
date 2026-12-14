@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use glib::prelude::*;
@@ -20,14 +20,25 @@ pub const PROCESS_RENDER_EXITED: i32 = 1;
 pub struct HeldPolicy {
     pub decision: PolicyDecision,
     pub target: String,
+    pub user: bool,
+    pub redirect: bool,
+    pub nav: u64,
     pub new_window: bool,
+}
+
+#[derive(Clone)]
+pub struct ApprovedNav {
+    pub target: String,
+    pub user: bool,
+    pub nav: u64,
 }
 
 pub struct PolicyState {
     next_token: u64,
     next_nav: u64,
     pub current_nav: Option<u64>,
-    pub pending_nav: Option<u64>,
+    pub in_main_provisional: bool,
+    pub approved_navs: VecDeque<ApprovedNav>,
     pub pending_doc_url: Option<String>,
     pub last_http_status: Option<i32>,
     pub load_failed: bool,
@@ -44,7 +55,8 @@ impl PolicyState {
             next_token: 1,
             next_nav: 1,
             current_nav: None,
-            pending_nav: None,
+            in_main_provisional: false,
+            approved_navs: VecDeque::new(),
             pending_doc_url: None,
             last_http_status: None,
             load_failed: false,
@@ -135,12 +147,10 @@ pub fn connect_signals(
                     } else {
                         let nav = if new_window {
                             0
-                        } else if redirect {
-                            st.current_nav.or(st.pending_nav).unwrap_or_else(|| st.alloc_nav())
+                        } else if redirect && st.in_main_provisional {
+                            st.current_nav.unwrap_or_else(|| st.alloc_nav())
                         } else {
-                            let n = st.alloc_nav();
-                            st.pending_nav = Some(n);
-                            n
+                            st.alloc_nav()
                         };
                         let token = st.alloc_token();
                         st.held.insert(
@@ -148,6 +158,9 @@ pub fn connect_signals(
                             HeldPolicy {
                                 decision: decision.clone(),
                                 target: target.clone(),
+                                user,
+                                redirect,
+                                nav,
                                 new_window,
                             },
                         );
@@ -216,9 +229,27 @@ pub fn connect_signals(
         let loop_cb = main_loop.clone();
         webview.connect_load_changed(move |wv, ev| match ev {
             LoadEvent::Started => {
-                let emit_loading = {
+                let (starting, emit_loading) = {
                     let mut st = st_cb.borrow_mut();
-                    let nav = st.pending_nav.take().unwrap_or_else(|| st.alloc_nav());
+                    let approved = st.approved_navs.pop_back();
+                    st.approved_navs.clear();
+                    st.in_main_provisional = true;
+                    let (nav, starting) = match approved {
+                        Some(a) => {
+                            let url = truncate_bytes(&a.target, MAX_URL);
+                            st.pending_doc_url = Some(a.target);
+                            (a.nav, Some((url, a.user, a.nav)))
+                        }
+                        None => {
+                            let nav = st.alloc_nav();
+                            let url = wv
+                                .uri()
+                                .map(|s| truncate_bytes(&s, MAX_URL))
+                                .filter(|s| !s.is_empty());
+                            st.pending_doc_url = url.clone();
+                            (nav, url.map(|u| (u, false, nav)))
+                        }
+                    };
                     st.current_nav = Some(nav);
                     st.last_http_status = None;
                     st.load_failed = false;
@@ -226,8 +257,25 @@ pub fn connect_signals(
                     st.auth_cancelled = false;
                     let changed = st.last_loading != Some(true);
                     st.last_loading = Some(true);
-                    changed
+                    (starting, changed)
                 };
+                if let Some((url, user, nav)) = starting {
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: view_id,
+                            ev: EventWire::Starting {
+                                url,
+                                kind: 0,
+                                user,
+                                redirect: false,
+                                nav,
+                            },
+                        },
+                        None,
+                    );
+                }
                 if emit_loading {
                     crate::send_packet(
                         &conn_cb,
@@ -258,6 +306,9 @@ pub fn connect_signals(
                 let forward = wv.can_go_forward();
                 let (nav, hist_changed) = {
                     let mut st = st_cb.borrow_mut();
+                    st.in_main_provisional = false;
+                    st.pending_doc_url = None;
+                    st.approved_navs.clear();
                     let changed = st.last_history != Some((back, forward));
                     st.last_history = Some((back, forward));
                     (st.current_nav.unwrap_or(0), changed)
@@ -295,7 +346,9 @@ pub fn connect_signals(
             LoadEvent::Finished => {
                 let finish = {
                     let mut st = st_cb.borrow_mut();
+                    st.in_main_provisional = false;
                     st.pending_doc_url = None;
+                    st.approved_navs.clear();
                     if st.load_failed {
                         None
                     } else {
@@ -346,7 +399,9 @@ pub fn connect_signals(
         webview.connect_load_failed(move |_wv, _ev, failing_uri, err| {
             let emit = {
                 let mut st = st_cb.borrow_mut();
+                st.in_main_provisional = false;
                 st.pending_doc_url = None;
+                st.approved_navs.clear();
                 if st.load_failed {
                     None
                 } else {
@@ -405,7 +460,9 @@ pub fn connect_signals(
         webview.connect_load_failed_with_tls_errors(move |_wv, failing_uri, _cert, _flags| {
             let nav = {
                 let mut st = st_cb.borrow_mut();
+                st.in_main_provisional = false;
                 st.pending_doc_url = None;
+                st.approved_navs.clear();
                 st.cert_failed = true;
                 st.load_failed = true;
                 st.last_loading = Some(false);
@@ -443,7 +500,7 @@ pub fn connect_signals(
         let st_cb = state.clone();
         let conn_cb = conn.clone();
         let loop_cb = main_loop.clone();
-        webview.connect_estimated_load_progress_notify(move |wv| {
+        webview.connect_is_loading_notify(move |wv| {
             let loading = wv.is_loading();
             let changed = {
                 let mut st = st_cb.borrow_mut();
@@ -510,7 +567,9 @@ pub fn connect_signals(
         webview.connect_web_process_terminated(move |_wv, _reason| {
             {
                 let mut st = st_cb.borrow_mut();
+                st.in_main_provisional = false;
                 st.pending_doc_url = None;
+                st.approved_navs.clear();
             }
             crate::send_packet(
                 &conn_cb,
@@ -560,21 +619,60 @@ pub fn connect_signals(
     }
 }
 
-pub fn answer_policy(state: &Rc<RefCell<PolicyState>>, token: u64, act: PolicyActWire) {
-    let held = {
+pub fn answer_policy(
+    view_id: u64,
+    state: &Rc<RefCell<PolicyState>>,
+    token: u64,
+    act: PolicyActWire,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let (held, redirect_starting) = {
         let mut st = state.borrow_mut();
         let removed = st.held.remove(&token);
+        let mut redir_ev = None;
         if let Some(ref h) = removed
             && act == PolicyActWire::Use
             && !h.new_window
         {
-            st.pending_doc_url = Some(h.target.clone());
+            if h.redirect {
+                if st.in_main_provisional {
+                    st.pending_doc_url = Some(h.target.clone());
+                    redir_ev = Some((truncate_bytes(&h.target, MAX_URL), h.user, h.nav));
+                }
+            } else {
+                if st.approved_navs.len() >= MAX_HELD_POLICY {
+                    st.approved_navs.pop_front();
+                }
+                st.approved_navs.push_back(ApprovedNav {
+                    target: h.target.clone(),
+                    user: h.user,
+                    nav: h.nav,
+                });
+            }
         }
-        removed
+        (removed, redir_ev)
     };
     let Some(h) = held else {
         return;
     };
+    if let Some((url, user, nav)) = redirect_starting {
+        crate::send_packet(
+            conn,
+            main_loop,
+            &FromHelper::Event {
+                view: view_id,
+                ev: EventWire::Starting {
+                    url,
+                    kind: 0,
+                    user,
+                    redirect: true,
+                    nav,
+                },
+            },
+            None,
+        );
+    }
     match act {
         PolicyActWire::Use => h.decision.use_(),
         PolicyActWire::Ignore | PolicyActWire::Park => h.decision.ignore(),
@@ -584,7 +682,9 @@ pub fn answer_policy(state: &Rc<RefCell<PolicyState>>, token: u64, act: PolicyAc
 pub fn close_view(state: &Rc<RefCell<PolicyState>>) {
     let drained: Vec<HeldPolicy> = {
         let mut st = state.borrow_mut();
+        st.in_main_provisional = false;
         st.pending_doc_url = None;
+        st.approved_navs.clear();
         st.held.drain().map(|(_, h)| h).collect()
     };
     for h in drained {

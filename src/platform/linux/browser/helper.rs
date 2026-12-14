@@ -1075,20 +1075,7 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
                     .then_some(Event::FileRedirect { view, uri: capped });
                 (PolicyActWire::Ignore, ev.into_iter().collect())
             } else {
-                (
-                    PolicyActWire::Use,
-                    vec![
-                        Event::Starting {
-                            view,
-                            url: capped,
-                            kind: 0,
-                            user: info.user,
-                            redirect: info.redirect,
-                            nav: nav_id,
-                        },
-                        Event::Loading(view, true),
-                    ],
-                )
+                (PolicyActWire::Use, Vec::new())
             }
         }
     }
