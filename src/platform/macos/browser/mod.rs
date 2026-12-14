@@ -1575,6 +1575,29 @@ mod tests {
     }
 
     #[test]
+    fn wrap_eval_secret_nsstring_sets_async_call_flag() {
+        let sync = crate::pwm::Secret::new("const x = 40; x + 2".to_string());
+        let (sync_async, sync_ns) = world::wrap_eval_secret_nsstring(&sync).unwrap();
+        assert!(!sync_async);
+        assert_eq!(sync_ns.to_string(), "const x = 40; x + 2");
+
+        let expr = crate::pwm::Secret::new("1 + 2".to_string());
+        let (expr_async, expr_ns) = world::wrap_eval_secret_nsstring(&expr).unwrap();
+        assert!(expr_async);
+        assert_eq!(expr_ns.to_string(), "return 1 + 2");
+
+        let async_body = crate::pwm::Secret::new(
+            "const x = 21; return await Promise.resolve(x * 2);".to_string(),
+        );
+        let (body_async, body_ns) = world::wrap_eval_secret_nsstring(&async_body).unwrap();
+        assert!(body_async);
+        assert_eq!(
+            body_ns.to_string(),
+            "const x = 21; return await Promise.resolve(x * 2);"
+        );
+    }
+
+    #[test]
     fn origin_of_frame_info_formats_ports() {
         assert_eq!(world::format_origin("https", "example.com", 0), "https://example.com");
         assert_eq!(world::format_origin("https", "example.com", 443), "https://example.com");

@@ -550,11 +550,15 @@ pub fn wrap_async_body(script: &str) -> String {
     }
 }
 
-/// Builds an `NSString` for `callAsyncJavaScript` directly from the `Secret` buffer without
-/// creating an unzeroed Rust `String` copy of the secret.
-pub fn wrap_eval_secret_nsstring(script: &Secret) -> Option<Retained<NSString>> {
+/// Builds an `(async_call, body)` pair directly from the `Secret` buffer without
+/// creating an unzeroed Rust `String` copy of the secret. `async_call` is `false` for
+/// synchronous programs (`JsKind::SyncProgram`) so `eval_in_world_secret` routes them to
+/// `evaluateJavaScript_inFrame_inContentWorld_completionHandler` and returns their completion
+/// value instead of `undefined`.
+pub fn wrap_eval_secret_nsstring(script: &Secret) -> Option<(bool, Retained<NSString>)> {
     let stripped = crate::browser_js::strip_leading_comments(script.expose()).trim();
     let kind = classify_js(script.expose());
+    let async_call = !matches!(kind, JsKind::SyncProgram);
     let mut buf = Secret::new(String::with_capacity(7 + stripped.len()));
     match kind {
         JsKind::Empty => buf.push_str("return null;"),
@@ -580,7 +584,7 @@ pub fn wrap_eval_secret_nsstring(script: &Secret) -> Option<Retained<NSString>> 
         })
     };
     drop(buf);
-    ns
+    ns.map(|s| (async_call, s))
 }
 
 pub fn add_user_script(
@@ -1119,7 +1123,7 @@ pub fn eval_in_world_secret(
         });
         return;
     };
-    let Some(body_ns) = wrap_eval_secret_nsstring(script) else {
+    let Some((async_call, body_ns)) = wrap_eval_secret_nsstring(script) else {
         poster.post(Event::ScriptDone {
             view: view_id,
             token,
@@ -1135,7 +1139,7 @@ pub fn eval_in_world_secret(
         frame,
         &world,
         &body_ns,
-        true,
+        async_call,
         MAX_EVAL_WORLD_RESULT,
         token,
     );

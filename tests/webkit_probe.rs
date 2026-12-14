@@ -1195,6 +1195,17 @@ mod macos {
                 return Err("eval_in_world async statement failed".to_string());
             }
 
+            // eval_in_world_secret SyncProgram must return its completion value, not undefined.
+            let t_sec_sync = h.tok();
+            let sec_sync = Secret::new("const sx = 40; sx + 2".to_string());
+            view.eval_in_world_secret(None, &sec_sync, t_sec_sync);
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_sec_sync)) {
+                return Err("eval_in_world_secret sync program timed out".to_string());
+            }
+            if h.script_done.remove(&t_sec_sync).unwrap()? != "42" {
+                return Err("eval_in_world_secret sync program failed".to_string());
+            }
+
             // execute_script.
             let t_exec = h.tok();
             view.execute_script("const s = 'exec'; s + 'ok'", t_exec);
