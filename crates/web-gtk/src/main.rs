@@ -119,16 +119,20 @@ mod linux {
                 views: HashMap::new(),
             }
         }
-    }
 
-    impl Drop for AppState {
-        fn drop(&mut self) {
+        fn shutdown(&mut self) {
             let views: Vec<View> = self.views.drain().map(|(_, v)| v).collect();
             for v in views {
                 v.close();
             }
             self.envs.clear();
             view::cleanup_owned_print_dir();
+        }
+    }
+
+    impl Drop for AppState {
+        fn drop(&mut self) {
+            self.shutdown();
         }
     }
 
@@ -183,32 +187,38 @@ mod linux {
             return 0;
         }
 
-        {
-            let state_to = state.clone();
+        let timeout_id = {
+            let state_to = Rc::downgrade(&state);
             let loop_to = main_loop.clone();
             glib::timeout_add_local_once(Duration::from_secs(5), move || {
-                let mut st = state_to.borrow_mut();
+                let Some(state_rc) = state_to.upgrade() else {
+                    return;
+                };
+                let mut st = state_rc.borrow_mut();
                 if !st.greeted {
                     st.exit_code = 4;
                     st.views.clear();
                     loop_to.quit();
                 }
-            });
-        }
+            })
+        };
 
-        {
+        let io_id = {
             let conn_io = conn.clone();
-            let state_io = state.clone();
+            let state_io = Rc::downgrade(&state);
             let loop_io = main_loop.clone();
             let raw_fd = conn.borrow().raw_fd();
             glib::unix_fd_add_local(
                 raw_fd,
                 glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
                 move |_fd, cond| {
+                    let Some(state_rc) = state_io.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
                     if conn_io.borrow().has_pending_out()
                         && conn_io.borrow_mut().flush() == SendOutcome::Closed
                     {
-                        state_io.borrow_mut().views.clear();
+                        state_rc.borrow_mut().views.clear();
                         loop_io.quit();
                         return glib::ControlFlow::Break;
                     }
@@ -216,7 +226,7 @@ mod linux {
                     let mut msgs = Vec::new();
                     let outcome = conn_io.borrow().recv_batch(&mut msgs);
                     if outcome == RecvOutcome::QuitClean {
-                        state_io.borrow_mut().views.clear();
+                        state_rc.borrow_mut().views.clear();
                         loop_io.quit();
                         return glib::ControlFlow::Break;
                     }
@@ -224,13 +234,13 @@ mod linux {
                         && (cond.contains(glib::IOCondition::HUP)
                             || cond.contains(glib::IOCondition::ERR))
                     {
-                        state_io.borrow_mut().views.clear();
+                        state_rc.borrow_mut().views.clear();
                         loop_io.quit();
                         return glib::ControlFlow::Break;
                     }
 
                     for (msg, fd) in msgs {
-                        if !handle_msg(msg, fd, &state_io, &conn_io, &loop_io) {
+                        if !handle_msg(msg, fd, &state_rc, &conn_io, &loop_io) {
                             loop_io.quit();
                             return glib::ControlFlow::Break;
                         }
@@ -238,10 +248,18 @@ mod linux {
 
                     glib::ControlFlow::Continue
                 },
-            );
-        }
+            )
+        };
 
         main_loop.run();
+        let main_ctx = glib::MainContext::default();
+        if main_ctx.find_source_by_id(&timeout_id).is_some() {
+            timeout_id.remove();
+        }
+        if main_ctx.find_source_by_id(&io_id).is_some() {
+            io_id.remove();
+        }
+        state.borrow_mut().shutdown();
         let exit_code = state.borrow().exit_code;
         exit_code
     }

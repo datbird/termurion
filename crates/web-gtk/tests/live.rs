@@ -1703,10 +1703,25 @@ mod linux {
             return Err("did not receive print PDF blob".to_string());
         }
 
+        let child_pid = h.child.id();
         h.send_msg(&ToHelper::Quit)?;
         let code = h.wait_exit(Duration::from_secs(3))?;
         if code != 0 {
             return Err(format!("expected exit 0, got {code}"));
+        }
+        let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
+            .and_then(|d| {
+                let s = d.to_str()?;
+                (!s.is_empty() && !s.contains('\0') && std::path::Path::new(s).is_absolute())
+                    .then(|| std::path::PathBuf::from(s))
+            })
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let print_dir = runtime_base.join(format!("termurion-print-{child_pid}"));
+        if print_dir.exists() {
+            return Err(format!(
+                "print dir {} still exists after sub-5s helper exit",
+                print_dir.display()
+            ));
         }
         Ok(())
     }
