@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,27 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_PENDING_ACKS: usize = 128;
 const MAX_PENDING_BLOBS: usize = 256;
 const MAX_PENDING_CALLS: usize = 1024;
+pub(crate) const MAX_PRINT_THREADS: usize = 4;
+
+static PRINT_THREADS: AtomicUsize = AtomicUsize::new(0);
+static PRINT_CAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct PrintThreadSlot;
+
+impl Drop for PrintThreadSlot {
+    fn drop(&mut self) {
+        PRINT_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn try_acquire_print_slot() -> Option<PrintThreadSlot> {
+    PRINT_THREADS
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            (n < MAX_PRINT_THREADS).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| PrintThreadSlot)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingKey {
@@ -1928,20 +1949,25 @@ pub(crate) fn process_helper_packet(
                     if let Ok(bytes) = result
                         && bytes.starts_with(b"%PDF-")
                     {
-                        let _ = std::thread::Builder::new()
-                            .name("web-gtk-print".into())
-                            .spawn(move || {
-                                let mut setup = crate::platform::linux::print::Setup::default();
-                                if crate::platform::linux::print::print_pdf(
-                                    "Web Page",
-                                    &mut setup,
-                                    &bytes,
-                                )
-                                .is_err()
-                                {
-                                    crate::rlog!("webhost: browser print failed");
-                                }
-                            });
+                        if let Some(slot) = try_acquire_print_slot() {
+                            let _ = std::thread::Builder::new()
+                                .name("web-gtk-print".into())
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    let mut setup = crate::platform::linux::print::Setup::default();
+                                    if crate::platform::linux::print::print_pdf(
+                                        "Web Page",
+                                        &mut setup,
+                                        &bytes,
+                                    )
+                                    .is_err()
+                                    {
+                                        crate::rlog!("webhost: browser print failed");
+                                    }
+                                });
+                        } else if !PRINT_CAP_LOGGED.swap(true, Ordering::Relaxed) {
+                            crate::dlog!("webhost: print concurrency limit reached, dropping print job");
+                        }
                     }
                 }
             }

@@ -121,6 +121,17 @@ mod linux {
         }
     }
 
+    impl Drop for AppState {
+        fn drop(&mut self) {
+            let views: Vec<View> = self.views.drain().map(|(_, v)| v).collect();
+            for v in views {
+                v.close();
+            }
+            self.envs.clear();
+            view::cleanup_owned_print_dir();
+        }
+    }
+
     pub fn run() -> i32 {
         let mut args = std::env::args().skip(1);
         if let Some(arg) = args.next() {
@@ -334,12 +345,13 @@ mod linux {
                             v.perms.clone(),
                             v.downloads.clone(),
                             v.adblock.clone(),
+                            v.prints.clone(),
                         )
                     })
                 };
-                if let Some((wv, dm, host, frames, perms, dl, ab)) = target {
+                if let Some((wv, dm, host, frames, perms, dl, ab, pr)) = target {
                     View::call(
-                        view, &host, &wv, &dm, &frames, &perms, &dl, &ab, token, op, fd, conn,
+                        view, &host, &wv, &dm, &frames, &perms, &dl, &ab, &pr, token, op, fd, conn,
                         main_loop,
                     );
                 }

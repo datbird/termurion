@@ -2344,4 +2344,29 @@ mod tests {
             Some(Event::Extensions { view: 13, list: Vec::new() })
         );
     }
+
+    #[test]
+    fn print_thread_slot_cap_and_raii_release() {
+        let mut slots = Vec::new();
+        for _ in 0..helper::MAX_PRINT_THREADS {
+            slots.push(helper::try_acquire_print_slot().expect("slot within cap"));
+        }
+        assert!(helper::try_acquire_print_slot().is_none(), "must cap at MAX_PRINT_THREADS");
+        slots.pop();
+        let reacquired = helper::try_acquire_print_slot().expect("slot released on drop");
+        slots.push(reacquired);
+        assert!(helper::try_acquire_print_slot().is_none(), "cap enforced again");
+
+        // Verify panic inside worker still releases the slot via RAII Drop.
+        slots.pop();
+        let slot_for_panic = helper::try_acquire_print_slot().expect("slot for panic test");
+        let handle = std::thread::spawn(move || {
+            let _guard = slot_for_panic;
+            panic!("simulated print worker panic");
+        });
+        assert!(handle.join().is_err());
+        let after_panic = helper::try_acquire_print_slot().expect("slot released after panic");
+        drop(after_panic);
+        drop(slots);
+    }
 }

@@ -1,8 +1,11 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use glib::prelude::*;
 use gtk::prelude::*;
@@ -25,7 +28,51 @@ use crate::schemes::{self, SchemeRegistry};
 
 pub const LINUX_EXTENSIONS_NOTICE: &str = "Browser extensions are not available on Linux yet";
 const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INFLIGHT_PRINTS: usize = 8;
 static PRINT_SEQ: AtomicU64 = AtomicU64::new(1);
+static PRINT_DIR_OWNED: AtomicBool = AtomicBool::new(false);
+
+pub struct ActivePrint {
+    op: Option<PrintOperation>,
+    done: Rc<Cell<bool>>,
+    pdf_path: PathBuf,
+}
+
+pub type PrintRegistry = HashMap<u64, ActivePrint>;
+
+pub fn print_dir_in(base: &Path, pid: u32) -> PathBuf {
+    base.join(format!("termurion-print-{pid}"))
+}
+
+pub fn cleanup_print_dir_in(base: &Path, pid: u32) {
+    let dir = print_dir_in(base, pid);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+pub fn cleanup_owned_print_dir() {
+    if PRINT_DIR_OWNED.swap(false, Ordering::SeqCst) {
+        cleanup_print_dir_in(&adblock::runtime_temp_base(), std::process::id());
+    }
+}
+
+pub fn cleanup_prints(prints: &Rc<RefCell<PrintRegistry>>) {
+    let drained: Vec<ActivePrint> = prints.borrow_mut().drain().map(|(_, j)| j).collect();
+    for mut job in drained {
+        job.done.set(true);
+        job.op.take();
+        let _ = std::fs::remove_file(&job.pdf_path);
+    }
+}
 
 pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -99,6 +146,7 @@ pub struct View {
     pub schemes: Rc<RefCell<SchemeRegistry>>,
     pub downloads: Rc<RefCell<DownloadRegistry>>,
     pub adblock: Rc<RefCell<AdblockState>>,
+    pub prints: Rc<RefCell<PrintRegistry>>,
     closed: bool,
 }
 
@@ -156,6 +204,7 @@ impl View {
         let schemes = env.schemes.clone();
         let downloads = env.downloads.clone();
         let adblock = env.adblock.clone();
+        let prints = Rc::new(RefCell::new(HashMap::new()));
 
         schemes::register_view(&schemes, webview.as_ptr() as usize, id, policy.clone());
         downloads::ensure_connected(&env.context, &downloads, &conn, &main_loop);
@@ -344,6 +393,7 @@ impl View {
             schemes,
             downloads,
             adblock,
+            prints,
             closed: false,
         }
     }
@@ -357,6 +407,7 @@ impl View {
         perms: &Rc<RefCell<PermsState>>,
         downloads: &Rc<RefCell<DownloadRegistry>>,
         adblock: &Rc<RefCell<AdblockState>>,
+        prints: &Rc<RefCell<PrintRegistry>>,
         token: u64,
         op: Op,
         fd: Option<OwnedFd>,
@@ -473,7 +524,7 @@ impl View {
                 capture_view(id, webview, frames, token, jpeg, conn, main_loop);
             }
             Op::PrintPdf => {
-                print_view_pdf(id, webview, token, conn, main_loop);
+                print_view_pdf(id, webview, prints, token, conn, main_loop);
             }
             Op::SetMuted { on } => {
                 webview.set_is_muted(on);
@@ -549,6 +600,7 @@ impl View {
         schemes::close_view(&self.schemes, self.webview.as_ptr() as usize, self.id);
         downloads::close_view(&self.downloads, self.webview.as_ptr() as usize, self.id);
         adblock::close_view(&self.adblock, self.id);
+        cleanup_prints(&self.prints);
         perms::close_view(&self.perms);
         self.host.destroy();
     }
@@ -731,15 +783,24 @@ fn read_regular_bounded(path: &std::path::Path, max_len: usize) -> Result<Vec<u8
 fn print_view_pdf(
     id: u64,
     webview: &WebView,
+    prints: &Rc<RefCell<PrintRegistry>>,
     token: u64,
     conn: &Rc<RefCell<Conn>>,
     main_loop: &glib::MainLoop,
 ) {
-    let dir = adblock::runtime_temp_base().join(format!("termurion-print-{}", std::process::id()));
+    {
+        let st = prints.borrow();
+        if st.len() >= MAX_INFLIGHT_PRINTS || st.contains_key(&token) {
+            send_blob_err(id, token, "too many pending print jobs", conn, main_loop);
+            return;
+        }
+    }
+    let dir = print_dir_in(&adblock::runtime_temp_base(), std::process::id());
     if !adblock::ensure_private_dir(&dir) {
         send_blob_err(id, token, "print directory unavailable", conn, main_loop);
         return;
     }
+    PRINT_DIR_OWNED.store(true, Ordering::SeqCst);
     let seq = PRINT_SEQ.fetch_add(1, Ordering::Relaxed);
     let pdf_path = dir.join(format!("print-{id}-{token}-{seq}.pdf"));
     let _ = std::fs::remove_file(&pdf_path);
@@ -753,20 +814,31 @@ fn print_view_pdf(
     let print_op = PrintOperation::new(webview);
     print_op.set_print_settings(&settings);
 
-    let op_holder = Rc::new(RefCell::new(Some(print_op.clone())));
     let done = Rc::new(Cell::new(false));
+    prints.borrow_mut().insert(
+        token,
+        ActivePrint {
+            op: Some(print_op.clone()),
+            done: done.clone(),
+            pdf_path: pdf_path.clone(),
+        },
+    );
 
     {
-        let op_fin = op_holder.clone();
+        let prints_weak = Rc::downgrade(prints);
         let done_fin = done.clone();
         let path_fin = pdf_path.clone();
         let conn_fin = conn.clone();
         let loop_fin = main_loop.clone();
         print_op.connect_finished(move |_| {
+            if let Some(reg) = prints_weak.upgrade()
+                && let Some(mut job) = reg.borrow_mut().remove(&token)
+            {
+                job.op.take();
+            }
             if done_fin.replace(true) {
                 return;
             }
-            op_fin.borrow_mut().take();
             let res = read_regular_bounded(&path_fin, MAX_BLOB);
             let _ = std::fs::remove_file(&path_fin);
             match res {
@@ -785,20 +857,73 @@ fn print_view_pdf(
     }
 
     {
-        let op_fail = op_holder.clone();
+        let prints_weak = Rc::downgrade(prints);
         let done_fail = done.clone();
         let path_fail = pdf_path.clone();
         let conn_fail = conn.clone();
         let loop_fail = main_loop.clone();
         print_op.connect_failed(move |_, _| {
+            if let Some(reg) = prints_weak.upgrade()
+                && let Some(mut job) = reg.borrow_mut().remove(&token)
+            {
+                job.op.take();
+            }
             if done_fail.replace(true) {
                 return;
             }
-            op_fail.borrow_mut().take();
             let _ = std::fs::remove_file(&path_fail);
             send_blob_err(id, token, "print failed", &conn_fail, &loop_fail);
         });
     }
 
     print_op.print();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_cleanup_removes_inflight_pdfs_and_owned_dir() {
+        let base = std::env::temp_dir().join(format!("termurion-print-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = print_dir_in(&base, std::process::id());
+        assert!(adblock::ensure_private_dir(&dir));
+
+        let pdf1 = dir.join("print-1-1-1.pdf");
+        let pdf2 = dir.join("print-1-2-2.pdf");
+        std::fs::write(&pdf1, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&pdf2, b"%PDF-1.4\n").unwrap();
+
+        let prints: Rc<RefCell<PrintRegistry>> = Rc::new(RefCell::new(HashMap::new()));
+        let done1 = Rc::new(Cell::new(false));
+        let done2 = Rc::new(Cell::new(false));
+        prints.borrow_mut().insert(
+            1,
+            ActivePrint {
+                op: None,
+                done: done1.clone(),
+                pdf_path: pdf1.clone(),
+            },
+        );
+        prints.borrow_mut().insert(
+            2,
+            ActivePrint {
+                op: None,
+                done: done2.clone(),
+                pdf_path: pdf2.clone(),
+            },
+        );
+
+        cleanup_prints(&prints);
+        assert!(prints.borrow().is_empty());
+        assert!(done1.get());
+        assert!(done2.get());
+        assert!(!pdf1.exists());
+        assert!(!pdf2.exists());
+
+        cleanup_print_dir_in(&base, std::process::id());
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
