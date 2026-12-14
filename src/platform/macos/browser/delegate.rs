@@ -10,16 +10,17 @@ use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSEvent, NSMenu};
 use objc2_foundation::{
     NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSRect, NSString,
+    NSURLAuthenticationChallenge, NSURLCredential, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
-    WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
-    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
-    WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-    WKWindowFeatures,
+    WKDownload, WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKPermissionDecision, WKSecurityOrigin,
+    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
 use super::{Inner, NavRecord, PendingNav, Poster};
@@ -160,6 +161,10 @@ define_class!(
             }
 
             let is_main = target_frame.as_ref().is_some_and(|f| unsafe { f.isMainFrame() });
+            let should_download = unsafe {
+                navigation_action.respondsToSelector(sel!(shouldPerformDownload))
+                    && navigation_action.shouldPerformDownload()
+            };
             if !is_main {
                 let cancel_sub = {
                     let i = inner_rc.borrow();
@@ -177,6 +182,7 @@ define_class!(
 
             enum Outcome {
                 Cancel(Option<(Poster, Event)>),
+                Download,
                 Allow(Poster, Vec<Event>),
             }
 
@@ -297,6 +303,17 @@ define_class!(
                                     )
                                 });
                                 Outcome::Cancel(ev)
+                            } else if should_download {
+                                if !i.setup.downloads {
+                                    Outcome::Cancel(None)
+                                } else if super::store::macos_version() < (11, 3) {
+                                    Outcome::Cancel(Some((
+                                        i.poster.clone(),
+                                        Event::DownloadRefused { view: i.id },
+                                    )))
+                                } else {
+                                    Outcome::Download
+                                }
                             } else {
                                 if redirect {
                                     if let Some(rec) = i
@@ -341,6 +358,9 @@ define_class!(
                     }
                     decision_handler.call((WKNavigationActionPolicy::Cancel,));
                 }
+                Outcome::Download => {
+                    decision_handler.call((WKNavigationActionPolicy::Download,));
+                }
                 Outcome::Allow(poster, events) => {
                     for event in events {
                         poster.post(event);
@@ -358,20 +378,59 @@ define_class!(
             decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
         ) {
             let is_main = unsafe { navigation_response.isForMainFrame() };
-            if is_main {
-                let resp = unsafe { navigation_response.response() };
-                let http_status = resp
-                    .downcast_ref::<NSHTTPURLResponse>()
-                    .map(|h| h.statusCode() as i32)
-                    .unwrap_or(0);
-                if let Some(inner_rc) = self.ivars().inner.upgrade() {
-                    let mut i = inner_rc.borrow_mut();
-                    if let Some(nav) = i.current_main_nav {
+            let can_show = unsafe { navigation_response.canShowMIMEType() };
+            let resp = unsafe { navigation_response.response() };
+            let http = resp.downcast_ref::<NSHTTPURLResponse>();
+            let http_status = http.map(|h| h.statusCode() as i32).unwrap_or(0);
+            let is_attachment = http
+                .and_then(|h| h.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition")))
+                .is_some_and(|cd| cd.to_string().to_ascii_lowercase().contains("attachment"));
+            let should_download =
+                is_attachment || (!can_show && (http_status == 0 || http_status < 400));
+
+            enum RespOutcome {
+                Allow,
+                Cancel,
+                Refuse(Poster, Event),
+                Download,
+            }
+
+            let outcome = if let Some(inner_rc) = self.ivars().inner.upgrade() {
+                let mut i = inner_rc.borrow_mut();
+                if should_download {
+                    if !i.setup.downloads {
+                        RespOutcome::Cancel
+                    } else if super::store::macos_version() < (11, 3) {
+                        RespOutcome::Refuse(i.poster.clone(), Event::DownloadRefused { view: i.id })
+                    } else {
+                        if is_main {
+                            i.download_interrupted = true;
+                        }
+                        RespOutcome::Download
+                    }
+                } else {
+                    if is_main && let Some(nav) = i.current_main_nav {
                         i.main_response = Some((nav, http_status));
                     }
+                    RespOutcome::Allow
+                }
+            } else if should_download {
+                RespOutcome::Cancel
+            } else {
+                RespOutcome::Allow
+            };
+
+            match outcome {
+                RespOutcome::Allow => decision_handler.call((WKNavigationResponsePolicy::Allow,)),
+                RespOutcome::Cancel => decision_handler.call((WKNavigationResponsePolicy::Cancel,)),
+                RespOutcome::Refuse(poster, ev) => {
+                    poster.post(ev);
+                    decision_handler.call((WKNavigationResponsePolicy::Cancel,));
+                }
+                RespOutcome::Download => {
+                    decision_handler.call((WKNavigationResponsePolicy::Download,));
                 }
             }
-            decision_handler.call((WKNavigationResponsePolicy::Allow,));
         }
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
@@ -385,6 +444,9 @@ define_class!(
             };
             let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
             let mut i = inner_rc.borrow_mut();
+            i.cert_failed = false;
+            i.auth_cancelled = false;
+            i.download_interrupted = false;
             let pending = i.pending_main.take();
             let (nav, url) = match pending {
                 Some(p) => (p.nav, p.url),
@@ -563,6 +625,67 @@ define_class!(
                 kind: webhost::PROCESS_RENDER_EXITED,
             });
         }
+
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        unsafe fn did_receive_authentication_challenge(
+            &self,
+            _web_view: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            completion_handler: &block2::DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                completion_handler.call((
+                    NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
+                    std::ptr::null_mut(),
+                ));
+                return;
+            };
+            super::downloads::handle_auth_challenge(&inner_rc, challenge, completion_handler);
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        unsafe fn navigation_action_did_become_download(
+            &self,
+            web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                unsafe { download.cancel(None) };
+                return;
+            };
+            let source_url = unsafe { navigation_action.request() }
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let page_url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            super::downloads::handle_became_download(&inner_rc, download, source_url, page_url);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        unsafe fn navigation_response_did_become_download(
+            &self,
+            web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                unsafe { download.cancel(None) };
+                return;
+            };
+            let source_url = unsafe { navigation_response.response() }
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            let page_url = unsafe { web_view.URL() }
+                .and_then(|u| u.absoluteString())
+                .map(|s| s.to_string());
+            super::downloads::handle_became_download(&inner_rc, download, source_url, page_url);
+        }
     }
 
     unsafe impl WKUIDelegate for BrowserDelegate {
@@ -618,6 +741,37 @@ define_class!(
     }
 );
 
+fn map_nav_error(
+    code: i32,
+    domain: &str,
+    cert_failed: bool,
+    auth_cancelled: bool,
+    download_interrupted: bool,
+) -> i32 {
+    if download_interrupted || (domain == "WebKitErrorDomain" && code == 102) {
+        return 14;
+    }
+    if cert_failed {
+        return 5;
+    }
+    if auth_cancelled {
+        return 17;
+    }
+    match code {
+        -999 => 14,
+        -1001 => 7,
+        -1003 | -1006 => 13,
+        -1004 => 12,
+        -1005 => 10,
+        -1007 => 15,
+        -1009 => 11,
+        -1012 | -1013 => 17,
+        -1201 => 2,
+        -1200 | -1202 | -1203 | -1204 => 5,
+        _ => code,
+    }
+}
+
 fn post_nav_failure(
     weak: &Weak<RefCell<Inner>>,
     navigation: Option<&WKNavigation>,
@@ -627,6 +781,7 @@ fn post_nav_failure(
         return;
     };
     let code = error.code() as i32;
+    let domain = error.domain().to_string();
     let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
     let to_post = {
         let mut i = inner_rc.borrow_mut();
@@ -635,6 +790,9 @@ fn post_nav_failure(
         } else {
             None
         };
+        let cert_failed = std::mem::take(&mut i.cert_failed);
+        let auth_cancelled = std::mem::take(&mut i.auth_cancelled);
+        let download_interrupted = std::mem::take(&mut i.download_interrupted);
         rec.map(|r| {
             if i.current_main_nav == Some(r.nav) {
                 i.current_main_nav = None;
@@ -647,13 +805,20 @@ fn post_nav_failure(
             if i.main_response.is_some_and(|(n, _)| n == r.nav) {
                 i.main_response = None;
             }
+            let status = map_nav_error(
+                code,
+                &domain,
+                cert_failed,
+                auth_cancelled,
+                download_interrupted,
+            );
             (
                 i.poster.clone(),
                 i.id,
                 Event::Navigated {
                     view: i.id,
                     ok: false,
-                    status: code,
+                    status,
                     http,
                     url: r.url,
                     nav: r.nav,

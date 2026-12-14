@@ -1,10 +1,12 @@
-//! WebKit website data store selection (`WKWebsiteDataStore`).
+//! WebKit website data store selection (`WKWebsiteDataStore`) and proxy configuration.
 
+use std::ffi::{CString, c_char, c_void};
 use std::sync::Once;
 
 use objc2::rc::Retained;
-use objc2::{AnyThread, MainThreadMarker};
-use objc2_foundation::{NSProcessInfo, NSString, NSUUID};
+use objc2::runtime::{AnyObject, NSObjectProtocol};
+use objc2::{AnyThread, MainThreadMarker, msg_send, sel};
+use objc2_foundation::{NSArray, NSProcessInfo, NSString, NSUUID};
 use objc2_web_kit::WKWebsiteDataStore;
 use sha2::{Digest, Sha256};
 
@@ -25,6 +27,99 @@ pub enum StoreChoice {
 }
 
 static SUITE_FALLBACK_LOGGED: Once = Once::new();
+static PROXY_BEFORE_14_LOGGED: Once = Once::new();
+
+#[link(name = "Network", kind = "framework")]
+unsafe extern "C" {
+    fn nw_endpoint_create_host(hostname: *const c_char, port: *const c_char) -> *mut AnyObject;
+}
+
+/// Parses `--proxy-server=http://host:port` (from `adblock::proxy_args`) into `(host, port)`,
+/// stripping `[` and `]` around IPv6 addresses for `nw_endpoint_create_host`.
+pub fn parse_proxy_args(args: &str) -> Option<(String, u16)> {
+    if args.is_empty() || !crate::adblock::proxy_args_ok(args) {
+        return None;
+    }
+    let rest = args.strip_prefix("--proxy-server=http://")?;
+    let (host, port_str) = rest.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    let clean_host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Some((clean_host.to_string(), port))
+}
+
+/// Logs once when a browser proxy is configured on macOS older than 14.
+pub fn log_proxy_before_14_once() {
+    PROXY_BEFORE_14_LOGGED.call_once(|| {
+        crate::rlog!("webhost: browser proxy requires macOS 14 or newer; proxy not applied");
+    });
+}
+
+/// Applies (or clears) the HTTP CONNECT proxy configuration on `data_store` for macOS 14+,
+/// matching iTerm2's `applyProxyConfiguration`. Tools/Default store never receive a proxy.
+pub fn apply_proxy_configuration(
+    data_store: &WKWebsiteDataStore,
+    store: Store,
+    proxy: Option<(&str, u16)>,
+    macos: (u32, u32),
+) {
+    if store == Store::Default {
+        return;
+    }
+    if macos.0 < 14 {
+        if proxy.is_some() {
+            log_proxy_before_14_once();
+        }
+        return;
+    }
+    if !data_store.respondsToSelector(sel!(setProxyConfigurations:)) {
+        if proxy.is_some() {
+            log_proxy_before_14_once();
+        }
+        return;
+    }
+
+    let Some((host, port)) = proxy else {
+        let empty: Retained<NSArray<AnyObject>> = NSArray::array();
+        let _: () = unsafe { msg_send![data_store, setProxyConfigurations: &*empty] };
+        return;
+    };
+
+    let (Ok(c_host), Ok(c_port)) = (CString::new(host), CString::new(port.to_string())) else {
+        return;
+    };
+    let ep_ptr = unsafe { nw_endpoint_create_host(c_host.as_ptr(), c_port.as_ptr()) };
+    let Some(endpoint) = (unsafe { Retained::from_raw(ep_ptr) }) else {
+        return;
+    };
+
+    type CreateHttpConnectFn =
+        unsafe extern "C" fn(*mut AnyObject, *mut AnyObject) -> *mut AnyObject;
+    let sym = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            c"nw_proxy_config_create_http_connect".as_ptr(),
+        )
+    };
+    if sym.is_null() {
+        log_proxy_before_14_once();
+        return;
+    }
+    let create_http_connect: CreateHttpConnectFn = unsafe { std::mem::transmute::<*mut c_void, CreateHttpConnectFn>(sym) };
+    let cfg_ptr = unsafe {
+        create_http_connect(
+            Retained::as_ptr(&endpoint) as *mut AnyObject,
+            std::ptr::null_mut(),
+        )
+    };
+    let Some(cfg) = (unsafe { Retained::from_raw(cfg_ptr) }) else {
+        return;
+    };
+    let configs = NSArray::from_slice(&[&*cfg]);
+    let _: () = unsafe { msg_send![data_store, setProxyConfigurations: &*configs] };
+}
 
 /// Deterministic RFC 4122 v4 UUID bytes derived from `"termurion-browser-store:" + name`.
 pub fn suite_store_id(name: &str) -> [u8; 16] {

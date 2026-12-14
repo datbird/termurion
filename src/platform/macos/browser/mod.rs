@@ -1,6 +1,7 @@
 //! Embedded browser on macOS via `WKWebView` (`objc2-web-kit`).
 
 pub mod delegate;
+pub mod downloads;
 pub mod geometry;
 pub mod held;
 pub mod input;
@@ -24,7 +25,7 @@ use objc2::{ClassType, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSMenu, NSResponder, NSView, NSWorkspace};
 use objc2_foundation::{
     NSBundle, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect,
-    NSSize, NSString, NSURL, NSURLRequest,
+    NSSize, NSString, NSURL, NSURLRequest, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
     WKNavigationActionPolicy, WKNavigationDelegate, WKPreferences, WKUIDelegate, WKWebView,
@@ -264,6 +265,48 @@ pub(crate) struct Inner {
     pub frames: world::FrameTable,
     pub page_frames: world::PageFrameTable,
     pub perms: perms::PermsState,
+    pub held_downloads: Held<downloads::PendingDownload>,
+    pub dl_starting: HashMap<usize, downloads::StartingDownload>,
+    pub dl_active: HashMap<u64, downloads::ActiveDownload>,
+    pub dl_active_by_ptr: HashMap<usize, u64>,
+    pub dl_limit: webhost::PermissionLimiter,
+    pub held_auths: Held<downloads::PendingAuth>,
+    pub held_trust: Held<downloads::PendingTrust>,
+    pub cert_failed: bool,
+    pub auth_cancelled: bool,
+    pub download_interrupted: bool,
+}
+
+pub(crate) fn finish_trust_evaluation(view_id: ViewId, token: u64, ok: bool) {
+    let matches: Vec<Rc<RefCell<Inner>>> = LIVE.with(|list| {
+        let Ok(list) = list.try_borrow() else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|inner| inner.try_borrow().is_ok_and(|i| i.id == view_id))
+            .collect()
+    });
+    for inner in matches {
+        let pending = {
+            let mut i = inner.borrow_mut();
+            let mut removed = None;
+            i.held_trust.answer(token, |t| removed = Some(t));
+            if removed.is_some() && !ok {
+                i.cert_failed = true;
+            }
+            removed
+        };
+        if let Some(t) = pending {
+            let disp = if ok {
+                NSURLSessionAuthChallengeDisposition::PerformDefaultHandling
+            } else {
+                NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge
+            };
+            t.handler.call((disp, std::ptr::null_mut()));
+            break;
+        }
+    }
 }
 
 impl Inner {
@@ -313,6 +356,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct Env {
     pub store: Store,
+    pub proxy: Option<(String, u16)>,
 }
 
 impl Env {
@@ -320,10 +364,18 @@ impl Env {
         store: Store,
         _folder: &Path,
         _fixed: Option<&Path>,
-        _opts: &EnvOptions,
+        opts: &EnvOptions,
         done: Box<dyn FnOnce(Result<Env, String>)>,
     ) {
-        done(Ok(Env { store }));
+        let proxy = if store == Store::Default {
+            None
+        } else {
+            store::parse_proxy_args(&opts.args)
+        };
+        if proxy.is_some() && store::macos_version().0 < 14 {
+            store::log_proxy_before_14_once();
+        }
+        done(Ok(Env { store, proxy }));
     }
 }
 
@@ -358,7 +410,9 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
     }
     let (perm_refusals, geo_mgr) = perms::drain_shutdown(inner);
     perms::finish_shutdown(perm_refusals, geo_mgr);
+    let dl_drain = downloads::drain_shutdown(inner);
     let Some(wv) = web_view else {
+        downloads::finish_shutdown(dl_drain);
         for refuse in scheme_refusals {
             refuse();
         }
@@ -392,6 +446,7 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
     for refuse in scheme_refusals {
         refuse();
     }
+    downloads::finish_shutdown(dl_drain);
     {
         let mut i = inner.borrow_mut();
         i.scheme_tasks_by_ptr.clear();
@@ -479,6 +534,16 @@ impl WebView {
             frames: world::FrameTable::new(),
             page_frames: world::PageFrameTable::new(),
             perms: perms::PermsState::new(setup.permissions),
+            held_downloads: Held::new(),
+            dl_starting: HashMap::new(),
+            dl_active: HashMap::new(),
+            dl_active_by_ptr: HashMap::new(),
+            dl_limit: webhost::PermissionLimiter::default(),
+            held_auths: Held::new(),
+            held_trust: Held::new(),
+            cert_failed: false,
+            auth_cancelled: false,
+            download_interrupted: false,
         }));
 
         let Some(mtm) = MainThreadMarker::new() else {
@@ -503,6 +568,12 @@ impl WebView {
             config.setPreferences(&prefs);
         }
         let data_store = store::website_data_store(env.store, setup.in_private, mtm);
+        store::apply_proxy_configuration(
+            &data_store,
+            env.store,
+            env.proxy.as_ref().map(|(h, p)| (h.as_str(), *p)),
+            store::macos_version(),
+        );
         unsafe {
             config.setWebsiteDataStore(&data_store);
         }
@@ -759,14 +830,12 @@ impl WebView {
         }
     }
 
-    pub fn delete_all_cookies(&self) {}
+    pub fn delete_all_cookies(&self) {
+        downloads::delete_all_cookies(&self.inner);
+    }
 
     pub fn clear_browsing_data(&self) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::DataCleared { view, ok: false });
+        downloads::clear_browsing_data(&self.inner);
     }
 
     pub fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>) {
@@ -887,9 +956,15 @@ impl WebView {
     pub fn answer_permission(&self, token: u64, answer: webhost::PermAnswer) {
         perms::answer_permission(&self.inner, token, answer);
     }
-    pub fn answer_basic_auth(&self, _token: u64, _answer: Option<(String, crate::pwm::Secret)>) {}
-    pub fn answer_download(&self, _token: u64, _id: u64, _path: Option<&Path>) {}
-    pub fn cancel_download(&self, _id: u64) {}
+    pub fn answer_basic_auth(&self, token: u64, answer: Option<(String, crate::pwm::Secret)>) {
+        downloads::answer_basic_auth(&self.inner, token, answer);
+    }
+    pub fn answer_download(&self, token: u64, id: u64, path: Option<&Path>) {
+        downloads::answer_download(&self.inner, token, id, path);
+    }
+    pub fn cancel_download(&self, id: u64) {
+        downloads::cancel_download(&self.inner, id);
+    }
     pub fn allow_script_dialogs(&self) {}
     pub fn notification_report(&self, token: u64, r: NoteReport) {
         perms::notification_report(&self.inner, token, r);
@@ -1416,7 +1491,7 @@ mod tests {
                 !before && !after
             })
         };
-        for file in ["delegate.rs", "input.rs", "world.rs", "schemes.rs", "resources.rs", "perms.rs"] {
+        for file in ["delegate.rs", "downloads.rs", "input.rs", "world.rs", "schemes.rs", "resources.rs", "perms.rs"] {
             let path = dir.join(file);
             let src = std::fs::read_to_string(&path).unwrap();
             let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
@@ -1538,6 +1613,16 @@ mod tests {
                 frames: world::FrameTable::new(),
                 page_frames: world::PageFrameTable::new(),
                 perms: perms::PermsState::new(false),
+                held_downloads: Held::new(),
+                dl_starting: HashMap::new(),
+                dl_active: HashMap::new(),
+                dl_active_by_ptr: HashMap::new(),
+                dl_limit: webhost::PermissionLimiter::default(),
+                held_auths: Held::new(),
+                held_trust: Held::new(),
+                cert_failed: false,
+                auth_cancelled: false,
+                download_interrupted: false,
             }
         };
 
@@ -2018,6 +2103,16 @@ mod tests {
             frames: world::FrameTable::new(),
             page_frames: world::PageFrameTable::new(),
             perms: perms::PermsState::new(false),
+            held_downloads: Held::new(),
+            dl_starting: HashMap::new(),
+            dl_active: HashMap::new(),
+            dl_active_by_ptr: HashMap::new(),
+            dl_limit: webhost::PermissionLimiter::default(),
+            held_auths: Held::new(),
+            held_trust: Held::new(),
+            cert_failed: false,
+            auth_cancelled: false,
+            download_interrupted: false,
         }));
         let target = input::MenuActionTarget::new(mtm, Rc::downgrade(&inner), 5);
         let menu = input::build_context_menu(
@@ -2115,5 +2210,57 @@ mod tests {
         assert_eq!(route_kind(2), KindRoute::Ask(PermissionType::Camera));
         assert_eq!(route_kind(3), KindRoute::Ask(PermissionType::Geolocation));
         assert_eq!(route_kind(4), KindRoute::Ask(PermissionType::Notification));
+    }
+
+    #[test]
+    fn download_progress_is_rate_limited() {
+        let t0 = Instant::now();
+        let mut throttle = downloads::ProgressThrottle::new(None);
+        assert!(throttle.should_emit(t0), "first progress event emits immediately");
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(50)), "50ms is inside 250ms window");
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(249)), "249ms is inside 250ms window");
+        assert!(throttle.should_emit(t0 + Duration::from_millis(250)), "250ms boundary emits");
+        assert!(!throttle.should_emit(t0 + Duration::from_millis(300)), "50ms after second emit is rate-limited");
+        throttle.stop();
+        assert!(!throttle.should_emit(t0 + Duration::from_secs(5)), "stopped throttle never emits");
+    }
+
+    #[test]
+    fn proxy_args_parse_and_strip_ipv6_brackets() {
+        assert_eq!(store::parse_proxy_args(""), None);
+        assert_eq!(
+            store::parse_proxy_args("--proxy-server=http://127.0.0.1:8118"),
+            Some(("127.0.0.1".to_string(), 8118))
+        );
+        assert_eq!(
+            store::parse_proxy_args("--proxy-server=http://[::1]:3128"),
+            Some(("::1".to_string(), 3128))
+        );
+        assert_eq!(
+            store::parse_proxy_args("--proxy-server=http://proxy.local:8080"),
+            Some(("proxy.local".to_string(), 8080))
+        );
+        assert_eq!(store::parse_proxy_args("--proxy-server=http://bad host:80"), None);
+    }
+
+    #[test]
+    fn auth_challenge_and_uri_round_trip() {
+        let ch = downloads::format_auth_challenge("Basic", Some(r#"My "Realm" \ 1"#), None);
+        let (scheme, realm) = crate::browser_basic_auth::parse_challenge(&ch);
+        assert_eq!(scheme, "Basic");
+        assert_eq!(realm, r#"My "Realm" \ 1"#);
+
+        let raw_ch = downloads::format_auth_challenge("Basic", Some("ignored"), Some("Digest realm=\"Server\""));
+        assert_eq!(
+            crate::browser_basic_auth::parse_challenge(&raw_ch),
+            ("Digest".to_string(), "Server".to_string())
+        );
+
+        let uri = downloads::format_auth_uri(false, None, Some("https"), None, "Example.COM", 8443);
+        assert_eq!(uri, "https://example.com:8443/");
+        assert!(crate::browser_basic_auth::space_of(&uri, "Server").is_some());
+
+        let proxy_uri = downloads::format_auth_uri(true, Some("https://site.test/"), None, Some("http"), "127.0.0.1", 8118);
+        assert_eq!(proxy_uri, "http://127.0.0.1:8118/");
     }
 }

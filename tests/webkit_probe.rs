@@ -2497,6 +2497,474 @@ mod macos {
         res
     }
 
+    fn quarantine_xattr(p: &std::path::Path) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let name = std::ffi::CString::new("com.apple.quarantine").ok()?;
+        let mut buf = [0u8; 512];
+        let n = unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+        (n >= 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    }
+
+    fn test_download_waits_for_a_destination(mtm: MainThreadMarker) -> Result<(), String> {
+        let payload = b"hello-webkit!".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let body_t = payload.clone();
+        let srv = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"probe.txt\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_t.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&body_t);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/attachment", addr.port());
+        let dir = std::env::temp_dir().join(format!("termurion-dl-probe-{}", hex32()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+        let dest1 = dir.join("probe-1.bin");
+        let dest2 = dir.join("probe-2.bin");
+
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                downloads: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 38, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::DownloadStarting { .. }))
+            }) {
+                return Err(format!("expected Event::DownloadStarting, got {:?}", h.events));
+            }
+            let (tok1, dl_url, total) = h.events.iter().find_map(|e| match e {
+                Event::DownloadStarting { token, url, total, .. } => Some((*token, url.clone(), *total)),
+                _ => None,
+            }).unwrap();
+            if !dl_url.ends_with("/attachment") || total != Some(payload.len() as u64) {
+                return Err(format!("unexpected DownloadStarting: url={dl_url}, total={total:?}"));
+            }
+            let _ = h.wait(Duration::from_millis(150), |_| false);
+            if dest1.exists() {
+                return Err("download wrote file before answer_download".to_string());
+            }
+            view.answer_download(tok1, 1, Some(&dest1));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::DownloadDone { id: 1, .. }))
+            }) {
+                return Err(format!("expected Event::DownloadDone for id=1, got {:?}", h.events));
+            }
+            let done_res = h.events.iter().find_map(|e| match e {
+                Event::DownloadDone { id: 1, result, .. } => Some(result.clone()),
+                _ => None,
+            }).unwrap();
+            if let Err(why) = done_res {
+                return Err(format!("download 1 failed: {why}"));
+            }
+            let got_bytes = std::fs::read(&dest1).map_err(|e| format!("read dest1: {e}"))?;
+            if got_bytes != payload {
+                return Err(format!("downloaded bytes mismatch: {got_bytes:?}"));
+            }
+            let q = quarantine_xattr(&dest1).ok_or("missing com.apple.quarantine xattr on downloaded file")?;
+            if !q.contains("Termurion") {
+                return Err(format!("unexpected quarantine xattr: {q:?}"));
+            }
+
+            // Answering None cancels without creating a file.
+            let ev_len = h.events.len();
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events[ev_len..].iter().any(|e| matches!(e, Event::DownloadStarting { .. }))
+            }) {
+                return Err(format!("expected second Event::DownloadStarting, got {:?}", &h.events[ev_len..]));
+            }
+            let tok2 = h.events[ev_len..].iter().find_map(|e| match e {
+                Event::DownloadStarting { token, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.answer_download(tok2, 2, None);
+            let _ = h.wait(Duration::from_millis(300), |_| false);
+            if dest2.exists() {
+                return Err("answering None left a file on disk".to_string());
+            }
+            if h.events.iter().any(|e| matches!(e, Event::DownloadDone { id: 2, .. })) {
+                return Err("cancelled pending download should not emit DownloadDone".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn start_basic_auth_server() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        // Basic base64("alice:s3cr3t!") = "YWxpY2U6czNjcjN0IQ=="
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let authed = req.lines().any(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.starts_with("authorization:") && l.contains("Basic YWxpY2U6czNjcjN0IQ==")
+                        });
+                        if authed {
+                            let body = "<!doctype html><html><body>authed!</body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let body = "Unauthorized";
+                            let resp = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"ProbeRealm\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}/", addr.port()), stop, handle)
+    }
+
+    fn test_basic_auth_round_trip(mtm: MainThreadMarker) -> Result<(), String> {
+        let (url1, stop1, srv1) = start_basic_auth_server();
+        let (url2, stop2, srv2) = start_basic_auth_server();
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                basic_auth: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 39, (0, 0, 800, 600), setup.clone(), tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url1);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::BasicAuth { .. }))
+            }) {
+                return Err(format!("expected Event::BasicAuth, got {:?}", h.events));
+            }
+            let (tok1, uri1, chal1) = h.events.iter().find_map(|e| match e {
+                Event::BasicAuth { token, uri, challenge, .. } => Some((*token, uri.clone(), challenge.clone())),
+                _ => None,
+            }).unwrap();
+            let (scheme, realm) = termurion::browser_basic_auth::parse_challenge(&chal1);
+            if !scheme.eq_ignore_ascii_case("basic") || realm != "ProbeRealm" {
+                return Err(format!("unexpected parsed challenge: ({scheme:?}, {realm:?}) from {chal1:?}"));
+            }
+            if termurion::browser_basic_auth::space_of(&uri1, &realm).is_none() {
+                return Err(format!("basic auth uri failed space_of: {uri1:?}"));
+            }
+            view.answer_basic_auth(tok1, Some(("alice".to_string(), Secret::new("s3cr3t!".to_string()))));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, http: 200, .. }))
+            }) {
+                return Err(format!("expected Navigated ok after auth answer, got {:?}", h.events));
+            }
+            let body = h.eval_page("document.body.textContent")?;
+            if body != json!("authed!") {
+                return Err(format!("expected authed body, got {body:?}"));
+            }
+
+            // Answering None cancels the challenge so the app's failure path runs.
+            let (_win2, parent2) = make_window(mtm)?;
+            let (tx2, rx2) = channel();
+            let view2 = WebView::create(&env, parent2, 40, (0, 0, 800, 600), setup, tx2);
+            let mut h2 = ProbeHarness::new(&view2, &rx2);
+            h2.drive_setup(&[])?;
+            h2.main_ready = false;
+            view2.navigate(&url2);
+            if !h2.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::BasicAuth { .. }))
+            }) {
+                return Err(format!("expected Event::BasicAuth on view2, got {:?}", h2.events));
+            }
+            let tok2 = h2.events.iter().find_map(|e| match e {
+                Event::BasicAuth { token, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view2.answer_basic_auth(tok2, None);
+            if !h2.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: false, .. }))
+            }) {
+                return Err(format!("expected Navigated ok=false after cancelling auth, got {:?}", h2.events));
+            }
+            if h2.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. })) {
+                return Err(format!("cancelled auth unexpectedly loaded ok=true: {:?}", h2.events));
+            }
+            Ok(())
+        })();
+        stop1.store(true, Ordering::Relaxed);
+        stop2.store(true, Ordering::Relaxed);
+        let _ = srv1.join();
+        let _ = srv2.join();
+        res
+    }
+
+    fn test_bad_certificate_fails_the_load(mtm: MainThreadMarker) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("termurion-cert-probe-{}", hex32()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+        let key_path = dir.join("key.pem");
+        let cert_path = dir.join("cert.pem");
+        let cert_gen = Command::new("/usr/bin/openssl")
+            .args([
+                "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-keyout", key_path.to_str().unwrap(),
+                "-out", cert_path.to_str().unwrap(),
+                "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+            ])
+            .output()
+            .map_err(|e| format!("openssl failed: {e}"))?;
+        if !cert_gen.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("openssl exited {}: {}", cert_gen.status, String::from_utf8_lossy(&cert_gen.stderr)));
+        }
+
+        let py_script = r#"
+import http.server, ssl, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = b"<!doctype html><html><body>secret-tls</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+print(f"PORT={srv.server_address[1]}", flush=True)
+srv.serve_forever()
+"#;
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-c", py_script, cert_path.to_str().unwrap(), key_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("python3 failed: {e}"))?;
+
+        let port_line = {
+            use std::io::BufRead;
+            let stdout = child.stdout.take().ok_or("no python stdout")?;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).map_err(|e| format!("read port: {e}"))?;
+            line
+        };
+        let port: u16 = port_line
+            .trim()
+            .strip_prefix("PORT=")
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| format!("bad python port line: {port_line:?}"))?;
+        let url = format!("https://127.0.0.1:{port}/");
+
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                fail_cert_errors: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 41, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: false, .. }))
+            }) {
+                return Err(format!("expected Navigated ok=false on self-signed cert, got {:?}", h.events));
+            }
+            if h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. } | Event::Committed { .. })) {
+                return Err(format!("bad cert committed or loaded a page/interstitial: {:?}", h.events));
+            }
+            let status = h.events.iter().find_map(|e| match e {
+                Event::Navigated { ok: false, status, .. } => Some(*status),
+                _ => None,
+            }).unwrap();
+            if !(1..=5).contains(&status) {
+                return Err(format!("expected certificate failure status 1..=5, got {status}"));
+            }
+            Ok(())
+        })();
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn test_clear_data_removes_cookies(mtm: MainThreadMarker) -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let srv = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        if path == "/set" {
+                            let body = "<!doctype html><html><body>set</body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nSet-Cookie: probe=1; Path=/\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let has_cookie = req.lines().any(|l| {
+                                l.to_ascii_lowercase().starts_with("cookie:") && l.contains("probe=1")
+                            });
+                            let label = if has_cookie { "has_cookie" } else { "no_cookie" };
+                            let body = format!("<!doctype html><html><body>{label}</body></html>");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 42, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+
+            h.main_ready = false;
+            view.navigate(&format!("{base}/set"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("cookie set page did not load".to_string());
+            }
+
+            let ev_len = h.events.len();
+            h.main_ready = false;
+            view.navigate(&format!("{base}/check"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events[ev_len..].iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("cookie check page did not load".to_string());
+            }
+            if h.eval_page("document.body.textContent")? != json!("has_cookie") {
+                return Err("cookie was not sent before clear_browsing_data".to_string());
+            }
+
+            view.clear_browsing_data();
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::DataCleared { ok: true, .. }))
+            }) {
+                return Err(format!("expected Event::DataCleared ok=true, got {:?}", h.events));
+            }
+
+            let ev_len2 = h.events.len();
+            h.main_ready = false;
+            view.navigate(&format!("{base}/check"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events[ev_len2..].iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("cookie check page after clear did not load".to_string());
+            }
+            let after = h.eval_page("document.body.textContent")?;
+            if after != json!("no_cookie") {
+                return Err(format!("cookie persisted after clear_browsing_data: {after:?}"));
+            }
+
+            // Also verify delete_all_cookies removes cookies.
+            let ev_len3 = h.events.len();
+            h.main_ready = false;
+            view.navigate(&format!("{base}/set"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events[ev_len3..].iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("second cookie set page did not load".to_string());
+            }
+            view.delete_all_cookies();
+            let _ = h.wait(Duration::from_millis(300), |_| false);
+            let ev_len4 = h.events.len();
+            h.main_ready = false;
+            view.navigate(&format!("{base}/check"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events[ev_len4..].iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("cookie check page after delete_all_cookies did not load".to_string());
+            }
+            let after_del = h.eval_page("document.body.textContent")?;
+            if after_del != json!("no_cookie") {
+                return Err(format!("cookie persisted after delete_all_cookies: {after_del:?}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -2506,7 +2974,7 @@ mod macos {
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 31] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 35] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -2538,6 +3006,10 @@ mod macos {
             ("webkit_probe::page_cannot_forge_a_notification_report", test_page_cannot_forge_a_notification_report),
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
+            ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),
+            ("webkit_probe::basic_auth_round_trip", test_basic_auth_round_trip),
+            ("webkit_probe::bad_certificate_fails_the_load", test_bad_certificate_fails_the_load),
+            ("webkit_probe::clear_data_removes_cookies", test_clear_data_removes_cookies),
         ];
         let mut failed = 0;
         for (name, f) in tests {

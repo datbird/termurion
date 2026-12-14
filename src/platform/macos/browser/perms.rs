@@ -571,7 +571,7 @@ fn handle_notification_message(
             let frame_clone = frame_info.clone();
             let action = {
                 let mut i = inner.borrow_mut();
-                let pending = i.perms.held_perms.len();
+                let pending = i.perms.held_perms.len() + i.held_auths.len();
                 if !secret_matches(&i.perms.note_secret, provided_secret) {
                     Action::Ignore
                 } else if !i.perms.enabled
@@ -815,7 +815,7 @@ fn handle_geolocation_message(
             let frame_clone = frame_info.clone();
             let action = {
                 let mut i = inner.borrow_mut();
-                let pending = i.perms.held_perms.len();
+                let pending = i.perms.held_perms.len() + i.held_auths.len();
                 if !secret_matches(&i.perms.geo_secret, provided_secret) {
                     GeoAskAction::Ignore
                 } else if !i.perms.enabled
@@ -886,7 +886,7 @@ pub fn request_media_capture(
     let block = decision_handler.copy();
     let action = {
         let mut i = inner.borrow_mut();
-        let pending = i.perms.held_perms.len();
+        let pending = i.perms.held_perms.len() + i.held_auths.len();
         if !i.perms.enabled
             || pending + kinds.len() > webhost::MAX_PENDING_PERMISSIONS
             || !i.perms.perm_limit.allow(Instant::now(), pending)
