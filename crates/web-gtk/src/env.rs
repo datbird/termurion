@@ -1,11 +1,15 @@
+use std::cell::RefCell;
 use std::net::Ipv6Addr;
 use std::path::Path;
+use std::rc::Rc;
 
 use termurion_web_ipc::StoreWire;
 use webkit2gtk::{
     CacheModel, NetworkProxyMode, NetworkProxySettings, WebContext, WebContextExt,
     WebsiteDataManager, WebsiteDataManagerExt,
 };
+
+use crate::schemes::SchemeRegistry;
 
 /// Validates and formats a proxy `(host, port)` into an `http://` URI, rejecting empty hosts,
 /// zero ports, NUL/control/whitespace, scheme/authority/path characters, and non-IPv6 colons.
@@ -34,6 +38,7 @@ pub struct Env {
     pub _data_manager: WebsiteDataManager,
     pub _store: StoreWire,
     pub _scale: u32,
+    pub schemes: Rc<RefCell<SchemeRegistry>>,
 }
 
 impl Env {
@@ -75,6 +80,7 @@ impl Env {
             _data_manager: data_manager,
             _store: store,
             _scale: scale,
+            schemes: Rc::new(RefCell::new(SchemeRegistry::new())),
         }
     }
 }

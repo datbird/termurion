@@ -8,15 +8,17 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
     use termurion_web_ipc::{
-        DecodeError, FromHelper, InputWire, MAX_PACKET, MouseButtonWire, MouseKindWire, Op, PROTO, RecvError,
-        StoreWire, ToHelper, ViewSetupWire, check_hello, decode_from_helper, encode_to_helper, map_frame, pair,
-        recv, send,
+        AnswerWire, BytesWire, DecodeError, EventWire, FromHelper, InputWire, MAX_PACKET, MouseButtonWire,
+        MouseKindWire, Op, PROTO, PolicyActWire, RecvError, StoreWire, ToHelper, ViewSetupWire, check_hello,
+        decode_from_helper, encode_to_helper, map_frame, memfd_unsealed, pair, recv, seal_ro, send,
     };
 
     const HELPER_BIN: &str = env!("CARGO_BIN_EXE_termurion-web-gtk");
@@ -36,12 +38,27 @@ mod linux {
 
     impl HelperProc {
         fn spawn() -> Result<Self, String> {
+            Self::spawn_inner(false, false)
+        }
+
+        fn spawn_piped_stderr() -> Result<Self, String> {
+            Self::spawn_inner(true, false)
+        }
+
+        fn spawn_with_mock_capture() -> Result<Self, String> {
+            Self::spawn_inner(false, true)
+        }
+
+        fn spawn_inner(pipe_stderr: bool, mock_capture: bool) -> Result<Self, String> {
             let (parent_end, child_end) = pair().map_err(|e| format!("pair: {e}"))?;
             let child_raw = child_end.as_raw_fd();
             let mut cmd = Command::new(HELPER_BIN);
+            if mock_capture {
+                cmd.env("TERMURION_WEB_GTK_MOCK_CAPTURE", "1");
+            }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::inherit());
+                .stderr(if pipe_stderr { Stdio::piped() } else { Stdio::inherit() });
             unsafe {
                 cmd.pre_exec(move || {
                     if child_raw != 3 {
@@ -66,31 +83,51 @@ mod linux {
         }
 
         fn send_msg(&self, msg: &ToHelper) -> Result<(), String> {
+            self.send_msg_fd(msg, None)
+        }
+
+        fn send_msg_fd(&self, msg: &ToHelper, fd: Option<std::os::fd::BorrowedFd<'_>>) -> Result<(), String> {
             let sock = self.sock.as_ref().ok_or("socket closed")?;
             let bytes = encode_to_helper(msg).map_err(|e| format!("encode: {e}"))?;
-            send(sock.as_fd(), &bytes, &[]).map_err(|e| format!("send: {e}"))
+            let fds = match &fd {
+                Some(f) => std::slice::from_ref(f),
+                None => &[],
+            };
+            send(sock.as_fd(), &bytes, fds).map_err(|e| format!("send: {e}"))
+        }
+
+        fn try_recv_msg(&self) -> Result<Option<(FromHelper, Vec<OwnedFd>)>, String> {
+            let sock = self.sock.as_ref().ok_or("socket closed")?;
+            let mut buf = [0u8; MAX_PACKET];
+            match recv(sock.as_fd(), &mut buf) {
+                Ok(Some((len, fds))) => {
+                    let msg = decode_from_helper(&buf[..len]).map_err(|e: DecodeError| format!("decode: {e}"))?;
+                    Ok(Some((msg, fds)))
+                }
+                Ok(None) => Ok(None),
+                Err(RecvError::Closed) => Err("helper closed socket".to_string()),
+                Err(e) => Err(format!("recv error: {e}")),
+            }
         }
 
         fn recv_msg(&self, timeout: Duration) -> Result<(FromHelper, Vec<OwnedFd>), String> {
-            let sock = self.sock.as_ref().ok_or("socket closed")?;
             let start = Instant::now();
-            let mut buf = [0u8; MAX_PACKET];
             loop {
-                match recv(sock.as_fd(), &mut buf) {
-                    Ok(Some((len, fds))) => {
-                        let msg = decode_from_helper(&buf[..len]).map_err(|e: DecodeError| format!("decode: {e}"))?;
-                        return Ok((msg, fds));
-                    }
-                    Ok(None) => {
-                        if start.elapsed() >= timeout {
-                            return Err("recv timed out".to_string());
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(RecvError::Closed) => return Err("helper closed socket".to_string()),
-                    Err(e) => return Err(format!("recv error: {e}")),
+                if let Some(got) = self.try_recv_msg()? {
+                    return Ok(got);
                 }
+                if start.elapsed() >= timeout {
+                    return Err("recv timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
+        }
+
+        fn ack_frame_if_needed(&self, msg: &FromHelper) -> Result<(), String> {
+            if let FromHelper::Frame { view, buf, .. } = msg {
+                self.send_msg(&ToHelper::FrameAck { view: *view, buf: *buf })?;
+            }
+            Ok(())
         }
 
         fn handshake(&self) -> Result<(u32, u32, u32), String> {
@@ -173,27 +210,37 @@ mod linux {
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             let (msg, mut fds) = h.recv_msg(rem)?;
-            if let FromHelper::Frame { view: 1, buf, w, h: fh, stride, .. } = msg {
-                let expect = (stride as usize) * (fh as usize);
-                if let Some(fd) = fds.pop() {
-                    let mapped = map_frame(fd.as_fd(), expect).map_err(|e| format!("map_frame: {e}"))?;
-                    bufs[buf as usize] = Some(mapped);
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
                 }
-                let mapping = bufs[buf as usize]
-                    .as_ref()
-                    .ok_or_else(|| format!("frame on buf {buf} missing fd"))?;
-                let cx = (w / 2) as usize;
-                let cy = (fh / 2) as usize;
-                let off = cy * (stride as usize) + cx * 4;
-                let mut px = [0u8; 4];
-                if !mapping.copy_range(off, &mut px) {
-                    return Err("center pixel out of bounds".to_string());
+                FromHelper::Frame { view: 1, buf, w, h: fh, stride, .. } => {
+                    let expect = (stride as usize) * (fh as usize);
+                    if let Some(fd) = fds.pop() {
+                        let mapped = map_frame(fd.as_fd(), expect).map_err(|e| format!("map_frame: {e}"))?;
+                        bufs[buf as usize] = Some(mapped);
+                    }
+                    let mapping = bufs[buf as usize]
+                        .as_ref()
+                        .ok_or_else(|| format!("frame on buf {buf} missing fd"))?;
+                    let cx = (w / 2) as usize;
+                    let cy = (fh / 2) as usize;
+                    let off = cy * (stride as usize) + cx * 4;
+                    let mut px = [0u8; 4];
+                    if !mapping.copy_range(off, &mut px) {
+                        return Err("center pixel out of bounds".to_string());
+                    }
+                    h.send_msg(&ToHelper::FrameAck { view: 1, buf })?;
+                    if px[0] >= 200 && px[1] <= 40 && px[2] <= 40 && px[3] >= 200 {
+                        got_red = true;
+                        break;
+                    }
                 }
-                h.send_msg(&ToHelper::FrameAck { view: 1, buf })?;
-                if px[0] >= 200 && px[1] <= 40 && px[2] <= 40 && px[3] >= 200 {
-                    got_red = true;
-                    break;
-                }
+                _ => {}
             }
         }
         if !got_red {
@@ -262,6 +309,13 @@ mod linux {
             let rem = load_deadline.saturating_duration_since(Instant::now());
             let (msg, mut fds) = h.recv_msg(rem)?;
             match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
                 FromHelper::Frame { view: 1, buf, h: fh, stride, .. } => {
                     if let Some(fd) = fds.pop() {
                         let mapped = map_frame(fd.as_fd(), (stride as usize) * (fh as usize))
@@ -346,17 +400,896 @@ mod linux {
         Ok(())
     }
 
+    fn setup_env_and_view(h: &HelperProc, view: u64, setup: ViewSetupWire) -> Result<(), String> {
+        h.send_msg(&ToHelper::CreateEnv {
+            env: 1,
+            store: StoreWire::BrowserDevNull,
+            data_dir: None,
+            ephemeral: true,
+            proxy: None,
+            scale: 1,
+        })?;
+        h.send_msg(&ToHelper::CreateView { env: 1, view, setup, w: 320, h: 240 })
+    }
+
+    fn test_navigation_waits_for_the_app_verdict() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: "data:text/html,<title>blocked</title>".to_string() },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let policy_tok = loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, info } } => {
+                    if !info.target.contains("blocked") {
+                        return Err(format!("unexpected policy target: {}", info.target));
+                    }
+                    break token;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { .. } | EventWire::Committed { .. } } => {
+                    return Err("navigation proceeded before Policy verdict".to_string());
+                }
+                _ => {}
+            }
+        };
+
+        let quiet_until = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < quiet_until {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                if let FromHelper::Event {
+                    view: 1,
+                    ev: EventWire::Navigated { .. } | EventWire::Committed { .. } | EventWire::Title { .. },
+                } = msg
+                {
+                    return Err(format!("navigation proceeded while Policy was held: {msg:?}"));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        h.send_msg(&ToHelper::Answer {
+            view: 1,
+            token: policy_tok,
+            answer: AnswerWire::Policy { act: PolicyActWire::Ignore },
+        })?;
+
+        let ignore_until = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < ignore_until {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                if let FromHelper::Event { view: 1, ev: EventWire::Title { title } } = msg
+                    && title == "blocked"
+                {
+                    return Err("ignored navigation loaded blocked title".to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 2,
+            op: Op::Navigate { url: "data:text/html,<title>allowed</title>".to_string() },
+        })?;
+
+        let allow_deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_title = false;
+        let mut got_nav = false;
+        while Instant::now() < allow_deadline {
+            let rem = allow_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Title { title } } if title == "allowed" => {
+                    got_title = true;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if got_title && got_nav {
+                break;
+            }
+        }
+        if !(got_title && got_nav) {
+            return Err(format!("allowed navigation did not complete (title={got_title}, nav={got_nav})"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_policy_decisions_are_answered_on_view_close() -> Result<(), String> {
+        let mut h = HelperProc::spawn_piped_stderr()?;
+        let mut stderr_pipe = h.child.stderr.take().ok_or("missing stderr pipe")?;
+        let stderr_thread = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr_pipe.read_to_string(&mut s);
+            s
+        });
+
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: "data:text/html,<title>held</title>".to_string() },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            if let FromHelper::Event { view: 1, ev: EventWire::Policy { .. } } = msg {
+                break;
+            }
+        }
+
+        h.send_msg(&ToHelper::CloseView { view: 1 })?;
+
+        h.send_msg(&ToHelper::CreateView {
+            env: 1,
+            view: 2,
+            setup: ViewSetupWire::default(),
+            w: 200,
+            h: 200,
+        })?;
+        h.send_msg(&ToHelper::Call {
+            view: 2,
+            token: 2,
+            op: Op::Navigate { url: "data:text/html,<title>view2-ok</title>".to_string() },
+        })?;
+
+        let v2_deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_v2 = false;
+        while Instant::now() < v2_deadline {
+            let rem = v2_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 2, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 2,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 2, ev: EventWire::Title { title } } if title == "view2-ok" => {
+                    got_v2 = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !got_v2 {
+            return Err("view 2 did not load after closing view 1 with held decision".to_string());
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        let stderr_text = stderr_thread.join().map_err(|_| "stderr thread panicked")?;
+        for bad in ["CRITICAL", "g_object_", "webkit_policy_decision", "Assertion"] {
+            if stderr_text.contains(bad) {
+                return Err(format!("helper stderr had critical/assertion `{bad}`:\n{stderr_text}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn test_scheme_request_from_web_page_is_blocked() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let body = "<html><head><title>web</title></head><body><img src=\"iterm2-about:settings\"><iframe src=\"iterm2-file:///etc/hosts\"></iframe></body></html>";
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                if let Ok(mut s) = stream {
+                    let mut req = [0u8; 2048];
+                    let _ = s.read(&mut req);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        let setup = ViewSetupWire {
+            register_schemes: true,
+            resource_filters: vec![
+                "iterm2-about:*".to_string(),
+                "iterm2-file:*".to_string(),
+                "iterm2-ssh:*".to_string(),
+            ],
+            ..Default::default()
+        };
+        setup_env_and_view(&h, 1, setup)?;
+        let page_url = format!("http://127.0.0.1:{port}/");
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: page_url.clone() },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_scheme_request = false;
+        let mut got_nav = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, info } } => {
+                    let act = if info.target.starts_with(&page_url) {
+                        PolicyActWire::Use
+                    } else {
+                        PolicyActWire::Ignore
+                    };
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Request { token, url, context, top_url } } => {
+                    if !top_url.starts_with(&page_url) {
+                        return Err(format!("expected top_url `{page_url}`, got `{top_url}` for `{url}`"));
+                    }
+                    if context == 1 {
+                        return Err(format!("subresource scheme request `{url}` had document context"));
+                    }
+                    if url.starts_with("iterm2-about:") {
+                        saw_scheme_request = true;
+                    }
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::RequestBlock,
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if saw_scheme_request && got_nav {
+                break;
+            }
+        }
+        drop(srv);
+        if !saw_scheme_request || !got_nav {
+            return Err(format!("scheme block check incomplete (saw_req={saw_scheme_request}, nav={got_nav})"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_scheme_body_over_48k_comes_by_memfd() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        let setup = ViewSetupWire {
+            register_schemes: true,
+            resource_filters: vec!["iterm2-about:*".to_string()],
+            ..Default::default()
+        };
+        setup_env_and_view(&h, 1, setup)?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: "iterm2-about:bigpage".to_string() },
+        })?;
+
+        let mut body = b"<!doctype html><title>memfd-ok</title><!-- ".to_vec();
+        body.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        body.extend_from_slice(b" -->");
+        assert!(body.len() > 48 * 1024);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_title = false;
+        let mut got_nav = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Request { token, url, .. } } => {
+                    if url != "iterm2-about:bigpage" {
+                        return Err(format!("unexpected scheme url: {url}"));
+                    }
+                    let mfd = memfd_unsealed("test-scheme", body.len()).map_err(|e| format!("memfd: {e}"))?;
+                    let mut written = 0usize;
+                    while written < body.len() {
+                        let n = unsafe {
+                            libc::write(
+                                mfd.as_raw_fd(),
+                                body[written..].as_ptr().cast(),
+                                body.len() - written,
+                            )
+                        };
+                        if n <= 0 {
+                            return Err("memfd write failed".to_string());
+                        }
+                        written += n as usize;
+                    }
+                    seal_ro(mfd.as_fd()).map_err(|e| format!("seal_ro: {e}"))?;
+                    h.send_msg_fd(
+                        &ToHelper::Answer {
+                            view: 1,
+                            token,
+                            answer: AnswerWire::RequestRespond {
+                                status: 200,
+                                mime: "text/html; charset=utf-8".to_string(),
+                                body: BytesWire::Blob { len: body.len() },
+                                headers: vec![("X-Test-Header".to_string(), "ok".to_string())],
+                            },
+                        },
+                        Some(mfd.as_fd()),
+                    )?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Title { title } } if title == "memfd-ok" => {
+                    got_title = true;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if got_title && got_nav {
+                break;
+            }
+        }
+        if !(got_title && got_nav) {
+            return Err(format!("memfd scheme response did not render (title={got_title}, nav={got_nav})"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_basic_auth_round_trip() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                if let Ok(mut s) = stream {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("Authorization: Basic YWxpY2U6c2VjcmV0MTIz") {
+                        let body = "<title>authed-ok</title>ok";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                        break;
+                    } else {
+                        let body = "unauthorized";
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"TermurionTest\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                }
+            }
+        });
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire { basic_auth: true, ..Default::default() })?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: format!("http://127.0.0.1:{port}/") },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_auth = false;
+        let mut got_title = false;
+        let mut got_nav = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::BasicAuth { token, uri, challenge } } => {
+                    if !uri.contains("127.0.0.1") || !challenge.contains("Basic") {
+                        return Err(format!("unexpected auth uri=`{uri}` challenge=`{challenge}`"));
+                    }
+                    saw_auth = true;
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::BasicAuth {
+                            credentials: Some(("alice".to_string(), "secret123".to_string())),
+                        },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Title { title } } if title == "authed-ok" => {
+                    got_title = true;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if saw_auth && got_title && got_nav {
+                break;
+            }
+        }
+        drop(srv);
+        if !(saw_auth && got_title && got_nav) {
+            return Err(format!("basic auth failed (auth={saw_auth}, title={got_title}, nav={got_nav})"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_camera_request_waits_for_the_app() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let body = "<style>html,body{margin:0;padding:0}button{width:320px;height:240px;border:0}</style><button onclick=\"document.title='cam-clk';navigator.mediaDevices.getUserMedia({video:true}).then(()=>{document.title='cam-ok'}).catch(e=>{document.title='cam-err:'+e.name+':'+e.message})\">cam</button>";
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut h = HelperProc::spawn_with_mock_capture()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire { permissions: true, ..Default::default() })?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: format!("http://127.0.0.1:{port}/") },
+        })?;
+
+        let load_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < load_deadline {
+            let rem = load_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        h.send_msg(&ToHelper::Input {
+            view: 1,
+            ev: InputWire::Mouse {
+                kind: MouseKindWire::Pressed,
+                x: 160.0,
+                y: 120.0,
+                button: MouseButtonWire::Left,
+                clicks: 1,
+                mods: 0,
+            },
+        })?;
+        h.send_msg(&ToHelper::Input {
+            view: 1,
+            ev: InputWire::Mouse {
+                kind: MouseKindWire::Released,
+                x: 160.0,
+                y: 120.0,
+                button: MouseButtonWire::Left,
+                clicks: 1,
+                mods: 0,
+            },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        let perm_tok = loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = match h.recv_msg(rem) {
+                Ok(v) => v,
+                Err(e) => return Err(format!("{e}; seen={seen:?}")),
+            };
+            h.ack_frame_if_needed(&msg)?;
+            match &msg {
+                FromHelper::Event { view: 1, ev: EventWire::Permission { token, kind, uri } } => {
+                    if *kind != 2 || !uri.contains("127.0.0.1") {
+                        return Err(format!("unexpected permission kind={kind} uri=`{uri}`"));
+                    }
+                    break *token;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Title { title } }
+                    if title == "cam-ok" || title.starts_with("cam-err:") =>
+                {
+                    return Err(format!("camera resolved before permission answer: `{title}`; seen={seen:?}"));
+                }
+                FromHelper::Event { view: 1, ev } => {
+                    seen.push(format!("{ev:?}"));
+                }
+                _ => {}
+            }
+        };
+
+        let quiet_until = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < quiet_until {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                if let FromHelper::Event { view: 1, ev: EventWire::Title { title } } = msg
+                    && title.starts_with("cam-")
+                {
+                    return Err(format!("camera resolved while held: `{title}`"));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        h.send_msg(&ToHelper::Answer {
+            view: 1,
+            token: perm_tok,
+            answer: AnswerWire::Permission { allow: false },
+        })?;
+
+        let after_deadline = Instant::now() + Duration::from_secs(3);
+        let mut resolved = false;
+        while Instant::now() < after_deadline {
+            let rem = after_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            if let FromHelper::Event { view: 1, ev: EventWire::Title { title } } = msg
+                && title.starts_with("cam-err:")
+            {
+                resolved = true;
+                break;
+            }
+        }
+        drop(srv);
+        if !resolved {
+            return Err("camera request did not resolve after Permission answer".to_string());
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn measure_pipewire_sink_peak(dur: Duration) -> Result<i32, String> {
+        let child = Command::new("pw-record")
+            .args([
+                "-P",
+                "{ stream.capture.sink = true }",
+                "--rate=48000",
+                "--channels=1",
+                "--format=s16",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn pw-record: {e}"))?;
+        std::thread::sleep(dur);
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("wait pw-record: {e}"))?;
+        let pcm = if out.stdout.starts_with(b"RIFF") && out.stdout.len() >= 44 {
+            &out.stdout[44..]
+        } else {
+            &out.stdout[..]
+        };
+        if pcm.len() < 400 {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("pw-record captured too few bytes ({}): {err}", pcm.len()));
+        }
+        let mut peak = 0i32;
+        for chunk in pcm.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as i32;
+            peak = peak.max(s.abs());
+        }
+        Ok(peak)
+    }
+
+    fn test_mute_silences_media() -> Result<(), String> {
+        let html = "data:text/html,<style>html,body{margin:0;padding:0}button{width:320px;height:240px;border:0}</style><button onclick=\"var c=new (window.AudioContext||window.webkitAudioContext)();var o=c.createOscillator();o.frequency.value=440;o.connect(c.destination);o.start();c.resume().then(()=>{document.title='playing';}).catch(e=>{document.title='play-err:'+e.name;})\">play</button>";
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire { permissions: true, ..Default::default() })?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: html.to_string() },
+        })?;
+
+        let load_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < load_deadline {
+            let rem = load_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        h.send_msg(&ToHelper::Input {
+            view: 1,
+            ev: InputWire::Mouse {
+                kind: MouseKindWire::Pressed,
+                x: 160.0,
+                y: 120.0,
+                button: MouseButtonWire::Left,
+                clicks: 1,
+                mods: 0,
+            },
+        })?;
+        h.send_msg(&ToHelper::Input {
+            view: 1,
+            ev: InputWire::Mouse {
+                kind: MouseKindWire::Released,
+                x: 160.0,
+                y: 120.0,
+                button: MouseButtonWire::Left,
+                clicks: 1,
+                mods: 0,
+            },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_playing = false;
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match h.recv_msg(rem) {
+                Ok((msg, _)) => {
+                    h.ack_frame_if_needed(&msg)?;
+                    match &msg {
+                        FromHelper::Event { view: 1, ev: EventWire::AudioPlaying { playing: true } } => {
+                            saw_playing = true;
+                            break;
+                        }
+                        FromHelper::Event { view: 1, ev } => {
+                            seen.push(format!("{ev:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    return Err(format!("waiting for AudioPlaying(true): {e}; seen={seen:?}"));
+                }
+            }
+        }
+        if !saw_playing {
+            return Err(format!("expected AudioPlaying(true) before muting; seen={seen:?}"));
+        }
+
+        let peak_before = measure_pipewire_sink_peak(Duration::from_millis(300))?;
+        if peak_before < 100 {
+            return Err(format!("expected audible audio before mute, got peak={peak_before}"));
+        }
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 2,
+            op: Op::SetMuted { on: true },
+        })?;
+
+        let settle_until = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < settle_until {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                if let FromHelper::Event { view: 1, ev: EventWire::AudioPlaying { playing: false } } = msg {
+                    return Err("AudioPlaying became false when muted; expected true while playing".to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut peak_after = measure_pipewire_sink_peak(Duration::from_millis(300))?;
+        if peak_after != 0 {
+            peak_after = measure_pipewire_sink_peak(Duration::from_millis(300))?;
+        }
+        if peak_after != 0 {
+            return Err(format!("expected PipeWire sink peak=0 after SetMuted(true), got {peak_after}"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn find_web_process_pid(helper_pid: u32) -> Option<i32> {
+        let task_dir = format!("/proc/{helper_pid}/task");
+        let Ok(entries) = std::fs::read_dir(&task_dir) else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let children_path = entry.path().join("children");
+            if let Ok(text) = std::fs::read_to_string(&children_path) {
+                for tok in text.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<i32>()
+                        && let Ok(cmd) = std::fs::read(format!("/proc/{cpid}/cmdline"))
+                        && cmd.windows(b"WebKitWebProcess".len()).any(|w| w == b"WebKitWebProcess")
+                    {
+                        return Some(cpid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn test_web_process_crash_is_reported() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: "data:text/html,<title>alive</title>".to_string() },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let web_pid = find_web_process_pid(h.child.id())
+            .ok_or("could not find WebKitWebProcess child pid")?;
+        unsafe {
+            libc::kill(web_pid, libc::SIGKILL);
+        }
+
+        let crash_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_failed = false;
+        while Instant::now() < crash_deadline {
+            let rem = crash_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            if let FromHelper::Event { view: 1, ev: EventWire::ProcessFailed { kind: 1 } } = msg {
+                saw_failed = true;
+                break;
+            }
+        }
+        if !saw_failed {
+            return Err("expected ProcessFailed { kind: 1 } after WebKitWebProcess crash".to_string());
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 5] = [
+        let tests: [(&str, fn() -> Result<(), String>); 13] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
             ("web_gtk::live::malformed_packet_quits_without_crash", test_malformed_packet_quits_without_crash),
             ("web_gtk::live::clicks_reach_the_page", test_clicks_reach_the_page),
+            ("web_gtk::live::navigation_waits_for_the_app_verdict", test_navigation_waits_for_the_app_verdict),
+            ("web_gtk::live::policy_decisions_are_answered_on_view_close", test_policy_decisions_are_answered_on_view_close),
+            ("web_gtk::live::scheme_request_from_web_page_is_blocked", test_scheme_request_from_web_page_is_blocked),
+            ("web_gtk::live::scheme_body_over_48k_comes_by_memfd", test_scheme_body_over_48k_comes_by_memfd),
+            ("web_gtk::live::basic_auth_round_trip", test_basic_auth_round_trip),
+            ("web_gtk::live::camera_request_waits_for_the_app", test_camera_request_waits_for_the_app),
+            ("web_gtk::live::mute_silences_media", test_mute_silences_media),
+            ("web_gtk::live::web_process_crash_is_reported", test_web_process_crash_is_reported),
         ];
         let mut failed = 0;
         for (name, f) in tests {

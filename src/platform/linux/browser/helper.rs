@@ -13,17 +13,18 @@ use std::time::{Duration, Instant};
 use termurion_web_ipc::msg::MAX_INLINE_BYTES;
 use termurion_web_ipc::{
     AnswerWire, BytesWire, EncodeError, EventWire, FromHelper, InputWire, MAX_BLOB, MAX_PACKET,
-    NoteReportWire, Op, PROTO, PayloadWire, SendError, StoreWire, ToHelper, ViewSetupWire,
-    check_hello, decode_from_helper, encode_to_helper,
+    NavInfoWire, NoteReportWire, Op, PROTO, PayloadWire, PolicyActWire, SendError, StoreWire,
+    ToHelper, ViewSetupWire, check_hello, decode_from_helper, encode_to_helper,
 };
 
 use super::frames::ViewFrames;
 use crate::layout::Rect;
 use crate::localfs::LocalPath;
+use crate::platform::browser::ViewSetup;
 use crate::scene::ImageQuad;
 use crate::webhost::{
-    self, Event, FrameResources, MenuTarget, NotificationLimiter, PageFrameId, PermissionLimiter,
-    Posted, Sink, ViewGate,
+    self, Event, FrameResources, MenuTarget, NewWindowLimiter, NotificationLimiter, PageFrameId,
+    PermissionLimiter, Posted, Sink, ViewGate,
 };
 
 /// Maximum wall-clock wait for any unanswered helper request before killing the helper.
@@ -64,6 +65,13 @@ pub(crate) struct ViewEntry {
     pub pending_perms: HashSet<(PermKind, u64)>,
     pub note_limiter: NotificationLimiter,
     pub held_notes: HashSet<u64>,
+    pub setup: ViewSetup,
+    pub termurion_uri: Option<(String, Instant)>,
+    pub termurion_nav: Option<u64>,
+    pub model_load: Option<Instant>,
+    pub model_nav: Option<u64>,
+    pub new_windows: NewWindowLimiter,
+    pub last_new_window: Option<(String, Instant)>,
 }
 
 #[derive(Default)]
@@ -421,6 +429,7 @@ impl Helper {
         view_gate: Arc<ViewGate>,
         scale: f64,
         local_root: Option<crate::browser_pages::PageRoot>,
+        setup: ViewSetup,
     ) {
         view_gate.set_local_root(local_root.clone());
         if let Ok(mut st) = self.state.lock() {
@@ -438,8 +447,31 @@ impl Helper {
                     pending_perms: HashSet::new(),
                     note_limiter: NotificationLimiter::default(),
                     held_notes: HashSet::new(),
+                    setup,
+                    termurion_uri: None,
+                    termurion_nav: None,
+                    model_load: None,
+                    model_nav: None,
+                    new_windows: NewWindowLimiter::default(),
+                    last_new_window: None,
                 },
             );
+        }
+    }
+
+    pub(crate) fn note_termurion_uri(&self, view: u64, url: &str) {
+        if let Ok(mut st) = self.state.lock()
+            && let Some(entry) = st.views.get_mut(&view)
+        {
+            entry.termurion_uri = Some((url.to_string(), Instant::now()));
+        }
+    }
+
+    pub(crate) fn note_model_load(&self, view: u64) {
+        if let Ok(mut st) = self.state.lock()
+            && let Some(entry) = st.views.get_mut(&view)
+        {
+            entry.model_load = Some(Instant::now());
         }
     }
 
@@ -884,6 +916,13 @@ fn remove_pending_locked(st: &mut HelperState, key: PendingKey) {
 fn check_and_record_perm(helper: &Helper, view: u64, kind: PermKind, token: u64) -> Option<bool> {
     let mut st = helper.state.lock().ok()?;
     let entry = st.views.get_mut(&view)?;
+    let enabled = match kind {
+        PermKind::Permission => entry.setup.permissions,
+        PermKind::BasicAuth => entry.setup.basic_auth,
+    };
+    if !enabled {
+        return Some(false);
+    }
     let key = (kind, token);
     if entry.pending_perms.contains(&key) {
         return Some(false);
@@ -900,6 +939,9 @@ fn check_and_record_perm(helper: &Helper, view: u64, kind: PermKind, token: u64)
 fn check_and_record_note(helper: &Helper, view: u64, token: u64) -> Option<bool> {
     let mut st = helper.state.lock().ok()?;
     let entry = st.views.get_mut(&view)?;
+    if !entry.setup.permissions {
+        return Some(false);
+    }
     if entry.held_notes.contains(&token) {
         return Some(false);
     }
@@ -909,6 +951,146 @@ fn check_and_record_note(helper: &Helper, view: u64, token: u64) -> Option<bool>
         Some(true)
     } else {
         Some(false)
+    }
+}
+
+fn maybe_new_window(entry: &mut ViewEntry, view: u64, uri: &str, user: bool) -> Option<Event> {
+    let suppressed = entry
+        .setup
+        .suppress_interruptions
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::SeqCst));
+    let capped = webhost::cap_url(uri).0;
+    if !entry.setup.new_windows || suppressed || !webhost::new_window_scheme_ok(&capped) {
+        return None;
+    }
+    if let Some((ref prev, at)) = entry.last_new_window
+        && at.elapsed() <= Duration::from_millis(250)
+        && *prev == capped
+    {
+        entry.last_new_window = None;
+        return None;
+    }
+    let pending = entry.view_gate.new_windows_pending();
+    if !entry.new_windows.allow(Instant::now(), user, pending) {
+        return None;
+    }
+    entry.last_new_window = Some((capped.clone(), Instant::now()));
+    Some(Event::NewWindow { view, url: capped })
+}
+
+fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (PolicyActWire, Vec<Event>) {
+    if info.new_window {
+        let ev = maybe_new_window(entry, view, &info.target, info.user);
+        return (PolicyActWire::Ignore, ev.into_iter().collect());
+    }
+
+    let nav_id = info.nav;
+    let mut by_termurion = false;
+    if let Some((t_url, at)) = entry.termurion_uri.clone() {
+        if at.elapsed() > Duration::from_secs(30) {
+            entry.termurion_uri = None;
+        } else if webhost::same_navigation_uri(&t_url, &info.target) {
+            entry.termurion_uri = None;
+            by_termurion = true;
+        }
+    }
+    if by_termurion {
+        entry.termurion_nav = Some(nav_id);
+    } else if !info.redirect {
+        entry.termurion_nav = None;
+    }
+    let termurion_chain = info.redirect && entry.termurion_nav == Some(nav_id);
+
+    if !info.redirect {
+        let model = !by_termurion
+            && entry
+                .model_load
+                .take()
+                .is_some_and(|at| at.elapsed() <= Duration::from_secs(30));
+        entry.model_nav = model.then_some(nav_id);
+    }
+    let by_model = entry.model_nav == Some(nav_id);
+
+    let suppressed = entry
+        .setup
+        .suppress_interruptions
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::SeqCst));
+    let hover_allowlist = if suppressed {
+        entry.setup.hover_allowlist.clone()
+    } else {
+        None
+    };
+    let policy = webhost::NavPolicy {
+        guard_local_schemes: entry.setup.guard_local_schemes,
+        allowed_schemes: entry.setup.allowed_schemes.clone(),
+        local_root: entry.view_gate.local_root(),
+        hover_allowlist,
+    };
+    let nav_info = webhost::NavInfo {
+        target: &info.target,
+        source: webhost::redirect_source(info.source.as_deref(), termurion_chain),
+        user: info.user,
+        redirect: info.redirect,
+        by_termurion,
+        by_model,
+    };
+    let allowed = webhost::nav_verdict(&nav_info, &policy, &super::linux_file_url_local);
+    let (capped, over) = webhost::cap_url(&info.target);
+
+    if !allowed {
+        let ev = (!suppressed && webhost::refused_click(&nav_info, allowed)).then_some(
+            Event::Refused {
+                view,
+                url: capped,
+                user: info.user,
+            },
+        );
+        return (PolicyActWire::Ignore, ev.into_iter().collect());
+    }
+
+    let gate = entry
+        .setup
+        .nav_gate
+        .as_ref()
+        .map(|g| g.load(Ordering::SeqCst));
+    match webhost::nav_gate(gate, &info.target, by_termurion, over) {
+        webhost::GateAct::Cancel => (PolicyActWire::Ignore, Vec::new()),
+        webhost::GateAct::Park => (
+            PolicyActWire::Park,
+            vec![Event::Parked {
+                view,
+                url: capped,
+                user: info.user,
+                redirect: info.redirect,
+                by_termurion,
+                history: false,
+                source: info.source,
+            }],
+        ),
+        webhost::GateAct::Open => {
+            if entry.setup.redirect_file_urls && webhost::scheme_of(&info.target) == "file" {
+                let ev = (!over && webhost::file_redirect_allowed(info.source.as_deref(), by_termurion))
+                    .then_some(Event::FileRedirect { view, uri: capped });
+                (PolicyActWire::Ignore, ev.into_iter().collect())
+            } else {
+                (
+                    PolicyActWire::Use,
+                    vec![
+                        Event::Starting {
+                            view,
+                            url: capped,
+                            kind: 0,
+                            user: info.user,
+                            redirect: info.redirect,
+                            nav: nav_id,
+                        },
+                        Event::Loading(view, true),
+                    ],
+                )
+            }
+        }
     }
 }
 
@@ -1075,7 +1257,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                 json: if ok { Ok(text) } else { Err(text) },
             })
         }
-        EventWire::NewWindow { url } => Some(Event::NewWindow { view, url: webhost::cap_url(&url).0 }),
+        EventWire::NewWindow { url } => {
+            let mut st = helper.state.lock().ok()?;
+            let entry = st.views.get_mut(&view)?;
+            maybe_new_window(entry, view, &url, true)
+        }
         EventWire::Key { .. } => {
             crate::dlog!("webhost: dropped spoofed helper event");
             None
@@ -1126,7 +1312,27 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             redirect,
             nav,
         }),
-        EventWire::Policy { .. } => None,
+        EventWire::Policy { token, info } => {
+            let decision = {
+                let mut st = helper.state.lock().ok()?;
+                let entry = st.views.get_mut(&view)?;
+                decide_policy(entry, view, info)
+            };
+            let (act, mut events) = decision;
+            let _ = helper.send_raw(
+                &ToHelper::Answer {
+                    view,
+                    token,
+                    answer: AnswerWire::Policy { act },
+                },
+                None,
+            );
+            let last = events.pop();
+            for ev in events {
+                helper.post_event(view, ev);
+            }
+            last
+        }
         EventWire::DocumentMethod { nav, method } => {
             Some(Event::DocumentMethod { view, nav, method: webhost::bounded_method(&method) })
         }

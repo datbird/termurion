@@ -1,0 +1,593 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use glib::prelude::*;
+use termurion_web_ipc::msg::MAX_URL;
+use termurion_web_ipc::{EventWire, FromHelper, NavInfoWire, PolicyActWire};
+use webkit2gtk::{
+    LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, NetworkError,
+    PolicyDecision, PolicyDecisionExt, PolicyDecisionType, PolicyError, ResponsePolicyDecision,
+    ResponsePolicyDecisionExt, URIRequestExt, URIResponseExt, WebView, WebViewExt,
+};
+
+use crate::conn::Conn;
+use crate::view::truncate_bytes;
+
+const MAX_HELD_POLICY: usize = 64;
+pub const PROCESS_RENDER_EXITED: i32 = 1;
+
+pub struct HeldPolicy {
+    pub decision: PolicyDecision,
+    pub target: String,
+    pub new_window: bool,
+}
+
+pub struct PolicyState {
+    next_token: u64,
+    next_nav: u64,
+    pub current_nav: Option<u64>,
+    pub pending_nav: Option<u64>,
+    pub pending_doc_url: Option<String>,
+    pub last_http_status: Option<i32>,
+    pub load_failed: bool,
+    pub cert_failed: bool,
+    pub auth_cancelled: bool,
+    pub last_loading: Option<bool>,
+    pub last_history: Option<(bool, bool)>,
+    pub held: HashMap<u64, HeldPolicy>,
+}
+
+impl PolicyState {
+    pub fn new() -> Self {
+        Self {
+            next_token: 1,
+            next_nav: 1,
+            current_nav: None,
+            pending_nav: None,
+            pending_doc_url: None,
+            last_http_status: None,
+            load_failed: false,
+            cert_failed: false,
+            auth_cancelled: false,
+            last_loading: None,
+            last_history: None,
+            held: HashMap::new(),
+        }
+    }
+
+    fn alloc_nav(&mut self) -> u64 {
+        let nav = self.next_nav;
+        self.next_nav = self.next_nav.wrapping_add(1).max(1);
+        nav
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        let tok = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        tok
+    }
+
+    /// Consumes `pending_doc_url` if it matches `request_url` (ignoring `#fragment`), returning
+    /// `true` when this scheme request is the main-frame document load approved by policy.
+    pub fn take_matching_doc_url(&mut self, request_url: &str) -> bool {
+        let Some(ref pending) = self.pending_doc_url else {
+            return false;
+        };
+        fn bare(s: &str) -> &str {
+            s.split('#').next().unwrap_or(s)
+        }
+        if !request_url.is_empty() && bare(pending) == bare(request_url) {
+            self.pending_doc_url = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn current_or_pending_scheme(&self) -> Option<&'static str> {
+        let u = self.pending_doc_url.as_deref()?;
+        if u.starts_with("https:") || u.starts_with("HTTPS:") {
+            Some("https")
+        } else if u.starts_with("http:") || u.starts_with("HTTP:") {
+            Some("http")
+        } else {
+            None
+        }
+    }
+}
+
+pub fn connect_signals(
+    view_id: u64,
+    webview: &WebView,
+    state: &Rc<RefCell<PolicyState>>,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    {
+        let st_cb = state.clone();
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_decide_policy(move |wv, decision, dtype| match dtype {
+            PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
+                let new_window = dtype == PolicyDecisionType::NewWindowAction;
+                let (target, user, redirect) = if let Some(nav_dec) =
+                    decision.downcast_ref::<NavigationPolicyDecision>()
+                    && let Some(mut action) = nav_dec.navigation_action()
+                {
+                    let target = action
+                        .request()
+                        .and_then(|r| r.uri())
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    let user = action.is_user_gesture();
+                    let redirect = !new_window && action.is_redirect();
+                    (target, user, redirect)
+                } else {
+                    (String::new(), false, false)
+                };
+                let source = wv.uri().map(|s| truncate_bytes(&s, MAX_URL));
+
+                let held_entry = {
+                    let mut st = st_cb.borrow_mut();
+                    if st.held.len() >= MAX_HELD_POLICY {
+                        None
+                    } else {
+                        let nav = if new_window {
+                            0
+                        } else if redirect {
+                            st.current_nav.or(st.pending_nav).unwrap_or_else(|| st.alloc_nav())
+                        } else {
+                            let n = st.alloc_nav();
+                            st.pending_nav = Some(n);
+                            n
+                        };
+                        let token = st.alloc_token();
+                        st.held.insert(
+                            token,
+                            HeldPolicy {
+                                decision: decision.clone(),
+                                target: target.clone(),
+                                new_window,
+                            },
+                        );
+                        Some((token, nav))
+                    }
+                };
+
+                let Some((token, nav)) = held_entry else {
+                    decision.ignore();
+                    return true;
+                };
+
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Policy {
+                            token,
+                            info: NavInfoWire {
+                                target: truncate_bytes(&target, MAX_URL),
+                                source,
+                                user,
+                                redirect,
+                                nav,
+                                new_window,
+                            },
+                        },
+                    },
+                    None,
+                );
+                true
+            }
+            PolicyDecisionType::Response => {
+                if let Some(resp_dec) = decision.downcast_ref::<ResponsePolicyDecision>()
+                    && resp_dec.is_main_frame_main_resource()
+                    && let Some(resp) = resp_dec.response()
+                {
+                    let status = resp.status_code() as i32;
+                    if status > 0 {
+                        let nav = {
+                            let mut st = st_cb.borrow_mut();
+                            st.last_http_status = Some(status);
+                            st.current_nav.unwrap_or(0)
+                        };
+                        crate::send_packet(
+                            &conn_cb,
+                            &loop_cb,
+                            &FromHelper::Event {
+                                view: view_id,
+                                ev: EventWire::Response { nav, status },
+                            },
+                            None,
+                        );
+                    }
+                }
+                false
+            }
+            _ => false,
+        });
+    }
+
+    {
+        let st_cb = state.clone();
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_load_changed(move |wv, ev| match ev {
+            LoadEvent::Started => {
+                let emit_loading = {
+                    let mut st = st_cb.borrow_mut();
+                    let nav = st.pending_nav.take().unwrap_or_else(|| st.alloc_nav());
+                    st.current_nav = Some(nav);
+                    st.last_http_status = None;
+                    st.load_failed = false;
+                    st.cert_failed = false;
+                    st.auth_cancelled = false;
+                    let changed = st.last_loading != Some(true);
+                    st.last_loading = Some(true);
+                    changed
+                };
+                if emit_loading {
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: view_id,
+                            ev: EventWire::Loading { loading: true },
+                        },
+                        None,
+                    );
+                }
+            }
+            LoadEvent::Redirected => {
+                let url = truncate_bytes(&wv.uri().map(|s| s.to_string()).unwrap_or_default(), MAX_URL);
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Source { url },
+                    },
+                    None,
+                );
+            }
+            LoadEvent::Committed => {
+                let url = truncate_bytes(&wv.uri().map(|s| s.to_string()).unwrap_or_default(), MAX_URL);
+                let back = wv.can_go_back();
+                let forward = wv.can_go_forward();
+                let (nav, hist_changed) = {
+                    let mut st = st_cb.borrow_mut();
+                    let changed = st.last_history != Some((back, forward));
+                    st.last_history = Some((back, forward));
+                    (st.current_nav.unwrap_or(0), changed)
+                };
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Committed { nav },
+                    },
+                    None,
+                );
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Source { url },
+                    },
+                    None,
+                );
+                if hist_changed {
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: view_id,
+                            ev: EventWire::History { back, forward },
+                        },
+                        None,
+                    );
+                }
+            }
+            LoadEvent::Finished => {
+                let finish = {
+                    let mut st = st_cb.borrow_mut();
+                    st.pending_doc_url = None;
+                    if st.load_failed {
+                        None
+                    } else {
+                        st.last_loading = Some(false);
+                        let nav = st.current_nav.unwrap_or(0);
+                        let http = st.last_http_status.unwrap_or(0);
+                        Some((nav, http))
+                    }
+                };
+                if let Some((nav, http)) = finish {
+                    let url =
+                        truncate_bytes(&wv.uri().map(|s| s.to_string()).unwrap_or_default(), MAX_URL);
+                    let ok = http == 0 || http < 400;
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: view_id,
+                            ev: EventWire::Loading { loading: false },
+                        },
+                        None,
+                    );
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: view_id,
+                            ev: EventWire::Navigated {
+                                ok,
+                                status: http,
+                                http,
+                                url,
+                                nav,
+                            },
+                        },
+                        None,
+                    );
+                }
+            }
+            _ => {}
+        });
+    }
+
+    {
+        let st_cb = state.clone();
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_load_failed(move |_wv, _ev, failing_uri, err| {
+            let emit = {
+                let mut st = st_cb.borrow_mut();
+                st.pending_doc_url = None;
+                if st.load_failed {
+                    None
+                } else {
+                    st.load_failed = true;
+                    st.last_loading = Some(false);
+                    let status = if st.cert_failed {
+                        5
+                    } else if st.auth_cancelled {
+                        17
+                    } else if err.matches(NetworkError::Cancelled)
+                        || err.matches(PolicyError::FrameLoadInterruptedByPolicyChange)
+                    {
+                        14
+                    } else {
+                        12
+                    };
+                    let http = st.last_http_status.unwrap_or(0);
+                    let nav = st.current_nav.unwrap_or(0);
+                    Some((status, http, nav))
+                }
+            };
+            if let Some((status, http, nav)) = emit {
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Loading { loading: false },
+                    },
+                    None,
+                );
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Navigated {
+                            ok: false,
+                            status,
+                            http,
+                            url: truncate_bytes(failing_uri, MAX_URL),
+                            nav,
+                        },
+                    },
+                    None,
+                );
+            }
+            true
+        });
+    }
+
+    {
+        let st_cb = state.clone();
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_load_failed_with_tls_errors(move |_wv, failing_uri, _cert, _flags| {
+            let nav = {
+                let mut st = st_cb.borrow_mut();
+                st.pending_doc_url = None;
+                st.cert_failed = true;
+                st.load_failed = true;
+                st.last_loading = Some(false);
+                st.current_nav.unwrap_or(0)
+            };
+            crate::send_packet(
+                &conn_cb,
+                &loop_cb,
+                &FromHelper::Event {
+                    view: view_id,
+                    ev: EventWire::Loading { loading: false },
+                },
+                None,
+            );
+            crate::send_packet(
+                &conn_cb,
+                &loop_cb,
+                &FromHelper::Event {
+                    view: view_id,
+                    ev: EventWire::Navigated {
+                        ok: false,
+                        status: 5,
+                        http: 0,
+                        url: truncate_bytes(failing_uri, MAX_URL),
+                        nav,
+                    },
+                },
+                None,
+            );
+            true
+        });
+    }
+
+    {
+        let st_cb = state.clone();
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_estimated_load_progress_notify(move |wv| {
+            let loading = wv.is_loading();
+            let changed = {
+                let mut st = st_cb.borrow_mut();
+                if st.last_loading != Some(loading) {
+                    st.last_loading = Some(loading);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::Loading { loading },
+                    },
+                    None,
+                );
+            }
+        });
+    }
+
+    if let Some(bf_list) = webview.back_forward_list() {
+        let wv_weak = webview.downgrade();
+        let st_weak = Rc::downgrade(state);
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        bf_list.connect_local("changed", false, move |_args| {
+            let (Some(wv), Some(st_rc)) = (wv_weak.upgrade(), st_weak.upgrade()) else {
+                return None;
+            };
+            let back = wv.can_go_back();
+            let forward = wv.can_go_forward();
+            let changed = {
+                let mut st = st_rc.borrow_mut();
+                if st.last_history != Some((back, forward)) {
+                    st.last_history = Some((back, forward));
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::History { back, forward },
+                    },
+                    None,
+                );
+            }
+            None
+        });
+    }
+
+    {
+        let st_cb = state.clone();
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_web_process_terminated(move |_wv, _reason| {
+            {
+                let mut st = st_cb.borrow_mut();
+                st.pending_doc_url = None;
+            }
+            crate::send_packet(
+                &conn_cb,
+                &loop_cb,
+                &FromHelper::Event {
+                    view: view_id,
+                    ev: EventWire::WorldReset,
+                },
+                None,
+            );
+            crate::send_packet(
+                &conn_cb,
+                &loop_cb,
+                &FromHelper::Event {
+                    view: view_id,
+                    ev: EventWire::ProcessFailed {
+                        kind: PROCESS_RENDER_EXITED,
+                    },
+                },
+                None,
+            );
+        });
+    }
+
+    {
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        webview.connect_create(move |_wv, action| {
+            let url = action
+                .request()
+                .and_then(|r| r.uri())
+                .map(|s| truncate_bytes(&s, MAX_URL))
+                .unwrap_or_default();
+            if !url.is_empty() {
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: view_id,
+                        ev: EventWire::NewWindow { url },
+                    },
+                    None,
+                );
+            }
+            None
+        });
+    }
+}
+
+pub fn answer_policy(state: &Rc<RefCell<PolicyState>>, token: u64, act: PolicyActWire) {
+    let held = {
+        let mut st = state.borrow_mut();
+        let removed = st.held.remove(&token);
+        if let Some(ref h) = removed
+            && act == PolicyActWire::Use
+            && !h.new_window
+        {
+            st.pending_doc_url = Some(h.target.clone());
+        }
+        removed
+    };
+    let Some(h) = held else {
+        return;
+    };
+    match act {
+        PolicyActWire::Use => h.decision.use_(),
+        PolicyActWire::Ignore | PolicyActWire::Park => h.decision.ignore(),
+    }
+}
+
+pub fn close_view(state: &Rc<RefCell<PolicyState>>) {
+    let drained: Vec<HeldPolicy> = {
+        let mut st = state.borrow_mut();
+        st.pending_doc_url = None;
+        st.held.drain().map(|(_, h)| h).collect()
+    };
+    for h in drained {
+        h.decision.ignore();
+    }
+}

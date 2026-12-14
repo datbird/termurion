@@ -7,6 +7,12 @@ mod frames;
 #[cfg(target_os = "linux")]
 mod input;
 #[cfg(target_os = "linux")]
+mod perms;
+#[cfg(target_os = "linux")]
+mod policy;
+#[cfg(target_os = "linux")]
+mod schemes;
+#[cfg(target_os = "linux")]
 mod view;
 
 #[cfg(not(target_os = "linux"))]
@@ -35,16 +41,17 @@ pub(crate) fn send_packet(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::{conn, env, input, view};
+    use crate::{conn, env, input, perms, policy, schemes, view};
 
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::os::fd::OwnedFd;
     use std::rc::Rc;
     use std::time::Duration;
 
     use termurion_web_ipc::msg::MAX_WHY;
     use termurion_web_ipc::{
-        EventWire, FromHelper, MAX_VIEWS, PROTO, ToHelper, check_hello,
+        AnswerWire, EventWire, FromHelper, MAX_VIEWS, PROTO, ToHelper, check_hello,
     };
 
     use conn::{Conn, RecvOutcome, SendOutcome};
@@ -207,8 +214,8 @@ mod linux {
                         return glib::ControlFlow::Break;
                     }
 
-                    for msg in msgs {
-                        if !handle_msg(msg, &state_io, &conn_io, &loop_io) {
+                    for (msg, fd) in msgs {
+                        if !handle_msg(msg, fd, &state_io, &conn_io, &loop_io) {
                             loop_io.quit();
                             return glib::ControlFlow::Break;
                         }
@@ -226,6 +233,7 @@ mod linux {
 
     fn handle_msg(
         msg: ToHelper,
+        fd: Option<OwnedFd>,
         state: &Rc<RefCell<AppState>>,
         conn: &Rc<RefCell<Conn>>,
         main_loop: &glib::MainLoop,
@@ -313,12 +321,17 @@ mod linux {
             ToHelper::Call { view, token, op } => {
                 let target = {
                     let st = state.borrow();
-                    st.views
-                        .get(&view)
-                        .map(|v| (v.webview.clone(), v.offscreen.clone(), v.frames.clone()))
+                    st.views.get(&view).map(|v| {
+                        (
+                            v.webview.clone(),
+                            v.window.clone(),
+                            v.frames.clone(),
+                            v.perms.clone(),
+                        )
+                    })
                 };
-                if let Some((wv, offscreen, frames)) = target {
-                    View::call(view, &offscreen, &wv, &frames, token, op, conn, main_loop);
+                if let Some((wv, window, frames, perms)) = target {
+                    View::call(view, &window, &wv, &frames, &perms, token, op, conn, main_loop);
                 }
                 true
             }
@@ -329,16 +342,41 @@ mod linux {
                 }
                 true
             }
-            ToHelper::Answer { .. } => true,
+            ToHelper::Answer { view, token, answer } => {
+                let target = {
+                    let st = state.borrow();
+                    st.views
+                        .get(&view)
+                        .map(|v| (v.policy.clone(), v.perms.clone(), v.schemes.clone()))
+                };
+                if let Some((pol, prms, sch)) = target {
+                    match answer {
+                        AnswerWire::Policy { act } => policy::answer_policy(&pol, token, act),
+                        AnswerWire::RequestContinue
+                        | AnswerWire::RequestBlock
+                        | AnswerWire::RequestRespond { .. } => {
+                            schemes::answer_scheme(&sch, view, token, answer, fd);
+                        }
+                        AnswerWire::Permission { allow } => {
+                            perms::answer_permission(&prms, token, allow);
+                        }
+                        AnswerWire::BasicAuth { credentials } => {
+                            perms::answer_basic_auth(&prms, &pol, token, credentials);
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            }
             ToHelper::FrameAck { view, buf } => {
                 let target = {
                     let st = state.borrow();
                     st.views
                         .get(&view)
-                        .map(|v| (v.offscreen.clone(), v.frames.clone()))
+                        .map(|v| (v.surface.clone(), v.frames.clone()))
                 };
-                if let Some((offscreen, frames)) = target {
-                    View::frame_ack(&offscreen, &frames, buf, conn, main_loop);
+                if let Some((surface, frames)) = target {
+                    View::frame_ack(&surface, &frames, buf, conn, main_loop);
                 }
                 true
             }

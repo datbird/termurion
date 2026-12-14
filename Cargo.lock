@@ -4694,6 +4694,7 @@ dependencies = [
  "glib",
  "gtk",
  "libc",
+ "soup3",
  "termurion-web-ipc",
  "webkit2gtk",
 ]

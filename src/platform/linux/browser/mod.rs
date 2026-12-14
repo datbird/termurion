@@ -118,6 +118,19 @@ fn current_scale() -> u32 {
 
 pub fn focus_window(_parent: isize) {}
 
+pub(crate) fn linux_file_url_local(url: &str) -> bool {
+    if crate::webhost::scheme_of(url) != "file" {
+        return false;
+    }
+    let Some(path) = crate::semantic::file_url_path(url) else {
+        return false;
+    };
+    if path.chars().any(|c| c.is_control()) || !path.starts_with('/') {
+        return false;
+    }
+    crate::localfs::LocalPath::judge(Path::new(&path)).is_some()
+}
+
 pub fn default_browser_name() -> Option<String> {
     None
 }
@@ -294,10 +307,23 @@ impl WebView {
         let scale = f64::from(scale_u32).max(1.0);
         let sink = sink.into();
         let view_gate = ViewGate::new();
-        env.helper
-            .register_view(id, sink.clone(), Arc::clone(&view_gate), scale, None);
+        env.helper.register_view(
+            id,
+            sink.clone(),
+            Arc::clone(&view_gate),
+            scale,
+            None,
+            setup.clone(),
+        );
 
         let (css_w, css_h) = css_size(bounds.2, bounds.3, scale);
+        let has_schemes = setup.resource_filters.iter().any(|f| {
+            let s = crate::webhost::scheme_of(f);
+            matches!(s.as_str(), "iterm2-about" | "iterm2-file" | "iterm2-ssh")
+                || ["iterm2-about", "iterm2-file", "iterm2-ssh"]
+                    .iter()
+                    .any(|name| f.eq_ignore_ascii_case(name))
+        });
         let wire_setup = ViewSetupWire {
             user_agent: setup.user_agent,
             scripts: setup.scripts,
@@ -316,7 +342,7 @@ impl WebView {
             downloads: setup.downloads,
             adblock: setup.adblock,
             suppress_interruptions: setup.suppress_interruptions.is_some(),
-            register_schemes: true,
+            register_schemes: has_schemes,
         };
         env.helper.create_view(env.env_id, id, wire_setup, css_w, css_h);
 
@@ -334,7 +360,17 @@ impl WebView {
 
     #[cfg(test)]
     pub(crate) fn for_test(helper: Arc<helper::Helper>, id: ViewId, sink: impl Into<Sink>) -> Self {
-        Self::for_test_with_gate(helper, id, sink, KeyGate::default())
+        Self::for_test_with_setup(
+            helper,
+            id,
+            sink,
+            KeyGate::default(),
+            ViewSetup {
+                permissions: true,
+                basic_auth: true,
+                ..Default::default()
+            },
+        )
     }
 
     #[cfg(test)]
@@ -344,9 +380,30 @@ impl WebView {
         sink: impl Into<Sink>,
         gate: KeyGate,
     ) -> Self {
+        Self::for_test_with_setup(
+            helper,
+            id,
+            sink,
+            gate,
+            ViewSetup {
+                permissions: true,
+                basic_auth: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_setup(
+        helper: Arc<helper::Helper>,
+        id: ViewId,
+        sink: impl Into<Sink>,
+        gate: KeyGate,
+        setup: ViewSetup,
+    ) -> Self {
         let sink = sink.into();
         let view_gate = ViewGate::new();
-        helper.register_view(id, sink.clone(), Arc::clone(&view_gate), 1.0, None);
+        helper.register_view(id, sink.clone(), Arc::clone(&view_gate), 1.0, None, setup);
         Self {
             helper,
             id,
@@ -716,10 +773,12 @@ impl WebEngine for WebView {
     }
 
     fn navigate_model(&self, url: &str) {
+        self.helper.note_model_load(self.id);
         self.send_call_op(0, Op::NavigateModel { url: url.to_string() }, None, false);
     }
 
     fn navigate_termurion(&self, url: &str) {
+        self.helper.note_termurion_uri(self.id, url);
         self.send_call_op(0, Op::NavigateTermurion { url: url.to_string() }, None, false);
     }
 
@@ -1125,7 +1184,7 @@ mod tests {
 
     use crate::mouse::Mods;
     use crate::test_tmp::TempDir;
-    use crate::webhost::{self, Event, KeyGate, KeyTable, Posted, Runtime, WebEngine};
+    use crate::webhost::{self, Event, KeyGate, KeyTable, Posted, Runtime};
 
     #[test]
     fn missing_webkit_shows_the_install_hint() {
@@ -1774,5 +1833,265 @@ mod tests {
         let bad_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xffdir"));
         assert!(validate_data_dir(false, bad_utf8).is_err());
         assert!(validate_data_dir(true, bad_utf8).is_ok());
+    }
+
+    #[test]
+    fn policy_verdict_gates_local_schemes_nav_gate_and_file_redirect() {
+        use std::sync::atomic::AtomicBool;
+        use termurion_web_ipc::{
+            AnswerWire, EventWire, FromHelper, MAX_PACKET, NavInfoWire, PolicyActWire, ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let nav_gate = Arc::new(AtomicBool::new(true));
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            redirect_file_urls: true,
+            nav_gate: Some(Arc::clone(&nav_gate)),
+            ..ViewSetup::default()
+        };
+        let view = WebView::for_test_with_setup(helper.clone(), 7, tx, KeyGate::default(), setup);
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        // 1. Web page trying to navigate to file:// must be ignored and emit Event::Refused.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 7,
+                ev: EventWire::Policy {
+                    token: 1,
+                    info: NavInfoWire {
+                        target: "file:///etc/passwd".into(),
+                        source: Some("https://example.test/".into()),
+                        user: true,
+                        redirect: false,
+                        new_window: false,
+                        nav: 10,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("policy ignore");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer {
+                view: 7,
+                token: 1,
+                answer: AnswerWire::Policy { act: PolicyActWire::Ignore },
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("refused event").event,
+            Some(Event::Refused { view: 7, user: true, .. })
+        ));
+
+        // 2. Closed nav_gate (false) parks non-termurion http navigation and emits Event::Parked.
+        nav_gate.store(false, Ordering::SeqCst);
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 7,
+                ev: EventWire::Policy {
+                    token: 2,
+                    info: NavInfoWire {
+                        target: "https://example.test/park".into(),
+                        source: None,
+                        user: true,
+                        redirect: false,
+                        new_window: false,
+                        nav: 11,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("policy park");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer {
+                view: 7,
+                token: 2,
+                answer: AnswerWire::Policy { act: PolicyActWire::Park },
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("parked event").event,
+            Some(Event::Parked { view: 7, user: true, by_termurion: false, .. })
+        ));
+
+        // 3. Open nav_gate (true) + redirect_file_urls on an allowed file:// link emits FileRedirect + Ignore.
+        nav_gate.store(true, Ordering::SeqCst);
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 7,
+                ev: EventWire::Policy {
+                    token: 3,
+                    info: NavInfoWire {
+                        target: "file:///tmp/readme.txt".into(),
+                        source: Some("iterm2-about:home".into()),
+                        user: true,
+                        redirect: false,
+                        new_window: false,
+                        nav: 12,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("policy redirect");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer {
+                view: 7,
+                token: 3,
+                answer: AnswerWire::Policy { act: PolicyActWire::Ignore },
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("redirect event").event,
+            Some(Event::FileRedirect { view: 7, .. })
+        ));
+
+        // 4. Normal https navigation under open nav_gate answers Use + Starting + Loading(true).
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 7,
+                ev: EventWire::Policy {
+                    token: 4,
+                    info: NavInfoWire {
+                        target: "https://example.test/ok".into(),
+                        source: None,
+                        user: false,
+                        redirect: false,
+                        new_window: false,
+                        nav: 13,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("policy use");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer {
+                view: 7,
+                token: 4,
+                answer: AnswerWire::Policy { act: PolicyActWire::Use },
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("starting event").event,
+            Some(Event::Starting { view: 7, nav: 13, .. })
+        ));
+        assert!(matches!(
+            rx.try_recv().expect("loading event").event,
+            Some(Event::Loading(7, true))
+        ));
+        drop(view);
+    }
+
+    #[test]
+    fn policy_new_window_dedups_and_scheme_over_48k_sends_memfd() {
+        use termurion_web_ipc::{
+            AnswerWire, BytesWire, EventWire, FromHelper, MAX_PACKET, NavInfoWire, PolicyActWire,
+            ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test_with_setup(
+            helper.clone(),
+            8,
+            tx,
+            KeyGate::default(),
+            ViewSetup { new_windows: true, ..ViewSetup::default() },
+        );
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        for tok in [10u64, 11u64] {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 8,
+                    ev: EventWire::Policy {
+                        token: tok,
+                        info: NavInfoWire {
+                            target: "https://example.test/pop".into(),
+                            source: Some("https://example.test/".into()),
+                            user: true,
+                            redirect: false,
+                            new_window: true,
+                            nav: 0,
+                        },
+                    },
+                },
+                Vec::new(),
+            ));
+            let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+                .expect("recv")
+                .expect("new_window policy ignore");
+            assert!(matches!(
+                termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+                ToHelper::Answer {
+                    view: 8,
+                    token: t,
+                    answer: AnswerWire::Policy { act: PolicyActWire::Ignore },
+                } if t == tok
+            ));
+        }
+        assert!(matches!(
+            rx.try_recv().expect("first NewWindow").event,
+            Some(Event::NewWindow { view: 8, .. })
+        ));
+        assert!(rx.try_recv().is_err(), "duplicate NewWindow within 250ms must be dropped");
+
+        // > 48 KiB scheme body uses a sealed memfd (BytesWire::Blob).
+        let body = vec![0x5Au8; 65536];
+        view.answer_request(
+            99,
+            Answer::Respond {
+                status: 200,
+                mime: "text/plain".into(),
+                body: body.clone(),
+                headers: Vec::new(),
+            },
+        );
+        let (n, fds) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("scheme respond");
+        assert_eq!(fds.len(), 1, "expected sealed memfd attachment");
+        match termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode") {
+            ToHelper::Answer {
+                view: 8,
+                token: 99,
+                answer: AnswerWire::RequestRespond { status: 200, body: BytesWire::Blob { len }, .. },
+            } => {
+                assert_eq!(len as usize, body.len());
+                let mapped = termurion_web_ipc::map_ro(fds[0].as_fd(), len as usize).expect("map_ro");
+                assert_eq!(mapped.as_slice(), body.as_slice());
+            }
+            other => panic!("unexpected scheme answer: {other:?}"),
+        }
     }
 }

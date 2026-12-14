@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use termurion_web_ipc::{
-    FromHelper, MAX_PACKET, RecvError, SendError, ToHelper, decode_to_helper, encode_from_helper, peer_is, recv,
-    send,
+    AnswerWire, BytesWire, FromHelper, MAX_PACKET, Op, PayloadWire, RecvError, SendError, ToHelper,
+    decode_to_helper, encode_from_helper, peer_is, recv, send,
 };
 
 const MAX_OUTBOX: usize = 256;
@@ -185,12 +185,21 @@ impl Conn {
         SendOutcome::Ok
     }
 
-    pub fn recv_batch(&self, out: &mut Vec<ToHelper>) -> RecvOutcome {
+    pub fn recv_batch(&self, out: &mut Vec<(ToHelper, Option<OwnedFd>)>) -> RecvOutcome {
         let mut buf = [0u8; MAX_PACKET];
         loop {
             match recv(self.fd.as_fd(), &mut buf) {
-                Ok(Some((len, _fds))) => match decode_to_helper(&buf[..len]) {
-                    Ok(msg) => out.push(msg),
+                Ok(Some((len, mut fds))) => match decode_to_helper(&buf[..len]) {
+                    Ok(msg) => {
+                        let wants_fd = msg_expects_fd(&msg);
+                        if wants_fd && fds.len() == 1 {
+                            out.push((msg, fds.pop()));
+                        } else if !wants_fd && fds.is_empty() {
+                            out.push((msg, None));
+                        } else {
+                            return RecvOutcome::QuitClean;
+                        }
+                    }
                     Err(_) => return RecvOutcome::QuitClean,
                 },
                 Ok(None) => return RecvOutcome::Continue,
@@ -199,5 +208,22 @@ impl Conn {
                 }
             }
         }
+    }
+}
+
+fn msg_expects_fd(msg: &ToHelper) -> bool {
+    match msg {
+        ToHelper::Answer {
+            answer: AnswerWire::RequestRespond { body: BytesWire::Blob { .. }, .. },
+            ..
+        } => true,
+        ToHelper::Call { op, .. } => matches!(
+            op,
+            Op::InstallWorldScript { source: PayloadWire::Blob { .. }, .. }
+                | Op::EvalInWorld { script: PayloadWire::Blob { .. }, .. }
+                | Op::EvalInPage { script: PayloadWire::Blob { .. }, .. }
+                | Op::SetAdblockRules { json: Some(PayloadWire::Blob { .. }) }
+        ),
+        _ => false,
     }
 }
