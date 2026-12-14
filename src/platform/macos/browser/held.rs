@@ -68,6 +68,31 @@ impl<T> Held<T> {
             .collect()
     }
 
+    pub fn contains(&self, token: u64) -> bool {
+        self.entries.contains_key(&token)
+    }
+
+    /// Removes and returns refusal closures for every entry matching `pred`.
+    pub fn drain_if(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<Box<dyn FnOnce()>>
+    where
+        T: 'static,
+    {
+        let tokens: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|(&tok, entry)| pred(&entry.value).then_some(tok))
+            .collect();
+        let mut out = Vec::with_capacity(tokens.len());
+        for tok in tokens {
+            if let Some(entry) = self.entries.remove(&tok) {
+                let value = entry.value;
+                let refuse = entry.refuse;
+                out.push(Box::new(move || refuse(value)) as Box<dyn FnOnce()>);
+            }
+        }
+        out
+    }
+
     /// Refuses and removes every remaining entry in place.
     pub fn refuse_all(&mut self) {
         for (_, entry) in self.entries.drain() {

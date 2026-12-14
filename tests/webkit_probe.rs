@@ -28,16 +28,22 @@ mod macos {
         NSWindow, NSWindowStyleMask,
     };
     use objc2_foundation::{
-        NSDate, NSDefaultRunLoopMode, NSError, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL,
-        NSURLRequest,
+        NSArray, NSDate, NSDefaultRunLoopMode, NSError, NSPoint, NSRect, NSRunLoop,
+        NSRunLoopCommonModes, NSSize, NSString, NSURL, NSURLRequest,
     };
     use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration};
     use serde_json::{Value, json};
     use termurion::browser_js::{self, Inject, UserScript, World};
+    use termurion::browser_keys;
     use termurion::browser_world::{self, Check, ClientWorld, Setup, Step};
-    use termurion::platform::browser::{Env, ViewSetup, WebEngine, WebView};
+    use termurion::platform::browser::{
+        Env, ViewSetup, WebEngine, WebView, focus_window, foreground_root,
+    };
     use termurion::pwm::Secret;
-    use termurion::webhost::{self, Answer, EnvOptions, Event, FrameId, PageEval, Posted, Store};
+    use termurion::webhost::{
+        self, Answer, EnvOptions, Event, FrameId, KeyEvent, KeyGate, KeyKind, KeyTable, MenuEntry,
+        MouseButton, MouseEvent, MouseKind, PageEval, Posted, Store,
+    };
 
     const HOSTILE: &str = include_str!("pages/hostile.html");
 
@@ -1710,6 +1716,337 @@ mod macos {
         res
     }
 
+    fn test_typed_text_reaches_the_page(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><input id=\"inp\" type=\"text\"></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 29, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let _ = h.eval_page("document.getElementById('inp').focus(); 'ok'")?;
+            focus_window(parent);
+            let before_resp = win.firstResponder().map(|r| objc2::rc::Retained::as_ptr(&r) as usize);
+
+            let t1 = h.tok();
+            view.insert_text("hello world", t1);
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t1)) {
+                return Err("insert_text timed out".to_string());
+            }
+            let _ = h.script_done.remove(&t1).unwrap()?;
+            let after_resp = win.firstResponder().map(|r| objc2::rc::Retained::as_ptr(&r) as usize);
+            if before_resp != after_resp {
+                return Err(format!("insert_text did not restore first responder: {before_resp:?} -> {after_resp:?}"));
+            }
+
+            let val = h.eval_page("document.getElementById('inp').value")?;
+            if val != json!("hello world") {
+                return Err(format!("expected input value \"hello world\", got {val:?}"));
+            }
+
+            // Also verify dispatch_key types into the focused field.
+            view.focus();
+            let t2 = h.tok();
+            view.dispatch_key(&KeyEvent {
+                kind: KeyKind::Down,
+                key: "!".into(),
+                code: "Digit1".into(),
+                vk: 0x31,
+                text: Some("!".into()),
+                mods: browser_keys::SHIFT,
+            }, t2);
+            let t3 = h.tok();
+            view.dispatch_key(&KeyEvent {
+                kind: KeyKind::Up,
+                key: "!".into(),
+                code: "Digit1".into(),
+                vk: 0x31,
+                text: None,
+                mods: browser_keys::SHIFT,
+            }, t3);
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.script_done.contains_key(&t2) && h.script_done.contains_key(&t3)
+            }) {
+                return Err("dispatch_key timed out".to_string());
+            }
+            let mut got_bang = false;
+            for _ in 0..20 {
+                if h.eval_page("document.getElementById('inp').value")? == json!("hello world!") {
+                    got_bang = true;
+                    break;
+                }
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+            }
+            if !got_bang {
+                let v = h.eval_page("document.getElementById('inp').value")?;
+                return Err(format!("dispatch_key did not append '!': {v:?}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_shortcut_never_reaches_the_page(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><script>window.__keys = []; window.addEventListener('keydown', e => window.__keys.push({key: e.key, meta: e.metaKey}));</script></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 30, (0, 0, 800, 600), setup, tx);
+            view.set_key_gate(KeyGate(Rc::new(RefCell::new(KeyTable {
+                take: Box::new(|vk, mods| vk == 0x54 && mods == browser_keys::WIN),
+            }))));
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+
+            let ev_before = h.events.len();
+            view.focus();
+            if !h.wait(Duration::from_secs(3), |h| {
+                h.events[ev_before..].iter().any(|e| matches!(e, Event::Focus(_, true)))
+            }) {
+                return Err("view.focus() did not post Focus(true)".to_string());
+            }
+
+            let t_cmd = h.tok();
+            view.dispatch_key(&KeyEvent {
+                kind: KeyKind::Down,
+                key: "t".into(),
+                code: "KeyT".into(),
+                vk: 0x54,
+                text: Some("t".into()),
+                mods: browser_keys::WIN,
+            }, t_cmd);
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.script_done.contains_key(&t_cmd)
+                    && h.events.iter().any(|e| matches!(e, Event::Key { vk: 0x54, mods, taken: true, .. } if *mods == browser_keys::WIN))
+            }) {
+                return Err(format!("Cmd+T was not taken by KeyGate: {:?}", h.events));
+            }
+            let _ = h.wait(Duration::from_millis(150), |_| false);
+            let page_keys = h.eval_page("window.__keys")?;
+            if page_keys != json!([]) {
+                return Err(format!("taken shortcut reached the page: {page_keys:?}"));
+            }
+
+            // Plain 'a' is not in the gate and passes to the page.
+            let t_a = h.tok();
+            view.dispatch_key(&KeyEvent {
+                kind: KeyKind::Down,
+                key: "a".into(),
+                code: "KeyA".into(),
+                vk: 0x41,
+                text: Some("a".into()),
+                mods: 0,
+            }, t_a);
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.script_done.contains_key(&t_a)
+                    && h.events.iter().any(|e| matches!(e, Event::Key { vk: 0x41, mods: 0, taken: false, .. }))
+            }) {
+                return Err("plain 'a' did not post Key { taken: false }".to_string());
+            }
+            let mut got_a = false;
+            for _ in 0..20 {
+                let keys = h.eval_page("window.__keys")?;
+                if keys.as_array().is_some_and(|arr| arr.iter().any(|k| k["key"] == json!("a"))) {
+                    got_a = true;
+                    break;
+                }
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+            }
+            if !got_a {
+                return Err("plain 'a' did not reach the page".to_string());
+            }
+
+            let ev_unfocus = h.events.len();
+            focus_window(parent);
+            if !h.wait(Duration::from_secs(3), |h| {
+                h.events[ev_unfocus..].iter().any(|e| matches!(e, Event::Focus(_, false)))
+            }) {
+                return Err("focus_window did not post Focus(false)".to_string());
+            }
+            let _ = foreground_root();
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_right_press_opens_termurion_menu(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body style=\"margin:0\"><a id=\"lnk\" href=\"https://example.com/target\" style=\"position:fixed;left:20px;top:20px;width:200px;height:60px;display:block\">Probe Link</a></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (win, parent) = make_window(mtm)?;
+            win.orderBack(None);
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                context_menu: true,
+                ..Default::default()
+            };
+            let view = Rc::new(WebView::create(&env, parent, 31, (0, 0, 800, 600), setup, tx));
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+
+            let td = h.tok();
+            view.dispatch_mouse(&MouseEvent {
+                kind: MouseKind::Pressed,
+                x: 50.0,
+                y: 40.0,
+                button: MouseButton::Right,
+                clicks: 1,
+                mods: 0,
+            }, td);
+            let tu = h.tok();
+            view.dispatch_mouse(&MouseEvent {
+                kind: MouseKind::Released,
+                x: 50.0,
+                y: 40.0,
+                button: MouseButton::Right,
+                clicks: 1,
+                mods: 0,
+            }, tu);
+
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ContextMenu { .. }))
+            }) {
+                return Err(format!("expected Event::ContextMenu, got {:?}", h.events));
+            }
+            let (menu_tok, target) = h.events.iter().find_map(|e| match e {
+                Event::ContextMenu { token, target, .. } => Some((*token, target.clone())),
+                _ => None,
+            }).unwrap();
+            if target.link.as_deref() != Some("https://example.com/target") {
+                return Err(format!("expected link target, got {target:?}"));
+            }
+            if !target.frame_uri.starts_with(&url) || !target.main_frame {
+                return Err(format!("unexpected frame target: {target:?}"));
+            }
+
+            // Schedule menu item pick + tracking cancel on NSRunLoopCommonModes so NSMenu never hangs.
+            let view_pick = view.clone();
+            let picked_labels: Rc<RefCell<Option<Vec<String>>>> = Rc::new(RefCell::new(None));
+            let labels_out = picked_labels.clone();
+            let pick_block = RcBlock::new(move || {
+                let got = view_pick.probe_pick_active_menu(0);
+                *labels_out.borrow_mut() = got;
+            });
+            let modes = NSArray::from_slice(&[unsafe { NSRunLoopCommonModes }]);
+            unsafe {
+                NSRunLoop::mainRunLoop().performInModes_block(&modes, &pick_block);
+            }
+
+            view.answer_context_menu(
+                menu_tok,
+                vec![
+                    MenuEntry::Custom {
+                        id: 7,
+                        label: "Probe Custom".into(),
+                        enabled: true,
+                        icon_png: None,
+                    },
+                    MenuEntry::Separator,
+                    MenuEntry::Native,
+                ],
+            );
+
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ContextMenuPicked { token, id: 7, .. } if *token == menu_tok))
+            }) {
+                return Err(format!("expected ContextMenuPicked(id=7), labels={:?}, events={:?}", *picked_labels.borrow(), h.events));
+            }
+            let labels = picked_labels.borrow().clone().ok_or("active menu was not observed")?;
+            if labels.first().map(String::as_str) != Some("Probe Custom") {
+                return Err(format!("unexpected menu labels: {labels:?}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_zoom_scales_the_page(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><p>zoom</p></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 32, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let w1 = h.eval_page("window.innerWidth")?.as_f64().ok_or("innerWidth not number")?;
+            view.set_zoom(1.5);
+            let mut w2 = w1;
+            for _ in 0..20 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                w2 = h.eval_page("window.innerWidth")?.as_f64().ok_or("innerWidth not number")?;
+                if (w2 - w1).abs() > 1.0 {
+                    break;
+                }
+            }
+            let want = w1 / 1.5;
+            if (w2 - want).abs() > 1.0 {
+                return Err(format!("zoom(1.5) innerWidth={w2}, expected ~{want} (from {w1})"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -1719,7 +2056,7 @@ mod macos {
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 22] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 26] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -1742,6 +2079,10 @@ mod macos {
             ("webkit_probe::view_source_reads_main_document", test_view_source_reads_main_document),
             ("webkit_probe::save_page_reads_subresources", test_save_page_reads_subresources),
             ("webkit_probe::cross_origin_fetch_fallback_is_refused", test_cross_origin_fetch_fallback_is_refused),
+            ("webkit_probe::typed_text_reaches_the_page", test_typed_text_reaches_the_page),
+            ("webkit_probe::shortcut_never_reaches_the_page", test_shortcut_never_reaches_the_page),
+            ("webkit_probe::right_press_opens_termurion_menu", test_right_press_opens_termurion_menu),
+            ("webkit_probe::zoom_scales_the_page", test_zoom_scales_the_page),
         ];
         let mut failed = 0;
         for (name, f) in tests {

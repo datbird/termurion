@@ -9,10 +9,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadOnly, define_class};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSEvent, NSMenu};
 use objc2_foundation::{
-    NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSString,
+    NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSRect, NSString,
 };
 use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
@@ -31,10 +32,72 @@ define_class!(
     #[unsafe(super(WKWebView))]
     #[thread_kind = MainThreadOnly]
     #[name = "TermurionWebView"]
+    #[ivars = DelegateIvars]
     pub struct TermurionWebView;
 
-    impl TermurionWebView {}
+    impl TermurionWebView {
+        #[unsafe(method(performKeyEquivalent:))]
+        unsafe fn perform_key_equivalent(&self, event: &NSEvent) -> Bool {
+            if super::input::handle_key_event(&self.ivars().inner, event) {
+                return Bool::YES;
+            }
+            unsafe { msg_send![super(self), performKeyEquivalent: event] }
+        }
+
+        #[unsafe(method(keyDown:))]
+        unsafe fn key_down(&self, event: &NSEvent) {
+            if super::input::handle_key_event(&self.ivars().inner, event) {
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        unsafe fn right_mouse_down(&self, event: &NSEvent) {
+            super::input::on_right_mouse_down(&self.ivars().inner, self, event);
+            let _: () = unsafe { msg_send![super(self), rightMouseDown: event] };
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        unsafe fn become_first_responder(&self) -> Bool {
+            let ok: Bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if ok.as_bool() {
+                super::input::handle_focus_change(&self.ivars().inner, true);
+            }
+            ok
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        unsafe fn resign_first_responder(&self) -> Bool {
+            let ok: Bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            if ok.as_bool() {
+                super::input::handle_focus_change(&self.ivars().inner, false);
+            }
+            ok
+        }
+
+        #[unsafe(method(willOpenMenu:withEvent:))]
+        unsafe fn will_open_menu_with_event(&self, menu: &NSMenu, event: &NSEvent) {
+            if super::input::is_own_active_menu(&self.ivars().inner, menu) {
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), willOpenMenu: menu, withEvent: event] };
+            super::input::will_open_menu(&self.ivars().inner, self, menu, event);
+        }
+    }
 );
+
+impl TermurionWebView {
+    pub fn new(
+        mtm: MainThreadMarker,
+        frame: NSRect,
+        config: &WKWebViewConfiguration,
+        inner: Weak<RefCell<Inner>>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { inner });
+        unsafe { msg_send![super(this), initWithFrame: frame, configuration: config] }
+    }
+}
 
 define_class!(
     #[unsafe(super(NSObject))]

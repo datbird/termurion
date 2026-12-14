@@ -10,6 +10,7 @@ pub mod hotkey;
 pub mod iterm2_prefs;
 pub mod keychain;
 pub mod key_claim;
+pub mod keys;
 pub mod mdns;
 pub mod notify;
 pub mod print;

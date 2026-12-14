@@ -3,6 +3,7 @@
 pub mod delegate;
 pub mod geometry;
 pub mod held;
+pub mod input;
 pub mod resources;
 pub mod schemes;
 pub mod store;
@@ -18,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{ClassType, MainThreadMarker, MainThreadOnly, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSResponder, NSView, NSWorkspace};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, sel};
+use objc2_app_kit::{NSApplication, NSMenu, NSResponder, NSView, NSWorkspace};
 use objc2_foundation::{
     NSBundle, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect,
     NSSize, NSString, NSURL, NSURLRequest,
@@ -247,6 +248,10 @@ pub(crate) struct Inner {
     pub last_title: Option<String>,
     pub held_policy: Held<block2::RcBlock<dyn Fn(WKNavigationActionPolicy)>>,
     pub held_schemes: Held<schemes::SchemeTask>,
+    pub held_menus: Held<input::HeldMenu>,
+    pub menu_probe: Option<input::MenuProbe>,
+    pub menu_probe_seq: u64,
+    pub active_menu: Option<Retained<NSMenu>>,
     pub scheme_tasks_by_ptr: HashMap<usize, (u64, Rc<Cell<bool>>)>,
     pub scheme_handler: Option<Retained<schemes::SchemeHandler>>,
     pub history_back_stop: bool,
@@ -325,7 +330,7 @@ pub struct WebView {
 }
 
 fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
-    let (web_view, kvo, refusals, scheme_refusals) = {
+    let (web_view, kvo, refusals, scheme_refusals, menu_refusals) = {
         let mut i = inner.borrow_mut();
         let wv = i.web_view.take();
         let kvo = i.kvo.take();
@@ -336,11 +341,17 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         i.frames.reset();
         i.page_frames.reset();
         i.world_scripts.clear();
+        i.menu_probe = None;
+        i.active_menu = None;
         let refusals = i.held_policy.drain_refusals();
         let scheme_refusals = i.held_schemes.drain_refusals();
-        (wv, kvo, refusals, scheme_refusals)
+        let menu_refusals = i.held_menus.drain_refusals();
+        (wv, kvo, refusals, scheme_refusals, menu_refusals)
     };
     for refuse in refusals {
+        refuse();
+    }
+    for refuse in menu_refusals {
         refuse();
     }
     let Some(wv) = web_view else {
@@ -449,6 +460,10 @@ impl WebView {
             last_title: None,
             held_policy: Held::new(),
             held_schemes: Held::new(),
+            held_menus: Held::new(),
+            menu_probe: None,
+            menu_probe_seq: 0,
+            active_menu: None,
             scheme_tasks_by_ptr: HashMap::new(),
             scheme_handler: None,
             history_back_stop: false,
@@ -509,9 +524,7 @@ impl WebView {
             )
         };
 
-        let web_view: Retained<TermurionWebView> = unsafe {
-            msg_send![TermurionWebView::alloc(mtm), initWithFrame: frame, configuration: &*config]
-        };
+        let web_view = TermurionWebView::new(mtm, frame, &config, Rc::downgrade(&inner));
 
         if let Some(ref setting) = setup.user_agent {
             let ua = webhost::user_agent(setting, &safari_user_agent());
@@ -604,14 +617,23 @@ impl WebView {
     }
 
     pub fn set_bounds(&self, b: (i32, i32, i32, i32)) {
-        let (wv, scale_override, flipped) = {
+        let (wv, scale_override, flipped, menu_refusals) = {
             let mut i = self.inner.borrow_mut();
             if i.last_bounds == Some(b) {
                 return;
             }
             i.last_bounds = Some(b);
-            (i.web_view.clone(), i.setup.scale, i.parent_flipped)
+            i.menu_probe = None;
+            (
+                i.web_view.clone(),
+                i.setup.scale,
+                i.parent_flipped,
+                i.held_menus.drain_refusals(),
+            )
         };
+        for refuse in menu_refusals {
+            refuse();
+        }
         let Some(wv) = wv else { return };
         if let Some(parent) = unsafe { wv.superview() } {
             let frame = geometry::frame_for_parent(&parent, b, scale_override, flipped);
@@ -620,20 +642,30 @@ impl WebView {
     }
 
     pub fn set_visible(&self, on: bool) {
-        let wv = {
+        let (wv, menu_refusals) = {
             let mut i = self.inner.borrow_mut();
             if i.visible == Some(on) {
                 return;
             }
             i.visible = Some(on);
-            i.web_view.clone()
+            let refusals = if !on {
+                i.menu_probe = None;
+                i.held_menus.drain_refusals()
+            } else {
+                Vec::new()
+            };
+            (i.web_view.clone(), refusals)
         };
+        for refuse in menu_refusals {
+            refuse();
+        }
         if let Some(wv) = wv {
             wv.setHidden(!on);
         }
     }
 
     pub fn set_parent(&self, parent_view: isize) {
+        input::drop_pending_menus(&self.inner);
         let (wv, bounds, scale_override) = {
             let i = self.inner.borrow();
             (i.web_view.clone(), i.last_bounds, i.setup.scale)
@@ -797,7 +829,30 @@ impl WebView {
         schemes::answer_request(&self.inner, token, answer);
     }
     pub fn print_ui(&self) {}
-    pub fn answer_context_menu(&self, _token: u64, _entries: Vec<webhost::MenuEntry>) {}
+    pub fn answer_context_menu(&self, token: u64, entries: Vec<webhost::MenuEntry>) {
+        input::answer_context_menu(&self.inner, token, entries);
+    }
+
+    #[doc(hidden)]
+    pub fn probe_pick_active_menu(&self, index: isize) -> Option<Vec<String>> {
+        let menu = self.inner.borrow().active_menu.clone()?;
+        let items = menu.itemArray();
+        let labels: Vec<String> = items
+            .iter()
+            .map(|it| {
+                if it.isSeparatorItem() {
+                    "-".to_string()
+                } else {
+                    it.title().to_string()
+                }
+            })
+            .collect();
+        if index >= 0 && (index as usize) < items.len() {
+            menu.performActionForItemAtIndex(index);
+        }
+        menu.cancelTrackingWithoutAnimation();
+        Some(labels)
+    }
     pub fn answer_permission(&self, _token: u64, _answer: webhost::PermAnswer) {}
     pub fn answer_basic_auth(&self, _token: u64, _answer: Option<(String, crate::pwm::Secret)>) {}
     pub fn answer_download(&self, _token: u64, _id: u64, _path: Option<&Path>) {}
@@ -1150,14 +1205,14 @@ impl webhost::WebEngine for WebView {
     ) {
         resources::read_frame_resource(&self.inner, frame, url, cap, token);
     }
-    fn insert_text(&self, _text: &str, token: u64) {
-        self.post_script_unimplemented(token);
+    fn insert_text(&self, text: &str, token: u64) {
+        input::insert_text(&self.inner, text, token);
     }
-    fn dispatch_key(&self, _e: &webhost::KeyEvent, token: u64) {
-        self.post_script_unimplemented(token);
+    fn dispatch_key(&self, e: &webhost::KeyEvent, token: u64) {
+        input::dispatch_key(&self.inner, e, token);
     }
-    fn dispatch_mouse(&self, _e: &webhost::MouseEvent, token: u64) {
-        self.post_script_unimplemented(token);
+    fn dispatch_mouse(&self, e: &webhost::MouseEvent, token: u64) {
+        input::dispatch_mouse(&self.inner, e, token);
     }
     fn reset_navigation_history(&self) {
         self.inner.borrow_mut().history_back_stop = true;
@@ -1337,7 +1392,7 @@ mod tests {
                 !before && !after
             })
         };
-        for file in ["delegate.rs", "world.rs", "schemes.rs", "resources.rs"] {
+        for file in ["delegate.rs", "input.rs", "world.rs", "schemes.rs", "resources.rs"] {
             let path = dir.join(file);
             let src = std::fs::read_to_string(&path).unwrap();
             let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
@@ -1444,6 +1499,10 @@ mod tests {
                 last_title: None,
                 held_policy: Held::new(),
                 held_schemes: Held::new(),
+                held_menus: Held::new(),
+                menu_probe: None,
+                menu_probe_seq: 0,
+                active_menu: None,
                 scheme_tasks_by_ptr: HashMap::new(),
                 scheme_handler: None,
                 history_back_stop: false,
@@ -1822,5 +1881,156 @@ mod tests {
         assert_eq!(*failed.borrow(), vec![2]);
         assert!(!held.answer(t1, |_| {}));
         assert!(!held.answer(t2, |_| {}));
+    }
+
+    #[test]
+    fn gate_takes_a_shortcut_chord() {
+        let gate = webhost::KeyGate(Rc::new(RefCell::new(webhost::KeyTable {
+            take: Box::new(|vk, mods| vk == 0x54 && mods == crate::browser_keys::WIN),
+        })));
+        assert!(input::key_decision(&gate, 0x54, crate::browser_keys::WIN));
+        assert!(!input::key_decision(&gate, 0x41, 0));
+        assert!(!input::key_decision(&gate, 0x54, 0));
+        assert_eq!(
+            input::mods_from_flags(objc2_app_kit::NSEventModifierFlags::Command),
+            crate::browser_keys::WIN
+        );
+    }
+
+    #[test]
+    fn css_view_coordinate_conversion() {
+        let pt = input::css_to_view_point(100.0, 40.0, 1.5, 1.0, 600.0, true);
+        assert_eq!((pt.x, pt.y), (150.0, 60.0));
+        let back = input::view_to_css_point(pt, 1.5, 1.0, 600.0, true);
+        assert!((back.0 - 100.0).abs() < 1e-9 && (back.1 - 40.0).abs() < 1e-9);
+
+        let pt_unflipped = input::css_to_view_point(100.0, 40.0, 1.5, 1.0, 600.0, false);
+        assert_eq!((pt_unflipped.x, pt_unflipped.y), (150.0, 540.0));
+        let back_unflipped = input::view_to_css_point(pt_unflipped, 1.5, 1.0, 600.0, false);
+        assert!((back_unflipped.0 - 100.0).abs() < 1e-9 && (back_unflipped.1 - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn context_menu_filtering_and_expiry() {
+        use objc2_app_kit::{NSMenuItem, NSUserInterfaceItemIdentification};
+        use objc2_foundation::NSString;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let make_item = |title: &str, id: Option<&str>| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    None,
+                    &NSString::from_str(""),
+                )
+            };
+            if let Some(id_str) = id {
+                let ns_id = NSString::from_str(id_str);
+                item.setIdentifier(Some(&ns_id));
+            }
+            item
+        };
+
+        let native = vec![
+            NSMenuItem::separatorItem(mtm),
+            make_item("Save Page As", Some("saveAs")),
+            make_item("Copy", Some("copy")),
+            NSMenuItem::separatorItem(mtm),
+            make_item("Print", Some("print")),
+            NSMenuItem::separatorItem(mtm),
+        ];
+        let kept = input::filter_native_items(&native);
+        let kept_titles: Vec<String> = kept.iter().map(|i| i.title().to_string()).collect();
+        assert_eq!(kept_titles, vec!["Copy".to_string()]);
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let inner = Rc::new(RefCell::new(Inner {
+            id: 1,
+            poster: Poster {
+                view: 1,
+                tx: tx.into(),
+                gate: ViewGate::new(),
+            },
+            setup: ViewSetup::default(),
+            web_view: None,
+            delegate: None,
+            kvo: None,
+            parent_flipped: false,
+            last_bounds: None,
+            visible: None,
+            key_gate: webhost::KeyGate::default(),
+            nav_counter: 0,
+            pending_main: None,
+            active_navs: HashMap::new(),
+            current_main_nav: None,
+            in_redirect: false,
+            redirect_nav: None,
+            main_response: None,
+            termurion_uri: None,
+            termurion_nav: None,
+            model_load: None,
+            model_nav: None,
+            new_windows: webhost::NewWindowLimiter::default(),
+            last_new_window: None,
+            last_title: None,
+            held_policy: Held::new(),
+            held_schemes: Held::new(),
+            held_menus: Held::new(),
+            menu_probe: None,
+            menu_probe_seq: 0,
+            active_menu: None,
+            scheme_tasks_by_ptr: HashMap::new(),
+            scheme_handler: None,
+            history_back_stop: false,
+            msg_handler: None,
+            world_open: false,
+            world_opened: false,
+            script_seq: 0,
+            world_scripts: Vec::new(),
+            frames: world::FrameTable::new(),
+            page_frames: world::PageFrameTable::new(),
+        }));
+        let target = input::MenuActionTarget::new(mtm, Rc::downgrade(&inner), 5);
+        let menu = input::build_context_menu(
+            mtm,
+            &[
+                webhost::MenuEntry::Custom {
+                    id: 1,
+                    label: "A && B".into(),
+                    enabled: true,
+                    icon_png: None,
+                },
+                webhost::MenuEntry::Separator,
+                webhost::MenuEntry::Native,
+            ],
+            &native,
+            &target,
+        );
+        let labels: Vec<String> = menu
+            .itemArray()
+            .iter()
+            .map(|i| {
+                if i.isSeparatorItem() {
+                    "-".to_string()
+                } else {
+                    i.title().to_string()
+                }
+            })
+            .collect();
+        assert_eq!(labels, vec!["A & B", "-", "Copy"]);
+
+        let old = input::HeldMenu {
+            items: Vec::new(),
+            location_in_view: NSPoint::new(0.0, 0.0),
+            created_at: Instant::now() - Duration::from_secs(3),
+            bounds_at_open: None,
+            frame_at_open: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+            window_frame_at_open: None,
+            parent_ptr_at_open: 0,
+        };
+        assert!(old.is_expired());
     }
 }
