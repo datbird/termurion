@@ -109,6 +109,8 @@ pub mod win_texts;
 pub mod nontext_paste;
 pub mod shell_utilities;
 pub mod webhost;
+#[cfg(test)]
+mod browser_gates;
 #[cfg(windows)]
 pub mod webhost_win;
 pub mod svg_icon;

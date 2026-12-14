@@ -14,7 +14,8 @@ Termurion 1.1.16 closes the Tier 2A Unix backends and four Tier 2B desktop integ
 - **Lock Location display observer (`platform::unix::display`, `platform::macos::display_watch`, `platform::linux::display_watch`):** Listens for screen parameter changes on macOS and RandR events on X11; Wayland reports `"Wayland sends no monitor change events to a client"`.
 - **Bell sound player fallback (`platform::unix::clock`):** Linux resolves `pw-play`, `paplay`, or `aplay` on `PATH` and reports `"Bell sound is not available on Linux yet: no pw-play, paplay or aplay was found."` when none exists.
 - **Shell `PATH` fetch (`platform::shell_path`):** Spawns login-shell `PATH` probes in a new session (`setsid()`) so process-group cleanup works reliably under PTYs.
-- **Remaining Unix platform exclusions:** Browser panes report `"Browser is not available on <OS> yet"` on macOS and Linux (WebView2 is Windows-only). Python `uv` script runtime provisioning, Printing, Spaces/Virtual Desktops, and Bonjour remain deferred.
+- **Cross-OS Browser engine (1.1.19 Wave G):** macOS (`WKWebView` in `platform::macos::browser`) and Linux (`WebKitGTK` 2.40+ in the isolated `termurion-web-gtk` helper via `platform::linux::browser` and `crates/web-gtk`) implement browser panes, tool views, popovers, Quick Look, and the SVG rasterizer (`platform::browser::available()`). Linux reports `"Browser is not available on Linux yet"` when `termurion-web-gtk` is not beside the binary. Engine deltas: Linux extensions report `"Browser extensions are not available on Linux yet"`, Linux IME preedit is not shown in the page, macOS extensions require macOS 15.4+, macOS proxy requires macOS 14+, and named `-suite` browser sessions before macOS 14 use a non-persistent store.
+- **Remaining Unix platform exclusions:** Python `uv` script runtime provisioning, Printing, Spaces/Virtual Desktops, and Bonjour remain deferred.
 
 ## Refreshed test gap summary (1.1.16)
 

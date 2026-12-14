@@ -2727,7 +2727,7 @@ mod tests {
     }
 
     #[test]
-    fn unix_workgroup_browser_member_falls_back_without_aborting_group() {
+    fn browser_member_falls_back_only_without_engine() {
         let why_os = format!("Browser is not available on {} yet", crate::platform::OS_NAME);
         let mut pane = crate::pane::Pane::idle(42, 80, 24);
         let mut banner_shown = None;
@@ -2744,10 +2744,33 @@ mod tests {
         // Even if stand-in fails to allocate, browser unavailability never returns Made::Failed for the group.
         let skipped = browser_member_outcome(Err(why_os.clone()), |_| None);
         assert!(matches!(skipped, Made::Skipped));
-        // On Unix, platform::browser::available() actually triggers the fallback path.
-        if !crate::platform::IS_WINDOWS {
-            let real_err = crate::platform::browser::available().unwrap_err().to_string();
-            assert_eq!(real_err, why_os);
+        // When an engine is available, starting returns Made::Pane and a start failure returns Made::Failed.
+        let started = browser_member_outcome(Ok(()), |why| {
+            assert!(why.is_none());
+            Some(99)
+        });
+        assert!(matches!(started, Made::Pane(99)));
+        assert!(matches!(browser_member_outcome(Ok(()), |_| None), Made::Failed));
+
+        // Workgroup variable browser binding follows whether a real browser pane spawned (never on a stand-in).
+        let (w, _) = browser_wg();
+        let peer_cfg = w.sessions[1].clone();
+        let mut inst = browser_inst(w, 10, Some(11));
+        let mut api_vars = crate::api_vars::Store::default();
+        let mut globals = Globals::empty(std::path::Path::new("wg-avail-test.toml"));
+        let mut navs = Vec::new();
+        let avail = crate::platform::browser::available().map_err(|u| u.to_string());
+        if matches!(crate::platform::OS_NAME, "Windows" | "macOS") {
+            assert!(avail.is_ok());
+        }
+        let is_browser = avail.is_ok();
+        inst.install_browser_binding(11, &peer_cfg, is_browser, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/ok"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        if is_browser {
+            assert_eq!(navs, vec![(11, "https://example.com/ok".to_string())]);
+        } else {
+            assert_eq!(avail.unwrap_err(), why_os);
+            assert!(navs.is_empty());
         }
     }
 

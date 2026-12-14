@@ -256,14 +256,14 @@ impl App {
                 });
                 return;
             }
-            Some(Owner::Binding) if taken && mods & browser_keys::WIN == 0 => {}
+            Some(Owner::Binding) if taken && (crate::platform::keys::CMD_IS_A_KEY || mods & browser_keys::WIN == 0) => {}
             _ => {
                 if self.browser_page_key(pane, vk, mods, event_loop) {
                     return;
                 }
             }
         }
-        if !taken || mods & browser_keys::WIN != 0 {
+        if !taken || (!crate::platform::keys::CMD_IS_A_KEY && mods & browser_keys::WIN != 0) {
             return;
         }
         let (Some(state), Some(chord)) = (state, browser_keys::chord_of(vk, mods)) else { return };
@@ -897,7 +897,7 @@ mod tests {
         assert!(gate.contains("move |vk, mods| state.owner(vk, mods).taken()"), "the closure owns copies only");
         let key = &p[p.find("pub(super) fn browser_accel_key(").unwrap()..p.find("fn browser_bar_press").unwrap()];
         assert!(key.find("self.browser_page_key(").unwrap() < key.find("state.owner(").unwrap(), "13x's accelerators first");
-        assert!(key.contains("mods & browser_keys::WIN != 0") && key.contains("!taken"), "Win chords and keys the page kept are not ours");
+        assert!(key.contains("mods & browser_keys::WIN != 0") && key.contains("CMD_IS_A_KEY") && key.contains("!taken"), "Win chords are skipped except Cmd on macOS, and kept keys are not ours");
         let bind = &p[p.find("fn browser_binding").unwrap()..p.find("fn browser_do_basic").unwrap()];
         assert!(bind.contains("self.run_key_action(b, None, Some(chord), event_loop)") && bind.contains("self.focused_id() == Some(pane)"), "Session: the existing path");
         assert!(bind.contains("is_browser_profile(p)") && bind.contains("set_profile_on"), "Set Profile only to a browser profile");

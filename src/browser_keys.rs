@@ -281,8 +281,13 @@ impl GateState {
     }
 
     pub fn owner(&self, vk: u32, mods: u8) -> Owner {
-        // A Win chord is the keyboard hook's and `browser_page_key`'s.
-        if mods & WIN != 0 {
+        self.owner_for(vk, mods, crate::platform::keys::CMD_IS_A_KEY)
+    }
+
+    pub fn owner_for(&self, vk: u32, mods: u8, cmd_is_a_key: bool) -> Owner {
+        // On Windows and Linux a Win/Super chord belongs to the system or keyboard hook; on macOS
+        // `WIN` represents Command, which is Termurion's shortcut modifier.
+        if !cmd_is_a_key && mods & WIN != 0 {
             return Owner::Page;
         }
         let copy = self.copy_mode && !modifier_vk(vk) && !system_key(vk, mods);
@@ -859,13 +864,22 @@ mod tests {
         let on = GateState { copy_mode: true, ..GateState::default() };
         assert_eq!(on.owner(0x4A, 0), Owner::CopyMode, "j");
         assert_eq!(on.owner(0x1B, 0), Owner::CopyMode, "Esc");
-        assert_eq!(on.owner(0x4A, WIN), Owner::Page, "a Win chord is not captured");
+        assert_eq!(on.owner_for(0x4A, WIN, false), Owner::Page, "a Win chord is not captured");
         assert_eq!(on.owner(0x10, SHIFT), Owner::Page, "Shift alone");
         assert_eq!(on.owner(0x4C, CTRL), Owner::Address, "Ctrl+L");
         let off = GateState::default();
         assert_eq!(off.owner(0x4A, 0), Owner::Page);
         let bound = GateState { copy_mode: true, profile_map: table(&[("0x62-0x40000", 0)]), ..GateState::default() };
         assert_eq!(bound.owner(0x42, CTRL), Owner::Binding, "Ctrl+B bound by the person");
+    }
+
+    #[test]
+    fn cmd_shortcuts_route_through_binding_only_when_cmd_is_a_key() {
+        let g = GateState { profile_map: table(&[("0x6a-0x100000", 0)]), ..GateState::default() };
+        assert_eq!(g.owner_for(0x4A, WIN, true), Owner::Binding, "macOS Cmd shortcut routes through Binding");
+        assert_eq!(g.owner_for(0x4A, WIN, false), Owner::Page, "Windows/Linux Win shortcut stays skipped");
+        let want = if crate::platform::keys::CMD_IS_A_KEY { Owner::Binding } else { Owner::Page };
+        assert_eq!(g.owner(0x4A, WIN), want);
     }
 
     /// 13x3 final wave (Task 8 minor 1): the system keys are not copy mode's. Alt+F4 closes the

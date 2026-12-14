@@ -253,7 +253,7 @@ pub fn status(item: &Item) -> Status {
             None => Status::Done,
         };
     }
-    // The embedded browser is WebView2: elsewhere its menu says so, with the one text every missing piece uses.
+    // The embedded browser is per-OS (WebView2, WKWebView, or WebKitGTK); elsewhere its menu says so, with the one text every missing piece uses.
     if matches!(
         item.selector.as_str(),
         "browserOpenLocation:" | "browserBack:" | "browserForward:" | "browserReload:" | "browserHistory:" | "browserToggleToolbar:"
@@ -538,14 +538,14 @@ mod tests {
         assert_eq!(&tmux[tmux.len() - 2..], ["New psmux Session", "New tmux Session in WSL"]);
     }
 
-    /// Web > Show Toolbar needs the embedded browser: where there is none (Linux, macOS) the item
-    /// says "Browser is not available on <OS> yet" and does nothing; on Windows it works.
+    /// Web > Show Toolbar is Done where a browser engine is available, and reports
+    /// "Browser is not available on <OS> yet" where none is.
     #[test]
-    fn show_toolbar_reports_no_browser() {
+    fn show_toolbar_follows_the_engine() {
         let item = items().iter().find(|i| i.selector == "browserToggleToolbar:").expect("Web > Show Toolbar is in the menu");
         assert_eq!(item.id(), "Web > Show Toolbar");
         assert_eq!(item.chord(), None, "iTerm2 gives it no key");
-        if crate::platform::IS_WINDOWS {
+        if crate::platform::browser::available().is_ok() {
             assert_eq!(status(item), Status::Done);
             assert_eq!(browser_refusal(), None);
         } else {
@@ -610,8 +610,11 @@ mod tests {
         let run = &run[..run.find("crate::dlog!(\"menu command").unwrap()];
         assert!(run.contains("Status::NotApplicable(why)") && run.contains("is not available on") && run.contains("crate::rlog!(\"{}\", why)") && run.contains("self.banners.set(\"menu\", why.to_string())"));
         assert!(crate::lock_location::WAYLAND_REFUSAL.contains(" is not available on "), "Lock Location's reason takes the same path");
-        if !crate::platform::IS_WINDOWS {
+        assert!(crate::platform::Unsupported { feature: "Browser", plural: false }.to_string().contains(" is not available on "));
+        if crate::platform::browser::available().is_err() {
             assert!(browser_refusal().is_some_and(|w| w.contains(" is not available on ")));
+        } else {
+            assert_eq!(browser_refusal(), None);
         }
     }
 

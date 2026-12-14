@@ -41,8 +41,9 @@ fn floating_panes() -> bool {
 }
 
 fn eval_javascript() -> bool {
-    // Registered on all OSes: Windows runs WebView2, Unix returns the documented refusal.
-    crate::builtin_fns::find(crate::builtin_fns::On::Session, "iterm2.browser_eval_js(js)").is_some() && crate::commands::browser_refusal().is_none() == crate::platform::IS_WINDOWS
+    // Registered on all OSes: runs where a browser engine is available, else returns the documented refusal.
+    crate::builtin_fns::find(crate::builtin_fns::On::Session, "iterm2.browser_eval_js(js)").is_some()
+        && crate::commands::browser_refusal().is_none() == crate::platform::browser::available().is_ok()
 }
 
 fn context_submenus() -> bool {
@@ -234,5 +235,11 @@ mod tests {
         // The rows each check what their text says.
         assert!(session_note() && floating_panes() && eval_javascript() && context_submenus() && move_session_beside() && nested_tab_groups());
         assert_eq!(PROTOCOL_VERSION, "1.25");
+    }
+
+    #[test]
+    fn eval_js_feature_follows_available() {
+        assert!(eval_javascript());
+        assert_eq!(crate::commands::browser_refusal().is_none(), crate::platform::browser::available().is_ok());
     }
 }

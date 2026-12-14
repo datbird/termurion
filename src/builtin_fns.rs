@@ -349,8 +349,9 @@ pub const EVAL_JS_NO_RESULT: &str = "The JavaScript did not produce a result.";
 pub const EVAL_JS_MAX: usize = 1 << 20;
 pub const EVAL_JS_TOO_BIG: &str = "The JavaScript is too long.";
 
-/// Why a browser built-in cannot run on this OS: the browser engine is WebView2, so Linux and
-/// macOS say "Browser is not available on <OS> yet".
+/// Why a browser built-in cannot run on this OS: returns `None` when a browser engine is
+/// available (`WebView2` on Windows, `WKWebView` on macOS, or `termurion-web-gtk` beside the
+/// binary on Linux), else `"Browser is not available on <OS> yet"`.
 pub fn browser_unavailable() -> Option<String> {
     crate::platform::browser::available().err().map(|u| u.to_string())
 }
@@ -883,10 +884,10 @@ mod tests {
     }
 
     #[test]
-    fn eval_js_reports_no_browser_on_unix() {
+    fn eval_js_reports_no_browser_only_without_engine() {
         let got = eval_js_unavailable();
-        if crate::platform::OS_NAME == "Windows" {
-            assert_eq!(got, None, "WebView2 is there");
+        if crate::platform::browser::available().is_ok() {
+            assert_eq!(got, None, "a browser engine is available");
         } else {
             assert_eq!(got, Some(format!("Browser is not available on {} yet", crate::platform::OS_NAME)));
         }

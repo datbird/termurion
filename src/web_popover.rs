@@ -608,15 +608,19 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_row_reports_no_browser_on_unix() {
+    fn quick_look_browser_engine_available_where_browser_is() {
         let avail = crate::platform::browser::available().map_err(|e| e.to_string());
-        if crate::platform::IS_WINDOWS {
-            assert!(avail.is_ok());
+        if matches!(crate::platform::OS_NAME, "Windows" | "macOS") {
+            assert!(avail.is_ok(), "Windows and macOS always have a browser engine");
+        }
+        if avail.is_ok() {
+            assert_eq!(engine_selector(true, true), QuickLookEngine::Browser);
             assert_eq!(engine_row_note(avail.clone(), true, true), None);
             assert!(engine_row_note(avail, false, true).is_some_and(|n| n.contains("Enable browser-style profiles")));
         } else {
             let err = avail.clone().unwrap_err();
             assert!(err.starts_with("Browser is not available on ") && err.ends_with(" yet"), "{err}");
+            assert_eq!(engine_selector(true, false), QuickLookEngine::Legacy);
             assert_eq!(engine_row_note(avail, true, false), Some(err));
         }
     }
