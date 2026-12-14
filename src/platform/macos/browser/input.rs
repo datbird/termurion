@@ -620,10 +620,27 @@ fn build_menu_target(
     target.capped()
 }
 
+/// Whether `willOpenMenu:withEvent:` should capture and replace WebKit's menu instead of leaving
+/// WebKit's own menu intact.
+pub fn should_intercept_context_menu(
+    context_menu_enabled: bool,
+    visible: Option<bool>,
+    pending: usize,
+) -> bool {
+    context_menu_enabled && visible != Some(false) && pending < webhost::MAX_PENDING_MENUS
+}
+
 pub fn on_right_mouse_down(inner: &Weak<RefCell<Inner>>, wv: &WKWebView, event: &NSEvent) {
     let Some(inner_rc) = inner.upgrade() else {
         return;
     };
+    let allow = {
+        let i = inner_rc.borrow();
+        i.setup.context_menu && i.visible != Some(false)
+    };
+    if !allow {
+        return;
+    }
     let view_pt = wv.convertPoint_fromView(event.locationInWindow(), None);
     start_target_probe(&inner_rc, wv, view_pt, None);
 }
@@ -644,15 +661,31 @@ pub fn will_open_menu(
     menu: &NSMenu,
     event: &NSEvent,
 ) {
-    let captured: Vec<Retained<NSMenuItem>> = menu.itemArray().to_vec();
-    menu.removeAllItems();
-
     let Some(inner_rc) = inner.upgrade() else {
         return;
     };
+    let (expired_refusals, allow) = {
+        let mut i = inner_rc.borrow_mut();
+        let expired_refusals = i.held_menus.drain_if(|m| m.is_expired());
+        let allow = should_intercept_context_menu(
+            i.setup.context_menu,
+            i.visible,
+            i.held_menus.len(),
+        );
+        (expired_refusals, allow)
+    };
+    for refuse in expired_refusals {
+        refuse();
+    }
+    if !allow {
+        return;
+    }
     if wv.isHidden() || wv.isHiddenOrHasHiddenAncestor() {
         return;
     }
+
+    let captured: Vec<Retained<NSMenuItem>> = menu.itemArray().to_vec();
+    menu.removeAllItems();
 
     let loc_in_view = wv.convertPoint_fromView(event.locationInWindow(), None);
     let frame_at_open = wv.frame();
@@ -668,11 +701,10 @@ pub fn will_open_menu(
         Hidden,
     }
 
-    let (expired_refusals, state) = {
+    let state = {
         let mut i = inner_rc.borrow_mut();
-        let expired_refusals = i.held_menus.drain_if(|m| m.is_expired());
-        if i.visible == Some(false) || i.held_menus.len() >= webhost::MAX_PENDING_MENUS {
-            (expired_refusals, ProbeState::Hidden)
+        if !should_intercept_context_menu(i.setup.context_menu, i.visible, i.held_menus.len()) {
+            ProbeState::Hidden
         } else {
             let bounds_at_open = i.last_bounds;
             let token = i.held_menus.insert(
@@ -687,7 +719,7 @@ pub fn will_open_menu(
                 },
                 |_| {},
             );
-            let st = if let Some(ref mut probe) = i.menu_probe {
+            if let Some(ref mut probe) = i.menu_probe {
                 if let Some(target) = probe.target.take() {
                     i.menu_probe = None;
                     ProbeState::PostNow(i.poster.clone(), i.id, token, target)
@@ -699,14 +731,9 @@ pub fn will_open_menu(
                 }
             } else {
                 ProbeState::NeedProbe(token)
-            };
-            (expired_refusals, st)
+            }
         }
     };
-
-    for refuse in expired_refusals {
-        refuse();
-    }
 
     match state {
         ProbeState::PostNow(poster, view_id, token, target) => {

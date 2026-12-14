@@ -2033,4 +2033,27 @@ mod tests {
         };
         assert!(old.is_expired());
     }
+
+    #[test]
+    fn context_menu_gate_checks_setup_visibility_and_pending_cap() {
+        assert!(!input::should_intercept_context_menu(false, Some(true), 0));
+        assert!(!input::should_intercept_context_menu(false, None, 0));
+        assert!(!input::should_intercept_context_menu(true, Some(false), 0));
+        assert!(!input::should_intercept_context_menu(
+            true,
+            Some(true),
+            webhost::MAX_PENDING_MENUS
+        ));
+        assert!(!input::should_intercept_context_menu(
+            true,
+            Some(true),
+            webhost::MAX_PENDING_MENUS + 1
+        ));
+        assert!(input::should_intercept_context_menu(true, Some(true), 0));
+        assert!(input::should_intercept_context_menu(
+            true,
+            None,
+            webhost::MAX_PENDING_MENUS - 1
+        ));
+    }
 }
