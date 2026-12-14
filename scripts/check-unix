@@ -198,6 +198,7 @@ if [ "$do_linux" = 1 ]; then
     if [ "$probe" = webkitgtk ]; then
         probe_report linux xvfb-run -a cargo test -p termurion-web-gtk --test live
     elif [ "$do_test" = 1 ]; then
+        cargo fetch --locked --target x86_64-unknown-linux-gnu >/dev/null 2>&1 || true
         # shellcheck disable=SC2086
         test_report linux cargo test --lib -- $filter
     else

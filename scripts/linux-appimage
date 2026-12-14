@@ -54,8 +54,9 @@ bundle="libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1"
 docker run --rm -i -u "$(id -u):$(id -g)" -e HOME=/tmp/home -e CARGO_TARGET_DIR="/src/$tgt" -e TGT="/src/$tgt" \
   -e BUNDLE="$bundle" -v "$repo:/src" -v termurion-cargo-registry:/opt/cargo/registry -w /src "$image" \
   bash -se <<'INNER' || die "build failed"
-cargo build --release --bins
+# Build the helper first so Cargo populates the registry with helper dependencies before termurion's build.rs gathers licenses.
 cargo build --release -p termurion-web-gtk
+cargo build --release --bins
 # termurion_elf_needs_no_gtk: the main binary must not link GTK, GLib, or WebKitGTK.
 needed=$(readelf -d "$TGT/release/termurion" | awk '/\(NEEDED\)/ {print $NF}' | tr -d '[]')
 [ -n "$needed" ] || { echo "linux-appimage: termurion_elf_needs_no_gtk: readelf produced no NEEDED entries" >&2; exit 1; }

@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::fs;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use termurion_web_ipc::{
@@ -64,21 +63,28 @@ pub fn close_fds_above_3() {
     if rc == 0 {
         return;
     }
-    let err = std::io::Error::last_os_error().raw_os_error();
-    if err != Some(libc::ENOSYS) && err != Some(libc::EPERM) {
+    let dir = unsafe { libc::opendir(c"/proc/self/fd".as_ptr()) };
+    if dir.is_null() {
         return;
     }
-    let Ok(entries) = fs::read_dir("/proc/self/fd") else {
-        return;
-    };
+    let dir_fd = unsafe { libc::dirfd(dir) };
     let mut to_close = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(name) = entry.file_name().into_string()
-            && let Ok(fd) = name.parse::<RawFd>()
+    loop {
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if let Ok(s) = name.to_str()
+            && let Ok(fd) = s.parse::<RawFd>()
             && fd > 3
+            && fd != dir_fd
         {
             to_close.push(fd);
         }
+    }
+    unsafe {
+        libc::closedir(dir);
     }
     for fd in to_close {
         unsafe {
@@ -90,6 +96,7 @@ pub fn close_fds_above_3() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendOutcome {
     Ok,
+    Dropped,
     Closed,
 }
 
@@ -125,7 +132,7 @@ impl Conn {
 
     pub fn send(&mut self, msg: &FromHelper, attach: Option<BorrowedFd<'_>>) -> SendOutcome {
         let Ok(bytes) = encode_from_helper(msg) else {
-            return SendOutcome::Ok;
+            return SendOutcome::Dropped;
         };
         if self.outbox.is_empty() {
             let res = match attach {
@@ -135,18 +142,19 @@ impl Conn {
             match res {
                 Ok(()) => return SendOutcome::Ok,
                 Err(SendError::Full) => {}
-                Err(SendError::Closed) => return SendOutcome::Closed,
-                Err(_) => return SendOutcome::Ok,
+                Err(SendError::Closed | SendError::TooBig | SendError::Io(_)) => {
+                    return SendOutcome::Closed;
+                }
             }
         }
         if self.outbox.len() >= MAX_OUTBOX {
-            return SendOutcome::Ok;
+            return SendOutcome::Dropped;
         }
         let duped = match attach {
             Some(f) => {
                 let raw = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
                 if raw < 0 {
-                    return SendOutcome::Ok;
+                    return SendOutcome::Closed;
                 }
                 Some(unsafe { OwnedFd::from_raw_fd(raw) })
             }
@@ -168,9 +176,8 @@ impl Conn {
                     self.outbox.pop_front();
                 }
                 Err(SendError::Full) => break,
-                Err(SendError::Closed) => return SendOutcome::Closed,
-                Err(_) => {
-                    self.outbox.pop_front();
+                Err(SendError::Closed | SendError::TooBig | SendError::Io(_)) => {
+                    return SendOutcome::Closed;
                 }
             }
         }

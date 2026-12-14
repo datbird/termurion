@@ -18,11 +18,19 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn schedule_out_flush(
+pub(crate) fn send_packet(
     conn: &std::rc::Rc<std::cell::RefCell<conn::Conn>>,
     main_loop: &glib::MainLoop,
-) {
-    linux::schedule_out_flush(conn, main_loop);
+    msg: &termurion_web_ipc::FromHelper,
+    attach: Option<std::os::fd::BorrowedFd<'_>>,
+) -> conn::SendOutcome {
+    let outcome = conn.borrow_mut().send(msg, attach);
+    if outcome == conn::SendOutcome::Closed {
+        main_loop.quit();
+    } else if conn.borrow().has_pending_out() {
+        linux::schedule_out_flush(conn, main_loop);
+    }
+    outcome
 }
 
 #[cfg(target_os = "linux")]
@@ -34,6 +42,7 @@ mod linux {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use termurion_web_ipc::msg::MAX_WHY;
     use termurion_web_ipc::{
         EventWire, FromHelper, MAX_VIEWS, PROTO, ToHelper, check_hello,
     };
@@ -139,7 +148,9 @@ mod linux {
         let state = Rc::new(RefCell::new(AppState::new()));
 
         let webkit = webkit_version();
-        if conn.borrow_mut().send(
+        if crate::send_packet(
+            &conn,
+            &main_loop,
             &FromHelper::Hello {
                 proto: PROTO,
                 webkit,
@@ -277,11 +288,13 @@ mod linux {
                     }
                 };
                 if let Err(why) = can_create {
-                    let _ = conn.borrow_mut().send(
+                    crate::send_packet(
+                        conn,
+                        main_loop,
                         &FromHelper::Event {
                             view,
                             ev: EventWire::Failed {
-                                why: why.to_string(),
+                                why: view::truncate_bytes(why, MAX_WHY),
                             },
                         },
                         None,
@@ -305,7 +318,7 @@ mod linux {
                         .map(|v| (v.webview.clone(), v.offscreen.clone(), v.frames.clone()))
                 };
                 if let Some((wv, offscreen, frames)) = target {
-                    View::call(view, &offscreen, &wv, &frames, token, op, conn);
+                    View::call(view, &offscreen, &wv, &frames, token, op, conn, main_loop);
                 }
                 true
             }
@@ -343,6 +356,9 @@ mod linux {
     mod tests {
         use std::os::fd::AsRawFd;
 
+        use termurion_web_ipc::msg::{MAX_TITLE, MAX_URL};
+        use termurion_web_ipc::{EventWire, FromHelper, decode_from_helper, encode_from_helper};
+
         #[test]
         fn refuses_a_peer_that_is_not_its_parent() {
             let (a, _b) = termurion_web_ipc::pair().expect("pair");
@@ -373,10 +389,12 @@ mod linux {
             let f0 = q.push_damage([0, 0, 10, 10]).expect("first frame");
             assert_eq!(f0.buf, 0);
             assert!(f0.attach_fd);
+            assert_eq!(f0.damage, [0, 0, 100, 100]);
             assert_eq!(q.in_flight(), 1);
             let f1 = q.push_damage([10, 10, 10, 10]).expect("second frame");
             assert_eq!(f1.buf, 1);
             assert!(f1.attach_fd);
+            assert_eq!(f1.damage, [0, 0, 100, 100]);
             assert_eq!(q.in_flight(), 2);
             assert!(q.push_damage([20, 20, 5, 5]).is_none());
             assert!(q.push_damage([30, 30, 10, 10]).is_none());
@@ -394,7 +412,103 @@ mod linux {
             assert!(f4.attach_fd);
             assert_eq!(f4.w, 200);
             assert_eq!(f4.h, 100);
+            assert_eq!(f4.damage, [0, 0, 200, 100]);
             assert_eq!(q.in_flight(), 2);
+        }
+
+        #[test]
+        fn failed_emit_preserves_slot_and_damage() {
+            let mut q = crate::frames::FrameQueue::new(100, 100);
+            q.record_damage([5, 5, 20, 20]);
+            let plan = q.peek_emit().expect("plan ready");
+            assert_eq!(plan.buf, 0);
+            assert!(plan.attach_fd);
+            // Simulate send/memfd/surface failure: do NOT call commit_emit.
+            assert_eq!(q.in_flight(), 0);
+            assert!(!q.slot_fd_sent(0));
+            assert_eq!(q.pending_damage(), Some([5, 5, 20, 20]));
+
+            // Subsequent damage merges with preserved damage and reuses slot 0 with attach_fd=true.
+            let retry = q.push_damage([30, 30, 10, 10]).expect("retry plan");
+            assert_eq!(retry.buf, 0);
+            assert!(retry.attach_fd);
+            assert_eq!(retry.damage, [0, 0, 100, 100]);
+            assert_eq!(q.in_flight(), 1);
+            assert!(q.slot_fd_sent(0));
+            assert_eq!(q.pending_damage(), None);
+        }
+
+        #[test]
+        fn truncation_respects_utf8_and_ipc_bounds() {
+            let long_title: String = "é".repeat(MAX_TITLE + 50);
+            let t = super::view::truncate_chars(&long_title, MAX_TITLE);
+            assert_eq!(t.chars().count(), MAX_TITLE);
+            let t_msg = FromHelper::Event {
+                view: 1,
+                ev: EventWire::Title { title: t },
+            };
+            let t_bytes = encode_from_helper(&t_msg).expect("encode title");
+            assert!(decode_from_helper(&t_bytes).is_ok());
+
+            // 4-byte UTF-8 character repeated so MAX_URL lands on a non-multiple of 4.
+            let mut long_url = "https://x.test/".to_string();
+            long_url.push_str(&"\u{10000}".repeat(2500));
+            assert!(long_url.len() > MAX_URL);
+            let u = super::view::truncate_bytes(&long_url, MAX_URL);
+            assert!(u.len() <= MAX_URL);
+            assert!(u.len() >= MAX_URL - 3);
+            let u_msg = FromHelper::Event {
+                view: 1,
+                ev: EventWire::Source { url: u.clone() },
+            };
+            let u_bytes = encode_from_helper(&u_msg).expect("encode source");
+            assert!(decode_from_helper(&u_bytes).is_ok());
+
+            let nav_msg = FromHelper::Event {
+                view: 1,
+                ev: EventWire::Navigated {
+                    ok: true,
+                    status: 0,
+                    http: 200,
+                    url: u,
+                    nav: 0,
+                },
+            };
+            let nav_bytes = encode_from_helper(&nav_msg).expect("encode navigated");
+            assert!(decode_from_helper(&nav_bytes).is_ok());
+        }
+
+        #[test]
+        fn proxy_uri_validation() {
+            use super::env::format_proxy_uri;
+            assert_eq!(
+                format_proxy_uri("127.0.0.1", 8080).as_deref(),
+                Some("http://127.0.0.1:8080")
+            );
+            assert_eq!(
+                format_proxy_uri("proxy.example", 3128).as_deref(),
+                Some("http://proxy.example:3128")
+            );
+            assert_eq!(
+                format_proxy_uri("::1", 1080).as_deref(),
+                Some("http://[::1]:1080")
+            );
+            assert_eq!(
+                format_proxy_uri("fe80::1", 80).as_deref(),
+                Some("http://[fe80::1]:80")
+            );
+
+            assert_eq!(format_proxy_uri("127.0.0.1", 0), None);
+            assert_eq!(format_proxy_uri("", 8080), None);
+            assert_eq!(format_proxy_uri("socks5://127.0.0.1", 1080), None);
+            assert_eq!(format_proxy_uri("user@host", 8080), None);
+            assert_eq!(format_proxy_uri("host/path", 8080), None);
+            assert_eq!(format_proxy_uri("host?q=1", 8080), None);
+            assert_eq!(format_proxy_uri("host#frag", 8080), None);
+            assert_eq!(format_proxy_uri("[::1]", 8080), None);
+            assert_eq!(format_proxy_uri("bad:host", 8080), None);
+            assert_eq!(format_proxy_uri("host\0evil", 8080), None);
+            assert_eq!(format_proxy_uri("bad host", 8080), None);
         }
     }
 }

@@ -3,6 +3,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use termurion_web_ipc::{FromHelper, MAX_BLOB, memfd_unsealed, seal_size};
 
+use crate::conn::SendOutcome;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmitPlan {
     pub buf: u8,
@@ -66,32 +68,28 @@ impl FrameQueue {
         }
     }
 
-    pub fn push_damage(&mut self, rect: [u32; 4]) -> Option<EmitPlan> {
+    pub fn record_damage(&mut self, rect: [u32; 4]) {
         let clamped = clamp_rect(rect, self.w, self.h);
         if clamped[2] == 0 || clamped[3] == 0 {
-            return None;
+            return;
         }
         self.pending_damage = Some(merge_opt(self.pending_damage, clamped));
         for s in &mut self.slots {
             s.needed_damage = Some(merge_opt(s.needed_damage, clamped));
         }
-        self.try_emit()
     }
 
-    pub fn ack(&mut self, buf: u8) -> Option<EmitPlan> {
+    pub fn mark_acked(&mut self, buf: u8) {
         let idx = usize::from(buf);
-        if idx >= self.slots.len() {
-            return None;
+        if idx < self.slots.len() {
+            self.slots[idx].in_flight = false;
         }
-        self.slots[idx].in_flight = false;
-        self.try_emit()
     }
 
-    fn try_emit(&mut self) -> Option<EmitPlan> {
+    pub fn peek_emit(&self) -> Option<EmitPlan> {
         let raw_damage = self.pending_damage?;
-        let damage = clamp_rect(raw_damage, self.w, self.h);
+        let mut damage = clamp_rect(raw_damage, self.w, self.h);
         if damage[2] == 0 || damage[3] == 0 {
-            self.pending_damage = None;
             return None;
         }
         let stride = self.w.checked_mul(4)?;
@@ -108,21 +106,16 @@ impl FrameQueue {
             return None;
         };
 
-        let slot = &mut self.slots[idx];
+        let slot = &self.slots[idx];
         let resized = slot.w != self.w || slot.h != self.h || !slot.fd_sent;
-        let copy_rect = if slot.w != self.w || slot.h != self.h || slot.w == 0 {
+        if resized {
+            damage = [0, 0, self.w, self.h];
+        }
+        let copy_rect = if resized || slot.w == 0 {
             [0, 0, self.w, self.h]
         } else {
             clamp_rect(slot.needed_damage.unwrap_or(damage), self.w, self.h)
         };
-
-        slot.w = self.w;
-        slot.h = self.h;
-        slot.in_flight = true;
-        slot.fd_sent = true;
-        slot.needed_damage = None;
-        self.pending_damage = None;
-        self.next_buf = 1 - idx;
 
         Some(EmitPlan {
             buf: idx as u8,
@@ -133,6 +126,47 @@ impl FrameQueue {
             attach_fd: resized,
             copy_rect,
         })
+    }
+
+    pub fn commit_emit(&mut self, plan: &EmitPlan) {
+        let idx = usize::from(plan.buf);
+        if idx >= self.slots.len() {
+            return;
+        }
+        let slot = &mut self.slots[idx];
+        slot.w = plan.w;
+        slot.h = plan.h;
+        slot.in_flight = true;
+        slot.fd_sent = true;
+        slot.needed_damage = None;
+        self.pending_damage = None;
+        self.next_buf = 1 - idx;
+    }
+
+    #[cfg(test)]
+    pub fn pending_damage(&self) -> Option<[u32; 4]> {
+        self.pending_damage
+    }
+
+    #[cfg(test)]
+    pub fn slot_fd_sent(&self, buf: usize) -> bool {
+        self.slots[buf].fd_sent
+    }
+
+    #[cfg(test)]
+    pub fn push_damage(&mut self, rect: [u32; 4]) -> Option<EmitPlan> {
+        self.record_damage(rect);
+        let plan = self.peek_emit()?;
+        self.commit_emit(&plan);
+        Some(plan)
+    }
+
+    #[cfg(test)]
+    pub fn ack(&mut self, buf: u8) -> Option<EmitPlan> {
+        self.mark_acked(buf);
+        let plan = self.peek_emit()?;
+        self.commit_emit(&plan);
+        Some(plan)
     }
 }
 
@@ -232,27 +266,30 @@ impl FrameBuffers {
 
     pub fn on_damage<F>(&mut self, surface: &cairo::Surface, rect: [u32; 4], mut emit: F)
     where
-        F: FnMut(&FromHelper, Option<BorrowedFd<'_>>),
+        F: FnMut(&FromHelper, Option<BorrowedFd<'_>>) -> SendOutcome,
     {
-        if let Some(plan) = self.queue.push_damage(rect) {
+        self.queue.record_damage(rect);
+        if let Some(plan) = self.queue.peek_emit() {
             self.realize_and_emit(surface, plan, &mut emit);
         }
     }
 
     pub fn on_ack<F>(&mut self, buf: u8, surface: Option<&cairo::Surface>, mut emit: F)
     where
-        F: FnMut(&FromHelper, Option<BorrowedFd<'_>>),
+        F: FnMut(&FromHelper, Option<BorrowedFd<'_>>) -> SendOutcome,
     {
-        if let Some(plan) = self.queue.ack(buf)
-            && let Some(surf) = surface
-        {
+        self.queue.mark_acked(buf);
+        let Some(surf) = surface else {
+            return;
+        };
+        if let Some(plan) = self.queue.peek_emit() {
             self.realize_and_emit(surf, plan, &mut emit);
         }
     }
 
     fn realize_and_emit<F>(&mut self, surface: &cairo::Surface, plan: EmitPlan, emit: &mut F)
     where
-        F: FnMut(&FromHelper, Option<BorrowedFd<'_>>),
+        F: FnMut(&FromHelper, Option<BorrowedFd<'_>>) -> SendOutcome,
     {
         let idx = usize::from(plan.buf);
         let need_new = self.slots[idx]
@@ -284,7 +321,9 @@ impl FrameBuffers {
         } else {
             None
         };
-        emit(&msg, fd);
+        if emit(&msg, fd) == SendOutcome::Ok {
+            self.queue.commit_emit(&plan);
+        }
     }
 }
 

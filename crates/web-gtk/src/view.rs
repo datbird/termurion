@@ -2,14 +2,33 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk::prelude::*;
+use termurion_web_ipc::msg::{MAX_TITLE, MAX_URL};
 use termurion_web_ipc::{EventWire, FromHelper, Op, ViewSetupWire};
 use webkit2gtk::{
     HardwareAccelerationPolicy, LoadEvent, Settings, SettingsExt, WebView, WebViewExt,
 };
 
-use crate::conn::{Conn, SendOutcome};
+use crate::conn::Conn;
 use crate::env::Env;
 use crate::frames::FrameBuffers;
+
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
+}
 
 pub struct View {
     pub offscreen: gtk::OffscreenWindow,
@@ -29,7 +48,7 @@ impl View {
     ) -> Self {
         let settings = Settings::new();
         settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
-        if let Some(ua) = setup.user_agent.as_deref() {
+        if let Some(ua) = setup.user_agent.as_deref().filter(|s| !s.contains('\0')) {
             settings.set_user_agent(Some(ua));
         }
         if setup.devtools {
@@ -77,17 +96,9 @@ impl View {
                 let y1 = y1.min(vh);
                 if x1 > x0 && y1 > y0 {
                     let rect = [x0, y0, x1 - x0, y1 - y0];
-                    let mut closed = false;
                     frames_cb.borrow_mut().on_damage(&surface, rect, |msg, fd| {
-                        if conn_cb.borrow_mut().send(msg, fd) == SendOutcome::Closed {
-                            closed = true;
-                        }
+                        crate::send_packet(&conn_cb, &loop_cb, msg, fd)
                     });
-                    if closed {
-                        loop_cb.quit();
-                    } else {
-                        crate::schedule_out_flush(&conn_cb, &loop_cb);
-                    }
                 }
                 glib::Propagation::Proceed.into()
             });
@@ -96,22 +107,33 @@ impl View {
         {
             let conn_cb = conn.clone();
             let loop_cb = main_loop.clone();
-            webview.connect_load_changed(move |wv, ev| {
-                let msg = match ev {
-                    LoadEvent::Started => FromHelper::Event {
-                        view: id,
-                        ev: EventWire::Loading { loading: true },
-                    },
-                    LoadEvent::Finished => {
-                        let url = wv.uri().map(|s| s.to_string()).unwrap_or_default();
-                        let _ = conn_cb.borrow_mut().send(
-                            &FromHelper::Event {
-                                view: id,
-                                ev: EventWire::Loading { loading: false },
-                            },
-                            None,
-                        );
-                        FromHelper::Event {
+            webview.connect_load_changed(move |wv, ev| match ev {
+                LoadEvent::Started => {
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: id,
+                            ev: EventWire::Loading { loading: true },
+                        },
+                        None,
+                    );
+                }
+                LoadEvent::Finished => {
+                    let url = truncate_bytes(&wv.uri().map(|s| s.to_string()).unwrap_or_default(), MAX_URL);
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view: id,
+                            ev: EventWire::Loading { loading: false },
+                        },
+                        None,
+                    );
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
                             view: id,
                             ev: EventWire::Navigated {
                                 ok: true,
@@ -120,13 +142,11 @@ impl View {
                                 url,
                                 nav: 0,
                             },
-                        }
-                    }
-                    _ => return,
-                };
-                if conn_cb.borrow_mut().send(&msg, None) == SendOutcome::Closed {
-                    loop_cb.quit();
+                        },
+                        None,
+                    );
                 }
+                _ => {}
             });
         }
 
@@ -134,14 +154,16 @@ impl View {
             let conn_cb = conn.clone();
             let loop_cb = main_loop.clone();
             webview.connect_title_notify(move |wv| {
-                let title = wv.title().map(|s| s.to_string()).unwrap_or_default();
-                let msg = FromHelper::Event {
-                    view: id,
-                    ev: EventWire::Title { title },
-                };
-                if conn_cb.borrow_mut().send(&msg, None) == SendOutcome::Closed {
-                    loop_cb.quit();
-                }
+                let title = truncate_chars(&wv.title().map(|s| s.to_string()).unwrap_or_default(), MAX_TITLE);
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: id,
+                        ev: EventWire::Title { title },
+                    },
+                    None,
+                );
             });
         }
 
@@ -149,20 +171,24 @@ impl View {
             let conn_cb = conn.clone();
             let loop_cb = main_loop.clone();
             webview.connect_uri_notify(move |wv| {
-                let url = wv.uri().map(|s| s.to_string()).unwrap_or_default();
-                let msg = FromHelper::Event {
-                    view: id,
-                    ev: EventWire::Source { url },
-                };
-                if conn_cb.borrow_mut().send(&msg, None) == SendOutcome::Closed {
-                    loop_cb.quit();
-                }
+                let url = truncate_bytes(&wv.uri().map(|s| s.to_string()).unwrap_or_default(), MAX_URL);
+                crate::send_packet(
+                    &conn_cb,
+                    &loop_cb,
+                    &FromHelper::Event {
+                        view: id,
+                        ev: EventWire::Source { url },
+                    },
+                    None,
+                );
             });
         }
 
         offscreen.show_all();
 
-        let _ = conn.borrow_mut().send(
+        crate::send_packet(
+            &conn,
+            &main_loop,
             &FromHelper::Event {
                 view: id,
                 ev: EventWire::Created,
@@ -185,12 +211,31 @@ impl View {
         token: u64,
         op: Op,
         conn: &Rc<RefCell<Conn>>,
+        main_loop: &glib::MainLoop,
     ) {
         match op {
             Op::Navigate { url }
             | Op::NavigateModel { url }
             | Op::NavigateTermurion { url } => {
-                webview.load_uri(&url);
+                if url.contains('\0') {
+                    crate::send_packet(
+                        conn,
+                        main_loop,
+                        &FromHelper::Event {
+                            view: id,
+                            ev: EventWire::Navigated {
+                                ok: false,
+                                status: 0,
+                                http: 0,
+                                url: String::new(),
+                                nav: 0,
+                            },
+                        },
+                        None,
+                    );
+                } else {
+                    webview.load_uri(&url);
+                }
             }
             Op::Resize { w, h } => {
                 frames.borrow_mut().resize(w, h);
@@ -224,7 +269,9 @@ impl View {
                 webview.set_is_muted(on);
             }
             _ => {
-                let _ = conn.borrow_mut().send(
+                crate::send_packet(
+                    conn,
+                    main_loop,
                     &FromHelper::Event {
                         view: id,
                         ev: EventWire::ScriptDone {
@@ -247,17 +294,9 @@ impl View {
         main_loop: &glib::MainLoop,
     ) {
         let surface = offscreen.surface();
-        let mut closed = false;
         frames.borrow_mut().on_ack(buf, surface.as_ref(), |msg, fd| {
-            if conn.borrow_mut().send(msg, fd) == SendOutcome::Closed {
-                closed = true;
-            }
+            crate::send_packet(conn, main_loop, msg, fd)
         });
-        if closed {
-            main_loop.quit();
-        } else {
-            crate::schedule_out_flush(conn, main_loop);
-        }
     }
 
     pub fn close(self) {
