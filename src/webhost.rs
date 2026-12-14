@@ -880,6 +880,13 @@ pub enum Answer {
     Respond { status: u16, mime: String, body: Vec<u8>, headers: Vec<(String, String)> },
 }
 
+/// Request context for a top-level document navigation (`COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT`).
+pub const CONTEXT_DOCUMENT: i32 = 1;
+/// Request context for a non-document subresource (`COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER`).
+pub const CONTEXT_SUBRESOURCE: i32 = 16;
+/// Maximum response body size accepted for a custom-scheme answer (64 MiB).
+pub const MAX_SCHEME_BODY: usize = 64 * 1024 * 1024;
+
 /// The header block `CreateWebResourceResponse` takes: `Content-Type: <mime>` then each
 /// `Name: value`, CRLF-separated. A header whose name or value holds CR or LF is dropped, so a
 /// value can never smuggle a second header; so is an empty or colon-holding name. The mime gets
@@ -3235,5 +3242,12 @@ mod tests {
             response_headers("text/html", &[("X\r\nSet-Cookie".into(), "a".into()), ("A".into(), "b\nc".into())]),
             "Content-Type: text/html"
         );
+    }
+
+    #[test]
+    fn scheme_constants_match_contract() {
+        assert_eq!(MAX_SCHEME_BODY, 64 * 1024 * 1024);
+        assert_eq!(CONTEXT_DOCUMENT, crate::browser_pages::CONTEXT_DOCUMENT);
+        assert_ne!(CONTEXT_SUBRESOURCE, CONTEXT_DOCUMENT);
     }
 }

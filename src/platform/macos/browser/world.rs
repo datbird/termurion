@@ -106,6 +106,10 @@ impl<T> FrameTable<T> {
         self.frames.get(&frame).map(|e| &e.info)
     }
 
+    pub fn origin(&self, frame: FrameId) -> Option<&str> {
+        self.frames.get(&frame).map(|e| e.origin.as_str())
+    }
+
     pub fn remove(&mut self, frame: FrameId) -> bool {
         if let Some(entry) = self.frames.remove(&frame) {
             if let Some(tok) = entry.token {

@@ -3,10 +3,12 @@
 pub mod delegate;
 pub mod geometry;
 pub mod held;
+pub mod resources;
+pub mod schemes;
 pub mod store;
 pub mod world;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
@@ -244,6 +246,10 @@ pub(crate) struct Inner {
     pub last_new_window: Option<(String, Instant)>,
     pub last_title: Option<String>,
     pub held_policy: Held<block2::RcBlock<dyn Fn(WKNavigationActionPolicy)>>,
+    pub held_schemes: Held<schemes::SchemeTask>,
+    pub scheme_tasks_by_ptr: HashMap<usize, (u64, Rc<Cell<bool>>)>,
+    pub scheme_handler: Option<Retained<schemes::SchemeHandler>>,
+    pub history_back_stop: bool,
     pub msg_handler: Option<Retained<world::ScriptMessageHandler>>,
     pub world_open: bool,
     pub world_opened: bool,
@@ -319,21 +325,27 @@ pub struct WebView {
 }
 
 fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
-    let (web_view, kvo, refusals) = {
+    let (web_view, kvo, refusals, scheme_refusals) = {
         let mut i = inner.borrow_mut();
         let wv = i.web_view.take();
         let kvo = i.kvo.take();
         i.delegate.take();
+        i.scheme_handler.take();
         i.msg_handler.take();
         i.active_navs.clear();
         i.pending_main = None;
         i.frames.reset();
         i.page_frames.reset();
         i.world_scripts.clear();
+        i.scheme_tasks_by_ptr.clear();
         let refusals = i.held_policy.drain_refusals();
-        (wv, kvo, refusals)
+        let scheme_refusals = i.held_schemes.drain_refusals();
+        (wv, kvo, refusals, scheme_refusals)
     };
     for refuse in refusals {
+        refuse();
+    }
+    for refuse in scheme_refusals {
         refuse();
     }
     let Some(wv) = web_view else {
@@ -363,6 +375,22 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
     }
     wv.removeFromSuperview();
     true
+}
+
+fn back_item_is_first_about_blank(wv: &WKWebView) -> bool {
+    let list = unsafe { wv.backForwardList() };
+    let back_list = unsafe { list.backList() };
+    if back_list.count() != 1 {
+        return false;
+    }
+    let Some(item) = (unsafe { list.backItem() }) else {
+        return false;
+    };
+    let url = unsafe { item.URL() }
+        .absoluteString()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    url.eq_ignore_ascii_case("about:blank")
 }
 
 impl Drop for WebView {
@@ -411,6 +439,10 @@ impl WebView {
             last_new_window: None,
             last_title: None,
             held_policy: Held::new(),
+            held_schemes: Held::new(),
+            scheme_tasks_by_ptr: HashMap::new(),
+            scheme_handler: None,
+            history_back_stop: false,
             msg_handler: None,
             world_open: false,
             world_opened: false,
@@ -448,6 +480,13 @@ impl WebView {
         let msg_handler = world::ScriptMessageHandler::new(mtm, Rc::downgrade(&inner));
         let ucc = unsafe { config.userContentController() };
         world::install_handlers(&ucc, &msg_handler, setup.web_message, mtm);
+        let scheme_handler = if schemes::enabled_schemes(&setup.resource_filters).is_empty() {
+            None
+        } else {
+            let h = schemes::SchemeHandler::new(mtm, Rc::downgrade(&inner));
+            schemes::install_scheme_handlers(&config, &h, &setup.resource_filters);
+            Some(h)
+        };
 
         let (frame, flipped) = if parent_view != 0 {
             let parent: &NSView = unsafe { &*(parent_view as *const NSView) };
@@ -519,6 +558,7 @@ impl WebView {
             i.web_view = Some(web_view);
             i.delegate = Some(delegate);
             i.kvo = Some(kvo);
+            i.scheme_handler = scheme_handler;
             i.msg_handler = Some(msg_handler);
             i.parent_flipped = flipped;
             i.last_bounds = Some(bounds);
@@ -639,12 +679,19 @@ impl WebView {
     pub fn post_json(&self, _json: &str) {}
 
     pub fn go_back(&self) {
-        if let Some(wv) = self.web_view()
-            && unsafe { wv.canGoBack() }
-        {
-            unsafe {
-                let _ = wv.goBack();
-            }
+        let (wv, back_stop) = {
+            let i = self.inner.borrow();
+            (i.web_view.clone(), i.history_back_stop)
+        };
+        let Some(wv) = wv else { return };
+        if !unsafe { wv.canGoBack() } {
+            return;
+        }
+        if back_stop && back_item_is_first_about_blank(&wv) {
+            return;
+        }
+        unsafe {
+            let _ = wv.goBack();
         }
     }
 
@@ -737,7 +784,9 @@ impl WebView {
         self.post_script_unimplemented(token);
     }
 
-    pub fn answer_request(&self, _token: u64, _answer: Answer) {}
+    pub fn answer_request(&self, token: u64, answer: Answer) {
+        schemes::answer_request(&self.inner, token, answer);
+    }
     pub fn print_ui(&self) {}
     pub fn answer_context_menu(&self, _token: u64, _entries: Vec<webhost::MenuEntry>) {}
     pub fn answer_permission(&self, _token: u64, _answer: webhost::PermAnswer) {}
@@ -1081,32 +1130,16 @@ impl webhost::WebEngine for WebView {
         self.inner.borrow().frames.list()
     }
     fn resource_tree(&self, token: u64) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::ResourceTree {
-            view,
-            token,
-            result: Err("resource_tree is not implemented on macOS yet".to_string()),
-        });
+        resources::resource_tree(&self.inner, token);
     }
     fn read_frame_resource(
         &self,
-        _frame: Option<webhost::FrameId>,
-        _url: &str,
-        _cap: usize,
+        frame: Option<webhost::FrameId>,
+        url: &str,
+        cap: usize,
         token: u64,
     ) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::ResourceRead {
-            view,
-            token,
-            result: Err("read_frame_resource is not implemented on macOS yet".to_string()),
-        });
+        resources::read_frame_resource(&self.inner, frame, url, cap, token);
     }
     fn insert_text(&self, _text: &str, token: u64) {
         self.post_script_unimplemented(token);
@@ -1117,7 +1150,9 @@ impl webhost::WebEngine for WebView {
     fn dispatch_mouse(&self, _e: &webhost::MouseEvent, token: u64) {
         self.post_script_unimplemented(token);
     }
-    fn reset_navigation_history(&self) {}
+    fn reset_navigation_history(&self) {
+        self.inner.borrow_mut().history_back_stop = true;
+    }
 }
 
 /// Temporary `WebPopover` stub until Task 13 implements native macOS popovers.
@@ -1293,7 +1328,7 @@ mod tests {
                 !before && !after
             })
         };
-        for file in ["delegate.rs", "world.rs"] {
+        for file in ["delegate.rs", "world.rs", "schemes.rs", "resources.rs"] {
             let path = dir.join(file);
             let src = std::fs::read_to_string(&path).unwrap();
             let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
@@ -1353,7 +1388,9 @@ mod tests {
                                 || trimmed.contains("navigation_action.")
                                 || trimmed.contains("navigation_response.")
                                 || trimmed.contains("callAsyncJavaScript")
-                                || trimmed.contains("evaluateJavaScript");
+                                || trimmed.contains("evaluateJavaScript")
+                                || trimmed.contains("url_scheme_task.")
+                                || trimmed.contains("task.");
                             assert!(!touches_webkit || cur_depth < d, "{file}: RefCell borrow still held at WebKit call in `{trimmed}`");
                         }
                     }
@@ -1397,6 +1434,10 @@ mod tests {
                 last_new_window: None,
                 last_title: None,
                 held_policy: Held::new(),
+                held_schemes: Held::new(),
+                scheme_tasks_by_ptr: HashMap::new(),
+                scheme_handler: None,
+                history_back_stop: false,
                 msg_handler: None,
                 world_open: false,
                 world_opened: false,
@@ -1606,5 +1647,48 @@ mod tests {
         assert_eq!(world::format_origin("https", "example.com", 8443), "https://example.com:8443");
         assert_eq!(world::format_origin("http", "127.0.0.1", 12345), "http://127.0.0.1:12345");
         assert_eq!(world::format_origin("", "", 0), "");
+    }
+
+    #[test]
+    fn scheme_context_of_request() {
+        assert_eq!(
+            schemes::scheme_context_of_request("iterm2-about:settings", Some("iterm2-about:settings")),
+            webhost::CONTEXT_DOCUMENT
+        );
+        assert_eq!(
+            schemes::scheme_context_of_request("iterm2-about:settings#top", Some("iterm2-about:settings")),
+            webhost::CONTEXT_DOCUMENT
+        );
+        assert_eq!(
+            schemes::scheme_context_of_request("iterm2-about:settings", Some("https://example.com/")),
+            webhost::CONTEXT_SUBRESOURCE
+        );
+        assert_eq!(
+            schemes::scheme_context_of_request("iterm2-file:///etc/hosts", Some("https://example.com/")),
+            webhost::CONTEXT_SUBRESOURCE
+        );
+        assert_eq!(
+            schemes::scheme_context_of_request("iterm2-about:settings", None),
+            webhost::CONTEXT_SUBRESOURCE
+        );
+    }
+
+    #[test]
+    fn archive_decode_rejects_non_dictionary() {
+        use objc2_foundation::NSData;
+        let array_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><array><string>not-a-dict</string></array></plist>"#;
+        let data = NSData::with_bytes(array_plist);
+        assert!(resources::decode_web_archive(&data, "https://example.com/", 1024).is_err());
+
+        let str_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><string>hello</string></plist>"#;
+        let data2 = NSData::with_bytes(str_plist);
+        assert!(resources::decode_web_archive(&data2, "https://example.com/", 1024).is_err());
+
+        let bad_bytes = NSData::with_bytes(b"not a plist at all");
+        assert!(resources::decode_web_archive(&bad_bytes, "https://example.com/", 1024).is_err());
     }
 }

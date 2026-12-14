@@ -37,7 +37,7 @@ mod macos {
     use termurion::browser_world::{self, Check, ClientWorld, Setup, Step};
     use termurion::platform::browser::{Env, ViewSetup, WebEngine, WebView};
     use termurion::pwm::Secret;
-    use termurion::webhost::{EnvOptions, Event, FrameId, PageEval, Posted, Store};
+    use termurion::webhost::{self, Answer, EnvOptions, Event, FrameId, PageEval, Posted, Store};
 
     const HOSTILE: &str = include_str!("pages/hostile.html");
 
@@ -1222,6 +1222,485 @@ mod macos {
         res
     }
 
+    fn test_scheme_serves_termurion_page(mtm: MainThreadMarker) -> Result<(), String> {
+        let env = make_env()?;
+        let (_win, parent) = make_window(mtm)?;
+        let (tx, rx) = channel();
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            web_message: true,
+            main_responses: true,
+            resource_filters: vec![
+                "iterm2-about:*".into(),
+                "iterm2-file:*".into(),
+                "iterm2-ssh:*".into(),
+            ],
+            ..Default::default()
+        };
+        let view = WebView::create(&env, parent, 22, (0, 0, 800, 600), setup, tx);
+        let mut h = ProbeHarness::new(&view, &rx);
+        view.navigate_termurion("iterm2-about:settings");
+        if !h.wait(Duration::from_secs(5), |h| {
+            h.events.iter().any(|e| matches!(e, Event::Request { .. }))
+        }) {
+            return Err(format!("expected Event::Request for iterm2-about:settings: {:?}", h.events));
+        }
+        let (token, url, context, _top_url) = h.events.iter().find_map(|e| match e {
+            Event::Request { token, url, context, top_url, .. } => Some((*token, url.clone(), *context, top_url.clone())),
+            _ => None,
+        }).unwrap();
+        if url != "iterm2-about:settings" || context != webhost::CONTEXT_DOCUMENT {
+            return Err(format!("unexpected Request: url={url}, context={context}"));
+        }
+        let nonce = termurion::browser_pages::new_nonce();
+        let html = termurion::browser_settings_page::document(
+            &termurion::browser_settings_page::PageState {
+                adblock_enabled: false,
+                adblock_url: String::new(),
+                dev_null: false,
+                show_extensions: false,
+            },
+            &nonce,
+        ).ok_or("settings document failed")?;
+        view.answer_request(token, Answer::Respond {
+            status: 200,
+            mime: "text/html; charset=utf-8".into(),
+            body: html.into_bytes(),
+            headers: termurion::browser_pages::response_headers(&nonce),
+        });
+        if !h.wait(Duration::from_secs(10), |h| {
+            h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+        }) {
+            return Err(format!("iterm2-about:settings did not navigate ok: {:?}", h.events));
+        }
+        let title = h.eval_page("document.title")?;
+        if title.as_str().is_none_or(|t| t.is_empty()) {
+            return Err(format!("settings page did not render title: {title}"));
+        }
+
+        // A view without scheme filters (e.g. popover/tool with "*") must not register handlers.
+        let (tx_no, rx_no) = channel();
+        let setup_no = ViewSetup {
+            guard_local_schemes: true,
+            resource_filters: vec!["*".into()],
+            main_responses: true,
+            ..Default::default()
+        };
+        let view_no = WebView::create(&env, parent, 29, (0, 0, 800, 600), setup_no, tx_no);
+        let mut h_no = ProbeHarness::new(&view_no, &rx_no);
+        view_no.navigate_termurion("iterm2-about:settings");
+        if !h_no.wait(Duration::from_secs(5), |h| {
+            h.events.iter().any(|e| matches!(e, Event::Navigated { ok: false, .. }))
+        }) {
+            return Err(format!("unfiltered view did not fail custom scheme load: {:?}", h_no.events));
+        }
+        if h_no.events.iter().any(|e| matches!(e, Event::Request { .. })) {
+            return Err(format!("unfiltered view emitted Event::Request: {:?}", h_no.events));
+        }
+        Ok(())
+    }
+
+    fn test_scheme_request_from_web_page_is_blocked(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><head><title>WebPage</title></head><body>\
+            <iframe id=\"f\" src=\"iterm2-file:///etc/hosts\"></iframe>\
+            <img id=\"im\" src=\"iterm2-about:settings\">\
+            </body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                resource_filters: vec![
+                    "iterm2-about:*".into(),
+                    "iterm2-file:*".into(),
+                    "iterm2-ssh:*".into(),
+                ],
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 23, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.navigate(&url);
+            let mut answered = std::collections::HashSet::new();
+            let mut seen_requests = Vec::new();
+            let _ = h.wait(Duration::from_secs(5), |h| {
+                for ev in &h.events {
+                    if let Event::Request { token, url: rurl, context, top_url, .. } = ev
+                        && answered.insert(*token)
+                    {
+                        seen_requests.push((rurl.clone(), *context, top_url.clone()));
+                        view.answer_request(*token, Answer::Block);
+                    }
+                }
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+                    && seen_requests.iter().any(|(u, _, _)| u == "iterm2-about:settings")
+            });
+            if !seen_requests.iter().any(|(u, _, _)| u == "iterm2-about:settings") {
+                return Err(format!("img request for iterm2-about:settings never reached app: {seen_requests:?}"));
+            }
+            for (rurl, ctx, top) in &seen_requests {
+                if *ctx == webhost::CONTEXT_DOCUMENT {
+                    return Err(format!("subresource {rurl} got CONTEXT_DOCUMENT from {top}"));
+                }
+                if top != &url {
+                    return Err(format!("expected top_url {url:?}, got {top:?} for {rurl}"));
+                }
+            }
+            let check = h.eval_page("JSON.stringify({ w: document.getElementById('im').naturalWidth, f: (function(){ try { return document.getElementById('f').contentDocument ? document.getElementById('f').contentDocument.body.innerText : ''; } catch(e) { return 'blocked'; } })() })")?;
+            let parsed: Value = serde_json::from_str(check.as_str().unwrap_or("{}")).unwrap_or(json!({}));
+            if parsed["w"] != json!(0) {
+                return Err(format!("blocked image rendered with width: {parsed}"));
+            }
+            if parsed["f"].as_str().is_some_and(|s| s.contains("localhost")) {
+                return Err(format!("blocked iframe rendered local hosts file: {parsed}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_stopped_scheme_task_is_never_answered(mtm: MainThreadMarker) -> Result<(), String> {
+        let (url, stop, srv) = start_http_server("<!doctype html><html><head><title>AfterStop</title></head><body>ok</body></html>");
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                resource_filters: vec!["iterm2-about:*".into()],
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 24, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            view.navigate_termurion("iterm2-about:settings");
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Request { .. }))
+            }) {
+                return Err("expected held Event::Request".to_string());
+            }
+            let held_tok = h.events.iter().find_map(|e| match e {
+                Event::Request { token, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+
+            // Navigate away while the scheme task is still held, triggering stopURLSchemeTask:.
+            h.events.clear();
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+                    && h.events.iter().any(|e| matches!(e, Event::Title(_, t) if t == "AfterStop"))
+            }) {
+                return Err(format!("navigation away did not finish: {:?}", h.events));
+            }
+            let _ = h.wait(Duration::from_millis(100), |_| false);
+
+            // Answering the stopped task later must be a silent no-op (no crash/exception/event).
+            let ev_before = h.events.len();
+            view.answer_request(held_tok, Answer::Respond {
+                status: 200,
+                mime: "text/html; charset=utf-8".into(),
+                body: b"<html><body>late</body></html>".to_vec(),
+                headers: vec![],
+            });
+            let _ = h.wait(Duration::from_millis(250), |_| false);
+            if h.events.len() != ev_before {
+                return Err(format!("answering stopped task posted events: {:?}", &h.events[ev_before..]));
+            }
+            if h.eval_page("document.title")? != json!("AfterStop")
+                || h.eval_page("document.body.textContent")? != json!("ok")
+            {
+                return Err("stopped task overwrote current page".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_scheme_body_is_chunked(mtm: MainThreadMarker) -> Result<(), String> {
+        let env = make_env()?;
+        let (_win, parent) = make_window(mtm)?;
+        let (tx, rx) = channel();
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            main_responses: true,
+            resource_filters: vec!["iterm2-about:*".into()],
+            ..Default::default()
+        };
+        let view = WebView::create(&env, parent, 25, (0, 0, 800, 600), setup, tx);
+        let mut h = ProbeHarness::new(&view, &rx);
+        view.navigate_termurion("iterm2-about:chunked");
+        if !h.wait(Duration::from_secs(5), |h| {
+            h.events.iter().any(|e| matches!(e, Event::Request { .. }))
+        }) {
+            return Err("expected Event::Request".to_string());
+        }
+        let tok = h.events.iter().find_map(|e| match e {
+            Event::Request { token, .. } => Some(*token),
+            _ => None,
+        }).unwrap();
+        let target_len = 3 * 1024 * 1024;
+        let mut payload = Vec::with_capacity(target_len);
+        let line = [b'A'; 1023];
+        for _ in 0..(target_len / 1024) {
+            payload.extend_from_slice(&line);
+            payload.push(b'\n');
+        }
+        assert_eq!(payload.len(), target_len);
+        view.answer_request(tok, Answer::Respond {
+            status: 200,
+            mime: "text/plain; charset=utf-8".into(),
+            body: payload,
+            headers: vec![],
+        });
+        if !h.wait(Duration::from_secs(15), |h| {
+            h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+        }) {
+            return Err(format!("3 MiB scheme page did not finish: {:?}", h.events));
+        }
+        let got = h.eval_page("document.body.textContent.length")?;
+        if got != json!(target_len) {
+            return Err(format!("expected 3 MiB ({target_len}), got {got}"));
+        }
+        Ok(())
+    }
+
+    fn test_view_source_reads_main_document(mtm: MainThreadMarker) -> Result<(), String> {
+        let raw_html = "<!DOCTYPE html><html><head><title>ViewSource</title></head><body><p>original-body</p></body></html>";
+        let (url, stop, srv) = start_http_server(raw_html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 26, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let rt_tok = h.tok();
+            view.resource_tree(rt_tok);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ResourceTree { token, .. } if *token == rt_tok))
+            }) {
+                return Err("resource_tree timed out".to_string());
+            }
+            let tree = h.events.iter().find_map(|e| match e {
+                Event::ResourceTree { token, result, .. } if *token == rt_tok => Some(result.clone()),
+                _ => None,
+            }).unwrap()?;
+            let main = tree.iter().find(|f| f.frame.is_none()).ok_or("missing main frame in resource_tree")?;
+
+            let rr_tok = h.tok();
+            view.read_frame_resource(None, &main.url, termurion::devtools::MAX_RESOURCE, rr_tok);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ResourceRead { token, .. } if *token == rr_tok))
+            }) {
+                return Err("read_frame_resource timed out".to_string());
+            }
+            let bytes = h.events.iter().find_map(|e| match e {
+                Event::ResourceRead { token, result, .. } if *token == rr_tok => Some(result.clone()),
+                _ => None,
+            }).unwrap()?;
+            if bytes != raw_html.as_bytes() {
+                return Err(format!("read_frame_resource bytes mismatch: got {:?}, want {:?}", String::from_utf8_lossy(&bytes), raw_html));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_save_page_reads_subresources(mtm: MainThreadMarker) -> Result<(), String> {
+        let css_body = b"body { color: rgb(1, 2, 3); }\n".to_vec();
+        // Minimal valid 1x1 PNG.
+        let png_body: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let html_body = b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"/app.css\"></head><body><img id=\"im\" src=\"/dot.png\"></body></html>".to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let css_srv = css_body.clone();
+        let png_srv = png_body.clone();
+        let html_srv = html_body.clone();
+        let srv = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let (ct, body) = match path {
+                            "/app.css" => ("text/css; charset=utf-8", &css_srv),
+                            "/dot.png" => ("image/png", &png_srv),
+                            _ => ("text/html; charset=utf-8", &html_srv),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let base_url = format!("http://127.0.0.1:{}/", addr.port());
+        let css_url = format!("{base_url}app.css");
+        let img_url = format!("{base_url}dot.png");
+
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 27, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&base_url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            if h.eval_page("document.getElementById('im').complete && document.getElementById('im').naturalWidth === 1")? != json!(true) {
+                return Err("subresource image did not finish loading".to_string());
+            }
+
+            let rt_tok = h.tok();
+            view.resource_tree(rt_tok);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ResourceTree { token, .. } if *token == rt_tok))
+            }) {
+                return Err("resource_tree timed out".to_string());
+            }
+            let tree = h.events.iter().find_map(|e| match e {
+                Event::ResourceTree { token, result, .. } if *token == rt_tok => Some(result.clone()),
+                _ => None,
+            }).unwrap()?;
+            if termurion::devtools::frame_for_url(&tree, &css_url).is_none() {
+                return Err(format!("missing css in resource_tree: {tree:?}"));
+            }
+            if termurion::devtools::frame_for_url(&tree, &img_url).is_none() {
+                return Err(format!("missing img in resource_tree: {tree:?}"));
+            }
+
+            let t_css = h.tok();
+            view.read_frame_resource(None, &css_url, termurion::devtools::MAX_RESOURCE, t_css);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ResourceRead { token, .. } if *token == t_css))
+            }) {
+                return Err("read_frame_resource css timed out".to_string());
+            }
+            let got_css = h.events.iter().find_map(|e| match e {
+                Event::ResourceRead { token, result, .. } if *token == t_css => Some(result.clone()),
+                _ => None,
+            }).unwrap()?;
+            if got_css != css_body {
+                return Err(format!("css bytes mismatch: {got_css:?}"));
+            }
+
+            let t_img = h.tok();
+            view.read_frame_resource(None, &img_url, termurion::devtools::MAX_RESOURCE, t_img);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ResourceRead { token, .. } if *token == t_img))
+            }) {
+                return Err("read_frame_resource img timed out".to_string());
+            }
+            let got_img = h.events.iter().find_map(|e| match e {
+                Event::ResourceRead { token, result, .. } if *token == t_img => Some(result.clone()),
+                _ => None,
+            }).unwrap()?;
+            if got_img != png_body {
+                return Err(format!("img bytes mismatch: {got_img:?}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_cross_origin_fetch_fallback_is_refused(mtm: MainThreadMarker) -> Result<(), String> {
+        let (main_url, stop_m, srv_m) = start_http_server("<!doctype html><html><head><title>Main</title></head><body>main</body></html>");
+        let (cross_url, stop_c, srv_c) = start_http_server("cross-origin-secret");
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 28, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&main_url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("main page did not load".to_string());
+            }
+            let tok = h.tok();
+            view.read_frame_resource(None, &cross_url, termurion::devtools::MAX_RESOURCE, tok);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::ResourceRead { token, .. } if *token == tok))
+            }) {
+                return Err("read_frame_resource did not answer".to_string());
+            }
+            let got = h.events.iter().find_map(|e| match e {
+                Event::ResourceRead { token, result, .. } if *token == tok => Some(result.clone()),
+                _ => None,
+            }).unwrap();
+            if got.is_ok() {
+                return Err(format!("cross-origin fetch fallback succeeded unexpectedly: {:?}", got));
+            }
+            Ok(())
+        })();
+        stop_m.store(true, Ordering::Relaxed);
+        stop_c.store(true, Ordering::Relaxed);
+        let _ = srv_m.join();
+        let _ = srv_c.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -1231,7 +1710,7 @@ mod macos {
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 15] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 22] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -1247,6 +1726,13 @@ mod macos {
             ("webkit_probe::page_shim_survives_webkit_replacement", test_page_shim_survives_webkit_replacement),
             ("webkit_probe::world_open_gates_client_messages", test_world_open_gates_client_messages),
             ("webkit_probe::eval_handles_statements_and_promises", test_eval_handles_statements_and_promises),
+            ("webkit_probe::scheme_serves_termurion_page", test_scheme_serves_termurion_page),
+            ("webkit_probe::scheme_request_from_web_page_is_blocked", test_scheme_request_from_web_page_is_blocked),
+            ("webkit_probe::stopped_scheme_task_is_never_answered", test_stopped_scheme_task_is_never_answered),
+            ("webkit_probe::scheme_body_is_chunked", test_scheme_body_is_chunked),
+            ("webkit_probe::view_source_reads_main_document", test_view_source_reads_main_document),
+            ("webkit_probe::save_page_reads_subresources", test_save_page_reads_subresources),
+            ("webkit_probe::cross_origin_fetch_fallback_is_refused", test_cross_origin_fetch_fallback_is_refused),
         ];
         let mut failed = 0;
         for (name, f) in tests {
