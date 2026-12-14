@@ -371,6 +371,9 @@ define_class!(
                 let mut i = inner_rc.borrow_mut();
                 i.in_redirect = false;
                 i.redirect_nav = None;
+                i.frames.reset();
+                i.page_frames.reset();
+                let mut evs = vec![Event::WorldReset { view: i.id }];
                 let nav = if key != 0 {
                     i.active_navs
                         .get(&key)
@@ -379,21 +382,19 @@ define_class!(
                 } else {
                     i.current_main_nav
                 };
-                nav.map(|nav_id| {
-                    let mut evs = vec![Event::Committed {
+                if let Some(nav_id) = nav {
+                    evs.push(Event::Committed {
                         view: i.id,
                         nav: nav_id,
-                    }];
+                    });
                     if let Some(u) = current_url {
                         evs.push(Event::Source(i.id, webhost::cap_url(&u).0));
                     }
-                    (i.poster.clone(), evs)
-                })
-            };
-            if let Some((poster, evs)) = to_post {
-                for ev in evs {
-                    poster.post(ev);
                 }
+                (i.poster.clone(), evs)
+            };
+            for ev in to_post.1 {
+                to_post.0.post(ev);
             }
         }
 
@@ -487,8 +488,11 @@ define_class!(
                 i.current_main_nav = None;
                 i.in_redirect = false;
                 i.redirect_nav = None;
+                i.frames.reset();
+                i.page_frames.reset();
                 (i.poster.clone(), i.id)
             };
+            poster.post(Event::WorldReset { view });
             poster.post(Event::ProcessFailed {
                 view,
                 kind: webhost::PROCESS_RENDER_EXITED,

@@ -9,6 +9,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::process::Command;
@@ -31,8 +32,37 @@ mod macos {
         NSURLRequest,
     };
     use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration};
+    use serde_json::{Value, json};
+    use termurion::browser_js::{self, Inject, UserScript, World};
+    use termurion::browser_world::{self, Check, ClientWorld, Setup, Step};
     use termurion::platform::browser::{Env, ViewSetup, WebEngine, WebView};
-    use termurion::webhost::{EnvOptions, Event, Posted, Store};
+    use termurion::pwm::Secret;
+    use termurion::webhost::{EnvOptions, Event, FrameId, PageEval, Posted, Store};
+
+    const HOSTILE: &str = include_str!("pages/hostile.html");
+
+    fn hostile_page(body: &str, guess: &str) -> String {
+        format!(
+            "<!doctype html><html><head><title>hostile</title>{}</head><body>{body}</body></html>",
+            HOSTILE.replace("{{GUESS}}", guess)
+        )
+    }
+
+    fn hex32() -> String {
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).expect("random");
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn wrapped_client(code: &str) -> String {
+        browser_js::wrap(&UserScript {
+            id: "probe",
+            code: code.to_string(),
+            inject: Inject::DocumentStart,
+            main_frame_only: false,
+            world: World::Client,
+        })
+    }
 
     fn has_gui_session(mtm: MainThreadMarker) -> Result<(), String> {
         let out = Command::new("launchctl")
@@ -116,13 +146,17 @@ mod macos {
     }
 
     fn start_http_server(html: &'static str) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        start_http_server_string(html.to_string())
+    }
+
+    fn start_http_server_string(html: String) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).ok();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = stop.clone();
         let handle = thread::spawn(move || {
-            let body = html.as_bytes();
+            let body = html.into_bytes();
             while !stop_t.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -133,7 +167,7 @@ mod macos {
                             body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.write_all(body);
+                        let _ = stream.write_all(&body);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -143,6 +177,160 @@ mod macos {
             }
         });
         (format!("http://127.0.0.1:{}/", addr.port()), stop, handle)
+    }
+
+    fn origin_of_url(url: &str) -> String {
+        url.trim_end_matches('/').to_string()
+    }
+
+    struct ProbeHarness<'a> {
+        view: &'a WebView,
+        rx: &'a Receiver<Posted>,
+        events: Vec<Event>,
+        next_tok: u64,
+        main_ready: bool,
+        world_frames: Vec<FrameId>,
+        script_done: HashMap<u64, Result<String, String>>,
+        world_messages: Vec<(Option<FrameId>, String, String)>,
+        page_messages: Vec<(String, String)>,
+    }
+
+    impl<'a> ProbeHarness<'a> {
+        fn new(view: &'a WebView, rx: &'a Receiver<Posted>) -> Self {
+            Self {
+                view,
+                rx,
+                events: Vec::new(),
+                next_tok: 100,
+                main_ready: false,
+                world_frames: Vec::new(),
+                script_done: HashMap::new(),
+                world_messages: Vec::new(),
+                page_messages: Vec::new(),
+            }
+        }
+
+        fn tok(&mut self) -> u64 {
+            self.next_tok += 1;
+            self.next_tok
+        }
+
+        fn drain(&mut self) {
+            while let Ok(p) = self.rx.try_recv() {
+                if let Some(ev) = p.event {
+                    match &ev {
+                        Event::WorldFrame { frame: None, alive, .. } => {
+                            self.main_ready = *alive;
+                        }
+                        Event::WorldFrame { frame: Some(f), alive: true, .. } => {
+                            if !self.world_frames.contains(f) {
+                                self.world_frames.push(*f);
+                            }
+                        }
+                        Event::WorldFrame { frame: Some(f), alive: false, .. } => {
+                            self.world_frames.retain(|x| x != f);
+                        }
+                        Event::WorldReset { .. } => {
+                            self.main_ready = false;
+                            self.world_frames.clear();
+                        }
+                        Event::ScriptDone { token, json, .. } => {
+                            self.script_done.insert(*token, json.clone());
+                        }
+                        Event::WorldMessage { frame, origin, payload, .. } => {
+                            self.world_messages.push((*frame, origin.clone(), payload.clone()));
+                        }
+                        Event::Message { json, source, .. } => {
+                            self.page_messages.push((source.clone(), json.clone()));
+                        }
+                        _ => {}
+                    }
+                    self.events.push(ev);
+                }
+            }
+        }
+
+        fn wait(&mut self, timeout: Duration, mut pred: impl FnMut(&Self) -> bool) -> bool {
+            pump_until(timeout, || {
+                self.drain();
+                pred(self)
+            })
+        }
+
+        fn eval_world(&mut self, frame: Option<FrameId>, script: &str) -> Result<Value, String> {
+            let t = self.tok();
+            self.view.eval_in_world(frame, script, t);
+            if !self.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&t)) {
+                return Err("eval_in_world timed out".to_string());
+            }
+            let raw = self.script_done.remove(&t).unwrap()?;
+            serde_json::from_str(&raw).map_err(|e| format!("bad eval_world JSON ({e}): {raw}"))
+        }
+
+        fn eval_page(&mut self, script: &str) -> Result<Value, String> {
+            let t = self.tok();
+            self.view.eval_in_page(None, script, PageEval::default(), t);
+            if !self.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&t)) {
+                return Err("eval_in_page timed out".to_string());
+            }
+            let raw = self.script_done.remove(&t).unwrap()?;
+            serde_json::from_str(&raw).map_err(|e| format!("bad eval_page JSON ({e}): {raw}"))
+        }
+
+        fn drive_setup(&mut self, client_sources: &[String]) -> Result<(), String> {
+            let mut setup = Setup::new(self.view.caps(), client_sources);
+            while *setup.state() == ClientWorld::Setting {
+                if let Some(step) = setup.next_step() {
+                    let t = self.tok();
+                    match step {
+                        Step::Open => self.view.open_world(t),
+                        Step::Install(world, src) => {
+                            self.view.install_world_script(world, &src, true, t);
+                        }
+                    }
+                    if !self.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&t)) {
+                        return Err("setup step timed out".to_string());
+                    }
+                    let res = self.script_done.remove(&t).unwrap();
+                    setup.answered(res);
+                    continue;
+                }
+                let Some(check) = setup.next_check() else {
+                    return Err("setup stalled with no next_step or next_check".to_string());
+                };
+                match check {
+                    Check::Reload => {
+                        return Err("WebKit caps.check_reload must not yield Check::Reload".to_string());
+                    }
+                    Check::Page(expr) => {
+                        let t = self.tok();
+                        self.view.eval_in_page(None, expr, PageEval::default(), t);
+                        if !self.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&t)) {
+                            return Err("Check::Page timed out".to_string());
+                        }
+                        let res = self.script_done.remove(&t).unwrap();
+                        setup.checked(res);
+                    }
+                    Check::World(expr) => {
+                        if !self.wait(Duration::from_secs(10), |h| h.main_ready) {
+                            return Err("timed out waiting for main_ready in Check::World".to_string());
+                        }
+                        let t = self.tok();
+                        self.view.eval_in_world(None, expr, t);
+                        if !self.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&t)) {
+                            return Err("Check::World timed out".to_string());
+                        }
+                        let res = self.script_done.remove(&t).unwrap();
+                        setup.checked(res);
+                    }
+                }
+            }
+            if *setup.state() != ClientWorld::Ready {
+                return Err(format!("setup ended in {:?}, expected Ready", setup.state()));
+            }
+            self.view.set_world_open(true);
+            Ok(())
+        }
     }
 
     fn test_hello(mtm: MainThreadMarker) -> Result<(), String> {
@@ -386,6 +574,392 @@ mod macos {
         res
     }
 
+    fn test_page_cannot_reach_client_world(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = hostile_page("<p>hostile</p>", &hex32());
+        let (url, stop, srv) = start_http_server_string(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 10, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[wrapped_client("globalThis.__probeInstalled = 1;")])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err(format!("hostile page did not load with main_ready: {:?}", h.events));
+            }
+            if h.eval_page("typeof __termurionClient")? != json!("undefined") {
+                return Err("page sees __termurionClient".to_string());
+            }
+            if h.eval_page("typeof __termurionCanary")? != json!("undefined") {
+                return Err("page sees __termurionCanary".to_string());
+            }
+            if h.eval_page("typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.termurionClient)")? != json!("undefined") {
+                return Err("page sees window.webkit.messageHandlers.termurionClient".to_string());
+            }
+            if h.eval_page(browser_world::page_leak_expression("WebKit"))? != json!("undefined|undefined|undefined") {
+                return Err("page_leak_expression failed".to_string());
+            }
+            // Page's planted Object.prototype.toJSON & sessionSecret getter must not affect client world.
+            let c0_str = h.eval_page("window.__counts()")?;
+            let c0: Value = serde_json::from_str(c0_str.as_str().ok_or("counts not string")?)
+                .map_err(|e| format!("bad counts JSON: {e}"))?;
+            let client_json = h.eval_world(None, "JSON.stringify({a: 1, sessionSecret: 'ok'})")?;
+            if client_json != json!("{\"a\":1,\"sessionSecret\":\"ok\"}") {
+                return Err(format!("page prototype polluted client JSON.stringify: {client_json}"));
+            }
+            for _ in 0..5 {
+                if h.eval_world(None, "(async () => { const a = 21; return await Promise.resolve(a).then(x => x * 2); })()")? != json!(42) {
+                    return Err("client async eval failed".to_string());
+                }
+            }
+            let c1_str = h.eval_page("window.__counts()")?;
+            let c1: Value = serde_json::from_str(c1_str.as_str().ok_or("counts not string")?)
+                .map_err(|e| format!("bad counts JSON: {e}"))?;
+            // Reading c0 itself via callAsyncJavaScript triggers one page Promise.prototype.then;
+            // the 5 client-world .then() and JSON.stringify calls must not trigger any page recorder.
+            let then0 = c0["then"].as_u64().unwrap_or(0);
+            let then1 = c1["then"].as_u64().unwrap_or(0);
+            if then1 != then0 + 1 {
+                return Err(format!("client .then() leaked to page recorder: c0={c0}, c1={c1}"));
+            }
+            for k in ["slice", "join", "stringify", "toString", "indexOf", "toJSON", "getter", "setter"] {
+                if c1[k] != json!(0) {
+                    return Err(format!("client eval triggered page recorder {k}: c1={c1}"));
+                }
+            }
+            if h.eval_world(None, "globalThis.__probeInstalled")? != json!(1) {
+                return Err("client script did not install".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_page_message_is_never_a_world_message(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = hostile_page("<p>forge</p>", &hex32());
+        let (url, stop, srv) = start_http_server_string(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 11, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let wm_before = h.world_messages.len();
+            let pm_before = h.page_messages.len();
+            let got = h.eval_page("(function(){ window.__forge(); window.chrome.webview.postMessage({ world: 'Client', h: 'probeEcho', b: { forged: true } }); return 'ok'; })()")?;
+            if got != json!("ok") {
+                return Err(format!("forge eval returned {got}"));
+            }
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.page_messages[pm_before..].iter().any(|(_, j)| j.contains("forged"))
+            }) {
+                return Err(format!("forged page postMessage did not arrive as Event::Message: {:?}", &h.page_messages[pm_before..]));
+            }
+            let _ = h.wait(Duration::from_millis(250), |_| false);
+            if h.world_messages.len() != wm_before {
+                return Err(format!("page postMessage became Event::WorldMessage: {:?}", &h.world_messages[wm_before..]));
+            }
+            if !h.page_messages[pm_before..].iter().all(|(src, _)| src.starts_with(&url)) {
+                return Err(format!("unexpected page message source: {:?}", &h.page_messages[pm_before..]));
+            }
+
+            // When setup.web_message is false, termurionPage is not registered at all.
+            let (tx2, rx2) = channel();
+            let setup2 = ViewSetup {
+                guard_local_schemes: true,
+                web_message: false,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view2 = WebView::create(&env, parent, 12, (0, 0, 800, 600), setup2, tx2);
+            let mut h2 = ProbeHarness::new(&view2, &rx2);
+            h2.drive_setup(&[])?;
+            view2.navigate(&url);
+            if !h2.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("view2 did not load".to_string());
+            }
+            if h2.eval_page("typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.termurionPage)")? != json!("undefined") {
+                return Err("termurionPage registered when web_message=false".to_string());
+            }
+            let _ = h2.eval_page("(function(){ window.__forge(); return 'ok'; })()");
+            let _ = h2.wait(Duration::from_millis(250), |_| false);
+            if !h2.page_messages.is_empty() || !h2.world_messages.is_empty() {
+                return Err("messages arrived when web_message=false".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_frame_message_carries_its_own_origin(mtm: MainThreadMarker) -> Result<(), String> {
+        let (cross_url, stop_c, srv_c) = start_http_server("<!doctype html><html><head><title>cross</title></head><body><p>cross</p></body></html>");
+        let main_html = hostile_page(&format!("<iframe id=\"cf\" src=\"{cross_url}\"></iframe>"), &hex32());
+        let (main_url, stop_m, srv_m) = start_http_server_string(main_html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 13, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            let script = wrapped_client("if (window.top !== window) { window.webkit.messageHandlers.probeEcho.postMessage({ where: location.origin, origin: 'https://spoofed.invalid' }); }");
+            h.drive_setup(&[script])?;
+            h.main_ready = false;
+            h.world_frames.clear();
+            view.navigate(&main_url);
+            let want_origin = origin_of_url(&cross_url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.world_messages.iter().any(|(f, _, body)| f.is_some() && body.contains("probeEcho"))
+            }) {
+                return Err(format!("missing subframe WorldMessage: frames={:?}, msgs={:?}", h.world_frames, h.world_messages));
+            }
+            let (frame, origin, _) = h.world_messages.iter().find(|(f, _, b)| f.is_some() && b.contains("probeEcho")).unwrap();
+            if *origin != want_origin {
+                return Err(format!("expected subframe origin {want_origin:?}, got {origin:?}"));
+            }
+            let fid = frame.unwrap();
+            if !view.list_frames().contains(&fid) {
+                return Err(format!("list_frames {:?} missing {fid:?}", view.list_frames()));
+            }
+            Ok(())
+        })();
+        stop_m.store(true, Ordering::Relaxed);
+        stop_c.store(true, Ordering::Relaxed);
+        let _ = srv_m.join();
+        let _ = srv_c.join();
+        res
+    }
+
+    fn test_eval_reaches_a_cross_origin_frame(mtm: MainThreadMarker) -> Result<(), String> {
+        let (cross_url, stop_c, srv_c) = start_http_server("<!doctype html><html><head><title>cross-title</title></head><body><p>cross</p></body></html>");
+        let main_html = hostile_page(&format!("<iframe id=\"cf\" src=\"{cross_url}\"></iframe>"), &hex32());
+        let (main_url, stop_m, srv_m) = start_http_server_string(main_html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 14, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[wrapped_client("globalThis.__frameTag = 'world';")])?;
+            h.main_ready = false;
+            h.world_frames.clear();
+            view.navigate(&main_url);
+            if !h.wait(Duration::from_secs(10), |h| h.main_ready && !view.list_frames().is_empty()) {
+                return Err("cross-origin iframe did not register".to_string());
+            }
+            let frames = view.list_frames();
+            let cross_frame = frames[0];
+            let got = h.eval_world(Some(cross_frame), "location.origin + '|' + document.title + '|' + globalThis.__frameTag")?;
+            let want = format!("{}|cross-title|world", origin_of_url(&cross_url));
+            if got != json!(want) {
+                return Err(format!("cross-origin frame eval expected {want:?}, got {got:?}"));
+            }
+            if h.eval_world(Some(FrameId(999_999)), "1").is_ok() {
+                return Err("unknown FrameId should fail".to_string());
+            }
+            Ok(())
+        })();
+        stop_m.store(true, Ordering::Relaxed);
+        stop_c.store(true, Ordering::Relaxed);
+        let _ = srv_m.join();
+        let _ = srv_c.join();
+        res
+    }
+
+    fn test_world_survives_navigation(mtm: MainThreadMarker) -> Result<(), String> {
+        let html1 = hostile_page("<p>page1</p>", &hex32());
+        let (url1, stop1, srv1) = start_http_server_string(html1);
+        let (url2, stop2, srv2) = start_http_server("<!doctype html><html><head><title>Page Two</title></head><body><p>page2</p></body></html>");
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 15, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[wrapped_client("globalThis.__probeAlive = 7;")])?;
+            h.main_ready = false;
+            view.navigate(&url1);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("first navigation did not finish".to_string());
+            }
+            if h.eval_world(None, "21 * 2")? != json!(42) {
+                return Err("first page world eval failed".to_string());
+            }
+
+            h.events.clear();
+            h.main_ready = false;
+            view.navigate(&url2);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready
+                    && h.events.iter().any(|e| matches!(e, Event::WorldReset { .. }))
+                    && h.events.iter().any(|e| matches!(e, Event::WorldFrame { frame: None, alive: true, .. }))
+                    && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err(format!("second navigation missing WorldReset/WorldFrame/Navigated: {:?}", h.events));
+            }
+            if h.eval_world(None, "globalThis.__probeAlive")? != json!(7) {
+                return Err("installed client script missing after second navigation".to_string());
+            }
+            if h.eval_world(None, "document.title")? != json!("Page Two") {
+                return Err("eval_in_world(None) failed after second navigation".to_string());
+            }
+            Ok(())
+        })();
+        stop1.store(true, Ordering::Relaxed);
+        stop2.store(true, Ordering::Relaxed);
+        let _ = srv1.join();
+        let _ = srv2.join();
+        res
+    }
+
+    fn test_isolation_check_reaches_ready(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = hostile_page("<p>ready</p>", &hex32());
+        let (url, stop, srv) = start_http_server_string(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 16, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            // Drive Setup on a brand-new WebView before any navigation, matching browser_app.rs.
+            h.drive_setup(&[wrapped_client("globalThis.__setupRan = 1;")])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("navigation after setup did not finish".to_string());
+            }
+            if h.eval_world(None, "globalThis.__setupRan")? != json!(1) {
+                return Err("script installed during Setup did not run after navigate".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_secret_eval_leaves_no_page_trace(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = hostile_page("<p>secret</p>", &hex32());
+        let (url, stop, srv) = start_http_server_string(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                web_message: true,
+                main_responses: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 17, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("hostile page did not load".to_string());
+            }
+            let secret = hex32();
+            let expr = browser_js::call_js_secret(
+                "window.webkit.messageHandlers.probeEcho.postMessage({ sessionSecret: s }); return typeof s + ':' + s.length;",
+                &json!({}),
+                "s",
+                &Secret::new(secret.clone()),
+            )?;
+            let t = h.tok();
+            let wm_before = h.world_messages.len();
+            view.eval_in_world_secret(None, &expr, t);
+            drop(expr);
+            if !h.wait(Duration::from_secs(10), |h| h.script_done.contains_key(&t)) {
+                return Err("eval_in_world_secret timed out".to_string());
+            }
+            let res_json = h.script_done.remove(&t).unwrap()?;
+            if res_json != "\"string:32\"" {
+                return Err(format!("unexpected eval_in_world_secret result: {res_json}"));
+            }
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.world_messages[wm_before..].iter().any(|(_, _, body)| body.contains(&secret))
+            }) {
+                return Err("client-world secret message did not arrive".to_string());
+            }
+            let _ = h.wait(Duration::from_millis(250), |_| false);
+            let report = h.eval_page("window.__report()")?;
+            let report_str = report.as_str().ok_or("window.__report() did not return string")?;
+            if report_str.len() <= 100 {
+                return Err(format!("page report too short: {}", report_str.len()));
+            }
+            if report_str.contains(&secret) {
+                return Err("secret leaked into hostile page report".to_string());
+            }
+            if h.page_messages.iter().any(|(_, j)| j.contains(&secret)) {
+                return Err("secret leaked into page Event::Message".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -395,12 +969,19 @@ mod macos {
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 5] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 12] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
             ("webkit_probe::parked_navigation_waits_for_the_gate", test_parked_navigation_waits_for_the_gate),
             ("webkit_probe::hidden_tab_view_is_hidden", test_hidden_tab_view_is_hidden),
+            ("webkit_probe::page_cannot_reach_client_world", test_page_cannot_reach_client_world),
+            ("webkit_probe::page_message_is_never_a_world_message", test_page_message_is_never_a_world_message),
+            ("webkit_probe::frame_message_carries_its_own_origin", test_frame_message_carries_its_own_origin),
+            ("webkit_probe::eval_reaches_a_cross_origin_frame", test_eval_reaches_a_cross_origin_frame),
+            ("webkit_probe::world_survives_navigation", test_world_survives_navigation),
+            ("webkit_probe::isolation_check_reaches_ready", test_isolation_check_reaches_ready),
+            ("webkit_probe::secret_eval_leaves_no_page_trace", test_secret_eval_leaves_no_page_trace),
         ];
         let mut failed = 0;
         for (name, f) in tests {

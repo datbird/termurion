@@ -4,6 +4,7 @@ pub mod delegate;
 pub mod geometry;
 pub mod held;
 pub mod store;
+pub mod world;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -243,6 +244,13 @@ pub(crate) struct Inner {
     pub last_new_window: Option<(String, Instant)>,
     pub last_title: Option<String>,
     pub held_policy: Held<block2::RcBlock<dyn Fn(WKNavigationActionPolicy)>>,
+    pub msg_handler: Option<Retained<world::ScriptMessageHandler>>,
+    pub world_open: bool,
+    pub world_opened: bool,
+    pub script_seq: u64,
+    pub world_scripts: Vec<world::InstalledScript>,
+    pub frames: world::FrameTable,
+    pub page_frames: world::PageFrameTable,
 }
 
 impl Inner {
@@ -316,8 +324,12 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         let wv = i.web_view.take();
         let kvo = i.kvo.take();
         i.delegate.take();
+        i.msg_handler.take();
         i.active_navs.clear();
         i.pending_main = None;
+        i.frames.reset();
+        i.page_frames.reset();
+        i.world_scripts.clear();
         let refusals = i.held_policy.drain_refusals();
         (wv, kvo, refusals)
     };
@@ -342,6 +354,9 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         }
     }
     unsafe {
+        let ucc = wv.configuration().userContentController();
+        ucc.removeAllScriptMessageHandlers();
+        ucc.removeAllUserScripts();
         wv.setNavigationDelegate(None);
         wv.setUIDelegate(None);
         wv.stopLoading();
@@ -396,6 +411,13 @@ impl WebView {
             last_new_window: None,
             last_title: None,
             held_policy: Held::new(),
+            msg_handler: None,
+            world_open: false,
+            world_opened: false,
+            script_seq: 0,
+            world_scripts: Vec::new(),
+            frames: world::FrameTable::new(),
+            page_frames: world::PageFrameTable::new(),
         }));
 
         let Some(mtm) = MainThreadMarker::new() else {
@@ -423,6 +445,9 @@ impl WebView {
         unsafe {
             config.setWebsiteDataStore(&data_store);
         }
+        let msg_handler = world::ScriptMessageHandler::new(mtm, Rc::downgrade(&inner));
+        let ucc = unsafe { config.userContentController() };
+        world::install_handlers(&ucc, &msg_handler, setup.web_message, mtm);
 
         let (frame, flipped) = if parent_view != 0 {
             let parent: &NSView = unsafe { &*(parent_view as *const NSView) };
@@ -480,11 +505,21 @@ impl WebView {
             parent.addSubview(&web_view);
         }
 
+        world::rebuild_user_scripts(
+            &web_view,
+            mtm,
+            setup.web_message,
+            &setup.scripts,
+            false,
+            &[],
+        );
+
         {
             let mut i = inner.borrow_mut();
             i.web_view = Some(web_view);
             i.delegate = Some(delegate);
             i.kvo = Some(kvo);
+            i.msg_handler = Some(msg_handler);
             i.parent_flipped = flipped;
             i.last_bounds = Some(bounds);
             i.visible = Some(true);
@@ -585,14 +620,20 @@ impl WebView {
         }
     }
 
-    pub fn execute_script(&self, _js: &str, token: u64) {
-        self.post_script_unimplemented(token);
+    pub fn execute_script(&self, js: &str, token: u64) {
+        world::eval_in_page(&self.inner, None, js, webhost::PageEval::default(), token);
     }
 
     pub fn watch_frames(&self) {}
 
-    pub fn execute_script_in_frame(&self, _frame: u64, _js: &str, token: u64) {
-        self.post_script_unimplemented(token);
+    pub fn execute_script_in_frame(&self, frame: u64, js: &str, token: u64) {
+        world::eval_in_page(
+            &self.inner,
+            Some(webhost::PageFrameId(frame)),
+            js,
+            webhost::PageEval::default(),
+            token,
+        );
     }
 
     pub fn post_json(&self, _json: &str) {}
@@ -890,41 +931,136 @@ impl webhost::WebEngine for WebView {
     }
 
     fn open_world(&self, token: u64) {
-        self.post_script_unimplemented(token);
+        let (wv, poster, view_id, setup_web_message, setup_scripts) = {
+            let mut i = self.inner.borrow_mut();
+            i.world_open = false;
+            i.world_opened = true;
+            i.world_scripts.clear();
+            i.frames.reset();
+            (
+                i.web_view.clone(),
+                i.poster.clone(),
+                i.id,
+                i.setup.web_message,
+                i.setup.scripts.clone(),
+            )
+        };
+        if let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) {
+            world::rebuild_user_scripts(
+                &wv,
+                mtm,
+                setup_web_message,
+                &setup_scripts,
+                true,
+                &[],
+            );
+            let client = world::client_world(mtm);
+            world::run_hello_now(&wv, &client);
+        }
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Ok("{}".to_string()),
+        });
     }
     fn install_world_script(
         &self,
-        _world: crate::browser_js::World,
-        _source: &str,
-        _all_frames: bool,
+        world: crate::browser_js::World,
+        source: &str,
+        all_frames: bool,
         token: u64,
     ) {
-        self.post_script_unimplemented(token);
+        let (wv, poster, view_id, id, effective_source) = {
+            let mut i = self.inner.borrow_mut();
+            i.script_seq = i.script_seq.wrapping_add(1).max(1);
+            let id = format!("wk-{}", i.script_seq);
+            let effective_source = match world {
+                crate::browser_js::World::Client => format!("{}{source}", world::CLIENT_SHIM),
+                crate::browser_js::World::Page => source.to_string(),
+            };
+            i.world_scripts.push(world::InstalledScript {
+                id: id.clone(),
+                world,
+                source: effective_source.clone(),
+                all_frames,
+            });
+            (i.web_view.clone(), i.poster.clone(), i.id, id, effective_source)
+        };
+        let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) else {
+            poster.post(Event::ScriptDone {
+                view: view_id,
+                token,
+                json: Err("view closed".to_string()),
+            });
+            return;
+        };
+        let target_world = match world {
+            crate::browser_js::World::Client => world::client_world(mtm),
+            crate::browser_js::World::Page => unsafe {
+                objc2_web_kit::WKContentWorld::pageWorld(mtm)
+            },
+        };
+        let config = unsafe { wv.configuration() };
+        let ucc = unsafe { config.userContentController() };
+        world::add_user_script(mtm, &ucc, &effective_source, all_frames, &target_world);
+        world::install_script_now(
+            &wv,
+            &target_world,
+            &effective_source,
+            poster,
+            view_id,
+            id,
+            token,
+        );
     }
-    fn remove_world_script(&self, _id: &str) {}
-    fn set_world_open(&self, _open: bool) {}
-    fn eval_in_world(&self, _frame: Option<webhost::FrameId>, _script: &str, token: u64) {
-        self.post_script_unimplemented(token);
+    fn remove_world_script(&self, id: &str) {
+        let (wv, setup_web_message, setup_scripts, world_opened, world_scripts) = {
+            let mut i = self.inner.borrow_mut();
+            i.world_scripts.retain(|s| s.id != id);
+            (
+                i.web_view.clone(),
+                i.setup.web_message,
+                i.setup.scripts.clone(),
+                i.world_opened,
+                i.world_scripts.clone(),
+            )
+        };
+        if let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) {
+            world::rebuild_user_scripts(
+                &wv,
+                mtm,
+                setup_web_message,
+                &setup_scripts,
+                world_opened,
+                &world_scripts,
+            );
+        }
+    }
+    fn set_world_open(&self, open: bool) {
+        self.inner.borrow_mut().world_open = open;
+    }
+    fn eval_in_world(&self, frame: Option<webhost::FrameId>, script: &str, token: u64) {
+        world::eval_in_world(&self.inner, frame, script, token);
     }
     fn eval_in_world_secret(
         &self,
-        _frame: Option<webhost::FrameId>,
-        _script: &crate::pwm::Secret,
+        frame: Option<webhost::FrameId>,
+        script: &crate::pwm::Secret,
         token: u64,
     ) {
-        self.post_script_unimplemented(token);
+        world::eval_in_world_secret(&self.inner, frame, script, token);
     }
     fn eval_in_page(
         &self,
-        _frame: Option<webhost::PageFrameId>,
-        _script: &str,
-        _how: webhost::PageEval,
+        frame: Option<webhost::PageFrameId>,
+        script: &str,
+        how: webhost::PageEval,
         token: u64,
     ) {
-        self.post_script_unimplemented(token);
+        world::eval_in_page(&self.inner, frame, script, how, token);
     }
     fn list_frames(&self) -> Vec<webhost::FrameId> {
-        Vec::new()
+        self.inner.borrow().frames.list()
     }
     fn resource_tree(&self, token: u64) {
         let (poster, view) = {
@@ -1233,6 +1369,13 @@ mod tests {
                 last_new_window: None,
                 last_title: None,
                 held_policy: Held::new(),
+                msg_handler: None,
+                world_open: false,
+                world_opened: false,
+                script_seq: 0,
+                world_scripts: Vec::new(),
+                frames: world::FrameTable::new(),
+                page_frames: world::PageFrameTable::new(),
             }
         };
 
@@ -1276,5 +1419,52 @@ mod tests {
             ..Default::default()
         });
         assert!(inner_fresh.maybe_new_window("https://example.com/a", false).is_none());
+    }
+
+    #[test]
+    fn frame_table_is_bounded() {
+        let mut table = world::FrameTable::<u32>::new();
+        assert_eq!(table.hello(true, None, 0), vec![world::FrameChange::Alive(None)]);
+        assert_eq!(
+            table.hello(true, None, 1),
+            vec![world::FrameChange::Dead(None), world::FrameChange::Alive(None)]
+        );
+        let mut ids = Vec::new();
+        for i in 1..=(crate::browser_world::MAX_FRAME_KEYS as u64) {
+            let changes = table.hello(false, Some(i), i as u32);
+            assert_eq!(changes.len(), 1);
+            let world::FrameChange::Alive(Some(fid)) = changes[0] else {
+                panic!("expected Alive subframe id for {i}");
+            };
+            ids.push(fid);
+        }
+        assert_eq!(table.list().len(), crate::browser_world::MAX_FRAME_KEYS);
+        assert!(table.hello(false, Some(99_999), 99_999).is_empty(), "1025th distinct frame is dropped");
+        assert_eq!(table.list().len(), crate::browser_world::MAX_FRAME_KEYS);
+
+        // Replacing an existing frame emits Dead(old) then Alive(new) without exceeding the cap.
+        let replaced = table.hello(false, Some(1), 4242);
+        assert_eq!(replaced.len(), 2);
+        assert_eq!(replaced[0], world::FrameChange::Dead(Some(ids[0])));
+        let world::FrameChange::Alive(Some(new_id)) = replaced[1] else {
+            panic!("expected Alive replacement");
+        };
+        assert_ne!(new_id, ids[0]);
+        assert_eq!(table.get(new_id), Some(&4242));
+        assert_eq!(table.list().len(), crate::browser_world::MAX_FRAME_KEYS);
+
+        table.reset();
+        assert!(table.list().is_empty());
+    }
+
+    #[test]
+    fn origin_of_frame_info_formats_ports() {
+        assert_eq!(world::format_origin("https", "example.com", 0), "https://example.com");
+        assert_eq!(world::format_origin("https", "example.com", 443), "https://example.com");
+        assert_eq!(world::format_origin("http", "example.com", 80), "http://example.com");
+        assert_eq!(world::format_origin("http", "example.com", 8080), "http://example.com:8080");
+        assert_eq!(world::format_origin("https", "example.com", 8443), "https://example.com:8443");
+        assert_eq!(world::format_origin("http", "127.0.0.1", 12345), "http://127.0.0.1:12345");
+        assert_eq!(world::format_origin("", "", 0), "");
     }
 }

@@ -1,0 +1,889 @@
+//! Isolated JavaScript world (`termurion-client`), script message handlers, evaluation, and
+//! frame table for macOS `WKWebView`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::rc::{Rc, Weak};
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions, NSNull, NSNumber,
+    NSString, NSUTF8StringEncoding,
+};
+use objc2_web_kit::{
+    WKContentWorld, WKErrorCode, WKFrameInfo, WKScriptMessage, WKScriptMessageHandlerWithReply,
+    WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+};
+
+use super::delegate::DelegateIvars;
+use super::{Inner, Poster};
+use crate::browser_js::World;
+use crate::browser_world;
+use crate::pwm::Secret;
+use crate::webhost::{self, Event, FrameId, PageFrameId};
+
+pub const WORLD_HELLO_JS: &str = include_str!("../../../../resources/browser/world-hello.js");
+pub const CLIENT_HANDLER_NAME: &str = "termurionClient";
+pub const PAGE_HANDLER_NAME: &str = "termurionPage";
+
+pub const CLIENT_SHIM: &str = "globalThis.__termurionClient = (p) => window.webkit.messageHandlers.termurionClient.postMessage(p);\n";
+pub const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){window.chrome.webview={postMessage:function(m){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;if(h)return h.postMessage(m===undefined?null:m);}};}})();\n";
+
+const MAX_EVAL_WORLD_RESULT: usize = 4 * 1024 * 1024;
+const MAX_EVAL_PAGE_RESULT: usize = crate::page_saver::MAX_PAGE_RESULT;
+
+#[derive(Clone, Debug)]
+pub struct InstalledScript {
+    pub id: String,
+    pub world: World,
+    pub source: String,
+    pub all_frames: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameChange {
+    Alive(Option<FrameId>),
+    Dead(Option<FrameId>),
+}
+
+struct FrameEntry<T> {
+    engine_key: Option<u64>,
+    info: T,
+}
+
+/// Maps `FrameId` to a retained `WKFrameInfo` (generic for pure unit testing), bounded by
+/// `browser_world::MAX_FRAME_KEYS`.
+pub struct FrameTable<T = Retained<WKFrameInfo>> {
+    main_alive: bool,
+    next_id: u64,
+    frames: HashMap<FrameId, FrameEntry<T>>,
+    by_engine_key: HashMap<u64, FrameId>,
+}
+
+impl<T> Default for FrameTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> FrameTable<T> {
+    pub fn new() -> Self {
+        Self {
+            main_alive: false,
+            next_id: 1,
+            frames: HashMap::new(),
+            by_engine_key: HashMap::new(),
+        }
+    }
+
+    pub fn hello(&mut self, is_main: bool, engine_key: Option<u64>, info: T) -> Vec<FrameChange> {
+        let mut changes = Vec::new();
+        if is_main {
+            if self.main_alive {
+                changes.push(FrameChange::Dead(None));
+            }
+            self.main_alive = true;
+            changes.push(FrameChange::Alive(None));
+            return changes;
+        }
+        if let Some(ek) = engine_key
+            && let Some(old_id) = self.by_engine_key.remove(&ek)
+        {
+            self.frames.remove(&old_id);
+            changes.push(FrameChange::Dead(Some(old_id)));
+        }
+        if self.frames.len() >= browser_world::MAX_FRAME_KEYS {
+            return changes;
+        }
+        let id = FrameId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.frames.insert(id, FrameEntry { engine_key, info });
+        if let Some(ek) = engine_key {
+            self.by_engine_key.insert(ek, id);
+        }
+        changes.push(FrameChange::Alive(Some(id)));
+        changes
+    }
+
+    pub fn lookup(&self, is_main: bool, engine_key: Option<u64>) -> Option<Option<FrameId>> {
+        if is_main {
+            Some(None)
+        } else {
+            engine_key.and_then(|ek| self.by_engine_key.get(&ek).copied()).map(Some)
+        }
+    }
+
+    pub fn get(&self, frame: FrameId) -> Option<&T> {
+        self.frames.get(&frame).map(|e| &e.info)
+    }
+
+    pub fn remove(&mut self, frame: FrameId) -> bool {
+        if let Some(entry) = self.frames.remove(&frame) {
+            if let Some(ek) = entry.engine_key {
+                self.by_engine_key.remove(&ek);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn list(&self) -> Vec<FrameId> {
+        let mut out: Vec<FrameId> = self.frames.keys().copied().collect();
+        out.sort_unstable();
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.main_alive = false;
+        self.frames.clear();
+        self.by_engine_key.clear();
+    }
+}
+
+/// Maps `PageFrameId` to a retained `WKFrameInfo` for page-world subframes, bounded by
+/// `browser_world::MAX_FRAME_KEYS`.
+pub struct PageFrameTable<T = Retained<WKFrameInfo>> {
+    next_id: u64,
+    frames: HashMap<PageFrameId, FrameEntry<T>>,
+    by_engine_key: HashMap<u64, PageFrameId>,
+}
+
+impl<T> Default for PageFrameTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> PageFrameTable<T> {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            frames: HashMap::new(),
+            by_engine_key: HashMap::new(),
+        }
+    }
+
+    pub fn ensure(&mut self, engine_key: Option<u64>, info: T) -> Option<PageFrameId> {
+        if let Some(ek) = engine_key
+            && let Some(existing) = self.by_engine_key.get(&ek).copied()
+        {
+            if let Some(entry) = self.frames.get_mut(&existing) {
+                entry.info = info;
+            }
+            return Some(existing);
+        }
+        if self.frames.len() >= browser_world::MAX_FRAME_KEYS {
+            return None;
+        }
+        let id = PageFrameId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.frames.insert(id, FrameEntry { engine_key, info });
+        if let Some(ek) = engine_key {
+            self.by_engine_key.insert(ek, id);
+        }
+        Some(id)
+    }
+
+    pub fn get(&self, frame: PageFrameId) -> Option<&T> {
+        self.frames.get(&frame).map(|e| &e.info)
+    }
+
+    pub fn reset(&mut self) {
+        self.frames.clear();
+        self.by_engine_key.clear();
+    }
+}
+
+pub fn format_origin(scheme: &str, host: &str, port: isize) -> String {
+    if scheme.is_empty() {
+        return String::new();
+    }
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port > 0 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
+        format!("{scheme}://{host_part}:{port}")
+    } else {
+        format!("{scheme}://{host_part}")
+    }
+}
+
+pub fn origin_of_frame_info(info: &WKFrameInfo) -> String {
+    let sec = unsafe { info.securityOrigin() };
+    let scheme = unsafe { sec.protocol() }.to_string();
+    let host = unsafe { sec.host() }.to_string();
+    let port = unsafe { sec.port() };
+    format_origin(&scheme, &host, port)
+}
+
+fn frame_engine_key(info: &WKFrameInfo) -> Option<u64> {
+    let has_handle: bool = unsafe { msg_send![info, respondsToSelector: sel!(_handle)] };
+    if !has_handle {
+        return None;
+    }
+    let handle: Option<Retained<AnyObject>> = unsafe { msg_send![info, _handle] };
+    let handle = handle?;
+    let has_id: bool = unsafe { msg_send![&*handle, respondsToSelector: sel!(frameID)] };
+    if has_id {
+        let id: u64 = unsafe { msg_send![&*handle, frameID] };
+        Some(id)
+    } else {
+        let hash: usize = unsafe { msg_send![&*handle, hash] };
+        Some(hash as u64)
+    }
+}
+
+fn is_hello_payload(json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    v.as_object().is_some_and(|o| {
+        o.len() == 1 && o.get("t").and_then(serde_json::Value::as_str) == Some("hello")
+    })
+}
+
+fn is_json_safe(obj: &AnyObject, depth: usize) -> bool {
+    if depth > 128 {
+        return false;
+    }
+    if obj.downcast_ref::<NSNull>().is_some() || obj.downcast_ref::<NSString>().is_some() {
+        return true;
+    }
+    if let Some(num) = obj.downcast_ref::<NSNumber>() {
+        return num.doubleValue().is_finite();
+    }
+    if let Some(arr) = obj.downcast_ref::<NSArray>() {
+        let count = arr.count();
+        for idx in 0..count {
+            let item = arr.objectAtIndex(idx);
+            if !is_json_safe(&item, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
+        let keys = dict.allKeys();
+        let count = keys.count();
+        for idx in 0..count {
+            let key = keys.objectAtIndex(idx);
+            if key.downcast_ref::<NSString>().is_none() {
+                return false;
+            }
+            if let Some(val) = dict.objectForKey(&*key)
+                && !is_json_safe(&val, depth + 1)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn object_to_json(obj: &AnyObject, max_bytes: usize) -> Result<String, String> {
+    if obj.downcast_ref::<NSNull>().is_some() {
+        return Ok("null".to_string());
+    }
+    if !is_json_safe(obj, 0) {
+        return Err("result is not JSON-serializable".to_string());
+    }
+    let data = unsafe {
+        NSJSONSerialization::dataWithJSONObject_options_error(
+            obj,
+            NSJSONWritingOptions::FragmentsAllowed,
+        )
+    }
+    .map_err(|e| e.localizedDescription().to_string())?;
+    if data.length() > max_bytes {
+        return Err("the result is too large".to_string());
+    }
+    String::from_utf8(data.to_vec()).map_err(|_| "result is not valid UTF-8".to_string())
+}
+
+pub fn client_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
+    let name = NSString::from_str(browser_world::WORLD_NAME);
+    unsafe { WKContentWorld::worldWithName(&name, mtm) }
+}
+
+pub fn wrap_eval_body(script: &str) -> String {
+    let stripped = crate::browser_js::strip_leading_comments(script).trim();
+    if stripped.is_empty() {
+        "return null;".to_string()
+    } else {
+        format!("return {stripped}")
+    }
+}
+
+/// Builds an `NSString` for `callAsyncJavaScript` directly from the `Secret` buffer without
+/// creating an unzeroed Rust `String` copy of the secret.
+pub fn wrap_eval_secret_nsstring(script: &Secret) -> Option<Retained<NSString>> {
+    let stripped = crate::browser_js::strip_leading_comments(script.expose()).trim();
+    let mut buf = Secret::new(String::with_capacity(
+        if stripped.is_empty() { 12 } else { 7 + stripped.len() },
+    ));
+    if stripped.is_empty() {
+        buf.push_str("return null;");
+    } else {
+        buf.push_str("return ");
+        buf.push_str(stripped);
+    }
+    let bytes = buf.expose().as_bytes();
+    let ns = if bytes.is_empty() {
+        Some(NSString::new())
+    } else {
+        NonNull::new(bytes.as_ptr() as *mut c_void).and_then(|ptr| unsafe {
+            NSString::initWithBytes_length_encoding(
+                NSString::alloc(),
+                ptr,
+                bytes.len(),
+                NSUTF8StringEncoding,
+            )
+        })
+    };
+    drop(buf);
+    ns
+}
+
+pub fn add_user_script(
+    mtm: MainThreadMarker,
+    ucc: &WKUserContentController,
+    source: &str,
+    all_frames: bool,
+    world: &WKContentWorld,
+) {
+    let ns_src = NSString::from_str(source);
+    let us = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &ns_src,
+            WKUserScriptInjectionTime::AtDocumentStart,
+            !all_frames,
+            world,
+        )
+    };
+    unsafe {
+        ucc.addUserScript(&us);
+    }
+}
+
+pub fn rebuild_user_scripts(
+    wv: &WKWebView,
+    mtm: MainThreadMarker,
+    setup_web_message: bool,
+    setup_scripts: &[String],
+    world_opened: bool,
+    world_scripts: &[InstalledScript],
+) {
+    let config = unsafe { wv.configuration() };
+    let ucc = unsafe { config.userContentController() };
+    let page = unsafe { WKContentWorld::pageWorld(mtm) };
+    let client = client_world(mtm);
+    unsafe {
+        ucc.removeAllUserScripts();
+    }
+    if setup_web_message {
+        add_user_script(mtm, &ucc, PAGE_WEB_MESSAGE_SHIM, true, &page);
+    }
+    for s in setup_scripts {
+        add_user_script(mtm, &ucc, s, true, &page);
+    }
+    if world_opened {
+        let hello = format!("{CLIENT_SHIM}{WORLD_HELLO_JS}");
+        add_user_script(mtm, &ucc, &hello, true, &client);
+    }
+    for s in world_scripts {
+        let w = match s.world {
+            World::Client => &client,
+            World::Page => &page,
+        };
+        add_user_script(mtm, &ucc, &s.source, s.all_frames, w);
+    }
+}
+
+pub fn eval_js(
+    inner: &Rc<RefCell<Inner>>,
+    wv: &WKWebView,
+    frame_info: Option<&WKFrameInfo>,
+    frame_id_for_invalidation: Option<FrameId>,
+    world: &WKContentWorld,
+    body_ns: &NSString,
+    max_result: usize,
+    token: u64,
+) {
+    let (poster, view_id) = {
+        let i = inner.borrow();
+        (i.poster.clone(), i.id)
+    };
+    let weak = Rc::downgrade(inner);
+    let block = RcBlock::new(move |val: *mut AnyObject, err: *mut NSError| {
+        if !err.is_null() {
+            let e = unsafe { &*err };
+            let msg = e.localizedDescription().to_string();
+            if let Some(fid) = frame_id_for_invalidation
+                && e.code() == WKErrorCode::JavaScriptInvalidFrameTarget.0
+                && let Some(inner_rc) = weak.upgrade()
+            {
+                let removed = {
+                    let mut i = inner_rc.borrow_mut();
+                    i.frames.remove(fid)
+                };
+                if removed {
+                    poster.post(Event::WorldFrame {
+                        view: view_id,
+                        frame: Some(fid),
+                        alive: false,
+                    });
+                }
+            }
+            poster.post(Event::ScriptDone {
+                view: view_id,
+                token,
+                json: Err(msg),
+            });
+            return;
+        }
+        let json = if val.is_null() {
+            Ok("null".to_string())
+        } else {
+            object_to_json(unsafe { &*val }, max_result)
+        };
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json,
+        });
+    });
+    unsafe {
+        wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            body_ns,
+            None,
+            frame_info,
+            world,
+            Some(&block),
+        );
+    }
+}
+
+pub fn install_script_now(
+    wv: &WKWebView,
+    world: &WKContentWorld,
+    source: &str,
+    poster: Poster,
+    view_id: u64,
+    id: String,
+    token: u64,
+) {
+    let ns_body = NSString::from_str(source);
+    let block = RcBlock::new(move |_val: *mut AnyObject, _err: *mut NSError| {
+        let json = serde_json::json!({ "id": id }).to_string();
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Ok(json),
+        });
+    });
+    unsafe {
+        wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &ns_body,
+            None,
+            None,
+            world,
+            Some(&block),
+        );
+    }
+}
+
+pub fn run_hello_now(wv: &WKWebView, client: &WKContentWorld) {
+    let hello = format!("{CLIENT_SHIM}{WORLD_HELLO_JS}");
+    let ns_body = NSString::from_str(&hello);
+    let block = RcBlock::new(move |_val: *mut AnyObject, _err: *mut NSError| {});
+    unsafe {
+        wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &ns_body,
+            None,
+            None,
+            client,
+            Some(&block),
+        );
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TermurionWebScriptMessageHandler"]
+    #[ivars = DelegateIvars]
+    pub struct ScriptMessageHandler;
+
+    unsafe impl NSObjectProtocol for ScriptMessageHandler {}
+
+    unsafe impl WKScriptMessageHandlerWithReply for ScriptMessageHandler {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:replyHandler:))]
+        unsafe fn user_content_controller_did_receive_script_message(
+            &self,
+            _user_content_controller: &WKUserContentController,
+            message: &WKScriptMessage,
+            reply_handler: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSString)>,
+        ) {
+            let handler_name = unsafe { message.name() }.to_string();
+            let msg_world_name = unsafe { message.world().name() }.map(|s| s.to_string());
+            let frame_info = unsafe { message.frameInfo() };
+            let is_main = unsafe { frame_info.isMainFrame() };
+            let origin = origin_of_frame_info(&frame_info);
+            let engine_key = frame_engine_key(&frame_info);
+            let source_url = unsafe { frame_info.request() }
+                .URL()
+                .and_then(|u| u.absoluteString())
+                .map(|s| webhost::cap_url(&s.to_string()).0)
+                .unwrap_or_default();
+            let body_obj = unsafe { message.body() };
+
+            enum Kind {
+                Client(String),
+                Page(String),
+                Drop,
+            }
+
+            let kind = match handler_name.as_str() {
+                CLIENT_HANDLER_NAME => {
+                    if msg_world_name.as_deref() != Some(browser_world::WORLD_NAME) {
+                        Kind::Drop
+                    } else if let Some(s) = body_obj.downcast_ref::<NSString>() {
+                        Kind::Client(s.to_string())
+                    } else if let Ok(json) = object_to_json(&body_obj, webhost::MAX_MESSAGE) {
+                        Kind::Client(json)
+                    } else {
+                        Kind::Drop
+                    }
+                }
+                PAGE_HANDLER_NAME => {
+                    if msg_world_name.is_some() {
+                        Kind::Drop
+                    } else if let Ok(json) = object_to_json(&body_obj, webhost::MAX_MESSAGE) {
+                        Kind::Page(json)
+                    } else {
+                        Kind::Drop
+                    }
+                }
+                _ => Kind::Drop,
+            };
+
+            reply_handler.call((std::ptr::null_mut(), std::ptr::null_mut()));
+
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                return;
+            };
+
+            match kind {
+                Kind::Drop => {
+                    inner_rc.borrow().poster.gate.note_dropped();
+                }
+                Kind::Client(payload) => {
+                    if payload.len() > webhost::MAX_MESSAGE {
+                        inner_rc.borrow().poster.gate.note_dropped();
+                        return;
+                    }
+                    if is_hello_payload(&payload) {
+                        let (poster, view_id, changes) = {
+                            let mut i = inner_rc.borrow_mut();
+                            let changes = i.frames.hello(is_main, engine_key, frame_info);
+                            (i.poster.clone(), i.id, changes)
+                        };
+                        for ch in changes {
+                            match ch {
+                                FrameChange::Alive(frame) => {
+                                    poster.post(Event::WorldFrame {
+                                        view: view_id,
+                                        frame,
+                                        alive: true,
+                                    });
+                                }
+                                FrameChange::Dead(frame) => {
+                                    poster.post(Event::WorldFrame {
+                                        view: view_id,
+                                        frame,
+                                        alive: false,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        enum ClientOut {
+                            Post(Poster, Event),
+                            Drop(Poster),
+                        }
+                        let out = {
+                            let i = inner_rc.borrow();
+                            match i.frames.lookup(is_main, engine_key) {
+                                Some(frame) => ClientOut::Post(
+                                    i.poster.clone(),
+                                    Event::WorldMessage {
+                                        view: i.id,
+                                        frame,
+                                        origin,
+                                        payload,
+                                    },
+                                ),
+                                None => ClientOut::Drop(i.poster.clone()),
+                            }
+                        };
+                        match out {
+                            ClientOut::Post(poster, ev) => poster.post(ev),
+                            ClientOut::Drop(poster) => poster.gate.note_dropped(),
+                        }
+                    }
+                }
+                Kind::Page(json) => {
+                    if json.len() > webhost::MAX_MESSAGE {
+                        inner_rc.borrow().poster.gate.note_dropped();
+                        return;
+                    }
+                    enum PageOut {
+                        Post(Poster, Event),
+                        Drop(Poster),
+                    }
+                    let out = {
+                        let mut i = inner_rc.borrow_mut();
+                        if !i.setup.web_message {
+                            PageOut::Drop(i.poster.clone())
+                        } else if is_main {
+                            PageOut::Post(
+                                i.poster.clone(),
+                                Event::Message {
+                                    view: i.id,
+                                    json,
+                                    source: source_url,
+                                },
+                            )
+                        } else if let Some(frame) = i.page_frames.ensure(engine_key, frame_info) {
+                            PageOut::Post(
+                                i.poster.clone(),
+                                Event::FrameMessage {
+                                    view: i.id,
+                                    frame,
+                                    json,
+                                    source: source_url,
+                                },
+                            )
+                        } else {
+                            PageOut::Drop(i.poster.clone())
+                        }
+                    };
+                    match out {
+                        PageOut::Post(poster, ev) => poster.post(ev),
+                        PageOut::Drop(poster) => poster.gate.note_dropped(),
+                    }
+                }
+            }
+        }
+    }
+);
+
+impl ScriptMessageHandler {
+    pub fn new(mtm: MainThreadMarker, inner: Weak<RefCell<Inner>>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { inner });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+pub fn install_handlers(
+    ucc: &WKUserContentController,
+    handler: &ScriptMessageHandler,
+    web_message: bool,
+    mtm: MainThreadMarker,
+) {
+    let proto: &ProtocolObject<dyn WKScriptMessageHandlerWithReply> =
+        ProtocolObject::from_ref(handler);
+    let client = client_world(mtm);
+    unsafe {
+        ucc.addScriptMessageHandlerWithReply_contentWorld_name(
+            proto,
+            &client,
+            &NSString::from_str(CLIENT_HANDLER_NAME),
+        );
+    }
+    if web_message {
+        let page = unsafe { WKContentWorld::pageWorld(mtm) };
+        unsafe {
+            ucc.addScriptMessageHandlerWithReply_contentWorld_name(
+                proto,
+                &page,
+                &NSString::from_str(PAGE_HANDLER_NAME),
+            );
+        }
+    }
+}
+
+pub fn eval_in_world(
+    inner: &Rc<RefCell<Inner>>,
+    frame: Option<FrameId>,
+    script: &str,
+    token: u64,
+) {
+    let (wv, target_frame, poster, view_id) = {
+        let i = inner.borrow();
+        let target_frame = match frame {
+            None => Some(None),
+            Some(fid) => i.frames.get(fid).cloned().map(Some),
+        };
+        (i.web_view.clone(), target_frame, i.poster.clone(), i.id)
+    };
+    let Some(wv) = wv else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("no view".to_string()),
+        });
+        return;
+    };
+    let Some(frame_info) = target_frame else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("no context".to_string()),
+        });
+        return;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("not on main thread".to_string()),
+        });
+        return;
+    };
+    let world = client_world(mtm);
+    let body_ns = NSString::from_str(&wrap_eval_body(script));
+    eval_js(
+        inner,
+        &wv,
+        frame_info.as_deref(),
+        frame,
+        &world,
+        &body_ns,
+        MAX_EVAL_WORLD_RESULT,
+        token,
+    );
+}
+
+pub fn eval_in_world_secret(
+    inner: &Rc<RefCell<Inner>>,
+    frame: Option<FrameId>,
+    script: &Secret,
+    token: u64,
+) {
+    let (wv, target_frame, poster, view_id) = {
+        let i = inner.borrow();
+        let target_frame = match frame {
+            None => Some(None),
+            Some(fid) => i.frames.get(fid).cloned().map(Some),
+        };
+        (i.web_view.clone(), target_frame, i.poster.clone(), i.id)
+    };
+    let Some(wv) = wv else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("no view".to_string()),
+        });
+        return;
+    };
+    let Some(frame_info) = target_frame else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("no context".to_string()),
+        });
+        return;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("not on main thread".to_string()),
+        });
+        return;
+    };
+    let Some(body_ns) = wrap_eval_secret_nsstring(script) else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("failed to build secret script".to_string()),
+        });
+        return;
+    };
+    let world = client_world(mtm);
+    eval_js(
+        inner,
+        &wv,
+        frame_info.as_deref(),
+        frame,
+        &world,
+        &body_ns,
+        MAX_EVAL_WORLD_RESULT,
+        token,
+    );
+    drop(body_ns);
+}
+
+pub fn eval_in_page(
+    inner: &Rc<RefCell<Inner>>,
+    frame: Option<PageFrameId>,
+    script: &str,
+    _how: webhost::PageEval,
+    token: u64,
+) {
+    let (wv, target_frame, poster, view_id) = {
+        let i = inner.borrow();
+        let target_frame = match frame {
+            None => Some(None),
+            Some(pfid) => i.page_frames.get(pfid).cloned().map(Some),
+        };
+        (i.web_view.clone(), target_frame, i.poster.clone(), i.id)
+    };
+    let Some(wv) = wv else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("no view".to_string()),
+        });
+        return;
+    };
+    let Some(frame_info) = target_frame else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("no context".to_string()),
+        });
+        return;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        poster.post(Event::ScriptDone {
+            view: view_id,
+            token,
+            json: Err("not on main thread".to_string()),
+        });
+        return;
+    };
+    let world = unsafe { WKContentWorld::pageWorld(mtm) };
+    let body_ns = NSString::from_str(&wrap_eval_body(script));
+    eval_js(
+        inner,
+        &wv,
+        frame_info.as_deref(),
+        None,
+        &world,
+        &body_ns,
+        MAX_EVAL_PAGE_RESULT,
+        token,
+    );
+}
