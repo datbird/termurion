@@ -246,11 +246,38 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    pub fn record_new_window(&mut self, url: &str) {
+    pub fn maybe_new_window(&mut self, uri: &str, user: bool) -> Option<(Poster, Event)> {
+        let suppressed = self
+            .setup
+            .suppress_interruptions
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+        let capped = webhost::cap_url(uri).0;
+        if !self.setup.new_windows || suppressed || !webhost::new_window_scheme_ok(&capped) {
+            return None;
+        }
+        if self.new_window_already_posted(&capped) {
+            return None;
+        }
+        let pending = self.poster.gate.new_windows_pending();
+        if !self.new_windows.allow(Instant::now(), user, pending) {
+            return None;
+        }
+        self.record_new_window(&capped);
+        Some((
+            self.poster.clone(),
+            Event::NewWindow {
+                view: self.id,
+                url: capped,
+            },
+        ))
+    }
+
+    fn record_new_window(&mut self, url: &str) {
         self.last_new_window = Some((url.to_string(), Instant::now()));
     }
 
-    pub fn new_window_already_posted(&mut self, url: &str) -> bool {
+    fn new_window_already_posted(&mut self, url: &str) -> bool {
         if let Some((ref prev, at)) = self.last_new_window
             && at.elapsed() <= Duration::from_millis(250)
             && prev == url
@@ -1170,5 +1197,84 @@ mod tests {
             }
             pos = body_end;
         }
+    }
+
+    #[test]
+    fn new_window_dedup_is_symmetric_and_handles_long_urls() {
+        let make_inner = |setup: ViewSetup| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            Inner {
+                id: 7,
+                poster: Poster {
+                    view: 7,
+                    tx: tx.into(),
+                    gate: ViewGate::new(),
+                },
+                setup,
+                web_view: None,
+                delegate: None,
+                kvo: None,
+                parent_flipped: false,
+                last_bounds: None,
+                visible: None,
+                key_gate: webhost::KeyGate::default(),
+                nav_counter: 0,
+                pending_main: None,
+                active_navs: HashMap::new(),
+                current_main_nav: None,
+                in_redirect: false,
+                redirect_nav: None,
+                main_response: None,
+                termurion_uri: None,
+                termurion_nav: None,
+                model_load: None,
+                model_nav: None,
+                new_windows: webhost::NewWindowLimiter::default(),
+                last_new_window: None,
+                last_title: None,
+                held_policy: Held::new(),
+            }
+        };
+
+        // Both callbacks share `maybe_new_window`; a pair of calls for the same click dedups once
+        // regardless of order, and does not waste a second NewWindowLimiter slot.
+        let del_src = include_str!("delegate.rs");
+        let del_prod = del_src.split("#[cfg(test)]").next().unwrap_or(del_src);
+        assert_eq!(del_prod.matches("maybe_new_window(&uri, user)").count(), 2);
+        let mut inner = make_inner(ViewSetup {
+            new_windows: true,
+            ..Default::default()
+        });
+        let long_url = format!("https://example.com/{}", "x".repeat(webhost::MAX_URL + 200));
+        let first = inner.maybe_new_window(&long_url, true);
+        let Some((_, Event::NewWindow { view, url })) = first else {
+            panic!("first callback should post Event::NewWindow");
+        };
+        assert_eq!(view, 7);
+        assert_eq!(url.len(), webhost::MAX_URL);
+        assert!(inner.maybe_new_window(&long_url, true).is_none(), "second callback for same over-cap URL dedups");
+
+        // Remaining 3 slots of NEW_WINDOWS_PER_SECOND (4) are still available after dedup.
+        for n in 1..webhost::NEW_WINDOWS_PER_SECOND {
+            let u = format!("https://example.com/p{n}");
+            assert!(inner.maybe_new_window(&u, true).is_some(), "slot {n} still open");
+            assert!(inner.maybe_new_window(&u, true).is_none(), "duplicate {n} deduped");
+        }
+        assert!(inner.maybe_new_window("https://example.com/over", true).is_none(), "5th distinct popup is rate-limited");
+
+        // Disabled, suppressed, non-user, and non-web schemes are refused without recording.
+        let suppressed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut inner_sup = make_inner(ViewSetup {
+            new_windows: true,
+            suppress_interruptions: Some(suppressed),
+            ..Default::default()
+        });
+        assert!(inner_sup.maybe_new_window("https://example.com/a", true).is_none());
+        assert!(inner.maybe_new_window("file:///etc/passwd", true).is_none());
+        let mut inner_fresh = make_inner(ViewSetup {
+            new_windows: true,
+            ..Default::default()
+        });
+        assert!(inner_fresh.maybe_new_window("https://example.com/a", false).is_none());
     }
 }

@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Weak;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
@@ -86,31 +86,7 @@ define_class!(
             if target_frame.is_none() {
                 let to_post = {
                     let mut i = inner_rc.borrow_mut();
-                    let suppressed = i
-                        .setup
-                        .suppress_interruptions
-                        .as_ref()
-                        .is_some_and(|f| f.load(Ordering::SeqCst));
-                    if i.setup.new_windows
-                        && !suppressed
-                        && webhost::new_window_scheme_ok(&uri)
-                        && !i.new_window_already_posted(&uri)
-                    {
-                        let pending = i.poster.gate.new_windows_pending();
-                        if i.new_windows.allow(Instant::now(), user, pending) {
-                            Some((
-                                i.poster.clone(),
-                                Event::NewWindow {
-                                    view: i.id,
-                                    url: webhost::cap_url(&uri).0,
-                                },
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    i.maybe_new_window(&uri, user)
                 };
                 if let Some((poster, ev)) = to_post {
                     poster.post(ev);
@@ -546,29 +522,7 @@ define_class!(
 
                 let to_post = {
                     let mut i = inner_rc.borrow_mut();
-                    let suppressed = i
-                        .setup
-                        .suppress_interruptions
-                        .as_ref()
-                        .is_some_and(|f| f.load(Ordering::SeqCst));
-                    if i.setup.new_windows && !suppressed && webhost::new_window_scheme_ok(&uri) {
-                        let pending = i.poster.gate.new_windows_pending();
-                        if i.new_windows.allow(Instant::now(), user, pending) {
-                            let capped = webhost::cap_url(&uri).0;
-                            i.record_new_window(&capped);
-                            Some((
-                                i.poster.clone(),
-                                Event::NewWindow {
-                                    view: i.id,
-                                    url: capped,
-                                },
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    i.maybe_new_window(&uri, user)
                 };
                 if let Some((poster, ev)) = to_post {
                     poster.post(ev);
