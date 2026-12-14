@@ -2996,8 +2996,17 @@ mod tests {
         let mut hello_ok = true;
         let mut buf = [0u8; MAX_PACKET];
 
-        // 1. Web page clicking iterm2-about:view-source or iterm2-about:history must be refused.
-        for (i, target) in ["iterm2-about:view-source", "iterm2-about:history"].iter().enumerate() {
+        // 1. Web page clicking iterm2-about:view-source or iterm2-about:history, or any redirect
+        //    landing on iterm2-about: (even with source=None or source=iterm2-about:home), must be refused.
+        for (i, (target, src, redir)) in [
+            ("iterm2-about:view-source", Some("https://example.com/"), false),
+            ("iterm2-about:history", Some("https://example.com/"), false),
+            ("iterm2-about:view-source", None, true),
+            ("iterm2-about:history", Some("iterm2-about:home"), true),
+        ]
+        .iter()
+        .enumerate()
+        {
             let tok = 1 + i as u64;
             assert!(helper::process_helper_packet(
                 &helper,
@@ -3008,9 +3017,9 @@ mod tests {
                         token: tok,
                         info: NavInfoWire {
                             target: (*target).into(),
-                            source: Some("https://example.com/".into()),
+                            source: src.map(str::to_string),
                             user: true,
-                            redirect: false,
+                            redirect: *redir,
                             new_window: false,
                             nav: tok,
                             is_history: false,

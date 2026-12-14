@@ -1256,95 +1256,6 @@ fn maybe_new_window(entry: &mut ViewEntry, view: u64, uri: &str, user: bool) -> 
     Some(Event::NewWindow { view, url: capped })
 }
 
-fn canonical_nav_uri(raw: &str, strip_fragment: bool) -> String {
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    fn norm_pct(s: &str) -> String {
-        let bytes = s.as_bytes();
-        let mut out = String::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'%'
-                && i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-            {
-                let v = (hi << 4) | lo;
-                if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
-                    out.push(v as char);
-                } else {
-                    use std::fmt::Write;
-                    let _ = write!(out, "%{v:02X}");
-                }
-                i += 3;
-            } else if b == b' ' || b < 0x20 || b >= 0x80 || matches!(b, b'"' | b'<' | b'>' | b'`')
-            {
-                use std::fmt::Write;
-                let _ = write!(out, "%{b:02X}");
-                i += 1;
-            } else {
-                out.push(b as char);
-                i += 1;
-            }
-        }
-        out
-    }
-
-    let trimmed = raw.trim();
-    let trimmed = if strip_fragment {
-        trimmed.split('#').next().unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    let (scheme, rest) = match trimmed.find(':') {
-        Some(colon)
-            if colon > 0
-                && trimmed[..colon]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-        {
-            (
-                Some(trimmed[..colon].to_ascii_lowercase()),
-                &trimmed[colon + 1..],
-            )
-        }
-        _ => (None, trimmed),
-    };
-    if let Some(after_slashes) = rest.strip_prefix("//") {
-        let auth_end = after_slashes.find(['/', '?', '#']).unwrap_or(after_slashes.len());
-        let auth = &after_slashes[..auth_end];
-        let tail = &after_slashes[auth_end..];
-        let norm_auth = match auth.rfind('@') {
-            Some(at) => format!("{}@{}", &auth[..at], auth[at + 1..].to_ascii_lowercase()),
-            None => auth.to_ascii_lowercase(),
-        };
-        let norm_tail = if tail.is_empty() || tail.starts_with(['?', '#']) {
-            format!("/{}", norm_pct(tail))
-        } else {
-            norm_pct(tail)
-        };
-        match scheme {
-            Some(s) => format!("{s}://{norm_auth}{norm_tail}"),
-            None => format!("//{norm_auth}{norm_tail}"),
-        }
-    } else {
-        match scheme {
-            Some(s) => format!("{s}:{}", norm_pct(rest)),
-            None => norm_pct(rest),
-        }
-    }
-}
-
-fn same_canonical_nav_uri(a: &str, b: &str, strip_fragment: bool) -> bool {
-    canonical_nav_uri(a, strip_fragment) == canonical_nav_uri(b, strip_fragment)
-}
-
 fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (PolicyActWire, Vec<Event>) {
     if info.new_window {
         let ev = maybe_new_window(entry, view, &info.target, info.user);
@@ -1355,7 +1266,7 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
     if let Some((t_url, at)) = entry.termurion_uri.clone() {
         if at.elapsed() > Duration::from_secs(30) {
             entry.termurion_uri = None;
-        } else if same_canonical_nav_uri(&t_url, &info.target, false) {
+        } else if termurion_web_ipc::same_canonical_nav_uri(&t_url, &info.target, false) {
             entry.termurion_uri = None;
             by_termurion = true;
         }
@@ -1369,10 +1280,10 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
             .is_some_and(|f| f.load(Ordering::SeqCst));
         let by_model = entry.model_nav.is_some();
         let scheme = webhost::scheme_of(&info.target);
-        let local_src_escape = info.source.as_deref().is_some_and(|src| {
-            matches!(webhost::scheme_of(src).as_str(), "iterm2-file" | "iterm2-ssh")
-                && !same_canonical_nav_uri(src, &info.target, true)
-        });
+        let local_src_escape = info
+            .source
+            .as_deref()
+            .is_some_and(|src| matches!(webhost::scheme_of(src).as_str(), "iterm2-file" | "iterm2-ssh"));
         let (_, over) = webhost::cap_url(&info.target);
         let gate = entry
             .setup
@@ -1451,10 +1362,11 @@ fn decide_policy(entry: &mut ViewEntry, view: u64, info: NavInfoWire) -> (Policy
     let kind = if info.is_history { webhost::NAV_KIND_HISTORY } else { 0 };
     let web_to_about = !by_termurion
         && webhost::scheme_of(&info.target) == "iterm2-about"
-        && info
-            .source
-            .as_deref()
-            .is_some_and(|src| webhost::scheme_of(src) != "iterm2-about");
+        && (info.redirect
+            || info
+                .source
+                .as_deref()
+                .is_some_and(|src| webhost::scheme_of(src) != "iterm2-about"));
     let allowed = !webhost::history_refused(kind, &info.target)
         && !web_to_about
         && webhost::nav_verdict(&nav_info, &policy, &super::linux_file_url_local);

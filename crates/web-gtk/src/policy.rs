@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use glib::prelude::*;
 use termurion_web_ipc::msg::MAX_URL;
-use termurion_web_ipc::{EventWire, FromHelper, NavInfoWire, PolicyActWire};
+use termurion_web_ipc::{EventWire, FromHelper, NavInfoWire, PolicyActWire, canonical_nav_uri};
 use webkit2gtk::{
     LoadEvent, NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType,
     NetworkError, PolicyDecision, PolicyDecisionExt, PolicyDecisionType, PolicyError,
@@ -55,91 +55,6 @@ pub struct PolicyState {
     pub held: HashMap<u64, HeldPolicy>,
 }
 
-pub fn canonical_nav_uri(raw: &str, strip_fragment: bool) -> String {
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    fn norm_pct(s: &str) -> String {
-        let bytes = s.as_bytes();
-        let mut out = String::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'%'
-                && i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-            {
-                let v = (hi << 4) | lo;
-                if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
-                    out.push(v as char);
-                } else {
-                    use std::fmt::Write;
-                    let _ = write!(out, "%{v:02X}");
-                }
-                i += 3;
-            } else if b == b' ' || b < 0x20 || b >= 0x80 || matches!(b, b'"' | b'<' | b'>' | b'`')
-            {
-                use std::fmt::Write;
-                let _ = write!(out, "%{b:02X}");
-                i += 1;
-            } else {
-                out.push(b as char);
-                i += 1;
-            }
-        }
-        out
-    }
-
-    let trimmed = raw.trim();
-    let trimmed = if strip_fragment {
-        trimmed.split('#').next().unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    let (scheme, rest) = match trimmed.find(':') {
-        Some(colon)
-            if colon > 0
-                && trimmed[..colon]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-        {
-            (
-                Some(trimmed[..colon].to_ascii_lowercase()),
-                &trimmed[colon + 1..],
-            )
-        }
-        _ => (None, trimmed),
-    };
-    if let Some(after_slashes) = rest.strip_prefix("//") {
-        let auth_end = after_slashes.find(['/', '?', '#']).unwrap_or(after_slashes.len());
-        let auth = &after_slashes[..auth_end];
-        let tail = &after_slashes[auth_end..];
-        let norm_auth = match auth.rfind('@') {
-            Some(at) => format!("{}@{}", &auth[..at], auth[at + 1..].to_ascii_lowercase()),
-            None => auth.to_ascii_lowercase(),
-        };
-        let norm_tail = if tail.is_empty() || tail.starts_with(['?', '#']) {
-            format!("/{}", norm_pct(tail))
-        } else {
-            norm_pct(tail)
-        };
-        match scheme {
-            Some(s) => format!("{s}://{norm_auth}{norm_tail}"),
-            None => format!("//{norm_auth}{norm_tail}"),
-        }
-    } else {
-        match scheme {
-            Some(s) => format!("{s}:{}", norm_pct(rest)),
-            None => norm_pct(rest),
-        }
-    }
-}
-
 fn decide_is_main_frame(
     dest_sub: bool,
     is_app_nav: bool,
@@ -157,8 +72,11 @@ fn decide_is_main_frame(
         scheme_prefix.as_str(),
         "iterm2-about" | "iterm2-file" | "iterm2-ssh" | "file"
     );
-    let source_is_about =
-        source.is_some_and(|s| s.len() >= 13 && s[..13].eq_ignore_ascii_case("iterm2-about:"));
+    let source_is_about = source.is_some_and(|s| {
+        s.as_bytes()
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"iterm2-about:"))
+    });
     let implicit_subframe = !is_app_nav
         && !user
         && nav_type == NavigationType::Other
@@ -200,11 +118,11 @@ impl PolicyState {
     }
 
     fn take_app_nav(&mut self, target: &str, nav_type: NavigationType) -> bool {
-        let want = canonical_nav_uri(target, true);
-        if let Some(pos) = self
-            .pending_app_uris
-            .iter()
-            .position(|u| canonical_nav_uri(u, true) == want)
+        if let Some(want) = canonical_nav_uri(target, true)
+            && let Some(pos) = self
+                .pending_app_uris
+                .iter()
+                .position(|u| canonical_nav_uri(u, true).as_deref() == Some(want.as_str()))
         {
             self.pending_app_uris.remove(pos);
             return true;
@@ -888,24 +806,8 @@ pub fn close_view(state: &Rc<RefCell<PolicyState>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PolicyState, canonical_nav_uri, decide_is_main_frame};
+    use super::{PolicyState, decide_is_main_frame};
     use webkit2gtk::NavigationType;
-
-    #[test]
-    fn canonical_uri_normalizes_scheme_host_and_percent_spaces() {
-        assert_eq!(
-            canonical_nav_uri("file:///tmp/my file.txt", true),
-            canonical_nav_uri("FILE:///tmp/my%20file.txt#top", true)
-        );
-        assert_eq!(
-            canonical_nav_uri("iterm2-ssh://MyHost/path", false),
-            canonical_nav_uri("ITERM2-SSH://myhost/path", false)
-        );
-        assert_eq!(
-            canonical_nav_uri("https://Example.COM", false),
-            "https://example.com/"
-        );
-    }
 
     #[test]
     fn take_app_nav_matches_canonicalized_file_and_ssh_uris() {
@@ -936,6 +838,15 @@ mod tests {
             NavigationType::Other,
             "https://evil.test/redir",
             Some("https://example.com/"),
+        ));
+        // Multi-byte UTF-8 crossing byte 13 in `source` must not panic.
+        assert!(!decide_is_main_frame(
+            false,
+            false,
+            false,
+            NavigationType::Other,
+            "iterm2-about:history",
+            Some("http://a.co/日本語"),
         ));
         // Subframe signals still flag subframes.
         assert!(!decide_is_main_frame(

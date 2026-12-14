@@ -26,3 +26,90 @@ pub use sock::{
 
 #[cfg(test)]
 mod tests;
+
+/// Returns a canonical URI string for navigation comparison, or `None` if `raw` does not start
+/// with a valid RFC 3986 scheme without leading whitespace.
+pub fn canonical_nav_uri(raw: &str, strip_fragment: bool) -> Option<String> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    fn norm_pct(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                let v = (hi << 4) | lo;
+                if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
+                    out.push(v as char);
+                } else {
+                    use std::fmt::Write;
+                    let _ = write!(out, "%{v:02X}");
+                }
+                i += 3;
+            } else if b == b' ' || b < 0x20 || b >= 0x80 || matches!(b, b'"' | b'<' | b'>' | b'`')
+            {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+                i += 1;
+            } else {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    let colon = raw.find(':')?;
+    let scheme_bytes = raw[..colon].as_bytes();
+    let valid_scheme = !scheme_bytes.is_empty()
+        && scheme_bytes[0].is_ascii_alphabetic()
+        && scheme_bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !valid_scheme {
+        return None;
+    }
+
+    let scheme = raw[..colon].to_ascii_lowercase();
+    let rest = &raw[colon + 1..];
+    let rest = if strip_fragment {
+        rest.split('#').next().unwrap_or(rest)
+    } else {
+        rest
+    };
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let auth_end = after_slashes.find(['/', '?', '#']).unwrap_or(after_slashes.len());
+        let auth = &after_slashes[..auth_end];
+        let tail = &after_slashes[auth_end..];
+        let norm_auth = match auth.rfind('@') {
+            Some(at) => format!("{}@{}", &auth[..at], auth[at + 1..].to_ascii_lowercase()),
+            None => auth.to_ascii_lowercase(),
+        };
+        let norm_tail = if tail.is_empty() || tail.starts_with(['?', '#']) {
+            format!("/{}", norm_pct(tail))
+        } else {
+            norm_pct(tail)
+        };
+        Some(format!("{scheme}://{norm_auth}{norm_tail}"))
+    } else {
+        Some(format!("{scheme}:{}", norm_pct(rest)))
+    }
+}
+
+/// Returns `true` when `a` and `b` have valid RFC 3986 schemes and identical canonical URIs.
+pub fn same_canonical_nav_uri(a: &str, b: &str, strip_fragment: bool) -> bool {
+    match (canonical_nav_uri(a, strip_fragment), canonical_nav_uri(b, strip_fragment)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}

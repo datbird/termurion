@@ -587,3 +587,46 @@ fn nav_info_wire_defaults_and_rejects_unknown_fields() {
     let unknown = br#"{"t":"Event","view":1,"ev":{"t":"Policy","token":9,"info":{"target":"https://example.com","source":null,"user":true,"redirect":false,"nav":1,"new_window":false,"extra":1}}}"#;
     assert_eq!(msg::decode_from_helper(unknown), Err(msg::DecodeError::Json));
 }
+
+#[test]
+fn canonical_nav_uri_preserves_reserved_escapes_userinfo_and_refuses_schemeless() {
+    use crate::{canonical_nav_uri, same_canonical_nav_uri};
+
+    assert_eq!(
+        canonical_nav_uri("file:///tmp/my file.txt", true).as_deref(),
+        Some("file:///tmp/my%20file.txt")
+    );
+    assert!(same_canonical_nav_uri(
+        "file:///tmp/my file.txt",
+        "FILE:///tmp/my%20file.txt#top",
+        true
+    ));
+    assert!(same_canonical_nav_uri(
+        "iterm2-ssh://MyHost/path",
+        "ITERM2-SSH://myhost/path",
+        false
+    ));
+    assert_eq!(
+        canonical_nav_uri("https://Example.COM", false).as_deref(),
+        Some("https://example.com/")
+    );
+    // Reserved delimiters (%2F, %3F, %23, %40) must remain encoded (uppercase hex).
+    assert_eq!(
+        canonical_nav_uri("https://Example.COM/a%2fb%3fc%23d%40e", false).as_deref(),
+        Some("https://example.com/a%2Fb%3Fc%23d%40e")
+    );
+    // Userinfo case is preserved while host is ASCII-lowercased.
+    assert_eq!(
+        canonical_nav_uri("iterm2-ssh://User@MyHost:2222/path", false).as_deref(),
+        Some("iterm2-ssh://User@myhost:2222/path")
+    );
+    // Schemeless / percent-encoded-scheme / leading-whitespace inputs must return None.
+    assert_eq!(canonical_nav_uri("%69term2-file:///tmp/secret.html", false), None);
+    assert_eq!(canonical_nav_uri(" iterm2-file:///tmp/secret.html", false), None);
+    assert_eq!(canonical_nav_uri("/just/a/path", false), None);
+    assert!(!same_canonical_nav_uri(
+        "%69term2-file:///tmp/secret.html",
+        "%69term2-file:///tmp/secret.html",
+        false
+    ));
+}
