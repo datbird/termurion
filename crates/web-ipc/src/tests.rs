@@ -189,12 +189,26 @@ fn peer_check_rejects_a_stranger() {
 #[cfg(target_os = "linux")]
 #[test]
 fn short_memfd_is_refused() {
+    use std::io::Write;
     use std::os::fd::AsFd;
 
-    let fd = sock::memfd("short", 100).expect("memfd");
-    assert_eq!(sock::map_ro(fd.as_fd(), 101).unwrap_err(), sock::MapError::Short);
-    let m = sock::map_ro(fd.as_fd(), 100).expect("exact size maps");
+    // Frame memfd (`memfd` / `seal_size`) maps via `map_frame`.
+    let frame_fd = sock::memfd("short-frame", 100).expect("memfd");
+    assert_eq!(sock::map_frame(frame_fd.as_fd(), 101).unwrap_err(), sock::MapError::Short);
+    let fm = sock::map_frame(frame_fd.as_fd(), 100).expect("exact frame size maps");
+    assert_eq!(fm.len(), 100);
+
+    // Immutable blob memfd (`memfd_unsealed` + `seal_ro`) maps via `map_ro`.
+    let blob_fd = sock::memfd_unsealed("short-blob", 100).expect("memfd_unsealed");
+    {
+        let mut f = std::fs::File::from(blob_fd.try_clone().expect("clone"));
+        f.write_all(&[0x5Au8; 100]).expect("write");
+    }
+    sock::seal_ro(blob_fd.as_fd()).expect("seal_ro");
+    assert_eq!(sock::map_ro(blob_fd.as_fd(), 101).unwrap_err(), sock::MapError::Short);
+    let m = sock::map_ro(blob_fd.as_fd(), 100).expect("exact blob size maps");
     assert_eq!(m.len(), 100);
+    assert_eq!(&m[..4], &[0x5Au8; 4]);
 }
 
 #[cfg(target_os = "linux")]
@@ -209,10 +223,49 @@ fn unsealed_memfd_is_refused() {
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 100) }, 0);
     assert_eq!(sock::map_ro(fd.as_fd(), 100).unwrap_err(), sock::MapError::Unsealed);
+    assert_eq!(sock::map_frame(fd.as_fd(), 100).unwrap_err(), sock::MapError::Unsealed);
 
-    // Sealing only GROW without SHRINK is still refused.
+    // Sealing only GROW without SHRINK is still refused for both.
     assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_GROW) }, 0);
     assert_eq!(sock::map_ro(fd.as_fd(), 100).unwrap_err(), sock::MapError::Unsealed);
+    assert_eq!(sock::map_frame(fd.as_fd(), 100).unwrap_err(), sock::MapError::Unsealed);
+
+    // A frame memfd sealed only with F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL (no F_SEAL_WRITE)
+    // is accepted by map_frame, and refused by map_ro.
+    let size_only = sock::memfd("size-only", 64).expect("memfd");
+    assert_eq!(sock::map_ro(size_only.as_fd(), 64).unwrap_err(), sock::MapError::Unsealed);
+    let frame = sock::map_frame(size_only.as_fd(), 64).expect("map_frame accepts size-sealed memfd");
+    assert_eq!(frame.len(), 64);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn frame_mapping_copies_safely_and_seals_precede_fstat() {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let fd = sock::memfd("frame-copy", 16).expect("memfd");
+    let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    assert_eq!(unsafe { libc::pwrite(fd.as_raw_fd(), data.as_ptr() as *const _, data.len(), 0) }, 16);
+
+    let fm = sock::map_frame(fd.as_fd(), 16).expect("map_frame");
+    assert!(!fm.is_empty());
+    let mut sub = [0u8; 4];
+    assert!(fm.copy_range(4, &mut sub));
+    assert_eq!(sub, [5, 6, 7, 8]);
+    assert!(!fm.copy_range(14, &mut sub));
+    assert!(!fm.copy_range(usize::MAX, &mut sub));
+
+    let mut all = [0u8; 16];
+    assert!(fm.copy_all(&mut all));
+    assert_eq!(all, data);
+    assert_eq!(fm.to_vec(), data);
+
+    // Ensure F_GET_SEALS is checked before fstat in map_checked (sock.rs).
+    let src = include_str!("sock.rs");
+    let fn_body = src.split("fn map_checked(").nth(1).expect("map_checked helper");
+    let seals_pos = fn_body.find("libc::F_GET_SEALS").expect("F_GET_SEALS");
+    let fstat_pos = fn_body.find("libc::fstat").expect("fstat");
+    assert!(seals_pos < fstat_pos, "F_GET_SEALS must precede fstat");
 }
 
 #[test]
@@ -231,6 +284,14 @@ fn frame_bounds_are_checked() {
 
     let bad_view = br#"{"t":"Frame","view":4294967296,"buf":0,"w":100,"h":100,"stride":400,"damage":[0,0,100,100]}"#;
     assert!(matches!(msg::decode_from_helper(bad_view), Err(msg::DecodeError::Bound(_))));
+
+    // 16384 * 16384 * 4 = 1 GiB exceeds MAX_BLOB (64 MiB).
+    let too_many_bytes = br#"{"t":"Frame","view":1,"buf":0,"w":16384,"h":16384,"stride":65536,"damage":[0,0,1,1]}"#;
+    assert_eq!(msg::decode_from_helper(too_many_bytes), Err(msg::DecodeError::Bound("frame_bytes")));
+
+    // 4096 * 4096 * 4 = 64 MiB == MAX_BLOB fits cleanly.
+    let max_frame = br#"{"t":"Frame","view":1,"buf":0,"w":4096,"h":4096,"stride":16384,"damage":[0,0,4096,4096]}"#;
+    assert!(msg::decode_from_helper(max_frame).is_ok());
 
     let ok = br#"{"t":"Frame","view":1,"buf":0,"w":100,"h":100,"stride":400,"damage":[0,0,100,100]}"#;
     assert!(msg::decode_from_helper(ok).is_ok());
@@ -422,8 +483,10 @@ fn peer_close_and_sealed_fd_passing_work_safely() {
     assert_ne!(unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
     assert_eq!(msg::decode_from_helper(&buf[..n]).expect("decode"), frame_msg);
 
-    let mapped = sock::map_ro(fds[0].as_fd(), 400).expect("map_ro");
-    assert_eq!(&mapped[..4], &[0xAB; 4]);
+    let mapped = sock::map_frame(fds[0].as_fd(), 400).expect("map_frame");
+    let mut head = [0u8; 4];
+    assert!(mapped.copy_range(0, &mut head));
+    assert_eq!(head, [0xAB; 4]);
 
     // Peer close yields RecvError::Closed and SendError::Closed without SIGPIPE.
     drop(a);

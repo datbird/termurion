@@ -3,6 +3,7 @@ use std::fmt;
 use std::io;
 use std::ops::Deref;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::{MAX_BLOB, MAX_FDS, MAX_PACKET};
 
@@ -65,7 +66,7 @@ impl fmt::Display for MapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MapError::Short => write!(f, "memfd is shorter than expected"),
-            MapError::Unsealed => write!(f, "memfd is missing required F_SEAL_SHRINK seal"),
+            MapError::Unsealed => write!(f, "memfd is missing required seals"),
             MapError::TooBig => write!(f, "memfd mapping exceeds MAX_BLOB"),
             MapError::Io(kind) => write!(f, "memfd map io error: {kind:?}"),
         }
@@ -74,30 +75,46 @@ impl fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-/// Read-only shared memory mapping of a sealed memfd; unmaps on drop.
 #[derive(Debug)]
-pub struct Mapping {
+struct MmapInner {
     ptr: *mut libc::c_void,
     len: usize,
 }
 
-unsafe impl Send for Mapping {}
-unsafe impl Sync for Mapping {}
+unsafe impl Send for MmapInner {}
+unsafe impl Sync for MmapInner {}
+
+impl Drop for MmapInner {
+    fn drop(&mut self) {
+        if self.len > 0 && !self.ptr.is_null() {
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+/// Read-only shared memory mapping of an immutable `Blob` memfd (`F_SEAL_SHRINK | F_SEAL_WRITE`);
+/// unmaps on drop.
+#[derive(Debug)]
+pub struct Mapping {
+    inner: MmapInner,
+}
 
 impl Mapping {
     pub fn as_slice(&self) -> &[u8] {
-        if self.len == 0 || self.ptr.is_null() {
+        if self.inner.len == 0 || self.inner.ptr.is_null() {
             return &[];
         }
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+        unsafe { std::slice::from_raw_parts(self.inner.ptr as *const u8, self.inner.len) }
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.inner.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.inner.len == 0
     }
 }
 
@@ -109,13 +126,59 @@ impl Deref for Mapping {
     }
 }
 
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        if self.len > 0 && !self.ptr.is_null() {
-            unsafe {
-                let _ = libc::munmap(self.ptr, self.len);
-            }
+/// Read-only shared memory mapping of a reusable `Frame` memfd (`F_SEAL_SHRINK`, writable by the
+/// helper across `FrameAck` cycles); exposes atomic byte-copy access only, never `&[u8]`.
+#[derive(Debug)]
+pub struct FrameMapping {
+    inner: MmapInner,
+}
+
+impl FrameMapping {
+    pub fn len(&self) -> usize {
+        self.inner.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.len == 0
+    }
+
+    /// Copies `dst.len()` bytes starting at `offset` using `AtomicU8::load(Relaxed)` into `dst`.
+    /// Returns `false` if the range exceeds the mapping.
+    pub fn copy_range(&self, offset: usize, dst: &mut [u8]) -> bool {
+        let Some(end) = offset.checked_add(dst.len()) else {
+            return false;
+        };
+        if end > self.inner.len {
+            return false;
         }
+        if dst.is_empty() || self.inner.ptr.is_null() {
+            return true;
+        }
+        // Safe because `F_SEAL_SHRINK` guarantees `self.inner.len` bytes stay backed and `AtomicU8`
+        // has size 1, alignment 1, avoiding `&[u8]` aliasing UB while the helper writes pixels.
+        let base = self.inner.ptr as *const AtomicU8;
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let cell = unsafe { &*base.add(offset + i) };
+            *slot = cell.load(Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Copies the entire mapped frame into `dst`, returning `false` if `dst.len() != self.len()`.
+    pub fn copy_all(&self, dst: &mut [u8]) -> bool {
+        dst.len() == self.inner.len && self.copy_range(0, dst)
+    }
+
+    /// Copies one row starting at `row_offset` into `dst`.
+    pub fn read_row(&self, row_offset: usize, dst: &mut [u8]) -> bool {
+        self.copy_range(row_offset, dst)
+    }
+
+    /// Copies the mapped bytes into a fresh `Vec<u8>`.
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.inner.len];
+        let _ = self.copy_all(&mut out);
+        out
     }
 }
 
@@ -392,18 +455,20 @@ fn add_seals(fd: BorrowedFd<'_>, seals: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Seals a memfd's size permanently (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) while allowing
-/// in-place pixel updates on reused frame buffers.
+/// Seals a reusable `Frame` memfd's size permanently (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`)
+/// while allowing in-place pixel updates across `FrameAck` cycles (mapped with `map_frame`).
 pub fn seal_size(fd: BorrowedFd<'_>) -> io::Result<()> {
     add_seals(fd, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL)
 }
 
-/// Seals a memfd completely (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`) after writing a blob.
+/// Seals an immutable `Blob` memfd completely (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL`)
+/// after the writer fills it (mapped with `map_ro`).
 pub fn seal_ro(fd: BorrowedFd<'_>) -> io::Result<()> {
     add_seals(fd, libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL)
 }
 
-/// Creates a sized memfd sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`.
+/// Creates a sized `Frame` memfd sealed with `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`
+/// (mapped by the receiver with `map_frame`; use `memfd_unsealed` + `seal_ro` for immutable `Blob`s).
 pub fn memfd(name: &str, len: usize) -> io::Result<OwnedFd> {
     let fd = memfd_unsealed(name, len)?;
     seal_size(fd.as_fd_checked())?;
@@ -420,10 +485,16 @@ impl AsFdExt for OwnedFd {
     }
 }
 
-/// Maps `expect` bytes of `fd` read-only after checking `F_SEAL_SHRINK` and `fstat` size.
-pub fn map_ro(fd: BorrowedFd<'_>, expect: usize) -> Result<Mapping, MapError> {
+fn map_checked(fd: BorrowedFd<'_>, expect: usize, require_seals: libc::c_int) -> Result<MmapInner, MapError> {
     if expect > MAX_BLOB {
         return Err(MapError::TooBig);
+    }
+
+    // Verify F_GET_SEALS before fstat so F_SEAL_SHRINK prevents a race that could shrink the memfd
+    // between size validation and access (avoiding SIGBUS).
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    if seals < 0 || (seals & require_seals) != require_seals {
+        return Err(MapError::Unsealed);
     }
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -435,18 +506,13 @@ pub fn map_ro(fd: BorrowedFd<'_>, expect: usize) -> Result<Mapping, MapError> {
         return Err(MapError::Unsealed);
     }
 
-    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
-    if seals < 0 || (seals & libc::F_SEAL_SHRINK) != libc::F_SEAL_SHRINK {
-        return Err(MapError::Unsealed);
-    }
-
     let size = usize::try_from(st.st_size).map_err(|_| MapError::Short)?;
     if expect > size {
         return Err(MapError::Short);
     }
 
     if expect == 0 {
-        return Ok(Mapping { ptr: std::ptr::null_mut(), len: 0 });
+        return Ok(MmapInner { ptr: std::ptr::null_mut(), len: 0 });
     }
 
     let ptr = unsafe {
@@ -462,5 +528,18 @@ pub fn map_ro(fd: BorrowedFd<'_>, expect: usize) -> Result<Mapping, MapError> {
     if ptr == libc::MAP_FAILED {
         return Err(MapError::Io(io::Error::last_os_error().kind()));
     }
-    Ok(Mapping { ptr, len: expect })
+    Ok(MmapInner { ptr, len: expect })
+}
+
+/// Maps `expect` bytes of an immutable `Blob` memfd read-only after checking `F_SEAL_SHRINK | F_SEAL_WRITE`
+/// and `fstat` size.
+pub fn map_ro(fd: BorrowedFd<'_>, expect: usize) -> Result<Mapping, MapError> {
+    let inner = map_checked(fd, expect, libc::F_SEAL_SHRINK | libc::F_SEAL_WRITE)?;
+    Ok(Mapping { inner })
+}
+
+/// Maps `expect` bytes of a reusable `Frame` memfd after checking `F_SEAL_SHRINK` and `fstat` size.
+pub fn map_frame(fd: BorrowedFd<'_>, expect: usize) -> Result<FrameMapping, MapError> {
+    let inner = map_checked(fd, expect, libc::F_SEAL_SHRINK)?;
+    Ok(FrameMapping { inner })
 }

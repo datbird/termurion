@@ -763,6 +763,9 @@ fn validate_from_helper(msg: &FromHelper) -> Result<(), DecodeError> {
             if w.checked_mul(4) != Some(*stride) {
                 return Err(DecodeError::Bound("stride"));
             }
+            if !(*stride as usize).checked_mul(*h as usize).is_some_and(|n| n <= MAX_BLOB) {
+                return Err(DecodeError::Bound("frame_bytes"));
+            }
             if !damage[0].checked_add(damage[2]).is_some_and(|r| r <= *w)
                 || !damage[1].checked_add(damage[3]).is_some_and(|b| b <= *h)
             {

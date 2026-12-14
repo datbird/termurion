@@ -20,8 +20,8 @@ pub use msg::{
 
 #[cfg(target_os = "linux")]
 pub use sock::{
-    MapError, Mapping, RecvError, SendError, map_ro, memfd, memfd_unsealed, pair, peer_is, peer_pid, recv,
-    seal_ro, seal_size, send,
+    FrameMapping, MapError, Mapping, RecvError, SendError, map_frame, map_ro, memfd, memfd_unsealed, pair,
+    peer_is, peer_pid, recv, seal_ro, seal_size, send,
 };
 
 #[cfg(test)]
