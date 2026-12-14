@@ -161,15 +161,17 @@ pub fn keys_on_js(secret: &str, on: bool) -> String {
     format!("window.__termurionCopyModeKeys && window.__termurionCopyModeKeys('{secret}', {on});")
 }
 
-/// The `Runtime.evaluate` parameters that tell a Termurion world made mid-session that copy mode is on
-/// (`Runtime.executionContextCreated`'s JSON): the one composition the app sends for a late iframe
-/// and the probe sends for the same event. None for a context that is not Termurion's isolated world
-/// or a secret that is not plain.
-pub fn new_context_params(secret: &str, context_json: &str) -> Option<serde_json::Value> {
+/// The script that tells a Termurion world made mid-session (an iframe) that copy mode is on.
+/// None for a secret that is not plain letters and digits.
+pub fn new_context_script(secret: &str) -> Option<String> {
     let js = keys_on_js(secret, true);
-    if js.is_empty() {
-        return None;
-    }
+    (!js.is_empty()).then_some(js)
+}
+
+/// Legacy CDP wrapper kept for `webhost_win::probe` until Task 6.
+#[cfg(test)]
+pub fn new_context_params(secret: &str, context_json: &str) -> Option<serde_json::Value> {
+    let js = new_context_script(secret)?;
     let unique = browser_world::isolated_unique(context_json)?;
     Some(browser_world::evaluate_params(&unique, &js))
 }
@@ -336,18 +338,12 @@ mod tests {
         }
     }
 
-    /// The late-iframe switch (final wave): Termurion's isolated context gets the keys-on script by
-    /// unique id; any other context, or a secret that is not plain, gets nothing.
+    /// The late-iframe switch (final wave): a plain secret produces the keys-on script; a secret
+    /// that is not plain gets nothing.
     #[test]
-    fn a_late_world_is_told_by_its_unique_id() {
-        let ev = |name: &str, kind: &str| format!(r#"{{"context":{{"id":7,"name":"{name}","uniqueId":"u-9","auxData":{{"type":"{kind}"}}}}}}"#);
-        let p = new_context_params("abc", &ev(browser_world::WORLD_NAME, "isolated")).expect("Termurion's world");
-        assert_eq!(p["uniqueContextId"], "u-9");
-        assert_eq!(p["expression"], keys_on_js("abc", true));
-        assert!(new_context_params("abc", &ev("page", "default")).is_none(), "a page context");
-        assert!(new_context_params("abc", &ev(browser_world::WORLD_NAME, "default")).is_none(), "named like Termurion's but not isolated");
-        assert!(new_context_params("a'b", &ev(browser_world::WORLD_NAME, "isolated")).is_none(), "a secret that is not plain");
-        assert!(new_context_params("abc", "not json").is_none());
+    fn a_late_world_gets_the_keys_on_script() {
+        assert_eq!(new_context_script("abc"), Some(keys_on_js("abc", true)));
+        assert!(new_context_script("a'b").is_none(), "a secret that is not plain");
     }
 
     /// Probe run 2026-10-09 (browser_copy_mode_follows_iterm2: "v w w" selected ""): Chromium's

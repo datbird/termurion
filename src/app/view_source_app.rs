@@ -154,7 +154,7 @@ mod tests {
             next = match next {
                 Next::Read { method, params, stage } => {
                     assert!(crate::devtools::refusal(method, &params).is_none(), "devtools_read would send {method} {params}");
-                    let r = seam.run(1, Runner::DevTools, &format!("{method} {params}"));
+                    let r = seam.run(1, Runner::Engine, &format!("{method} {params}"));
                     if stage == Stage::Tree { after_tree(r) } else { after_content(r, page_url) }
                 }
                 Next::Dom => {
@@ -175,7 +175,7 @@ mod tests {
         let p = "https://a/#frag";
         // Cached: the tree, then the content of the main frame's own URL (never the fragment's).
         let (calls, end) = drive(Choice::Cached, p, vec![Ok(tree("https://a/")), Ok(serde_json::json!({"content": "<p>orig</p>", "base64Encoded": false}))]);
-        assert_eq!(calls, vec!["DevTools Page.getResourceTree {}".to_string(), "DevTools Page.getResourceContent {\"frameId\":\"F1\",\"url\":\"https://a/\"}".to_string()]);
+        assert_eq!(calls, vec!["Engine Page.getResourceTree {}".to_string(), "Engine Page.getResourceContent {\"frameId\":\"F1\",\"url\":\"https://a/\"}".to_string()]);
         assert_eq!(end, Next::Show(Pending { raw: "<p>orig</p>".into(), url: p.into() }));
         // Base64 and invalid UTF-8 decode with replacement.
         let b64 = {

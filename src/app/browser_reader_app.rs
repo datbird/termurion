@@ -413,7 +413,7 @@ mod tests {
         assert!(tick.contains("bv.reader.reset()"), "lost after a process failure");
         let starting = between(r, "Event::Starting { redirect: false, .. } => {", "self.browser_copy_mode_set(pane, false)");
         assert!(starting.contains("self.reader_navigation_started(pane)"), "a navigation start");
-        let created = between(r, "\"Runtime.executionContextCreated\" => {", "\"Runtime.executionContextDestroyed\"");
-        assert!(created.contains("bv.reader.reset()") && created.contains("is_main_context"), "the main frame's new Termurion context");
+        let created = between(r, "Event::WorldFrame { frame, alive: true, .. } => {", "Event::WorldFrame { frame, alive: false, .. } =>");
+        assert!(created.contains("bv.reader.reset()") && created.contains("frame.is_none()"), "the main frame's new Termurion context");
     }
 }

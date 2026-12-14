@@ -261,17 +261,57 @@ pub fn client_gate(world: &ClientWorld) -> bool {
     *world == ClientWorld::Ready
 }
 
-/// The run-time check, one call at a time: the setup calls, then a world in every frame of the
-/// tree. Any failed answer makes the view's world `Unavailable`.
+/// Returns the page-world leak check expression for `engine`.
+pub fn page_leak_expression(engine: &str) -> &'static str {
+    match engine {
+        "WebView2" => CHECK_EXPRESSION,
+        "WebKit" | "WebKitGTK" => "typeof __termurionClient + '|' + typeof __termurionCanary + '|' + typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.termurionClient)",
+        _ => panic!("unknown browser engine: {engine}"),
+    }
+}
+
+fn expected_page_leak(engine: &str) -> &'static str {
+    match engine {
+        "WebView2" => "undefined|undefined",
+        "WebKit" | "WebKitGTK" => "undefined|undefined|undefined",
+        _ => panic!("unknown browser engine: {engine}"),
+    }
+}
+
+/// Fail-closed check for a semantic `install_world_script` answer (`{"id": ...}`) that lands after
+/// setup ended or in an Unavailable view.
+pub fn late_install_removal(setup_over: bool, state: &ClientWorld, result: &Result<Value, String>) -> Option<String> {
+    if !(setup_over || matches!(state, ClientWorld::Unavailable(_))) {
+        return None;
+    }
+    let id = result.as_ref().ok()?.get("id")?.as_str()?;
+    (id.len() <= 128).then(|| id.to_string())
+}
+
+/// One semantic step of setting up a view's isolated world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Open,
+    Install(crate::browser_js::World, String),
+}
+
+/// The run-time check, one step at a time: open the isolated world, install the Client scripts,
+/// then run the isolation checks. Any failed answer makes the view's world `Unavailable`.
 #[derive(Debug)]
 pub struct Setup {
-    queue: std::collections::VecDeque<Call>,
-    in_flight: Option<&'static str>,
+    steps: std::collections::VecDeque<Step>,
+    step_in_flight: Option<&'static str>,
     state: ClientWorld,
-    main: Option<String>,
-    /// The isolation checks still to run (empty for `unchecked`), and the one in flight.
+    engine: &'static str,
+    /// The isolation checks still to run, and the one in flight.
     checks: std::collections::VecDeque<Check>,
     check_in_flight: Option<Check>,
+    #[cfg(test)]
+    cdp_queue: std::collections::VecDeque<Call>,
+    #[cfg(test)]
+    cdp_in_flight: Option<&'static str>,
+    #[cfg(test)]
+    main: Option<String>,
 }
 
 /// The marker a Client source sets in the world the scripts really run in: seeing it only there
@@ -280,14 +320,14 @@ pub const CANARY: &str = "globalThis.__termurionCanary = 1;";
 /// The expression both worlds answer: the binding's type and the marker's.
 pub const CHECK_EXPRESSION: &str = "typeof __termurionClient + '|' + typeof __termurionCanary";
 
-/// One isolation check, run once every setup call has answered. The app runs it and answers with
+/// One isolation check, run once every setup step has answered. The app runs it and answers with
 /// `Setup::checked`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Check {
     /// Navigate the view to `about:blank` (a new document, so the new-document scripts have run) and
     /// answer when it finished.
     Reload,
-    /// Evaluate in the PAGE world (`ExecuteScript`): the answer is the JSON text of the value.
+    /// Evaluate in the PAGE world: the answer is the JSON text of the value.
     Page(&'static str),
     /// Evaluate in the main frame's Termurion world: the answer is the JSON text of the value.
     World(&'static str),
@@ -295,18 +335,52 @@ pub enum Check {
 
 impl Setup {
     /// The setup with the isolation checks: a canary source goes first, and the view is Ready only
-    /// when the checks prove the page world holds neither the binding nor the canary.
-    pub fn new(client_sources: &[String]) -> Setup {
-        let mut sources = vec![CANARY.to_string()];
-        sources.extend(client_sources.iter().cloned());
-        let mut s = Setup::unchecked(&sources);
-        s.checks = [Check::Reload, Check::Page(CHECK_EXPRESSION), Check::World(CHECK_EXPRESSION)].into();
-        s
+    /// when the checks prove the page world holds none of the isolated-world bindings or canary.
+    pub fn new(caps: crate::webhost::EngineCaps, client_sources: &[String]) -> Setup {
+        let page_expr = page_leak_expression(caps.engine);
+        let mut steps = std::collections::VecDeque::from([
+            Step::Open,
+            Step::Install(crate::browser_js::World::Client, CANARY.to_string()),
+        ]);
+        for s in client_sources {
+            steps.push_back(Step::Install(crate::browser_js::World::Client, s.clone()));
+        }
+        let mut checks = std::collections::VecDeque::new();
+        if caps.check_reload {
+            checks.push_back(Check::Reload);
+        }
+        checks.push_back(Check::Page(page_expr));
+        checks.push_back(Check::World(CHECK_EXPRESSION));
+        Setup {
+            steps,
+            step_in_flight: None,
+            state: ClientWorld::Setting,
+            engine: caps.engine,
+            checks,
+            check_in_flight: None,
+            #[cfg(test)]
+            cdp_queue: Default::default(),
+            #[cfg(test)]
+            cdp_in_flight: None,
+            #[cfg(test)]
+            main: None,
+        }
     }
 
-    /// The calls alone, with no isolation check (the probe's own harness proves isolation itself).
+    /// The legacy CDP calls alone, with no isolation check (kept for `webhost_win::probe` until Task 6).
+    #[cfg(test)]
     pub fn unchecked(client_sources: &[String]) -> Setup {
-        Setup { queue: setup_calls(client_sources).into(), in_flight: None, state: ClientWorld::Setting, main: None, checks: Default::default(), check_in_flight: None }
+        Setup {
+            steps: Default::default(),
+            step_in_flight: None,
+            state: ClientWorld::Setting,
+            engine: "WebView2",
+            checks: Default::default(),
+            check_in_flight: None,
+            cdp_queue: setup_calls(client_sources).into(),
+            cdp_in_flight: None,
+            main: None,
+        }
     }
 
     /// Ends the setup as Unavailable (a deadline passed): nothing more is sent.
@@ -314,14 +388,20 @@ impl Setup {
         if self.state == ClientWorld::Setting {
             self.state = ClientWorld::Unavailable(why.to_string());
         }
-        self.queue.clear();
+        self.steps.clear();
         self.checks.clear();
+        #[cfg(test)]
+        self.cdp_queue.clear();
     }
 
-    /// The next isolation check, once every call has answered; None while one is in flight, while
-    /// calls remain, when done, or after a failure.
+    /// The next isolation check, once every step has answered; None while one is in flight, while
+    /// steps remain, when done, or after a failure.
     pub fn next_check(&mut self) -> Option<Check> {
-        if self.check_in_flight.is_some() || self.in_flight.is_some() || !self.queue.is_empty() || self.state != ClientWorld::Setting {
+        #[cfg(test)]
+        if self.cdp_in_flight.is_some() || !self.cdp_queue.is_empty() {
+            return None;
+        }
+        if self.check_in_flight.is_some() || self.step_in_flight.is_some() || !self.steps.is_empty() || self.state != ClientWorld::Setting {
             return None;
         }
         let c = self.checks.pop_front()?;
@@ -335,7 +415,7 @@ impl Setup {
         let text = |r: Result<String, String>| -> Option<String> { serde_json::from_str::<Value>(&r.ok()?).ok()?.as_str().map(str::to_string) };
         let ok = match check {
             Check::Reload => r.is_ok(),
-            Check::Page(_) => text(r).as_deref() == Some("undefined|undefined"),
+            Check::Page(_) => text(r).as_deref() == Some(expected_page_leak(self.engine)),
             Check::World(_) => text(r).as_deref() == Some("function|number"),
         };
         if !ok {
@@ -349,42 +429,69 @@ impl Setup {
         &self.state
     }
 
-    /// The main frame's id, once the tree is read.
+    /// The main frame's id, once the tree is read (kept for `webhost_win::probe` until Task 6).
+    #[cfg(test)]
     pub fn main_frame(&self) -> Option<&str> {
         self.main.as_deref()
     }
 
-    /// The next call to send; None while one is in flight, when done, or after a failure.
-    pub fn next_call(&mut self) -> Option<Call> {
-        if self.in_flight.is_some() || self.state != ClientWorld::Setting {
+    /// The next semantic setup step to run; None while one is in flight, when done, or after a failure.
+    pub fn next_step(&mut self) -> Option<Step> {
+        if self.step_in_flight.is_some() || self.state != ClientWorld::Setting {
             return None;
         }
-        let c = self.queue.pop_front()?;
-        self.in_flight = Some(c.0);
+        let s = self.steps.pop_front()?;
+        self.step_in_flight = Some(match &s {
+            Step::Open => "open_world",
+            Step::Install(_, _) => "install_world_script",
+        });
+        Some(s)
+    }
+
+    /// The next legacy CDP call to send (kept for `webhost_win::probe` until Task 6).
+    #[cfg(test)]
+    pub fn next_call(&mut self) -> Option<Call> {
+        if self.cdp_in_flight.is_some() || self.state != ClientWorld::Setting {
+            return None;
+        }
+        let c = self.cdp_queue.pop_front()?;
+        self.cdp_in_flight = Some(c.0);
         Some(c)
     }
 
-    /// The answer to the call in flight.
+    /// The answer to the setup step or call in flight.
     pub fn answered(&mut self, r: Result<String, String>) {
-        let Some(method) = self.in_flight.take() else { return };
-        match r {
-            Err(e) => self.state = ClientWorld::Unavailable(format!("{method} failed: {}", e.chars().take(120).collect::<String>())),
-            Ok(body) => {
-                if method == "Page.getFrameTree" {
-                    match frame_ids(&body) {
-                        Some((main, all)) => {
-                            for f in &all {
-                                self.queue.push_back(create_world_call(f));
+        if let Some(step) = self.step_in_flight.take() {
+            if let Err(e) = r {
+                self.state = ClientWorld::Unavailable(format!("{step} failed: {}", e.chars().take(120).collect::<String>()));
+                self.steps.clear();
+                self.checks.clear();
+            } else if self.state == ClientWorld::Setting && self.steps.is_empty() && self.checks.is_empty() {
+                self.state = ClientWorld::Ready;
+            }
+            return;
+        }
+        #[cfg(test)]
+        if let Some(method) = self.cdp_in_flight.take() {
+            match r {
+                Err(e) => self.state = ClientWorld::Unavailable(format!("{method} failed: {}", e.chars().take(120).collect::<String>())),
+                Ok(body) => {
+                    if method == "Page.getFrameTree" {
+                        match frame_ids(&body) {
+                            Some((main, all)) => {
+                                for f in &all {
+                                    self.cdp_queue.push_back(create_world_call(f));
+                                }
+                                self.main = Some(main);
                             }
-                            self.main = Some(main);
+                            None => self.state = ClientWorld::Unavailable("the frame tree did not parse".into()),
                         }
-                        None => self.state = ClientWorld::Unavailable("the frame tree did not parse".into()),
                     }
                 }
             }
-        }
-        if self.state == ClientWorld::Setting && self.queue.is_empty() && self.checks.is_empty() {
-            self.state = ClientWorld::Ready;
+            if self.state == ClientWorld::Setting && self.cdp_queue.is_empty() && self.checks.is_empty() {
+                self.state = ClientWorld::Ready;
+            }
         }
     }
 }
@@ -967,11 +1074,12 @@ mod tests {
         assert!(decode.contains("browser_world::cdp::world_events(&mut i.contexts"), "host decodes events through cdp::world_events");
         let app = include_str!("app/browser_scripts_app.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap()];
-        let ev = &app[app.find("Event::DevTools { session, name, json, .. } => {").unwrap()..];
-        assert!(ev[..ev.find("true").unwrap()].contains("self.browser_devtools_held(pane);"), "the held lifecycle comes first");
-        assert!(app.contains("Event::DevToolsHeld { .. } => {"));
-        let created = &app[app.find("\"Runtime.executionContextCreated\" => {").unwrap()..app.find("\"Runtime.executionContextDestroyed\"").unwrap()];
-        assert!(created.contains("let recorded = bv.contexts.created(") && created.contains("if recorded {"), "a refused or known context gets no evaluate");
+        assert!(app.contains("Event::WorldFrame { frame, alive: true, .. } =>"));
+        assert!(app.contains("Event::WorldFrame { frame, alive: false, .. } =>"));
+        assert!(app.contains("Event::WorldReset { .. } =>"));
+        let cdp_code = &include_str!("browser_world.rs")[include_str!("browser_world.rs").find("pub fn world_events(").unwrap()..];
+        let created = &cdp_code[cdp_code.find("\"Runtime.executionContextCreated\" => {").unwrap()..cdp_code.find("\"Runtime.executionContextDestroyed\"").unwrap()];
+        assert!(created.contains("if !contexts.created("), "a refused or known context emits no WorldFrame");
     }
 
     /// Final review I4: the table says whether it recorded a context, so the pointer table is pushed
@@ -1003,14 +1111,36 @@ mod tests {
         assert_eq!(c.frame_key(None, "G-new-one-too-many"), None);
     }
 
-    /// Drives a setup to its end: every call answers `{}` (the tree for `getFrameTree`), then the checks.
+    fn caps(engine: &'static str, check_reload: bool) -> crate::webhost::EngineCaps {
+        crate::webhost::EngineCaps {
+            engine,
+            check_reload,
+            native_mute: false,
+            native_permission_store: false,
+            extensions: crate::webhost::ExtensionSupport::Unsupported("n/a"),
+        }
+    }
+
+    /// Drives a semantic setup to its end: Open, Install steps, then the checks.
     fn drive(s: &mut Setup, page: Result<&str, &str>, world: Result<&str, &str>) -> Vec<String> {
-        let tree = r#"{"frameTree":{"frame":{"id":"M"},"childFrames":[{"frame":{"id":"K"}}]}}"#;
         let mut sent = Vec::new();
-        while let Some((m, _)) = s.next_call() {
-            sent.push(m.to_string());
-            assert!(s.next_call().is_none(), "one call at a time");
-            s.answered(Ok(if m == "Page.getFrameTree" { tree.to_string() } else { "{}".to_string() }));
+        while let Some(step) = s.next_step() {
+            assert!(s.next_step().is_none(), "one step at a time");
+            let label = match &step {
+                Step::Open => {
+                    sent.push("Open".into());
+                    "{}"
+                }
+                Step::Install(w, src) => {
+                    sent.push(format!("Install({w:?}, {src})"));
+                    r#"{"id":"1"}"#
+                }
+            };
+            let _ = label;
+            s.answered(Ok(match step {
+                Step::Open => "{}".into(),
+                Step::Install(_, _) => r#"{"id":"1"}"#.into(),
+            }));
         }
         let owned = |r: Result<&str, &str>| r.map(str::to_string).map_err(str::to_string);
         while let Some(check) = s.next_check() {
@@ -1025,38 +1155,46 @@ mod tests {
         sent
     }
 
-    /// The run-time check, one call at a time: the setup calls, then a world in every frame of the
-    /// tree, then the isolation checks. A failed answer makes the world unavailable.
+    /// The run-time check, one step at a time: Open, canary + Client installs, then the isolation
+    /// checks. A failed answer makes the world unavailable.
     #[test]
     fn setup_decides_per_view() {
-        let mut s = Setup::new(&["A".into()]);
+        let mut s = Setup::new(caps("WebView2", true), &["A".into()]);
         assert_eq!(*s.state(), ClientWorld::Setting);
         let sent = drive(&mut s, Ok("\"undefined|undefined\""), Ok("\"function|number\""));
         assert_eq!(*s.state(), ClientWorld::Ready);
-        assert_eq!(s.main_frame(), Some("M"));
-        assert_eq!(&sent[..8], &["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Page.addScriptToEvaluateOnNewDocument", "Target.setAutoAttach", "Page.getFrameTree", "Page.createIsolatedWorld"]);
-        assert_eq!(&sent[9..], &["Reload", "Page(\"typeof __termurionClient + '|' + typeof __termurionCanary\")", "World(\"typeof __termurionClient + '|' + typeof __termurionCanary\")"], "{sent:?}");
-        assert_eq!(sent.len(), 12, "{sent:?}");
+        assert_eq!(
+            sent,
+            vec![
+                "Open".to_string(),
+                format!("Install(Client, {CANARY})"),
+                "Install(Client, A)".to_string(),
+                "Reload".into(),
+                "Page(\"typeof __termurionClient + '|' + typeof __termurionCanary\")".into(),
+                "World(\"typeof __termurionClient + '|' + typeof __termurionCanary\")".into(),
+            ],
+            "{sent:?}"
+        );
 
-        let mut f = Setup::new(&["A".into()]);
-        let _ = f.next_call();
+        let mut f = Setup::new(caps("WebView2", true), &["A".into()]);
+        let _ = f.next_step();
         f.answered(Err("no".into()));
         assert!(matches!(f.state(), ClientWorld::Unavailable(_)));
-        assert!(f.next_call().is_none() && f.next_check().is_none(), "nothing more is sent after a failure");
-        let mut g = Setup::new(&[]);
-        while let Some((m, _)) = g.next_call() {
-            g.answered(Ok(if m == "Page.getFrameTree" { "not a tree".into() } else { "{}".into() }));
-        }
-        assert!(matches!(g.state(), ClientWorld::Unavailable(_)), "a frame tree that does not parse is a failure");
+        assert!(f.next_step().is_none() && f.next_check().is_none(), "nothing more is sent after a failure");
+
+        let mut wk = Setup::new(caps("WebKit", false), &["A".into()]);
+        let wk_sent = drive(&mut wk, Ok("\"undefined|undefined|undefined\""), Ok("\"function|number\""));
+        assert_eq!(*wk.state(), ClientWorld::Ready);
+        assert!(!wk_sent.iter().any(|x| x == "Reload"));
     }
 
-    /// Fix round 1, item 2: answers alone prove nothing (CDP ignores parameters it does not know), so
-    /// the view is Ready only when the page world has neither the binding nor the world's marker and
-    /// the isolated world has both. Any doubt is Unavailable.
+    /// Fix round 1, item 2: answers alone prove nothing, so the view is Ready only when the page world
+    /// has neither the binding nor the world's marker and the isolated world has both. Any doubt is
+    /// Unavailable.
     #[test]
     fn setup_fails_closed_when_the_world_is_not_isolated() {
         let case = |page: Result<&str, &str>, world: Result<&str, &str>| {
-            let mut s = Setup::new(&[]);
+            let mut s = Setup::new(caps("WebView2", true), &[]);
             drive(&mut s, page, world);
             s.state().clone()
         };
@@ -1074,12 +1212,20 @@ mod tests {
         ] {
             assert!(matches!(case(page, world), ClientWorld::Unavailable(_)), "{name}");
         }
+        // WebKit fails closed if the 3rd webkit handler check leaks or returns only 2 fields.
+        let mut wk_leak = Setup::new(caps("WebKit", false), &[]);
+        drive(&mut wk_leak, Ok("\"undefined|undefined|object\""), Ok(w));
+        assert!(matches!(wk_leak.state(), ClientWorld::Unavailable(_)));
+        let mut wk_short = Setup::new(caps("WebKit", false), &[]);
+        drive(&mut wk_short, Ok("\"undefined|undefined\""), Ok(w));
+        assert!(matches!(wk_short.state(), ClientWorld::Unavailable(_)));
+
         // A deadline ends it, and nothing more is sent.
-        let mut d = Setup::new(&[]);
-        let _ = d.next_call();
+        let mut d = Setup::new(caps("WebView2", true), &[]);
+        let _ = d.next_step();
         d.fail("late");
-        assert!(matches!(d.state(), ClientWorld::Unavailable(_)) && d.next_call().is_none() && d.next_check().is_none());
-        // The probe's own harness runs the calls without the checks.
+        assert!(matches!(d.state(), ClientWorld::Unavailable(_)) && d.next_step().is_none() && d.next_check().is_none());
+        // Legacy probe harness keeps its unchecked CDP sequence until Task 6.
         let mut u = Setup::unchecked(&[]);
         let mut n = 0;
         while let Some((m, _)) = u.next_call() {
@@ -1225,6 +1371,14 @@ mod tests {
         assert_eq!(late_removal(true, &ClientWorld::Unavailable("x".into()), add, &Err("boom".into())), None);
         assert_eq!(late_removal(true, &ClientWorld::Unavailable("x".into()), add, &Ok(json!({}))), None);
         assert_eq!(late_removal(true, &ClientWorld::Unavailable("x".into()), add, &Ok(json!({"identifier": "x".repeat(200)}))), None, "an identifier is bounded");
+
+        let ok_id = |id: &str| Ok(json!({"id": id}));
+        assert_eq!(late_install_removal(true, &ClientWorld::Unavailable("timeout".into()), &ok_id("7")), Some("7".to_string()));
+        assert_eq!(late_install_removal(true, &ClientWorld::Ready, &ok_id("8")), Some("8".to_string()));
+        assert_eq!(late_install_removal(false, &ClientWorld::Setting, &ok_id("9")), None);
+        assert_eq!(late_install_removal(false, &ClientWorld::Unavailable("x".into()), &ok_id("10")), Some("10".to_string()));
+        assert_eq!(late_install_removal(true, &ClientWorld::Unavailable("x".into()), &Err("boom".into())), None);
+        assert_eq!(late_install_removal(true, &ClientWorld::Unavailable("x".into()), &Ok(json!({"id": "x".repeat(200)}))), None);
     }
 
     /// B10: the secret parameters are the same JSON as `evaluate_params` for the same expression.
@@ -1236,6 +1390,19 @@ mod tests {
             let back: Value = serde_json::from_str(got.expose()).unwrap();
             assert_eq!(back, want, "{e:?}");
         }
+    }
+
+    #[test]
+    fn page_leak_expression_names_every_engine() {
+        assert!(!page_leak_expression("WebView2").is_empty());
+        assert!(!page_leak_expression("WebKit").is_empty());
+        assert!(!page_leak_expression("WebKitGTK").is_empty());
+        assert_eq!(page_leak_expression("WebView2"), CHECK_EXPRESSION);
+        assert_eq!(
+            page_leak_expression("WebKit"),
+            "typeof __termurionClient + '|' + typeof __termurionCanary + '|' + typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.termurionClient)"
+        );
+        assert!(std::panic::catch_unwind(|| page_leak_expression("UnknownEngine")).is_err());
     }
 }
 

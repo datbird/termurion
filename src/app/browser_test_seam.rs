@@ -1,5 +1,5 @@
 //! The script seam of test builds (13x4 Task 2, review M8): where a browser pane has no web view, the
-//! three runners (`browser_js_call`, `browser_page_call`, `browser_devtools`) record the call and
+//! three runners (`browser_js_call`, `browser_page_call`, `Runner::Engine` calls) record the call and
 //! answer from a queue at once, so a test sees which runner a feature used and what it sent. The
 //! AI browser tools plan consumes it, and 13x5 reuses it (one seam).
 
@@ -18,8 +18,8 @@ pub(super) enum Runner {
     World,
     /// The page world (`browser_page_call`).
     Page,
-    /// DevTools (`browser_devtools`).
-    DevTools,
+    /// The engine (`Runner::Engine`).
+    Engine,
 }
 
 /// The recorded calls and the answers queued for them.
@@ -72,15 +72,15 @@ mod tests {
         s.answers.push_back(Err("boom".into()));
         assert_eq!(s.run(3, Runner::World, "a"), Ok(json!(true)));
         assert_eq!(s.run(3, Runner::Page, "b"), Err("boom".into()));
-        assert_eq!(s.run(4, Runner::DevTools, "Page.getResourceTree {}"), Err("no answer queued".into()), "none queued");
-        assert_eq!(s.calls, vec![(3, Runner::World, "a".into()), (3, Runner::Page, "b".into()), (4, Runner::DevTools, "Page.getResourceTree {}".into())]);
+        assert_eq!(s.run(4, Runner::Engine, "Page.getResourceTree {}"), Err("no answer queued".into()), "none queued");
+        assert_eq!(s.calls, vec![(3, Runner::World, "a".into()), (3, Runner::Page, "b".into()), (4, Runner::Engine, "Page.getResourceTree {}".into())]);
     }
 
     /// The runners consult the seam first, in test builds only, and only for a pane with no view.
     #[test]
     fn the_runners_consult_the_seam() {
         let src = include_str!("browser_scripts_app.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap().to_string();
-        for (name, runner) in [("pub(super) fn browser_js_call(", "Runner::World"), ("pub(super) fn browser_page_call(", "Runner::Page"), ("pub(super) fn browser_page_call_capped(", "Runner::Page"), ("pub(super) fn browser_devtools(", "Runner::DevTools"), ("pub(super) fn browser_devtools_capped(", "Runner::DevTools")] {
+        for (name, runner) in [("pub(super) fn browser_js_call(", "Runner::World"), ("pub(super) fn browser_page_call(", "Runner::Page"), ("pub(super) fn browser_page_call_capped(", "Runner::Page"), ("pub(super) fn browser_devtools(", "Runner::Engine"), ("pub(super) fn browser_devtools_capped(", "Runner::Engine")] {
             let body = &src[src.find(name).unwrap()..];
             let body = &body[..body.find("\n    }\n").unwrap()];
             assert!(body.contains("self.seam_intercept(pane, super::browser_test_seam::") && body.contains(&format!("{runner}, ")), "{name}");

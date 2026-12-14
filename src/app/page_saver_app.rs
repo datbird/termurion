@@ -622,13 +622,13 @@ mod tests {
                         self.s.page_answer(r, now)
                     }
                     Act::Tree => {
-                        let r = self.seam.run(1, Runner::DevTools, "Page.getResourceTree {}");
+                        let r = self.seam.run(1, Runner::Engine, "Page.getResourceTree {}");
                         self.s.tree_answer(r, now)
                     }
                     Act::Content { frame, url } => {
                         let params = crate::devtools::resource_content_params(&frame, &url);
                         assert!(crate::devtools::refusal("Page.getResourceContent", &params).is_none());
-                        let r = self.seam.run(1, Runner::DevTools, &format!("Page.getResourceContent {params}"));
+                        let r = self.seam.run(1, Runner::Engine, &format!("Page.getResourceContent {params}"));
                         self.s.content_answer(r, now)
                     }
                     Act::File(op) if self.hold_writes && op.kind == FileKind::Write => {
@@ -693,7 +693,7 @@ mod tests {
         let calls = h.calls();
         assert_eq!(calls.len(), 5, "{calls:?}");
         assert!(calls[0].starts_with("Page ") && calls[3].starts_with("Page ") && calls[4].starts_with("Page "));
-        assert_eq!(calls[1], "DevTools Page.getResourceTree {}");
+        assert_eq!(calls[1], "Engine Page.getResourceTree {}");
         assert!(h.seam.calls[2].2.contains(r#""frameId":"F1""#) && h.seam.calls[2].2.contains("https://termurion.test/i.png"));
         // No saver body holds a view secret (page world: no bridge, no secret).
         let secret = crate::browser_js::new_secret();
@@ -1082,7 +1082,7 @@ mod tests {
         answers.push(Ok(json!("<p>")));
         let mut h = Harness::new(folder.clone(), answers);
         h.go();
-        let reads = h.seam.calls.iter().filter(|(_, r, t)| *r == Runner::DevTools && t.starts_with("Page.getResourceContent")).count();
+        let reads = h.seam.calls.iter().filter(|(_, r, t)| *r == Runner::Engine && t.starts_with("Page.getResourceContent")).count();
         assert!(reads <= page_saver::MAX_RESOURCES, "{reads}");
         assert_eq!(h.reveals.len(), 1, "{:?}", h.fails);
     }

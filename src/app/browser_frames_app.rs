@@ -88,8 +88,10 @@ mod tests {
         let ev = &router[router.find("pub(super) fn browser_script_event").unwrap()..router.find("pub(super) fn browser_message").unwrap()];
         let nav = &ev[ev.find("Event::Starting { redirect: false, .. } =>").unwrap()..];
         assert!(nav.contains("bv.editing = false") && nav.contains("graph.will_navigate()") && nav.contains("bv.selection = None"));
-        let d = &router[router.find("fn browser_devtools_event").unwrap()..router.find("fn browser_attached").unwrap()];
+        let d = &router[router.find("fn browser_frames_changed").unwrap()..router.find("fn browser_evaluate").unwrap()];
         assert!(d.contains("graph.gone(") && !d.contains("fn_frames_lost"));
+        let ev = &router[router.find("Event::WorldFrame").unwrap()..router.find("Event::FrameCreated").unwrap()];
+        assert!(ev.contains("browser_frames_changed"));
         // The new files' log sites are listed.
         assert!(include_str!("../dlog.rs").contains("(\"app/browser_scripts_app.rs\", 5)"));
     }

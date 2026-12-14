@@ -68,15 +68,14 @@ impl App {
     }
 
     /// A Termurion world made while copy mode is on (an iframe that loaded mid-session) captures keys
-    /// too: the switch is turned on in that one context (`unique id` from the DevTools event, as the
-    /// pointer table is pushed).
-    pub(super) fn browser_copy_mode_new_context(&mut self, pane: PaneId, session: Option<&str>, json: &str) {
+    /// too: the switch is turned on in that frame's world, as the pointer table is pushed.
+    pub(super) fn browser_copy_mode_new_context(&mut self, pane: PaneId, frame: Option<crate::webhost::FrameId>) {
         if !self.is_browser_copy_mode(pane) || !self.client_open(pane) {
             return;
         }
         let Some(secret) = self.browser_view_secret(pane).map(str::to_string) else { return };
-        let Some(params) = cm::new_context_params(&secret, json) else { return };
-        self.devtools_send(pane, session, "Runtime.evaluate", &params, Box::new(|_, _, _| {}));
+        let Some(js) = cm::new_context_script(&secret) else { return };
+        self.browser_evaluate(pane, frame.map(|f| f.0), js, Box::new(|_, _, _| {}));
     }
 
     /// One `KEY_HANDLER` message: only the isolated world's, only with a proven world, only while copy
@@ -179,9 +178,9 @@ mod tests {
         assert!(apply.contains("self.browser_js_call(pane, &js") && apply.contains("self.browser_copy_selection(pane)"), "Copy is the one selection reader and clipboard path");
         assert!(!apply.contains("arboard") && !apply.contains("clipboard =") && !apply.contains("SELECTION_JS") && !me.contains("format!("), "no second reader, no composed script here");
         assert!(apply.contains("Step::Leave { stop_selecting }") && apply.contains("STOP_SELECTING_JS") && apply.contains("self.browser_find_command(pane, \"performFindPanelAction:\", \"Find...\")"));
-        // A new world mid-session gets the switch; the unique id, never the numeric one.
+        // A new world mid-session gets the switch in that frame's isolated world.
         let ctx = between(me, "pub(super) fn browser_copy_mode_new_context", "/// One `KEY_HANDLER` message");
-        assert!(ctx.contains("cm::new_context_params(&secret, json)") && ctx.contains("self.client_open(pane)") && ctx.contains("\"Runtime.evaluate\""));
+        assert!(ctx.contains("cm::new_context_script(&secret)") && ctx.contains("self.client_open(pane)") && ctx.contains("self.browser_evaluate(pane, frame.map(|f| f.0)"));
         // The menu: toggling, the check and the enable.
         let cm = prod(include_str!("copymode_ui.rs"));
         let run = between(cm, "pub(super) fn run_copymode_command", "pub(super) fn leave_copy_mode");
@@ -220,7 +219,7 @@ mod tests {
         assert!(at > scripts.find("if client_ok {").unwrap(), "no isolated world, no copy mode scripts");
         assert!(scripts.contains("browser_copymode::keys_script(secret)"));
         // The new world is told while copy mode is on.
-        assert!(router.contains("self.browser_copy_mode_new_context(pane, session, json)"));
+        assert!(router.contains("self.browser_copy_mode_new_context(pane, *frame)"));
     }
 
     /// The gate takes copy mode's keys; the order test lives in `browser_keys`, this pins the wiring.

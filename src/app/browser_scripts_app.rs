@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::browser_js::{self, Inject, NavGate, Routed, UserScript, World};
-use crate::browser_world::{self, Attach, ClientWorld, Check, SessionSetup, Setup};
+use crate::browser_world::{self, ClientWorld, Check, Setup, Step};
 use crate::layout::Axis;
+use crate::webhost::WebEngine;
 use serde_json::{Value, json};
 
 /// What a script call hands back: the value, or the error text (a kind, never page text).
@@ -68,11 +69,9 @@ pub(super) struct WorldState {
     pub(super) restarted: bool,
     /// The world check that waits for the main frame's context.
     pub(super) world_check: Option<&'static str>,
-    /// The wrapped Client scripts of this view (a child session gets the same).
-    pub(super) client_sources: Vec<String>,
-    /// Child sessions with a world, and the ones still being set up.
-    pub(super) live_sessions: HashSet<String>,
-    pub(super) sessions: HashMap<String, SessionSetup>,
+    /// True once `Event::WorldFrame { frame: None, alive: true }` arrived and before `WorldReset`
+    /// or `WorldFrame { frame: None, alive: false }`.
+    pub(super) main_ready: bool,
     /// When a dropped message was last logged.
     pub(super) drop_logged: Option<Instant>,
     /// The check's about:blank is cleared from the back list after the first load (review I1).
@@ -132,16 +131,9 @@ pub(super) fn eval_js_error(err: &str) -> String {
 }
 
 /// Why `browser_eval_js` could not learn the page's origin: the view closed (`err` is the
-/// DevTools call's "no view" or "view closed"), or the page is not one that can be scripted.
+/// engine call's "no view" or "view closed"), or the page is not one that can be scripted.
 pub(super) fn origin_failure(err: Option<&str>) -> &'static str {
     if err.is_some_and(|e| failure_kind(e) == "no view") { crate::builtin_fns::EVAL_JS_CLOSED } else { crate::builtin_fns::EVAL_JS_NOT_WEB_PAGE }
-}
-
-/// The DevTools parameters of a script's evaluation. The CSP exception is stated, not left to
-/// the protocol's default: the wrapper compiles the script with the Function constructor, which
-/// a page's `script-src` without 'unsafe-eval' would block.
-pub(super) fn page_script_params(expression: &str) -> Value {
-    json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": false, "allowUnsafeEvalBlockedByCSP": true})
 }
 
 /// The kind of a failed script call, the only thing about it that is logged (never its text).
@@ -242,15 +234,22 @@ impl App {
         (wrap(World::Page), wrap(World::Client))
     }
 
-    /// Makes a view's world state new: new secrets, no contexts, no pending call (each answered
+    /// Mirrors `client_open` to the engine whenever `client_world` changes.
+    fn set_client_world(bv: &mut super::browser_app::BrowserView, state: ClientWorld) {
+        bv.client_world = state;
+        if let Some(v) = &bv.view {
+            v.set_world_open(browser_world::client_gate(&bv.client_world));
+        }
+    }
+
+    /// Makes a view's world state new: new secrets, no frames, no pending call (each answered
     /// `Err("view closed")`). Runs at every site that makes or drops a view (B4).
     pub(super) fn browser_reset_world(&mut self, pane: PaneId) {
         let mut dones = Vec::new();
         if let Some(bv) = self.browser_views.get_mut(&pane) {
             bv.secret = browser_js::new_secret();
             bv.dom_secret = browser_js::new_secret();
-            bv.client_world = ClientWorld::Setting;
-            bv.contexts = Default::default();
+            Self::set_client_world(bv, ClientWorld::Setting);
             bv.world_scripts.clear();
             bv.frames.clear();
             bv.page_frames.clear();
@@ -302,30 +301,27 @@ impl App {
 
     // --- Setup ---
 
-    /// After `WebView::create`: subscribes to the DevTools events, then runs the setup calls one at
-    /// a time, then the isolation checks; the pending URL loads only when that is over.
+    /// After `WebView::create`: opens the isolated world, installs the Client scripts, then runs
+    /// the isolation checks; the pending URL loads only when that is over.
     pub(super) fn browser_world_start(&mut self, pane: PaneId, load: Option<String>) {
         let (_, client) = self.browser_wrapped_scripts(pane);
         let Some(bv) = self.browser_views.get_mut(&pane) else { return };
         let Some(view) = &bv.view else { return };
-        for name in browser_world::EVENTS {
-            view.devtools_subscribe(name);
-        }
-        bv.world.setup = Some(Setup::new(&client));
+        let caps = view.caps();
+        bv.world.setup = Some(Setup::new(caps, &client));
         // The time starts when the controller exists: now for a restart, at `Created` for a new view.
         bv.world.setup_started = bv.world.controller_up.then(Instant::now);
         bv.world.load_after = load;
-        bv.world.client_sources = client;
         self.browser_world_pump(pane);
     }
 
-    /// Sends the next setup call or check, or finishes.
+    /// Runs the next setup step or check, or finishes.
     fn browser_world_pump(&mut self, pane: PaneId) {
         loop {
             let Some(bv) = self.browser_views.get_mut(&pane) else { return };
             // A world check that waited for the main frame's context.
             if let Some(expr) = bv.world.world_check {
-                if bv.contexts.unique_for(None).is_none() {
+                if !bv.world.main_ready {
                     return;
                 }
                 bv.world.world_check = None;
@@ -337,14 +333,21 @@ impl App {
                 self.browser_world_finish(pane);
                 return;
             }
-            if let Some((method, params)) = setup.next_call() {
-                let token = self.devtools_send(pane, None, method, &params, Box::new(move |app, pane, r| app.browser_world_answered(pane, method, r)));
-                if let (Some(t), Some(bv)) = (token, self.browser_views.get_mut(&pane)) {
-                    bv.world.setup_calls.insert(t);
+            if let Some(step) = setup.next_step() {
+                let token = bv.next_token;
+                bv.next_token += 1;
+                bv.world.setup_calls.insert(token);
+                let is_install = matches!(step, Step::Install(_, _));
+                bv.pending_js.insert(token, Box::new(move |app, pane, r| app.browser_world_answered(pane, is_install, r)));
+                if let Some(v) = &bv.view {
+                    match step {
+                        Step::Open => v.open_world(token),
+                        Step::Install(world, source) => v.install_world_script(world, &source, true, token),
+                    }
                 }
                 return;
             }
-            // Nothing to send while a call or a check is in flight (or after the end, which the next
+            // Nothing to send while a step or a check is in flight (or after the end, which the next
             // pass finishes).
             let Some(check) = setup.next_check() else { return };
             match check {
@@ -361,7 +364,7 @@ impl App {
                     bv.eval_waiting.insert(token);
                     bv.pending_js.insert(token, Box::new(|app, pane, r| app.browser_world_checked(pane, r)));
                     if let Some(v) = &bv.view {
-                        v.execute_script(expr, token);
+                        v.eval_in_page(None, expr, crate::webhost::PageEval::default(), token);
                     }
                     return;
                 }
@@ -384,28 +387,23 @@ impl App {
         self.browser_world_pump(pane);
     }
 
-    /// An answer to a setup call.
-    fn browser_world_answered(&mut self, pane: PaneId, method: &'static str, r: Result<Value, String>) {
+    /// An answer to a setup step.
+    fn browser_world_answered(&mut self, pane: PaneId, is_install: bool, r: Result<Value, String>) {
         let Some(bv) = self.browser_views.get_mut(&pane) else { return };
         // Fail closed: a script registered after the setup ended, or in a view with no world, comes off.
-        if let Some(id) = browser_world::late_removal(bv.world.setup.is_none(), &bv.client_world, method, &r) {
-            self.devtools_send(pane, None, "Page.removeScriptToEvaluateOnNewDocument", &json!({"identifier": id}), Box::new(|_, _, _| {}));
+        if is_install
+            && let Some(id) = browser_world::late_install_removal(bv.world.setup.is_none(), &bv.client_world, &r)
+        {
+            if let Some(v) = &bv.view {
+                v.remove_world_script(&id);
+            }
             return;
         }
-        if let Ok(v) = &r {
-            match method {
-                "Page.addScriptToEvaluateOnNewDocument" => {
-                    if let Some(id) = v.get("identifier").and_then(Value::as_str).filter(|s| s.len() <= 128) {
-                        bv.world_scripts.push(id.to_string());
-                    }
-                }
-                "Page.getFrameTree" => {
-                    if let Some((main, _)) = browser_world::frame_ids(&v.to_string()) {
-                        bv.contexts.set_main_frame(&main);
-                    }
-                }
-                _ => {}
-            }
+        if is_install
+            && let Ok(v) = &r
+            && let Some(id) = v.get("id").and_then(Value::as_str).filter(|s| s.len() <= 128)
+        {
+            bv.world_scripts.push(id.to_string());
         }
         if let Some(setup) = bv.world.setup.as_mut() {
             setup.answered(r.map(|v| v.to_string()));
@@ -420,7 +418,7 @@ impl App {
         let Some(bv) = self.browser_views.get_mut(&pane) else { return };
         let Some(setup) = bv.world.setup.take() else { return };
         let was_restart = bv.world.restarted;
-        bv.client_world = setup.state().clone();
+        Self::set_client_world(bv, setup.state().clone());
         bv.world.reload_wait = false;
         bv.world.world_check = None;
         let load = bv.world.load_after.take();
@@ -431,10 +429,9 @@ impl App {
         } else {
             load
         };
-        let ids = if matches!(bv.client_world, ClientWorld::Unavailable(_)) { std::mem::take(&mut bv.world_scripts) } else { Vec::new() };
         let unavailable = matches!(bv.client_world, ClientWorld::Unavailable(_));
+        let ids = if unavailable { std::mem::take(&mut bv.world_scripts) } else { Vec::new() };
         if unavailable {
-            bv.world.client_sources.clear();
             // A script whose isolation was never proven may have seen the secrets (a late
             // registration on the timeout path): they are worthless from now on (final review minor 10).
             bv.secret = browser_js::new_secret();
@@ -442,8 +439,10 @@ impl App {
             // The reason is a fixed text of ours, never a page's; one line.
             crate::rlog!("browser view {} has no isolated world", bv.id);
         }
-        for id in ids {
-            self.devtools_send(pane, None, "Page.removeScriptToEvaluateOnNewDocument", &json!({"identifier": id}), Box::new(|_, _, _| {}));
+        if let Some(v) = &bv.view {
+            for id in ids {
+                v.remove_world_script(&id);
+            }
         }
         let loads = load.is_some() || restoring;
         if let Some(url) = load {
@@ -477,21 +476,24 @@ impl App {
         if let Some(bv) = self.browser_views.get_mut(&pane)
             && bv.client_world == ClientWorld::Ready {
                 bv.world.verify_at = Some(Instant::now());
+                bv.world.main_ready = false;
             }
     }
 
     /// The world did not come back after a reload: take the old scripts off and set it up once more.
     fn browser_world_restart(&mut self, pane: PaneId) {
-        let ids = self.browser_views.get_mut(&pane).map(|b| std::mem::take(&mut b.world_scripts)).unwrap_or_default();
-        for id in ids {
-            self.devtools_send(pane, None, "Page.removeScriptToEvaluateOnNewDocument", &json!({"identifier": id}), Box::new(|_, _, _| {}));
-        }
         let url = self.panes.get(&pane).and_then(|p| p.browser_io()).map(|io| io.url.clone());
         if let Some(bv) = self.browser_views.get_mut(&pane) {
+            let ids = std::mem::take(&mut bv.world_scripts);
+            if let Some(v) = &bv.view {
+                for id in ids {
+                    v.remove_world_script(&id);
+                }
+            }
             bv.secret = browser_js::new_secret();
             bv.dom_secret = browser_js::new_secret();
-            bv.contexts = Default::default();
-            bv.client_world = ClientWorld::Setting;
+            Self::set_client_world(bv, ClientWorld::Setting);
+            bv.frames.clear();
             // The old world's copy mode died with it (its switch and cursor lived there).
             bv.copy_mode = None;
             bv.reader.reset();
@@ -502,6 +504,7 @@ impl App {
             bv.trigger_gate.reset();
             bv.world.restarted = true;
             bv.world.verify_at = None;
+            bv.world.main_ready = false;
         }
         self.browser_world_start(pane, url);
     }
@@ -511,7 +514,7 @@ impl App {
     pub(super) fn browser_world_tick(&mut self, pane: PaneId) {
         let verify = self.browser_views.get(&pane).and_then(|b| b.world.verify_at).is_some_and(|t| t.elapsed() > Duration::from_secs(3));
         if verify {
-            let missing = self.browser_views.get(&pane).is_some_and(|b| b.contexts.unique_for(None).is_none());
+            let missing = self.browser_views.get(&pane).is_some_and(|b| !b.world.main_ready);
             let again = self.browser_views.get(&pane).is_some_and(|b| !b.world.restarted);
             if let Some(bv) = self.browser_views.get_mut(&pane) {
                 bv.world.verify_at = None;
@@ -523,7 +526,7 @@ impl App {
             } else if again {
                 self.browser_world_restart(pane);
             } else if let Some(bv) = self.browser_views.get_mut(&pane) {
-                bv.client_world = ClientWorld::Unavailable("lost after a process failure".into());
+                Self::set_client_world(bv, ClientWorld::Unavailable("lost after a process failure".into()));
                 bv.copy_mode = None;
                 bv.reader.reset();
             }
@@ -538,7 +541,7 @@ impl App {
         }
     }
 
-    // --- DevTools ---
+    // Temporary Task 5 shim; Task 5 deletes.
 
     /// The one DevTools sender of the app: `done` gets the answer (the result object) or the error.
     /// A method outside `browser_world::ALLOWED` is refused here and in the host.
@@ -551,8 +554,7 @@ impl App {
         self.devtools_send_text(pane, session, method, &params.to_string(), cap, done)
     }
 
-    /// The sender itself: `params` is the JSON text (a caller with a secret in it builds the text in a
-    /// `Secret` and drops it after this returns).
+    /// The sender itself: `params` is the JSON text.
     fn devtools_send_text(&mut self, pane: PaneId, session: Option<&str>, method: &str, params: &str, cap: usize, done: JsDone) -> Option<u64> {
         let why = match self.browser_views.get_mut(&pane) {
             Some(bv) if bv.view.is_some() && browser_world::method_allowed(method) => {
@@ -563,6 +565,7 @@ impl App {
                     bv.result_caps.insert(token, cap);
                 }
                 if let Some(v) = &bv.view {
+                    #[allow(deprecated)]
                     match session {
                         None => v.devtools_call(method, params, token),
                         Some(s) => v.devtools_call_for_session(s, method, params, token),
@@ -577,176 +580,73 @@ impl App {
         None
     }
 
-    /// A DevTools call for a later plan: the method must be in `browser_world::ALLOWED`.
+    /// A DevTools call for Task 5 callers: the method must be in `browser_world::ALLOWED`.
     pub(super) fn browser_devtools(&mut self, pane: PaneId, method: &str, params: Value, done: JsDone) {
-        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::DevTools, &format!("{method} {params}"), done) else { return };
+        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::Engine, &format!("{method} {params}"), done) else { return };
         self.devtools_send(pane, None, method, &params, done);
     }
 
     /// `browser_devtools` with the answer read up to `cap` bytes of JSON text (`devtools_read`).
     pub(super) fn browser_devtools_capped(&mut self, pane: PaneId, method: &str, params: Value, cap: usize, done: JsDone) {
-        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::DevTools, &format!("{method} {params}"), done) else { return };
+        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::Engine, &format!("{method} {params}"), done) else { return };
         self.devtools_send_capped(pane, None, method, &params, cap, done);
-    }
-
-    /// The lifecycle events the view's host filter held (final review I4), in order.
-    fn browser_devtools_held(&mut self, pane: PaneId) {
-        let held = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()).map(|v| v.take_devtools_held()).unwrap_or_default();
-        for (session, name, json) in held {
-            self.browser_devtools_event(pane, session.as_deref(), &name, &json);
-        }
-    }
-
-    /// One DevTools event of a view (`browser_world::EVENTS`).
-    fn browser_devtools_event(&mut self, pane: PaneId, session: Option<&str>, name: &str, json: &str) {
-        let Some(bv) = self.browser_views.get_mut(&pane) else { return };
-        match name {
-            "Runtime.executionContextCreated" => {
-                // The pointer table goes only into a context the table accepted, once (final review I4).
-                let recorded = bv.contexts.created(session, json);
-                // A new Termurion context in the main frame has none of the reader's objects (B8).
-                if recorded && bv.contexts.is_main_context(json) {
-                    bv.reader.reset();
-                    bv.marks_page.document_gone();
-                }
-                bv.frames = bv.contexts.frames();
-                self.browser_world_pump(pane);
-                if recorded {
-                    self.browser_pointer_push_new(pane, session, json);
-                    self.browser_copy_mode_new_context(pane, session, json);
-                }
-            }
-            "Runtime.executionContextDestroyed" => {
-                bv.contexts.destroyed(session, json);
-                Self::browser_frames_changed(bv);
-            }
-            "Runtime.executionContextsCleared" => {
-                bv.contexts.cleared(session);
-                Self::browser_frames_changed(bv);
-            }
-            "Page.frameNavigated" => bv.contexts.navigated(session, json),
-            "Target.attachedToTarget" => self.browser_attached(pane, session, json),
-            "Target.detachedFromTarget" => {
-                if let Some(s) = serde_json::from_str::<Value>(json).ok().and_then(|v| v.get("sessionId").and_then(Value::as_str).map(str::to_string)) {
-                    bv.contexts.detached(&s);
-                    bv.world.live_sessions.remove(&s);
-                    bv.world.sessions.remove(&s);
-                    Self::browser_frames_changed(bv);
-                }
-            }
-            "Runtime.bindingCalled" => {
-                // A message is the Termurion world's only when the binding was called from a context the
-                // table knows as Termurion's; the JSON never says so.
-                if let Some((frame, origin, payload)) = bv.contexts.binding_called(session, json)
-                    && let Some(r) = browser_js::route(&payload, World::Client, frame, &origin) {
-                        self.browser_message(pane, r);
-                    }
-            }
-            _ => {}
-        }
     }
 
     /// The frames with a Termurion world changed: the graph forgets the ones that lost it.
     fn browser_frames_changed(bv: &mut super::browser_app::BrowserView) {
-        let now = bv.contexts.frames();
+        let now: Vec<u64> = bv.view.as_ref().map(|v| v.list_frames().into_iter().map(|f| f.0).collect()).unwrap_or_default();
         for lost in bv.frames.iter().filter(|f| !now.contains(f)) {
             bv.graph.gone(*lost);
         }
         bv.frames = now;
     }
 
-    /// `Target.attachedToTarget` (B11): an iframe within the cap gets the world; everything else is
-    /// resumed at once and let go.
-    fn browser_attached(&mut self, pane: PaneId, parent: Option<&str>, json: &str) {
-        let ready = self.client_open(pane);
-        let Some(bv) = self.browser_views.get_mut(&pane) else { return };
-        let what = match browser_world::attached(json, bv.world.live_sessions.len()) {
-            // A frame of a view whose world is not Ready gets no secret-bearing script: resumed and let go.
-            Attach::Frame { session } if !ready => Attach::Resume { session },
-            other => other,
-        };
-        match what {
-            Attach::Frame { session } => {
-                bv.world.live_sessions.insert(session.clone());
-                let sources = bv.world.client_sources.clone();
-                bv.world.sessions.insert(session.clone(), SessionSetup::new(&session, &sources));
-                self.browser_session_pump(pane, &session);
-            }
-            Attach::Resume { session } => {
-                self.devtools_send(pane, Some(&session), browser_world::RESUME, &json!({}), Box::new(|_, _, _| {}));
-                self.devtools_send(pane, parent, "Target.detachFromTarget", &browser_world::detach_params(&session), Box::new(|_, _, _| {}));
-            }
-            Attach::Ignore => {}
-        }
-    }
-
-    fn browser_session_pump(&mut self, pane: PaneId, session: &str) {
-        let Some(bv) = self.browser_views.get_mut(&pane) else { return };
-        let Some(s) = bv.world.sessions.get_mut(session) else { return };
-        if let Some((method, params)) = s.next_call() {
-            let owned = session.to_string();
-            self.devtools_send(pane, Some(session), method, &params, Box::new(move |app, pane, r| {
-                if let Some(bv) = app.browser_views.get_mut(&pane)
-                    && let Some(s) = bv.world.sessions.get_mut(&owned) {
-                        s.answered(r.map(|v| v.to_string()));
-                    }
-                app.browser_session_pump(pane, &owned);
-            }));
-        } else if s.done() {
-            bv.world.sessions.remove(session);
-        }
-    }
-
     // --- Calls ---
 
-    /// `Runtime.evaluate` of `expression` in the Termurion world of `frame` (None is the main frame),
-    /// by the context's unique id; `done` gets the value or the error.
-    fn browser_evaluate(&mut self, pane: PaneId, frame: Option<u64>, expression: String, done: JsDone) {
+    /// `eval_in_world` of `expression` in the Termurion world of `frame` (None is the main frame);
+    /// `done` gets the value or the error.
+    pub(super) fn browser_evaluate(&mut self, pane: PaneId, frame: Option<u64>, expression: String, done: JsDone) {
         self.browser_evaluate_in(pane, frame, expression, done, false);
     }
 
     /// `allow_setup` is the isolation check's own call, the only one that may run before the world is Ready.
     fn browser_evaluate_in(&mut self, pane: PaneId, frame: Option<u64>, expression: String, done: JsDone, allow_setup: bool) {
-        let (session, unique) = match self.world_target(pane, frame, allow_setup) {
-            Ok(t) => t,
-            Err(why) => {
-                log_js_failure(why);
-                return done(self, pane, Err(why.into()));
-            }
-        };
-        let params = browser_world::evaluate_params(&unique, &expression);
-        self.devtools_send(pane, session.as_deref(), "Runtime.evaluate", &params, Box::new(move |app, pane, r| {
-            let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
+        if let Err(why) = self.world_ready(pane, allow_setup) {
+            log_js_failure(why);
+            return done(self, pane, Err(why.into()));
+        }
+        let Some(bv) = self.browser_views.get_mut(&pane) else { return done(self, pane, Err("no view".into())) };
+        let Some(view) = &bv.view else { return done(self, pane, Err("no view".into())) };
+        let token = bv.next_token;
+        bv.next_token += 1;
+        bv.pending_js.insert(token, Box::new(move |app, pane, r| {
             if let Err(e) = &r {
                 log_js_failure(e);
             }
             done(app, pane, r)
         }));
+        view.eval_in_world(frame.map(crate::webhost::FrameId), &expression, token);
     }
 
-    /// The DevTools session and unique context id of `pane`'s Termurion world (the frame's, or the main
-    /// frame's): Err with the reason when there is no view, the world is not Ready or no context exists.
-    fn world_target(&self, pane: PaneId, frame: Option<u64>, allow_setup: bool) -> Result<(Option<String>, String), &'static str> {
+    /// Checks whether `pane`'s Termurion world can run an isolated-world evaluation.
+    fn world_ready(&self, pane: PaneId, allow_setup: bool) -> Result<(), &'static str> {
         match self.browser_views.get(&pane) {
             None => Err("no view"),
             Some(bv) if bv.view.is_none() => Err("no view"),
             Some(bv) if bv.client_world != ClientWorld::Ready && !(allow_setup && bv.world.setup.is_some()) => Err("isolated world unavailable"),
-            Some(bv) => bv.contexts.unique_for(frame).ok_or("no context"),
+            Some(_) => Ok(()),
         }
     }
 
-    /// `browser_js_call` for a body with ONE secret argument (a password, B10): the expression and the
-    /// DevTools parameters are built in `Secret` buffers and wiped as soon as the send returns; no
-    /// `Value` or `to_string` copy is made. The seam sees only the constant body. Main frame only.
+    /// `browser_js_call` for a body with ONE secret argument (a password, B10): the expression is
+    /// built in a `Secret` buffer and wiped as soon as `eval_in_world_secret` returns; no `Value` or
+    /// `to_string` copy is made. The seam sees only the constant body. Main frame only.
     pub(super) fn browser_js_call_secret(&mut self, pane: PaneId, body: &str, args: Value, secret_name: &str, secret: &crate::pwm::Secret, done: JsDone) {
         let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::World, body, done) else { return };
-        let (session, unique) = match self.world_target(pane, None, false) {
-            Ok(t) => t,
-            Err(why) => {
-                log_js_failure(why);
-                return done(self, pane, Err(why.into()));
-            }
-        };
+        if let Err(why) = self.world_ready(pane, false) {
+            log_js_failure(why);
+            return done(self, pane, Err(why.into()));
+        }
         let expr = match browser_js::call_js_secret(body, &args, secret_name, secret) {
             Ok(e) => e,
             Err(e) => {
@@ -754,15 +654,18 @@ impl App {
                 return done(self, pane, Err(e));
             }
         };
-        let params = browser_world::evaluate_params_secret(&unique, &expr);
-        drop(expr);
-        self.devtools_send_text(pane, session.as_deref(), "Runtime.evaluate", params.expose(), MAX_RESULT, Box::new(move |app, pane, r| {
-            let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
+        let Some(bv) = self.browser_views.get_mut(&pane) else { return done(self, pane, Err("no view".into())) };
+        let Some(view) = &bv.view else { return done(self, pane, Err("no view".into())) };
+        let token = bv.next_token;
+        bv.next_token += 1;
+        bv.pending_js.insert(token, Box::new(move |app, pane, r| {
             if let Err(e) = &r {
                 log_js_failure(e);
             }
             done(app, pane, r)
         }));
+        view.eval_in_world_secret(None, &expr, token);
+        drop(expr);
     }
 
     /// `callAsyncJavaScript` in the Termurion world of the main frame. `Err("isolated world unavailable")`
@@ -782,7 +685,7 @@ impl App {
         }
     }
 
-    /// `safelyEvaluateJavaScript` in the PAGE world: `make_safe`, then `ExecuteScript`; the answer is
+    /// `safelyEvaluateJavaScript` in the PAGE world: `make_safe`, then `eval_in_page`; the answer is
     /// page-controlled data and never decides a capability.
     pub(super) fn browser_eval(&mut self, pane: PaneId, script: &str, done: JsDone) {
         self.browser_eval_capped(pane, script, MAX_RESULT, done);
@@ -799,7 +702,7 @@ impl App {
         if cap != MAX_RESULT {
             bv.result_caps.insert(token, cap);
         }
-        view.execute_script(&browser_js::make_safe(script), token);
+        view.eval_in_page(None, &browser_js::make_safe(script), crate::webhost::PageEval::default(), token);
     }
 
     /// The same in the Termurion world of one frame (never the page world).
@@ -807,18 +710,37 @@ impl App {
         self.browser_evaluate(pane, frame, browser_js::make_safe(script), done);
     }
 
-    /// The main frame's `location.origin`, read in the page world for a script's JavaScript
-    /// permission: the document's own origin, never the view's URL, which names where a pending
-    /// navigation is going. `done` gets the text (page-controlled, checked by the caller).
-    pub(super) fn browser_page_origin(&mut self, pane: PaneId, done: JsDone) {
-        let params = json!({"expression": "location.origin", "returnByValue": true, "userGesture": false});
-        self.devtools_send_capped(pane, None, "Runtime.evaluate", &params, 4096, Box::new(move |app, pane, r| {
-            let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
+    fn eval_page_capped(&mut self, pane: PaneId, expression: &str, how: crate::webhost::PageEval, cap: usize, done: JsDone) {
+        let Some(bv) = self.browser_views.get_mut(&pane) else {
+            log_js_failure("no view");
+            return done(self, pane, Err("no view".into()));
+        };
+        let Some(view) = &bv.view else {
+            log_js_failure("no view");
+            return done(self, pane, Err("no view".into()));
+        };
+        let token = bv.next_token;
+        bv.next_token += 1;
+        if !how.await_promise && !how.allow_unsafe_eval {
+            bv.eval_waiting.insert(token);
+        }
+        bv.pending_js.insert(token, Box::new(move |app, pane, r| {
             if let Err(e) = &r {
                 log_js_failure(e);
             }
             done(app, pane, r)
         }));
+        if cap != MAX_RESULT {
+            bv.result_caps.insert(token, cap);
+        }
+        view.eval_in_page(None, expression, how, token);
+    }
+
+    /// The main frame's `location.origin`, read in the page world for a script's JavaScript
+    /// permission: the document's own origin, never the view's URL, which names where a pending
+    /// navigation is going. `done` gets the text (page-controlled, checked by the caller).
+    pub(super) fn browser_page_origin(&mut self, pane: PaneId, done: JsDone) {
+        self.eval_page_capped(pane, "location.origin", crate::webhost::PageEval::default(), 4096, done);
     }
 
     /// A script's JavaScript (`browser_eval_js`, only after the person allowed it for the page's
@@ -826,14 +748,13 @@ impl App {
     /// is JSON, `undefined` is null; neither the code nor the answer is ever logged, only the
     /// kind of a failure.
     pub(super) fn browser_page_script(&mut self, pane: PaneId, expression: &str, done: JsDone) {
-        let params = page_script_params(expression);
-        self.devtools_send(pane, None, "Runtime.evaluate", &params, Box::new(move |app, pane, r| {
-            let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
-            if let Err(e) = &r {
-                log_js_failure(e);
-            }
-            done(app, pane, r)
-        }));
+        self.eval_page_capped(
+            pane,
+            expression,
+            crate::webhost::PageEval { await_promise: true, allow_unsafe_eval: true },
+            MAX_RESULT,
+            done,
+        );
     }
 
     /// The page-world runner of later plans: no bridge, no secret, no argument.
@@ -909,14 +830,41 @@ impl App {
                 }
                 true
             }
-            Event::DevTools { session, name, json, .. } => {
-                // The lifecycle the host held first, so a context is known before its call.
-                self.browser_devtools_held(pane);
-                self.browser_devtools_event(pane, session.as_deref(), name, json);
+            Event::WorldMessage { frame, origin, payload, .. } => {
+                let frame = frame.map(|f| f.0);
+                if let Some(r) = browser_js::route(payload, World::Client, frame, origin) {
+                    self.browser_message(pane, r);
+                }
                 true
             }
-            Event::DevToolsHeld { .. } => {
-                self.browser_devtools_held(pane);
+            Event::WorldFrame { frame, alive: true, .. } => {
+                if let Some(bv) = self.browser_views.get_mut(&pane) {
+                    if frame.is_none() {
+                        bv.world.main_ready = true;
+                        bv.reader.reset();
+                        bv.marks_page.document_gone();
+                    }
+                    Self::browser_frames_changed(bv);
+                }
+                self.browser_world_pump(pane);
+                self.browser_pointer_push_new(pane, *frame);
+                self.browser_copy_mode_new_context(pane, *frame);
+                true
+            }
+            Event::WorldFrame { frame, alive: false, .. } => {
+                if let Some(bv) = self.browser_views.get_mut(&pane) {
+                    if frame.is_none() {
+                        bv.world.main_ready = false;
+                    }
+                    Self::browser_frames_changed(bv);
+                }
+                true
+            }
+            Event::WorldReset { .. } => {
+                if let Some(bv) = self.browser_views.get_mut(&pane) {
+                    bv.world.main_ready = false;
+                    Self::browser_frames_changed(bv);
+                }
                 true
             }
             Event::FrameCreated { frame, .. } => {
@@ -1135,10 +1083,13 @@ mod tests {
     /// says so itself.
     #[test]
     fn a_script_evaluation_states_the_csp_exception() {
-        let p = page_script_params("1");
+        let how = crate::webhost::PageEval { await_promise: true, allow_unsafe_eval: true };
+        let p = browser_world::cdp::eval_page_params("1", how);
         assert_eq!(p["allowUnsafeEvalBlockedByCSP"], true);
         assert_eq!((p["awaitPromise"].as_bool(), p["returnByValue"].as_bool(), p["userGesture"].as_bool()), (Some(true), Some(true), Some(false)));
-        assert!(prod().contains("let params = page_script_params(expression);"), "browser_page_script uses it");
+        let s = prod();
+        let ps = &s[s.find("pub(super) fn browser_page_script").unwrap()..s.find("pub(super) fn browser_page_call").unwrap()];
+        assert!(ps.contains("await_promise: true") && ps.contains("allow_unsafe_eval: true"), "browser_page_script states CSP override");
     }
 
     /// Q3 and B6: a failed call logs one line with its kind and nothing else: not the body, not an
@@ -1170,37 +1121,35 @@ mod tests {
         assert!(f.contains("page_call_script(body, &args)") && f.contains("self.browser_eval(pane, &script, done)"));
         assert!(!f.contains("secret") && !f.contains("wrap("), "no secret and no bridge");
         let e = &p[p.find("pub(super) fn browser_eval(").unwrap()..p.find("pub(super) fn browser_eval_in_frame").unwrap()];
-        assert!(e.contains("make_safe(script)") && e.contains("execute_script("), "the page world, made safe");
-        let w = &p[p.find("pub(super) fn browser_eval_in_frame").unwrap()..p.find("pub(super) fn browser_page_call").unwrap()];
-        assert!(w.contains("browser_evaluate(") && !w.contains("execute_script"), "a frame's eval is the Termurion world's, never the page's");
+        assert!(e.contains("make_safe(script)") && e.contains("eval_in_page("), "the page world, made safe");
+        let w = &p[p.find("pub(super) fn browser_eval_in_frame").unwrap()..p.find("fn eval_page_capped").unwrap()];
+        assert!(w.contains("browser_evaluate(") && !w.contains("eval_in_page("), "a frame's eval is the Termurion world's, never the page's");
     }
 
     /// A world call never runs without a ready world, and every call to the page's frames is the
-    /// Termurion world's by unique context id.
+    /// Termurion world's via `eval_in_world`.
     #[test]
     fn calls_need_a_ready_world() {
         let p = prod();
-        let f = &p[p.find("fn browser_evaluate(").unwrap()..p.find("pub(super) fn browser_js_call(").unwrap()];
-        assert!(f.contains("\"isolated world unavailable\"") && f.contains("unique_for(frame)") && f.contains("evaluate_params(&unique"));
-        assert!(!f.contains("execute_script") && !f.contains("context_for"), "never by numeric id, never the page world");
-        // One DevTools sender, which asks the allow-list.
-        assert_eq!(p.matches("v.devtools_call(").count(), 1);
-        assert!(p.contains("browser_world::method_allowed(method)"));
+        let f = &p[p.find("pub(super) fn browser_evaluate(").unwrap()..p.find("pub(super) fn browser_js_call(").unwrap()];
+        assert!(f.contains("\"isolated world unavailable\"") && f.contains("world_ready(") && f.contains("eval_in_world("));
+        assert!(!f.contains("eval_in_page") && !f.contains("execute_script"), "never the page world");
+        let host = include_str!("../webhost_win.rs");
+        let host = &host[..host.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert!(host.contains("eval_world_params(") && host.contains("unique_for("), "host evaluates isolated worlds by unique context id");
     }
 
     /// Messages: the world comes from the transport. The page's messages are routed as Page, the
-    /// binding's as Client, and the one local-page arm rebuilds the JSON from the routed parts.
+    /// engine's isolated-world messages as Client, and the one local-page arm rebuilds the JSON from
+    /// the routed parts.
     #[test]
     fn the_world_comes_from_the_transport() {
         let p = prod();
         assert!(p.contains("route(json, World::Page, None, source)") && p.contains("route(json, World::Page, Some(*frame), source)"));
-        assert_eq!(p.matches("World::Client, frame, &origin").count(), 1, "one Client route: the binding");
+        assert_eq!(p.matches("World::Client, frame, origin").count(), 1, "one Client route: Event::WorldMessage");
         let b = &p[p.find("pub(super) fn browser_message").unwrap()..p.find("pub(super) fn browser_page_open").unwrap()];
         assert!(b.contains("local_page_ok(&r)") && b.contains("json!({\"handler\": r.handler, \"body\": r.body})"));
         assert!(!b.contains("serde_json::from_str"), "the router never re-reads a page's JSON");
-        // The binding is accepted only through the context table.
-        let d = &p[p.find("\"Runtime.bindingCalled\" =>").unwrap()..p.find("_ => {}\n        }\n    }\n\n    /// The frames with a Termurion world changed").unwrap()];
-        assert!(d.contains("contexts.binding_called(session, json)"));
     }
 
     /// The funnel asks the gate first and opens nothing else; every other page-derived open of Task 1
@@ -1289,10 +1238,14 @@ mod tests {
         files.push(("app/browser_planted_app.rs".into(), "impl App {\n    pub(super) fn hover_tip(&mut self, pane: PaneId, r: &Routed) {\n        if !self.client_open(pane) { return; }\n    }\n}\n".into()));
         assert!(client_handler_violations(&files).iter().any(|w| w.contains("not a listed Client handler")), "an unlisted name still fails until it is listed");
         let p = prod();
-        let attached = &p[p.find("fn browser_attached").unwrap()..p.find("fn browser_session_pump").unwrap()];
-        assert!(attached.contains("self.client_open(pane)"), "an iframe of a view that is not Ready gets no secret-bearing script");
         let finish = &p[p.find("fn browser_world_finish").unwrap()..p.find("pub(super) fn browser_world_navigated").unwrap()];
-        assert!(finish.contains("client_sources.clear()"), "an Unavailable view keeps no Client source for later frames");
+        assert!(finish.contains("set_client_world(") && finish.contains("remove_world_script("), "Unavailable drops scripts and mirrors world_open");
+        let host = include_str!("../webhost_win.rs");
+        let host = &host[..host.find("#[cfg(test)]\nmod tests").unwrap()];
+        let dec = &host[host.find("fn attach_decision(").unwrap()..host.find("fn set_event_view(").unwrap()];
+        assert!(dec.contains("!world_open"), "an iframe of a view that is not Ready gets no secret-bearing script");
+        let rem = &host[host.find("fn remove_world_script(").unwrap()..host.find("fn set_world_open(").unwrap()];
+        assert!(rem.contains("client_sources.retain("), "removing a script clears its source for later frames");
     }
 
     /// Every drop and remake of a view makes its world new (B4): each function that takes a view
@@ -1353,9 +1306,16 @@ mod tests {
     /// wins) and runs when the setup is over; nothing loads before the world exists.
     #[test]
     fn navigation_during_setup_is_deferred() {
+        let caps = crate::webhost::EngineCaps {
+            engine: "WebView2",
+            check_reload: true,
+            native_mute: false,
+            native_permission_store: false,
+            extensions: crate::webhost::ExtensionSupport::Unsupported("n/a"),
+        };
         let mut w = WorldState::default();
         assert!(!w.defer_load("https://a.test/"), "no setup: the caller navigates");
-        w.setup = Some(Setup::new(&[]));
+        w.setup = Some(Setup::new(caps, &[]));
         w.load_after = Some("https://old.test/".into());
         assert!(w.defer_load("https://typed.test/"));
         assert!(w.defer_load("about:blank"), "a typed about:blank is kept too, never taken for the check");
@@ -1375,6 +1335,13 @@ mod tests {
     /// timer starts when the controller exists.
     #[test]
     fn setup_calls_survive_navigation_and_the_timer_waits_for_the_controller() {
+        let caps = crate::webhost::EngineCaps {
+            engine: "WebView2",
+            check_reload: true,
+            native_mute: false,
+            native_permission_store: false,
+            extensions: crate::webhost::ExtensionSupport::Unsupported("n/a"),
+        };
         let mut w = WorldState::default();
         let mut pending: HashMap<u64, JsDone> = HashMap::new();
         for t in [1u64, 2, 3] {
@@ -1385,7 +1352,7 @@ mod tests {
         assert_eq!(dropped.len(), 2, "the page's calls end with the navigation");
         assert!(pending.contains_key(&2) && pending.len() == 1, "the setup's call is kept");
         assert!(!w.timed_out(Instant::now() + Duration::from_secs(60)), "no setup: nothing to time out");
-        w.setup = Some(Setup::new(&[]));
+        w.setup = Some(Setup::new(caps, &[]));
         assert!(!w.timed_out(Instant::now() + Duration::from_secs(60)), "the timer has not started: the controller does not exist yet");
         let t0 = Instant::now();
         w.controller_ready(t0);
@@ -1394,10 +1361,115 @@ mod tests {
         assert!(w.timed_out(t0 + SETUP_TIMEOUT + Duration::from_millis(1)), "from the first Created, not the second");
         let p = prod();
         let ans = &p[p.find("fn browser_world_answered").unwrap()..p.find("fn browser_world_finish").unwrap()];
-        assert!(ans.contains("late_removal("), "a late answer is checked first");
+        assert!(ans.contains("late_install_removal("), "a late answer is checked first");
         let app = include_str!("browser_app.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap()];
         assert!(app[app.find("Event::Created(_) =>").unwrap()..].contains("controller_ready("));
         assert!(!p[p.find("fn browser_world_start").unwrap()..p.find("fn browser_world_pump").unwrap()].contains("setup_started = Some") && p.contains("controller_up.then(Instant::now)"));
+    }
+
+    #[test]
+    fn app_never_speaks_cdp() {
+        let banned = ["\"Runtime.", "\"Page.", "\"Input.", "\"Target.", "devtools_call", "devtools_send", "browser_devtools", "uniqueContextId"];
+        // Task 5 removes this allowlist
+        let allow = ["browser_input_app.rs", "browser_app.rs", "devtools_read_app.rs", "browser_scripts_app.rs", "page_saver_app.rs"];
+        for (rel, src) in app_sources() {
+            let name = rel.strip_prefix("app/").unwrap_or(&rel);
+            let live = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            if allow.contains(&name) {
+                continue;
+            }
+            for tok in banned {
+                assert!(!live.contains(tok), "{name} still speaks CDP ({tok})");
+            }
+        }
+        let scripts = prod();
+        for tok in ["\"Runtime.", "\"Page.", "\"Input.", "\"Target.", "uniqueContextId"] {
+            assert!(!scripts.contains(tok), "browser_scripts_app.rs still speaks CDP ({tok})");
+        }
+        let saver = include_str!("page_saver_app.rs");
+        let saver = &saver[..saver.find("#[cfg(test)]").unwrap_or(saver.len())];
+        for tok in ["\"Runtime.", "\"Input.", "\"Target.", "devtools_call", "devtools_send", "browser_devtools", "uniqueContextId"] {
+            assert!(!saver.contains(tok), "page_saver_app.rs still speaks CDP ({tok})");
+        }
+        let mut rest = saver;
+        while let Some(i) = rest.find("\"Page.") {
+            let tail = &rest[i..];
+            assert!(tail.starts_with("\"Page.getResourceTree\"") || tail.starts_with("\"Page.getResourceContent\""), "page_saver_app.rs unexpected Page.*: {}", &tail[..tail.len().min(40)]);
+            rest = &tail[6..];
+        }
+    }
+
+    #[test]
+    fn world_messages_only_from_the_engine() {
+        let p = prod();
+        let ev_start = p.find("pub(super) fn browser_script_event").unwrap();
+        let ev_end = p.find("pub(super) fn browser_message").unwrap();
+        let ev = &p[ev_start..ev_end];
+        let wm_start = ev.find("Event::WorldMessage").expect("Event::WorldMessage arm");
+        let wm_end = wm_start + ev[wm_start..].find("\n            }").unwrap();
+        let wm = &ev[wm_start..wm_end];
+        assert!(wm.contains("World::Client"), "Event::WorldMessage routes World::Client");
+        let without_wm = format!("{}{}", &ev[..wm_start], &ev[wm_end..]);
+        assert!(!without_wm.contains("World::Client"), "World::Client constructed outside Event::WorldMessage in router");
+        for (rel, src) in app_sources() {
+            let live = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+            if rel != "app/browser_scripts_app.rs" {
+                assert!(!live.contains("route(") || !live.contains("World::Client,"), "{rel} routes World::Client");
+            }
+        }
+    }
+
+    #[test]
+    fn checks_follow_engine_caps() {
+        let caps = |engine, check_reload| crate::webhost::EngineCaps {
+            engine,
+            check_reload,
+            native_mute: false,
+            native_permission_store: false,
+            extensions: crate::webhost::ExtensionSupport::Unsupported("n/a"),
+        };
+        let mut no_reload = Setup::new(caps("WebKit", false), &[]);
+        while let Some(step) = no_reload.next_step() {
+            let ok = match step {
+                browser_world::Step::Open => "{}",
+                browser_world::Step::Install(_, _) => r#"{"id":"1"}"#,
+            };
+            no_reload.answered(Ok(ok.into()));
+        }
+        let mut saw = Vec::new();
+        while let Some(c) = no_reload.next_check() {
+            saw.push(c.clone());
+            let ans = match c {
+                Check::Reload => panic!("check_reload: false must never yield Check::Reload"),
+                Check::Page(_) => "\"undefined|undefined|undefined\"",
+                Check::World(_) => "\"function|number\"",
+            };
+            no_reload.checked(Ok(ans.into()));
+        }
+        assert_eq!(*no_reload.state(), ClientWorld::Ready);
+        assert!(!saw.iter().any(|c| matches!(c, Check::Reload)));
+        assert_eq!(saw.len(), 2);
+
+        let mut with_reload = Setup::new(caps("WebView2", true), &[]);
+        while let Some(step) = with_reload.next_step() {
+            let ok = match step {
+                browser_world::Step::Open => "{}",
+                browser_world::Step::Install(_, _) => r#"{"id":"1"}"#,
+            };
+            with_reload.answered(Ok(ok.into()));
+        }
+        let mut saw = Vec::new();
+        while let Some(c) = with_reload.next_check() {
+            saw.push(c.clone());
+            let ans = match c {
+                Check::Reload => "",
+                Check::Page(_) => "\"undefined|undefined\"",
+                Check::World(_) => "\"function|number\"",
+            };
+            with_reload.checked(Ok(ans.into()));
+        }
+        assert_eq!(*with_reload.state(), ClientWorld::Ready);
+        assert_eq!(saw.iter().filter(|c| matches!(c, Check::Reload)).count(), 1);
     }
 }

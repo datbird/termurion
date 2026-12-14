@@ -31,12 +31,6 @@ pub(super) enum PageNext {
 /// Text sent or pasted into a page is bounded (the page's own paste limit).
 const MAX_TEXT: usize = 1_048_576;
 
-/// The unique id of the Termurion world named by a `Runtime.executionContextCreated` event (never the
-/// numeric id, which is reused); None for any other context.
-pub(super) fn isolated_unique(json: &str) -> Option<String> {
-    crate::browser_world::isolated_unique(json)
-}
-
 impl App {
     /// The gate pane `pane`'s view asks.
     #[allow(dead_code)] // the pointer gate of Task 7 and 13y1's peers reach it too
@@ -375,15 +369,13 @@ impl App {
 
     /// A new Termurion world (a document that loaded) reads the table of now, not the one the script was
     /// registered with.
-    pub(super) fn browser_pointer_push_new(&mut self, pane: PaneId, session: Option<&str>, json: &str) {
+    pub(super) fn browser_pointer_push_new(&mut self, pane: PaneId, frame: Option<webhost::FrameId>) {
         if !self.client_open(pane) {
             return;
         }
-        let Some(unique) = isolated_unique(json) else { return };
         let (keys, four, focus) = self.browser_pointer_table();
-        let params = crate::browser_world::evaluate_params(&unique, &browser_pointer::gate_update(&keys, four, focus));
-        let session = session.map(str::to_string);
-        self.devtools_send(pane, session.as_deref(), "Runtime.evaluate", &params, Box::new(|_, _, _| {}));
+        let js = browser_pointer::gate_update(&keys, four, focus);
+        self.browser_evaluate(pane, frame.map(|f| f.0), js, Box::new(|_, _, _| {}));
     }
 
     fn browser_rules(&self, pane: PaneId) -> Vec<crate::smartsel::Rule> {
@@ -809,7 +801,7 @@ mod tests {
         assert!(on.contains("!open && !matches!(what, browser_js::AlwaysOn::Console") && on.contains("self.browser_pointer(pane, p)"));
         assert!(!scripts[..scripts.find("#[cfg(test)]").unwrap()].contains("browser_send_text"));
         // The table reaches live worlds when it changes and new worlds when they are made.
-        assert!(include_str!("browser_scripts_app.rs").contains("self.browser_pointer_push_new(pane, session, json)"));
+        assert!(include_str!("browser_scripts_app.rs").contains("self.browser_pointer_push_new(pane, *frame)"));
         assert!(p.contains("self.browser_pointer_sync(pane)") && p.contains("browser_world_update(pane, &browser_pointer::gate_update("));
     }
 
