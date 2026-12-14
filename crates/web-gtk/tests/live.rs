@@ -13,12 +13,15 @@ mod linux {
     use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use termurion_web_ipc::{
         AnswerWire, BytesWire, DecodeError, EventWire, FromHelper, InputWire, MAX_PACKET, MouseButtonWire,
-        MouseKindWire, Op, PROTO, PolicyActWire, RecvError, StoreWire, ToHelper, ViewSetupWire, check_hello,
-        decode_from_helper, encode_to_helper, map_frame, memfd_unsealed, pair, recv, seal_ro, send,
+        MouseKindWire, Op, PROTO, PayloadWire, PolicyActWire, RecvError, StoreWire, ToHelper, ViewSetupWire,
+        check_hello, decode_from_helper, encode_to_helper, map_frame, map_ro, memfd_unsealed, pair, recv,
+        seal_ro, send,
     };
 
     const HELPER_BIN: &str = env!("CARGO_BIN_EXE_termurion-web-gtk");
@@ -1388,12 +1391,619 @@ mod linux {
         Ok(())
     }
 
+    fn test_download_waits_for_a_destination() -> Result<(), String> {
+        let payload: Vec<u8> = b"TERMURION-DL-TEST".iter().copied().cycle().take(8192).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let payload_srv = payload.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                if let Ok(mut s) = stream {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /file.bin ") {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"hello.bin\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = s.write_all(head.as_bytes());
+                        let _ = s.write_all(&payload_srv);
+                        let _ = s.flush();
+                    } else {
+                        let body = "<!doctype html><style>html,body{margin:0;padding:0}a{display:block;width:320px;height:240px}</style><a href=\"/file.bin\" download=\"hello.bin\">dl</a>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                        let _ = s.flush();
+                    }
+                }
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("termurion-web-gtk-dl-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+
+        let run_res = (|| -> Result<(), String> {
+            let mut h = HelperProc::spawn()?;
+            h.handshake()?;
+            setup_env_and_view(&h, 1, ViewSetupWire { downloads: true, ..Default::default() })?;
+            h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: 1,
+                op: Op::Navigate { url: format!("http://127.0.0.1:{port}/") },
+            })?;
+
+            let load_deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < load_deadline {
+                let rem = load_deadline.saturating_duration_since(Instant::now());
+                let (msg, _) = h.recv_msg(rem)?;
+                h.ack_frame_if_needed(&msg)?;
+                match msg {
+                    FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                        h.send_msg(&ToHelper::Answer {
+                            view: 1,
+                            token,
+                            answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                        })?;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => break,
+                    _ => {}
+                }
+            }
+
+            h.send_msg(&ToHelper::Input {
+                view: 1,
+                ev: InputWire::Mouse {
+                    kind: MouseKindWire::Pressed,
+                    x: 160.0,
+                    y: 120.0,
+                    button: MouseButtonWire::Left,
+                    clicks: 1,
+                    mods: 0,
+                },
+            })?;
+            h.send_msg(&ToHelper::Input {
+                view: 1,
+                ev: InputWire::Mouse {
+                    kind: MouseKindWire::Released,
+                    x: 160.0,
+                    y: 120.0,
+                    button: MouseButtonWire::Left,
+                    clicks: 1,
+                    mods: 0,
+                },
+            })?;
+
+            let start_deadline = Instant::now() + Duration::from_secs(5);
+            let dl_token = loop {
+                let rem = start_deadline.saturating_duration_since(Instant::now());
+                let (msg, _) = h.recv_msg(rem)?;
+                h.ack_frame_if_needed(&msg)?;
+                match msg {
+                    FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                        h.send_msg(&ToHelper::Answer {
+                            view: 1,
+                            token,
+                            answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                        })?;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::DownloadStarting { token, url, .. } } => {
+                        if !url.contains("/file.bin") {
+                            return Err(format!("unexpected download url: {url}"));
+                        }
+                        break token;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::DownloadDone { .. } } => {
+                        return Err("DownloadDone arrived before destination was answered".to_string());
+                    }
+                    _ => {}
+                }
+            };
+
+            let quiet_until = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < quiet_until {
+                if let Some((msg, _)) = h.try_recv_msg()? {
+                    h.ack_frame_if_needed(&msg)?;
+                    if let FromHelper::Event { view: 1, ev: EventWire::DownloadDone { .. } } = msg {
+                        return Err("download finished while held waiting for destination".to_string());
+                    }
+                }
+                if dest.exists() {
+                    return Err("destination file created before answer".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let dest_str = dest.to_str().ok_or("non-utf8 temp path")?.to_string();
+            h.send_msg(&ToHelper::Answer {
+                view: 1,
+                token: dl_token,
+                answer: AnswerWire::Download { id: 7, path: Some(dest_str) },
+            })?;
+
+            let done_deadline = Instant::now() + Duration::from_secs(5);
+            let mut got_done = false;
+            while Instant::now() < done_deadline {
+                let rem = done_deadline.saturating_duration_since(Instant::now());
+                let (msg, _) = h.recv_msg(rem)?;
+                h.ack_frame_if_needed(&msg)?;
+                match msg {
+                    FromHelper::Event { view: 1, ev: EventWire::DownloadProgress { id, .. } } if id != 7 => {
+                        return Err(format!("unexpected download progress id {id}"));
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::DownloadDone { id: 7, ok, why } } => {
+                        if !ok {
+                            return Err(format!("download failed: {why:?}"));
+                        }
+                        got_done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !got_done {
+                return Err("did not receive DownloadDone".to_string());
+            }
+
+            let saved = std::fs::read(&dest).map_err(|e| format!("read dest: {e}"))?;
+            if saved != payload {
+                return Err(format!("downloaded bytes mismatch: got {} bytes, expected {}", saved.len(), payload.len()));
+            }
+
+            h.send_msg(&ToHelper::Quit)?;
+            let code = h.wait_exit(Duration::from_secs(3))?;
+            if code != 0 {
+                return Err(format!("expected exit 0, got {code}"));
+            }
+            Ok(())
+        })();
+
+        drop(srv);
+        let _ = std::fs::remove_file(&dest);
+        run_res
+    }
+
+    fn test_capture_returns_png_of_the_page() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: "data:text/html,<body style=\"margin:0;background:rgb(10,180,90)\"></body>".to_string() },
+        })?;
+
+        let load_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < load_deadline {
+            let rem = load_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => break,
+                _ => {}
+            }
+        }
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 42,
+            op: Op::Capture { jpeg: false },
+        })?;
+
+        let cap_deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_png = false;
+        while Instant::now() < cap_deadline {
+            let rem = cap_deadline.saturating_duration_since(Instant::now());
+            let (msg, fds) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Blob { view: 1, token: 42, len } => {
+                    let fd = fds.first().ok_or("capture Blob missing memfd")?;
+                    let mapping = map_ro(fd.as_fd(), len).map_err(|e| format!("map_ro: {e}"))?;
+                    let bytes = mapping.as_slice();
+                    if len <= 8 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        return Err(format!("capture Blob is not PNG (len={len}, head={:?})", &bytes[..len.min(8)]));
+                    }
+                    got_png = true;
+                    break;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::ScriptDone { token: 42, ok: false, text } } => {
+                    return Err(format!("capture failed: {text}"));
+                }
+                FromHelper::Event { view: 1, ev: EventWire::ResourceReadFailed { token: 42, why } } => {
+                    return Err(format!("capture failed: {why}"));
+                }
+                _ => {}
+            }
+        }
+        if !got_png {
+            return Err("did not receive capture PNG blob".to_string());
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_print_produces_a_pdf_blob() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::Navigate { url: "data:text/html,<h1>PrintTest</h1>".to_string() },
+        })?;
+
+        let load_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < load_deadline {
+            let rem = load_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => break,
+                _ => {}
+            }
+        }
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 77,
+            op: Op::PrintPdf,
+        })?;
+
+        let print_deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_pdf = false;
+        while Instant::now() < print_deadline {
+            let rem = print_deadline.saturating_duration_since(Instant::now());
+            let (msg, fds) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Blob { view: 1, token: 77, len } => {
+                    let fd = fds.first().ok_or("print Blob missing memfd")?;
+                    let mapping = map_ro(fd.as_fd(), len).map_err(|e| format!("map_ro: {e}"))?;
+                    let bytes = mapping.as_slice();
+                    if len <= 8 || !bytes.starts_with(b"%PDF-") {
+                        return Err(format!("print Blob is not PDF (len={len}, head={:?})", &bytes[..len.min(8)]));
+                    }
+                    got_pdf = true;
+                    break;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::ScriptDone { token: 77, ok: false, text } } => {
+                    return Err(format!("print failed: {text}"));
+                }
+                FromHelper::Event { view: 1, ev: EventWire::ResourceReadFailed { token: 77, why } } => {
+                    return Err(format!("print failed: {why}"));
+                }
+                _ => {}
+            }
+        }
+        if !got_pdf {
+            return Err("did not receive print PDF blob".to_string());
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_adblock_rule_blocks_a_request() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let blocked_hits = Arc::new(AtomicUsize::new(0));
+        let allowed_hits = Arc::new(AtomicUsize::new(0));
+        let blocked_srv = Arc::clone(&blocked_hits);
+        let allowed_srv = Arc::clone(&allowed_hits);
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                if let Ok(mut s) = stream {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (ctype, body) = if req.starts_with("GET /blocked.js ") {
+                        blocked_srv.fetch_add(1, Ordering::SeqCst);
+                        ("application/javascript", "document.title='saw-blocked';")
+                    } else if req.starts_with("GET /allowed.js ") {
+                        allowed_srv.fetch_add(1, Ordering::SeqCst);
+                        ("application/javascript", "document.title=(document.title==='saw-blocked'?'both':'only-allowed');")
+                    } else {
+                        ("text/html; charset=utf-8", "<!doctype html><title>adtest</title><script src=\"/blocked.js\"></script><script src=\"/allowed.js\"></script>")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire { adblock: true, ..Default::default() })?;
+        let rules = r#"[{"trigger":{"url-filter":".*/blocked\\.js$"},"action":{"type":"block"}}]"#;
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 1,
+            op: Op::SetAdblockRules { json: Some(PayloadWire::Inline { text: rules.to_string() }) },
+        })?;
+
+        let settle = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < settle {
+            if let Some((msg, _)) = h.try_recv_msg()? {
+                h.ack_frame_if_needed(&msg)?;
+                if let FromHelper::Event { view: 1, ev: EventWire::ScriptDone { token: 1, ok: false, text } } = msg {
+                    return Err(format!("SetAdblockRules failed: {text}"));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 2,
+            op: Op::Navigate { url: format!("http://127.0.0.1:{port}/") },
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut title_ok = false;
+        let mut got_nav = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                    })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Title { title } } => {
+                    if title == "saw-blocked" || title == "both" {
+                        return Err(format!("blocked.js executed! title={title}"));
+                    }
+                    if title == "only-allowed" {
+                        title_ok = true;
+                    }
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                    got_nav = true;
+                }
+                _ => {}
+            }
+            if title_ok && got_nav {
+                break;
+            }
+        }
+        drop(srv);
+        if !(title_ok && got_nav) {
+            return Err(format!("adblock navigation incomplete (title_ok={title_ok}, got_nav={got_nav})"));
+        }
+        let bh = blocked_hits.load(Ordering::SeqCst);
+        let ah = allowed_hits.load(Ordering::SeqCst);
+        if bh != 0 || ah != 1 {
+            return Err(format!("unexpected hits: blocked={bh}, allowed={ah}"));
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_clear_data_removes_cookies() -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(5) {
+                if let Ok(mut s) = stream {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (extra_hdr, body) = if req.starts_with("GET /set ") {
+                        ("Set-Cookie: sid=abc123; Path=/\r\n", "<title>set</title>")
+                    } else if req.starts_with("GET /check ") {
+                        let has_cookie = req
+                            .lines()
+                            .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=abc123"));
+                        ("", if has_cookie { "<title>cookie-yes</title>" } else { "<title>cookie-no</title>" })
+                    } else {
+                        ("", "<title>other</title>")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+
+        let nav_wait = |h: &HelperProc, url: &str, tok: u64, want_title: &str| -> Result<(), String> {
+            h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: tok,
+                op: Op::Navigate { url: url.to_string() },
+            })?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got_title = false;
+            let mut got_nav = false;
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let (msg, _) = h.recv_msg(rem)?;
+                h.ack_frame_if_needed(&msg)?;
+                match msg {
+                    FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                        h.send_msg(&ToHelper::Answer {
+                            view: 1,
+                            token,
+                            answer: AnswerWire::Policy { act: PolicyActWire::Use },
+                        })?;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::Title { title } } if title == want_title => {
+                        got_title = true;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => {
+                        got_nav = true;
+                    }
+                    _ => {}
+                }
+                if got_title && got_nav {
+                    return Ok(());
+                }
+            }
+            Err(format!("nav to {url} waiting for `{want_title}` timed out (title={got_title}, nav={got_nav})"))
+        };
+
+        nav_wait(&h, &format!("http://127.0.0.1:{port}/set"), 1, "set")?;
+        nav_wait(&h, &format!("http://127.0.0.1:{port}/check"), 2, "cookie-yes")?;
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 3,
+            op: Op::ClearBrowsingData,
+        })?;
+        let clear_deadline = Instant::now() + Duration::from_secs(5);
+        let mut cleared = false;
+        while Instant::now() < clear_deadline {
+            let rem = clear_deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::DataCleared { ok } } => {
+                    if !ok {
+                        return Err("DataCleared reported ok=false".to_string());
+                    }
+                    cleared = true;
+                    break;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::ScriptDone { token: 3, ok: false, text } } => {
+                    return Err(format!("ClearBrowsingData failed: {text}"));
+                }
+                _ => {}
+            }
+        }
+        if !cleared {
+            return Err("did not receive DataCleared".to_string());
+        }
+
+        nav_wait(&h, &format!("http://127.0.0.1:{port}/check"), 4, "cookie-no")?;
+        drop(srv);
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    fn test_extensions_report_the_linux_notice() -> Result<(), String> {
+        const NOTICE: &str = "Browser extensions are not available on Linux yet";
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 10,
+            op: Op::AddExtension { folder: "/tmp/ext".to_string() },
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::ExtensionAdded { token: 10, ok, why, .. } } => {
+                    if ok || why != NOTICE {
+                        return Err(format!("unexpected ExtensionAdded: ok={ok} why=`{why}`"));
+                    }
+                    break;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::ScriptDone { token: 10, ok, text } } => {
+                    return Err(format!("expected ExtensionAdded, got ScriptDone(ok={ok}, text=`{text}`)"));
+                }
+                _ => {}
+            }
+        }
+
+        for (tok, op) in [
+            (11u64, Op::ListExtensions),
+            (12u64, Op::SetExtensionEnabled { id: "a".repeat(32), on: true }),
+            (13u64, Op::RemoveExtension { id: "a".repeat(32) }),
+        ] {
+            h.send_msg(&ToHelper::Call { view: 1, token: tok, op })?;
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                let rem = dl.saturating_duration_since(Instant::now());
+                let (msg, _) = h.recv_msg(rem)?;
+                h.ack_frame_if_needed(&msg)?;
+                match msg {
+                    FromHelper::Event { view: 1, ev: EventWire::Extensions { list } } => {
+                        if !list.is_empty() {
+                            return Err(format!("expected empty Extensions list, got {list:?}"));
+                        }
+                        break;
+                    }
+                    FromHelper::Event { view: 1, ev: EventWire::ScriptDone { token, text, .. } } if token == tok => {
+                        return Err(format!("expected Extensions, got ScriptDone(`{text}`)"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 14] = [
+        let tests: [(&str, fn() -> Result<(), String>); 20] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
@@ -1408,6 +2018,12 @@ mod linux {
             ("web_gtk::live::mute_silences_media", test_mute_silences_media),
             ("web_gtk::live::web_process_crash_is_reported", test_web_process_crash_is_reported),
             ("web_gtk::live::iframe_navigation_does_not_stick_loading", test_iframe_navigation_does_not_stick_loading),
+            ("web_gtk::live::download_waits_for_a_destination", test_download_waits_for_a_destination),
+            ("web_gtk::live::capture_returns_png_of_the_page", test_capture_returns_png_of_the_page),
+            ("web_gtk::live::print_produces_a_pdf_blob", test_print_produces_a_pdf_blob),
+            ("web_gtk::live::adblock_rule_blocks_a_request", test_adblock_rule_blocks_a_request),
+            ("web_gtk::live::clear_data_removes_cookies", test_clear_data_removes_cookies),
+            ("web_gtk::live::extensions_report_the_linux_notice", test_extensions_report_the_linux_notice),
         ];
         let mut failed = 0;
         for (name, f) in tests {

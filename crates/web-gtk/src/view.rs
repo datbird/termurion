@@ -1,20 +1,31 @@
 use std::cell::{Cell, RefCell};
+use std::io::Read as _;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glib::prelude::*;
 use gtk::prelude::*;
 use termurion_web_ipc::msg::{MAX_TITLE, MAX_URL};
-use termurion_web_ipc::{EventWire, FromHelper, Op, ViewSetupWire};
+use termurion_web_ipc::{EventWire, FromHelper, MAX_BLOB, Op, PayloadWire, ViewSetupWire, map_ro};
 use webkit2gtk::{
-    HardwareAccelerationPolicy, Settings, SettingsExt, WebView, WebViewExt,
+    HardwareAccelerationPolicy, PrintOperation, PrintOperationExt, Settings, SettingsExt,
+    SnapshotOptions, SnapshotRegion, WebView, WebViewExt, WebsiteDataManager,
+    WebsiteDataManagerExtManual, WebsiteDataTypes, gio,
 };
 
+use crate::adblock::{self, AdblockState};
 use crate::conn::Conn;
+use crate::downloads::{self, DownloadRegistry};
 use crate::env::Env;
 use crate::frames::FrameBuffers;
 use crate::perms::{self, PermsState};
 use crate::policy::{self, PolicyState};
 use crate::schemes::{self, SchemeRegistry};
+
+pub const LINUX_EXTENSIONS_NOTICE: &str = "Browser extensions are not available on Linux yet";
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+static PRINT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -81,10 +92,13 @@ pub struct View {
     pub id: u64,
     pub host: HostWindow,
     pub webview: WebView,
+    pub data_manager: WebsiteDataManager,
     pub frames: Rc<RefCell<FrameBuffers>>,
     pub policy: Rc<RefCell<PolicyState>>,
     pub perms: Rc<RefCell<PermsState>>,
     pub schemes: Rc<RefCell<SchemeRegistry>>,
+    pub downloads: Rc<RefCell<DownloadRegistry>>,
+    pub adblock: Rc<RefCell<AdblockState>>,
     closed: bool,
 }
 
@@ -140,8 +154,13 @@ impl View {
         let policy = Rc::new(RefCell::new(PolicyState::new()));
         let perms = Rc::new(RefCell::new(PermsState::new()));
         let schemes = env.schemes.clone();
+        let downloads = env.downloads.clone();
+        let adblock = env.adblock.clone();
 
         schemes::register_view(&schemes, webview.as_ptr() as usize, id, policy.clone());
+        downloads::ensure_connected(&env.context, &downloads, &conn, &main_loop);
+        downloads::register_view(&downloads, webview.as_ptr() as usize, id, setup.downloads);
+        adblock::register_view(&adblock, id, &webview, setup.adblock);
         webview.set_size_request(w as i32, h as i32);
 
         let host = if is_wayland_display() {
@@ -318,10 +337,13 @@ impl View {
             id,
             host,
             webview,
+            data_manager: env.data_manager.clone(),
             frames,
             policy,
             perms,
             schemes,
+            downloads,
+            adblock,
             closed: false,
         }
     }
@@ -330,10 +352,14 @@ impl View {
         id: u64,
         host: &HostWindow,
         webview: &WebView,
+        data_manager: &WebsiteDataManager,
         frames: &Rc<RefCell<FrameBuffers>>,
         perms: &Rc<RefCell<PermsState>>,
+        downloads: &Rc<RefCell<DownloadRegistry>>,
+        adblock: &Rc<RefCell<AdblockState>>,
         token: u64,
         op: Op,
+        fd: Option<OwnedFd>,
         conn: &Rc<RefCell<Conn>>,
         main_loop: &glib::MainLoop,
     ) {
@@ -387,12 +413,90 @@ impl View {
             Op::SetZoom { factor } => {
                 webview.set_zoom_level(factor);
             }
+            Op::DeleteAllCookies => {
+                data_manager.clear(
+                    WebsiteDataTypes::COOKIES,
+                    glib::TimeSpan::from_seconds(0),
+                    gio::Cancellable::NONE,
+                    |_| {},
+                );
+            }
+            Op::ClearBrowsingData => {
+                let guard = glib::thread_guard::ThreadGuard::new((id, conn.clone(), main_loop.clone()));
+                data_manager.clear(
+                    WebsiteDataTypes::ALL,
+                    glib::TimeSpan::from_seconds(0),
+                    gio::Cancellable::NONE,
+                    move |res| {
+                        let (vid, conn_cb, loop_cb) = guard.into_inner();
+                        crate::send_packet(
+                            &conn_cb,
+                            &loop_cb,
+                            &FromHelper::Event {
+                                view: vid,
+                                ev: EventWire::DataCleared { ok: res.is_ok() },
+                            },
+                            None,
+                        );
+                    },
+                );
+            }
+            Op::AddExtension { .. } => {
+                crate::send_packet(
+                    conn,
+                    main_loop,
+                    &FromHelper::Event {
+                        view: id,
+                        ev: EventWire::ExtensionAdded {
+                            token,
+                            ok: false,
+                            id: String::new(),
+                            name: String::new(),
+                            why: LINUX_EXTENSIONS_NOTICE.to_string(),
+                        },
+                    },
+                    None,
+                );
+            }
+            Op::ListExtensions | Op::SetExtensionEnabled { .. } | Op::RemoveExtension { .. } => {
+                crate::send_packet(
+                    conn,
+                    main_loop,
+                    &FromHelper::Event {
+                        view: id,
+                        ev: EventWire::Extensions { list: Vec::new() },
+                    },
+                    None,
+                );
+            }
+            Op::Capture { jpeg } => {
+                capture_view(id, webview, frames, token, jpeg, conn, main_loop);
+            }
+            Op::PrintPdf => {
+                print_view_pdf(id, webview, token, conn, main_loop);
+            }
             Op::SetMuted { on } => {
                 webview.set_is_muted(on);
             }
             Op::NotificationReport { report_token, report } => {
                 perms::notification_report(perms, report_token, report);
             }
+            Op::CancelDownload { id: dl_id } => {
+                downloads::cancel_download(downloads, id, dl_id);
+            }
+            Op::SetAdblockRules { json } => match json {
+                None => adblock::set_rules(adblock, None),
+                Some(PayloadWire::Inline { text }) => adblock::set_rules(adblock, Some(&text)),
+                Some(PayloadWire::Blob { len }) => {
+                    if len <= adblock::MAX_LIST_BYTES
+                        && let Some(mfd) = fd
+                        && let Ok(mapping) = map_ro(mfd.as_fd(), len)
+                        && let Ok(text) = std::str::from_utf8(&mapping.as_slice()[..len])
+                    {
+                        adblock::set_rules(adblock, Some(text));
+                    }
+                }
+            },
             _ => {
                 crate::send_packet(
                     conn,
@@ -443,6 +547,8 @@ impl View {
         self.closed = true;
         policy::close_view(&self.policy);
         schemes::close_view(&self.schemes, self.webview.as_ptr() as usize, self.id);
+        downloads::close_view(&self.downloads, self.webview.as_ptr() as usize, self.id);
+        adblock::close_view(&self.adblock, self.id);
         perms::close_view(&self.perms);
         self.host.destroy();
     }
@@ -456,4 +562,243 @@ impl Drop for View {
     fn drop(&mut self) {
         self.cleanup();
     }
+}
+
+fn write_all_fd(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> Result<(), ()> {
+    while !bytes.is_empty() {
+        let n = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(());
+    }
+    Ok(())
+}
+
+fn send_blob_err(
+    view: u64,
+    token: u64,
+    why: &str,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    crate::send_packet(
+        conn,
+        main_loop,
+        &FromHelper::Event {
+            view,
+            ev: EventWire::ResourceReadFailed {
+                token,
+                why: truncate_bytes(why, termurion_web_ipc::msg::MAX_WHY),
+            },
+        },
+        None,
+    );
+}
+
+fn send_blob(
+    view: u64,
+    token: u64,
+    name: &str,
+    bytes: &[u8],
+    cap: usize,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    if bytes.len() > cap || bytes.len() > MAX_BLOB {
+        send_blob_err(view, token, "blob exceeds size limit", conn, main_loop);
+        return;
+    }
+    let Ok(mfd) = termurion_web_ipc::memfd_unsealed(name, bytes.len()) else {
+        send_blob_err(view, token, "memfd allocation failed", conn, main_loop);
+        return;
+    };
+    if write_all_fd(mfd.as_fd(), bytes).is_err() {
+        send_blob_err(view, token, "memfd write failed", conn, main_loop);
+        return;
+    }
+    if termurion_web_ipc::seal_ro(mfd.as_fd()).is_err() {
+        send_blob_err(view, token, "memfd seal failed", conn, main_loop);
+        return;
+    }
+    crate::send_packet(
+        conn,
+        main_loop,
+        &FromHelper::Blob {
+            view,
+            token,
+            len: bytes.len(),
+        },
+        Some(mfd.as_fd()),
+    );
+}
+
+fn encode_surface(
+    surface: cairo::Surface,
+    jpeg: bool,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> Result<Vec<u8>, &'static str> {
+    let pixbuf = match cairo::ImageSurface::try_from(surface) {
+        Ok(img) => {
+            let w = img.width().max(1);
+            let h = img.height().max(1);
+            gdk::pixbuf_get_from_surface(&img, 0, 0, w, h)
+        }
+        Err(orig) => {
+            let w = fallback_w.clamp(1, 16384) as i32;
+            let h = fallback_h.clamp(1, 16384) as i32;
+            let img = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
+                .map_err(|_| "surface alloc failed")?;
+            let cr = cairo::Context::new(&img).map_err(|_| "cairo context failed")?;
+            cr.set_source_surface(&orig, 0.0, 0.0)
+                .map_err(|_| "source surface failed")?;
+            cr.paint().map_err(|_| "paint failed")?;
+            img.flush();
+            gdk::pixbuf_get_from_surface(&img, 0, 0, w, h)
+        }
+    };
+    let pb = pixbuf.ok_or("pixbuf conversion failed")?;
+    if jpeg {
+        pb.save_to_bufferv("jpeg", &[("quality", "90")])
+            .map_err(|_| "jpeg encode failed")
+    } else {
+        pb.save_to_bufferv("png", &[])
+            .map_err(|_| "png encode failed")
+    }
+}
+
+fn capture_view(
+    id: u64,
+    webview: &WebView,
+    frames: &Rc<RefCell<FrameBuffers>>,
+    token: u64,
+    jpeg: bool,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let (fallback_w, fallback_h) = frames.borrow().size();
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    webview.snapshot(
+        SnapshotRegion::Visible,
+        SnapshotOptions::NONE,
+        gio::Cancellable::NONE,
+        move |res| match res {
+            Ok(surface) => match encode_surface(surface, jpeg, fallback_w, fallback_h) {
+                Ok(bytes) => {
+                    send_blob(
+                        id,
+                        token,
+                        "web-capture",
+                        &bytes,
+                        MAX_CAPTURE_BYTES,
+                        &conn_cb,
+                        &loop_cb,
+                    );
+                }
+                Err(why) => send_blob_err(id, token, why, &conn_cb, &loop_cb),
+            },
+            Err(_) => send_blob_err(id, token, "snapshot failed", &conn_cb, &loop_cb),
+        },
+    );
+}
+
+fn read_regular_bounded(path: &std::path::Path, max_len: usize) -> Result<Vec<u8>, &'static str> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "print output missing")?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("invalid print output file");
+    }
+    let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if len == 0 || len > max_len {
+        return Err("print output empty or too large");
+    }
+    let f = std::fs::File::open(path).map_err(|_| "print output open failed")?;
+    let mut buf = Vec::with_capacity(len);
+    f.take((max_len as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| "print output read failed")?;
+    if buf.is_empty() || buf.len() > max_len {
+        return Err("print output empty or too large");
+    }
+    Ok(buf)
+}
+
+fn print_view_pdf(
+    id: u64,
+    webview: &WebView,
+    token: u64,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let dir = adblock::runtime_temp_base().join(format!("termurion-print-{}", std::process::id()));
+    if !adblock::ensure_private_dir(&dir) {
+        send_blob_err(id, token, "print directory unavailable", conn, main_loop);
+        return;
+    }
+    let seq = PRINT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pdf_path = dir.join(format!("print-{id}-{token}-{seq}.pdf"));
+    let _ = std::fs::remove_file(&pdf_path);
+
+    let settings = gtk::PrintSettings::new();
+    let uri = gdk::gio::File::for_path(&pdf_path).uri();
+    settings.set_printer("Print to File");
+    settings.set(gtk::PRINT_SETTINGS_OUTPUT_FILE_FORMAT.as_str(), Some("pdf"));
+    settings.set(gtk::PRINT_SETTINGS_OUTPUT_URI.as_str(), Some(uri.as_str()));
+
+    let print_op = PrintOperation::new(webview);
+    print_op.set_print_settings(&settings);
+
+    let op_holder = Rc::new(RefCell::new(Some(print_op.clone())));
+    let done = Rc::new(Cell::new(false));
+
+    {
+        let op_fin = op_holder.clone();
+        let done_fin = done.clone();
+        let path_fin = pdf_path.clone();
+        let conn_fin = conn.clone();
+        let loop_fin = main_loop.clone();
+        print_op.connect_finished(move |_| {
+            if done_fin.replace(true) {
+                return;
+            }
+            op_fin.borrow_mut().take();
+            let res = read_regular_bounded(&path_fin, MAX_BLOB);
+            let _ = std::fs::remove_file(&path_fin);
+            match res {
+                Ok(bytes) => send_blob(
+                    id,
+                    token,
+                    "web-print-pdf",
+                    &bytes,
+                    MAX_BLOB,
+                    &conn_fin,
+                    &loop_fin,
+                ),
+                Err(why) => send_blob_err(id, token, why, &conn_fin, &loop_fin),
+            }
+        });
+    }
+
+    {
+        let op_fail = op_holder.clone();
+        let done_fail = done.clone();
+        let path_fail = pdf_path.clone();
+        let conn_fail = conn.clone();
+        let loop_fail = main_loop.clone();
+        print_op.connect_failed(move |_, _| {
+            if done_fail.replace(true) {
+                return;
+            }
+            op_fail.borrow_mut().take();
+            let _ = std::fs::remove_file(&path_fail);
+            send_blob_err(id, token, "print failed", &conn_fail, &loop_fail);
+        });
+    }
+
+    print_op.print();
 }

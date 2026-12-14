@@ -4,9 +4,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,23 @@ pub(crate) enum PermKind {
     BasicAuth,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlobKind {
+    ResourceRead(usize),
+    Capture,
+    PrintPdf,
+}
+
+impl BlobKind {
+    fn cap(self) -> usize {
+        match self {
+            Self::ResourceRead(c) => c.min(MAX_BLOB),
+            Self::Capture => 16 * 1024 * 1024,
+            Self::PrintPdf => MAX_BLOB,
+        }
+    }
+}
+
 pub(crate) struct ViewEntry {
     pub sink: Sink,
     pub view_gate: Arc<ViewGate>,
@@ -65,6 +82,11 @@ pub(crate) struct ViewEntry {
     pub pending_perms: HashSet<(PermKind, u64)>,
     pub note_limiter: NotificationLimiter,
     pub held_notes: HashSet<u64>,
+    pub dl_limiter: PermissionLimiter,
+    pub pending_downloads: HashMap<u64, String>,
+    pub active_downloads: HashMap<u64, (PathBuf, String)>,
+    pub pending_clears: usize,
+    pub pending_ext_lists: usize,
     pub setup: ViewSetup,
     pub termurion_uri: Option<(String, Instant)>,
     pub termurion_nav: Option<u64>,
@@ -78,9 +100,10 @@ pub(crate) struct ViewEntry {
 pub(crate) struct HelperState {
     pub views: HashMap<u64, ViewEntry>,
     pending: VecDeque<PendingReq>,
-    pending_blobs: HashMap<(u64, u64), usize>,
+    pending_blobs: HashMap<(u64, u64), BlobKind>,
     pending_trees: HashSet<(u64, u64)>,
     pending_scripts: HashSet<(u64, u64)>,
+    pending_ext_adds: HashMap<(u64, u64), PathBuf>,
     pending_acks: VecDeque<(u64, u8)>,
     pending_closes: VecDeque<u64>,
 }
@@ -95,6 +118,7 @@ pub(crate) struct Helper {
     dead: AtomicBool,
     congested: AtomicBool,
     congested_probes: AtomicU32,
+    next_internal_token: AtomicU64,
     wake_write: Option<OwnedFd>,
     pub state: Mutex<HelperState>,
 }
@@ -293,6 +317,7 @@ impl Helper {
             dead: AtomicBool::new(false),
             congested: AtomicBool::new(false),
             congested_probes: AtomicU32::new(0),
+            next_internal_token: AtomicU64::new(1u64 << 63),
             wake_write: Some(wake_write),
             state: Mutex::new(HelperState::default()),
         });
@@ -366,6 +391,7 @@ impl Helper {
             dead: AtomicBool::new(false),
             congested: AtomicBool::new(false),
             congested_probes: AtomicU32::new(0),
+            next_internal_token: AtomicU64::new(1u64 << 63),
             wake_write: None,
             state: Mutex::new(HelperState::default()),
         })
@@ -373,6 +399,10 @@ impl Helper {
 
     pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn next_internal_token(&self) -> u64 {
+        self.next_internal_token.fetch_add(1, Ordering::Relaxed)
     }
 
     fn poll_writable(&self) -> bool {
@@ -447,6 +477,11 @@ impl Helper {
                     pending_perms: HashSet::new(),
                     note_limiter: NotificationLimiter::default(),
                     held_notes: HashSet::new(),
+                    dl_limiter: PermissionLimiter::default(),
+                    pending_downloads: HashMap::new(),
+                    active_downloads: HashMap::new(),
+                    pending_clears: 0,
+                    pending_ext_lists: 0,
                     setup,
                     termurion_uri: None,
                     termurion_nav: None,
@@ -494,6 +529,7 @@ impl Helper {
             st.pending_blobs.retain(|(v, _), _| *v != view);
             st.pending_trees.retain(|(v, _)| *v != view);
             st.pending_scripts.retain(|(v, _)| *v != view);
+            st.pending_ext_adds.retain(|(v, _), _| *v != view);
             st.pending_acks.retain(|(v, _)| *v != view);
             empty = st.views.is_empty();
         }
@@ -571,7 +607,7 @@ impl Helper {
             None,
             Script,
             Tree,
-            Blob(usize),
+            Blob(BlobKind),
         }
         if let Op::NotificationReport {
             report_token,
@@ -586,11 +622,95 @@ impl Helper {
         }
         let (kind_for_err, track) = match &op {
             Op::ResourceTree => (1, Track::Tree),
-            Op::ReadFrameResource { cap, .. } => (2, Track::Blob((*cap).min(MAX_BLOB))),
+            Op::ReadFrameResource { cap, .. } => (2, Track::Blob(BlobKind::ResourceRead(*cap))),
+            Op::Capture { .. } => (3, Track::Blob(BlobKind::Capture)),
+            Op::PrintPdf => (4, Track::Blob(BlobKind::PrintPdf)),
+            Op::ClearBrowsingData => {
+                let can = if let Ok(mut st) = self.state.lock()
+                    && let Some(entry) = st.views.get_mut(&view)
+                    && entry.pending_clears < MAX_PENDING_CALLS
+                {
+                    entry.pending_clears += 1;
+                    true
+                } else {
+                    false
+                };
+                if !can {
+                    self.post_event_direct(view, direct, Event::DataCleared { view, ok: false });
+                    return;
+                }
+                let msg = ToHelper::Call { view, token, op };
+                if self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())).is_err() {
+                    if let Ok(mut st) = self.state.lock()
+                        && let Some(entry) = st.views.get_mut(&view)
+                    {
+                        entry.pending_clears = entry.pending_clears.saturating_sub(1);
+                    }
+                    self.post_event_direct(view, direct, Event::DataCleared { view, ok: false });
+                }
+                return;
+            }
+            Op::ListExtensions | Op::SetExtensionEnabled { .. } | Op::RemoveExtension { .. } => {
+                let can = if let Ok(mut st) = self.state.lock()
+                    && let Some(entry) = st.views.get_mut(&view)
+                    && entry.pending_ext_lists < MAX_PENDING_CALLS
+                {
+                    entry.pending_ext_lists += 1;
+                    true
+                } else {
+                    false
+                };
+                if !can {
+                    self.post_event_direct(view, direct, Event::Extensions { view, list: Vec::new() });
+                    return;
+                }
+                let msg = ToHelper::Call { view, token, op };
+                if self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())).is_err() {
+                    if let Ok(mut st) = self.state.lock()
+                        && let Some(entry) = st.views.get_mut(&view)
+                    {
+                        entry.pending_ext_lists = entry.pending_ext_lists.saturating_sub(1);
+                    }
+                    self.post_event_direct(view, direct, Event::Extensions { view, list: Vec::new() });
+                }
+                return;
+            }
             Op::AddExtension { folder } => {
-                let path = std::path::PathBuf::from(folder);
+                let path = PathBuf::from(folder);
+                let registered = if let Ok(mut st) = self.state.lock() {
+                    if st.pending_ext_adds.len() >= MAX_PENDING_CALLS
+                        || st.pending_ext_adds.contains_key(&(view, token))
+                    {
+                        false
+                    } else {
+                        st.pending.push_back(PendingReq {
+                            at: Instant::now(),
+                            key: PendingKey::Call(view, token),
+                        });
+                        st.pending_ext_adds.insert((view, token), path.clone());
+                        true
+                    }
+                } else {
+                    false
+                };
+                if !registered {
+                    self.post_event_direct(
+                        view,
+                        direct,
+                        Event::ExtensionAdded {
+                            view,
+                            folder: path,
+                            result: Err("browser helper is busy".to_string()),
+                        },
+                    );
+                    return;
+                }
                 let msg = ToHelper::Call { view, token, op };
                 if let Err(why) = self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())) {
+                    if let Ok(mut st) = self.state.lock() {
+                        remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                        st.pending_ext_adds.remove(&(view, token));
+                    }
                     self.post_event_direct(
                         view,
                         direct,
@@ -626,8 +746,8 @@ impl Helper {
                         key: PendingKey::Call(view, token),
                     });
                     match track {
-                        Track::Blob(cap) => {
-                            st.pending_blobs.insert((view, token), cap);
+                        Track::Blob(kind) => {
+                            st.pending_blobs.insert((view, token), kind);
                         }
                         Track::Tree => {
                             st.pending_trees.insert((view, token));
@@ -643,24 +763,36 @@ impl Helper {
                 false
             };
             if !registered {
-                let ev = match kind_for_err {
-                    1 => Event::ResourceTree {
+                match kind_for_err {
+                    1 => self.post_event_direct(
                         view,
-                        token,
-                        result: Err("browser helper is busy".to_string()),
-                    },
-                    2 => Event::ResourceRead {
+                        direct,
+                        Event::ResourceTree {
+                            view,
+                            token,
+                            result: Err("browser helper is busy".to_string()),
+                        },
+                    ),
+                    2 => self.post_event_direct(
                         view,
-                        token,
-                        result: Err("browser helper is busy".to_string()),
-                    },
-                    _ => Event::ScriptDone {
+                        direct,
+                        Event::ResourceRead {
+                            view,
+                            token,
+                            result: Err("browser helper is busy".to_string()),
+                        },
+                    ),
+                    4 => crate::dlog!("webhost: browser print busy"),
+                    _ => self.post_event_direct(
                         view,
-                        token,
-                        json: Err("browser helper is busy".to_string()),
-                    },
-                };
-                self.post_event_direct(view, direct, ev);
+                        direct,
+                        Event::ScriptDone {
+                            view,
+                            token,
+                            json: Err("browser helper is busy".to_string()),
+                        },
+                    ),
+                }
                 return;
             }
         }
@@ -684,12 +816,24 @@ impl Helper {
                 }
             }
             if token != 0 || expects_reply {
-                let ev = match kind_for_err {
-                    1 => Event::ResourceTree { view, token, result: Err(why.to_string()) },
-                    2 => Event::ResourceRead { view, token, result: Err(why.to_string()) },
-                    _ => Event::ScriptDone { view, token, json: Err(why.to_string()) },
-                };
-                self.post_event_direct(view, direct, ev);
+                match kind_for_err {
+                    1 => self.post_event_direct(
+                        view,
+                        direct,
+                        Event::ResourceTree { view, token, result: Err(why.to_string()) },
+                    ),
+                    2 => self.post_event_direct(
+                        view,
+                        direct,
+                        Event::ResourceRead { view, token, result: Err(why.to_string()) },
+                    ),
+                    4 => crate::dlog!("webhost: browser print failed to send"),
+                    _ => self.post_event_direct(
+                        view,
+                        direct,
+                        Event::ScriptDone { view, token, json: Err(why.to_string()) },
+                    ),
+                }
             }
         }
     }
@@ -735,6 +879,48 @@ impl Helper {
         let _ = self.send_raw(
             &ToHelper::Answer { view, token, answer },
             fd.as_ref().map(|f| f.as_fd()),
+        );
+    }
+
+    pub(crate) fn answer_download(
+        &self,
+        view: u64,
+        token: u64,
+        id: u64,
+        valid_path: Option<(PathBuf, String)>,
+    ) {
+        let wire_path = if let Some((dest_path, path_str)) = valid_path {
+            let recorded = if let Ok(mut st) = self.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    let dl_url = entry.pending_downloads.remove(&token).unwrap_or_default();
+                    if entry.setup.downloads && id != 0 && !entry.active_downloads.contains_key(&id) {
+                        entry.active_downloads.insert(id, (dest_path, dl_url));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if recorded { Some(path_str) } else { None }
+        } else {
+            if let Ok(mut st) = self.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                entry.pending_downloads.remove(&token);
+            }
+            None
+        };
+        let _ = self.send_raw(
+            &ToHelper::Answer {
+                view,
+                token,
+                answer: AnswerWire::Download { id, path: wire_path },
+            },
+            None,
         );
     }
 
@@ -793,6 +979,7 @@ impl Helper {
             st.pending_blobs.clear();
             st.pending_trees.clear();
             st.pending_scripts.clear();
+            st.pending_ext_adds.clear();
             st.pending_acks.clear();
             st.pending_closes.clear();
             st.views
@@ -1199,6 +1386,17 @@ fn parse_probe_output(text: &str) -> Result<String, i32> {
     }
 }
 
+fn quarantine_finished(path: &Path, dl_url: &str) -> Result<(), String> {
+    let source = crate::browser_download::mark_url(dl_url);
+    if crate::inert_files::mark_strict(path, source.as_deref()).is_err() {
+        if let Ok(local) = crate::localfs::judge_io(path) {
+            let _ = crate::localfs::remove_file(&local);
+        }
+        return Err("Failed to quarantine".to_string());
+    }
+    Ok(())
+}
+
 fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
     match ev {
         EventWire::Created => {
@@ -1224,25 +1422,45 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         EventWire::Message { json, source } => (json.len() <= webhost::MAX_MESSAGE)
             .then(|| Event::Message { view, json, source: webhost::cap_url(&source).0 }),
         EventWire::ScriptDone { token, ok, text } => {
-            let expected = if let Ok(mut st) = helper.state.lock() {
-                if st.views.contains_key(&view) && st.pending_scripts.remove(&(view, token)) {
+            enum ScriptMatch {
+                Script,
+                CaptureErr,
+                Unexpected,
+            }
+            let matched = if let Ok(mut st) = helper.state.lock() {
+                if !st.views.contains_key(&view) {
+                    ScriptMatch::Unexpected
+                } else if st.pending_scripts.remove(&(view, token)) {
                     remove_pending_locked(&mut st, PendingKey::Call(view, token));
-                    true
+                    ScriptMatch::Script
+                } else if !ok
+                    && matches!(st.pending_blobs.get(&(view, token)), Some(BlobKind::Capture))
+                {
+                    st.pending_blobs.remove(&(view, token));
+                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    ScriptMatch::CaptureErr
                 } else {
-                    false
+                    ScriptMatch::Unexpected
                 }
             } else {
-                false
+                ScriptMatch::Unexpected
             };
-            if !expected {
-                crate::dlog!("webhost: dropped unsolicited script reply");
-                return None;
+            match matched {
+                ScriptMatch::Script => Some(Event::ScriptDone {
+                    view,
+                    token,
+                    json: if ok { Ok(text) } else { Err(text) },
+                }),
+                ScriptMatch::CaptureErr => Some(Event::ScriptDone {
+                    view,
+                    token,
+                    json: Err(text),
+                }),
+                ScriptMatch::Unexpected => {
+                    crate::dlog!("webhost: dropped unsolicited script reply");
+                    None
+                }
             }
-            Some(Event::ScriptDone {
-                view,
-                token,
-                json: if ok { Ok(text) } else { Err(text) },
-            })
         }
         EventWire::NewWindow { url } => {
             let mut st = helper.state.lock().ok()?;
@@ -1265,7 +1483,18 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         }),
         EventWire::ExternalUri { url, user } => Some(Event::ExternalUri { view, url: webhost::cap_url(&url).0, user }),
         EventWire::Refused { url, user } => Some(Event::Refused { view, url: webhost::cap_url(&url).0, user }),
-        EventWire::DataCleared { ok } => Some(Event::DataCleared { view, ok }),
+        EventWire::DataCleared { ok } => {
+            let expected = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+                && entry.pending_clears > 0
+            {
+                entry.pending_clears -= 1;
+                true
+            } else {
+                false
+            };
+            expected.then_some(Event::DataCleared { view, ok })
+        }
         EventWire::FrameCreated { frame, name } => {
             if let Ok(mut st) = helper.state.lock() {
                 if let Some(entry) = st.views.get_mut(&view) {
@@ -1413,25 +1642,100 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                 challenge: webhost::cap_note_body(&challenge),
             })
         }
-        EventWire::DownloadStarting { token, url, total } => Some(Event::DownloadStarting {
-            view,
-            token,
-            url: webhost::cap_url(&url).0,
-            total,
-        }),
-        EventWire::DownloadProgress { id, received, total } => {
-            Some(Event::DownloadProgress { view, id, received, total })
+        EventWire::DownloadStarting { token, url, total } => {
+            let capped = webhost::cap_url(&url).0;
+            let outcome = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                if !entry.setup.downloads {
+                    Err(false)
+                } else if entry.pending_downloads.contains_key(&token)
+                    || entry.pending_downloads.len() >= 64
+                    || !entry.dl_limiter.allow(
+                        Instant::now(),
+                        entry.pending_downloads.len() + entry.active_downloads.len(),
+                    )
+                {
+                    Err(true)
+                } else {
+                    entry.pending_downloads.insert(token, capped.clone());
+                    Ok(())
+                }
+            } else {
+                return None;
+            };
+            match outcome {
+                Ok(()) => Some(Event::DownloadStarting { view, token, url: capped, total }),
+                Err(notify_refused) => {
+                    let _ = helper.send_raw(
+                        &ToHelper::Answer {
+                            view,
+                            token,
+                            answer: AnswerWire::Download { id: 0, path: None },
+                        },
+                        None,
+                    );
+                    notify_refused.then_some(Event::DownloadRefused { view })
+                }
+            }
         }
-        EventWire::DownloadDone { id, ok, why } => Some(Event::DownloadDone {
-            view,
-            id,
-            result: if ok {
-                Ok(())
+        EventWire::DownloadProgress { id, received, total } => {
+            let active = helper.state.lock().is_ok_and(|st| {
+                st.views
+                    .get(&view)
+                    .is_some_and(|e| e.active_downloads.contains_key(&id))
+            });
+            active.then_some(Event::DownloadProgress { view, id, received, total })
+        }
+        EventWire::DownloadDone { id, ok, why } => {
+            let tracked = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                entry.active_downloads.remove(&id)
+            } else {
+                None
+            };
+            let Some((dest_path, dl_url)) = tracked else {
+                return None;
+            };
+            let result = if ok {
+                quarantine_finished(&dest_path, &dl_url)
             } else {
                 Err(why.unwrap_or_else(|| "download failed".to_string()))
-            },
-        }),
+            };
+            Some(Event::DownloadDone { view, id, result })
+        }
         EventWire::DownloadRefused => Some(Event::DownloadRefused { view }),
+        EventWire::Extensions { list } => {
+            let expected = if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+                && entry.pending_ext_lists > 0
+            {
+                entry.pending_ext_lists -= 1;
+                true
+            } else {
+                false
+            };
+            expected.then_some(Event::Extensions { view, list })
+        }
+        EventWire::ExtensionAdded { token, ok, id, name, why } => {
+            let folder = if let Ok(mut st) = helper.state.lock() {
+                if st.views.contains_key(&view) {
+                    let removed = st.pending_ext_adds.remove(&(view, token));
+                    if removed.is_some() {
+                        remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    }
+                    removed
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let folder = folder?;
+            let result = if ok { Ok((id, name)) } else { Err(why) };
+            Some(Event::ExtensionAdded { view, folder, result })
+        }
         EventWire::WorldMessage { frame, origin, payload } => (payload.len() <= webhost::MAX_MESSAGE)
             .then(|| Event::WorldMessage {
                 view,
@@ -1475,21 +1779,35 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             Some(Event::ResourceTree { view, token, result })
         }
         EventWire::ResourceReadFailed { token, why } => {
-            let expected = if let Ok(mut st) = helper.state.lock() {
-                if st.views.contains_key(&view) && st.pending_blobs.remove(&(view, token)).is_some() {
-                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
-                    true
+            let kind = if let Ok(mut st) = helper.state.lock() {
+                if st.views.contains_key(&view) {
+                    let k = st.pending_blobs.remove(&(view, token));
+                    if k.is_some() {
+                        remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    }
+                    k
                 } else {
-                    false
+                    None
                 }
             } else {
-                false
+                None
             };
-            if !expected {
-                crate::dlog!("webhost: dropped unsolicited blob failure");
-                return None;
+            match kind {
+                Some(BlobKind::ResourceRead(_)) => {
+                    Some(Event::ResourceRead { view, token, result: Err(why) })
+                }
+                Some(BlobKind::Capture) => {
+                    Some(Event::ScriptDone { view, token, json: Err(why) })
+                }
+                Some(BlobKind::PrintPdf) => {
+                    crate::dlog!("webhost: browser print failed");
+                    None
+                }
+                None => {
+                    crate::dlog!("webhost: dropped unsolicited blob failure");
+                    None
+                }
             }
-            Some(Event::ResourceRead { view, token, result: Err(why) })
         }
     }
 }
@@ -1563,23 +1881,23 @@ pub(crate) fn process_helper_packet(
                 helper.fail_all_views("helper protocol order");
                 return false;
             }
-            let cap = if let Ok(mut st) = helper.state.lock() {
+            let kind = if let Ok(mut st) = helper.state.lock() {
                 if !st.views.contains_key(&view) {
                     None
-                } else if let Some(cap) = st.pending_blobs.remove(&(view, token)) {
+                } else if let Some(kind) = st.pending_blobs.remove(&(view, token)) {
                     remove_pending_locked(&mut st, PendingKey::Call(view, token));
-                    Some(cap)
+                    Some(kind)
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let Some(cap) = cap else {
+            let Some(kind) = kind else {
                 crate::dlog!("web blob dropped: view {} unexpected", view);
                 return true;
             };
-            if len > cap || len > MAX_BLOB {
+            if len > kind.cap() || len > MAX_BLOB {
                 crate::dlog!("web blob dropped: view {} over cap", view);
                 return true;
             }
@@ -1595,7 +1913,38 @@ pub(crate) fn process_helper_packet(
                 crate::dlog!("web blob dropped: view {} missing fd", view);
                 Err("missing resource blob".to_string())
             };
-            helper.post_event(view, Event::ResourceRead { view, token, result });
+            match kind {
+                BlobKind::ResourceRead(_) => {
+                    helper.post_event(view, Event::ResourceRead { view, token, result });
+                }
+                BlobKind::Capture => {
+                    let json = result.map(|bytes| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    });
+                    helper.post_event(view, Event::ScriptDone { view, token, json });
+                }
+                BlobKind::PrintPdf => {
+                    if let Ok(bytes) = result
+                        && bytes.starts_with(b"%PDF-")
+                    {
+                        let _ = std::thread::Builder::new()
+                            .name("web-gtk-print".into())
+                            .spawn(move || {
+                                let mut setup = crate::platform::linux::print::Setup::default();
+                                if crate::platform::linux::print::print_pdf(
+                                    "Web Page",
+                                    &mut setup,
+                                    &bytes,
+                                )
+                                .is_err()
+                                {
+                                    crate::rlog!("webhost: browser print failed");
+                                }
+                            });
+                    }
+                }
+            }
             true
         }
         FromHelper::Event { view, ev } => {

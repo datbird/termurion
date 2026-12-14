@@ -1,5 +1,9 @@
 #[cfg(target_os = "linux")]
+mod adblock;
+#[cfg(target_os = "linux")]
 mod conn;
+#[cfg(target_os = "linux")]
+mod downloads;
 #[cfg(target_os = "linux")]
 mod env;
 #[cfg(target_os = "linux")]
@@ -41,7 +45,7 @@ pub(crate) fn send_packet(
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::{conn, env, input, perms, policy, schemes, view};
+    use crate::{conn, downloads, env, input, perms, policy, schemes, view};
 
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -272,7 +276,7 @@ mod linux {
                 scale,
             } => {
                 let p = proxy.as_ref().map(|(h, port)| (h.as_str(), *port));
-                let created = Env::new(store, data_dir.as_deref(), ephemeral, p, scale);
+                let created = Env::new(env, store, data_dir.as_deref(), ephemeral, p, scale);
                 state.borrow_mut().envs.insert(env, created);
                 true
             }
@@ -324,14 +328,20 @@ mod linux {
                     st.views.get(&view).map(|v| {
                         (
                             v.webview.clone(),
+                            v.data_manager.clone(),
                             v.host.clone(),
                             v.frames.clone(),
                             v.perms.clone(),
+                            v.downloads.clone(),
+                            v.adblock.clone(),
                         )
                     })
                 };
-                if let Some((wv, host, frames, perms)) = target {
-                    View::call(view, &host, &wv, &frames, &perms, token, op, conn, main_loop);
+                if let Some((wv, dm, host, frames, perms, dl, ab)) = target {
+                    View::call(
+                        view, &host, &wv, &dm, &frames, &perms, &dl, &ab, token, op, fd, conn,
+                        main_loop,
+                    );
                 }
                 true
             }
@@ -345,11 +355,16 @@ mod linux {
             ToHelper::Answer { view, token, answer } => {
                 let target = {
                     let st = state.borrow();
-                    st.views
-                        .get(&view)
-                        .map(|v| (v.policy.clone(), v.perms.clone(), v.schemes.clone()))
+                    st.views.get(&view).map(|v| {
+                        (
+                            v.policy.clone(),
+                            v.perms.clone(),
+                            v.schemes.clone(),
+                            v.downloads.clone(),
+                        )
+                    })
                 };
-                if let Some((pol, prms, sch)) = target {
+                if let Some((pol, prms, sch, dls)) = target {
                     match answer {
                         AnswerWire::Policy { act } => {
                             policy::answer_policy(view, &pol, token, act, conn, main_loop);
@@ -364,6 +379,17 @@ mod linux {
                         }
                         AnswerWire::BasicAuth { credentials } => {
                             perms::answer_basic_auth(&prms, &pol, token, credentials);
+                        }
+                        AnswerWire::Download { id, path } => {
+                            downloads::answer_download(
+                                &dls,
+                                view,
+                                token,
+                                id,
+                                path.as_deref(),
+                                conn,
+                                main_loop,
+                            );
                         }
                         _ => {}
                     }

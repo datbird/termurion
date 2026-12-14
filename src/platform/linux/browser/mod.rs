@@ -851,11 +851,12 @@ impl WebEngine for WebView {
     }
 
     fn add_extension(&self, folder: &Path) {
+        let token = self.helper.next_internal_token();
         self.send_call_op(
-            0,
+            token,
             Op::AddExtension { folder: folder.to_string_lossy().into_owned() },
             None,
-            false,
+            true,
         );
     }
 
@@ -905,7 +906,8 @@ impl WebEngine for WebView {
     }
 
     fn print_ui(&self) {
-        self.send_call_op(0, Op::PrintPdf, None, false);
+        let token = self.helper.next_internal_token();
+        self.send_call_op(token, Op::PrintPdf, None, true);
     }
 
     fn answer_context_menu(&self, token: u64, entries: Vec<MenuEntry>) {
@@ -943,9 +945,18 @@ impl WebEngine for WebView {
     }
 
     fn answer_download(&self, token: u64, id: u64, path: Option<&Path>) {
-        let path = path.map(|p| p.to_string_lossy().into_owned());
-        self.helper
-            .send_answer(self.id, token, AnswerWire::Download { id, path }, None);
+        let valid_path = path.and_then(|p| {
+            if !p.is_absolute() {
+                return None;
+            }
+            let s = p.to_str()?;
+            if s.contains('\0') {
+                return None;
+            }
+            crate::localfs::LocalPath::judge(p)?;
+            Some((p.to_path_buf(), s.to_string()))
+        });
+        self.helper.answer_download(self.id, token, id, valid_path);
     }
 
     fn cancel_download(&self, id: u64) {
@@ -2119,5 +2130,218 @@ mod tests {
             }
             other => panic!("unexpected scheme answer: {other:?}"),
         }
+    }
+
+    #[test]
+    fn capture_blob_posts_base64_script_done() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper.clone(), 11, tx);
+        let mut hello_ok = true;
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+
+        view.capture_png(55);
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv");
+
+        let png = b"\x89PNG\r\n\x1a\nfake";
+        let mfd = termurion_web_ipc::memfd_unsealed("cap", png.len()).expect("memfd");
+        unsafe {
+            libc::write(std::os::fd::AsRawFd::as_raw_fd(&mfd), png.as_ptr().cast(), png.len());
+        }
+        termurion_web_ipc::seal_ro(mfd.as_fd()).expect("seal_ro");
+
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Blob { view: 11, token: 55, len: png.len() },
+            vec![mfd],
+        ));
+        use base64::Engine as _;
+        let want = base64::engine::general_purpose::STANDARD.encode(png);
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ScriptDone { view: 11, token: 55, json: Ok(want) })
+        );
+    }
+
+    #[test]
+    fn download_done_applies_quarantine_to_parent_tracked_path() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("linux-browser-dl-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("dl-{}.bin", std::process::id()));
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test_with_setup(
+            helper.clone(),
+            12,
+            tx,
+            KeyGate::default(),
+            ViewSetup { downloads: true, ..ViewSetup::default() },
+        );
+        let mut hello_ok = true;
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+
+        // Unsolicited DownloadDone must be dropped.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 12,
+                ev: termurion_web_ipc::EventWire::DownloadDone { id: 99, ok: true, why: None },
+            },
+            Vec::new(),
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // DownloadStarting -> answer_download -> DownloadDone applies origin xattr.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 12,
+                ev: termurion_web_ipc::EventWire::DownloadStarting {
+                    token: 3,
+                    url: "https://dl.example.test/app.bin".into(),
+                    total: Some(5),
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(matches!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::DownloadStarting { view: 12, token: 3, .. })
+        ));
+
+        view.answer_download(3, 8, Some(&file));
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv");
+
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 12,
+                ev: termurion_web_ipc::EventWire::DownloadDone { id: 8, ok: true, why: None },
+            },
+            Vec::new(),
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::DownloadDone { view: 12, id: 8, result: Ok(()) })
+        );
+
+        let c_path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        let c_attr = std::ffi::CString::new("user.xdg.origin.url").unwrap();
+        let mut xbuf = [0u8; 256];
+        let xlen = unsafe {
+            libc::getxattr(c_path.as_ptr(), c_attr.as_ptr(), xbuf.as_mut_ptr().cast(), xbuf.len())
+        };
+        let _ = std::fs::remove_file(&file);
+        if xlen >= 0 {
+            assert_eq!(
+                std::str::from_utf8(&xbuf[..xlen as usize]).unwrap(),
+                "https://dl.example.test/app.bin"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_data_and_extensions_round_trip() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper.clone(), 13, tx);
+        let mut hello_ok = true;
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+
+        // Unsolicited DataCleared / Extensions / ExtensionAdded are dropped.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 13,
+                ev: termurion_web_ipc::EventWire::DataCleared { ok: true },
+            },
+            Vec::new(),
+        ));
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 13,
+                ev: termurion_web_ipc::EventWire::Extensions { list: Vec::new() },
+            },
+            Vec::new(),
+        ));
+        assert!(rx.try_recv().is_err());
+
+        view.clear_browsing_data();
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv clear");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 13,
+                ev: termurion_web_ipc::EventWire::DataCleared { ok: true },
+            },
+            Vec::new(),
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::DataCleared { view: 13, ok: true })
+        );
+
+        view.add_extension(Path::new("/tmp/ext"));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv add_ext")
+            .expect("add_ext packet");
+        let tok = match termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode") {
+            termurion_web_ipc::ToHelper::Call { token, .. } => token,
+            other => panic!("unexpected call: {other:?}"),
+        };
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 13,
+                ev: termurion_web_ipc::EventWire::ExtensionAdded {
+                    token: tok,
+                    ok: false,
+                    id: String::new(),
+                    name: String::new(),
+                    why: "Browser extensions are not available on Linux yet".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ExtensionAdded {
+                view: 13,
+                folder: PathBuf::from("/tmp/ext"),
+                result: Err("Browser extensions are not available on Linux yet".into()),
+            })
+        );
+
+        view.list_extensions();
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv list");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 13,
+                ev: termurion_web_ipc::EventWire::Extensions { list: Vec::new() },
+            },
+            Vec::new(),
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::Extensions { view: 13, list: Vec::new() })
+        );
     }
 }

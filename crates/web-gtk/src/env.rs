@@ -9,6 +9,8 @@ use webkit2gtk::{
     WebsiteDataManager, WebsiteDataManagerExt,
 };
 
+use crate::adblock::AdblockState;
+use crate::downloads::DownloadRegistry;
 use crate::schemes::SchemeRegistry;
 
 /// Validates and formats a proxy `(host, port)` into an `http://` URI, rejecting empty hosts,
@@ -35,14 +37,17 @@ pub fn format_proxy_uri(host: &str, port: u16) -> Option<String> {
 
 pub struct Env {
     pub context: WebContext,
-    pub _data_manager: WebsiteDataManager,
+    pub data_manager: WebsiteDataManager,
     pub _store: StoreWire,
     pub _scale: u32,
     pub schemes: Rc<RefCell<SchemeRegistry>>,
+    pub downloads: Rc<RefCell<DownloadRegistry>>,
+    pub adblock: Rc<RefCell<AdblockState>>,
 }
 
 impl Env {
     pub fn new(
+        env_id: u32,
         store: StoreWire,
         data_dir: Option<&str>,
         ephemeral: bool,
@@ -50,7 +55,8 @@ impl Env {
         scale: u32,
     ) -> Self {
         let valid_dir = data_dir.filter(|d| !d.is_empty() && !d.contains('\0'));
-        let data_manager = if ephemeral || !matches!(store, StoreWire::Browser) || valid_dir.is_none() {
+        let is_persistent_browser = !ephemeral && matches!(store, StoreWire::Browser) && valid_dir.is_some();
+        let data_manager = if !is_persistent_browser {
             WebsiteDataManager::new_ephemeral()
         } else {
             let dir = valid_dir.unwrap();
@@ -75,12 +81,16 @@ impl Env {
             context.set_cache_model(CacheModel::DocumentViewer);
         }
 
+        let adblock_dir = is_persistent_browser.then(|| Path::new(valid_dir.unwrap()));
+
         Self {
             context,
-            _data_manager: data_manager,
+            data_manager,
             _store: store,
             _scale: scale,
             schemes: Rc::new(RefCell::new(SchemeRegistry::new())),
+            downloads: Rc::new(RefCell::new(DownloadRegistry::new())),
+            adblock: Rc::new(RefCell::new(AdblockState::new(adblock_dir, env_id))),
         }
     }
 }

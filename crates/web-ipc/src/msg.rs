@@ -432,6 +432,8 @@ pub enum EventWire {
     DownloadProgress { id: u64, received: u64, total: Option<u64> },
     DownloadDone { id: u64, ok: bool, why: Option<String> },
     DownloadRefused,
+    Extensions { list: Vec<(String, String, bool)> },
+    ExtensionAdded { token: u64, ok: bool, id: String, name: String, why: String },
     WorldMessage { frame: Option<u64>, origin: String, payload: String },
     WorldFrame { frame: Option<u64>, alive: bool },
     WorldReset,
@@ -863,6 +865,21 @@ fn validate_event(ev: &EventWire) -> Result<(), DecodeError> {
                 check_len(w, MAX_WHY, "why")?;
             }
             Ok(())
+        }
+        EventWire::Extensions { list } => {
+            if list.len() > 64 {
+                return Err(DecodeError::Bound("extensions"));
+            }
+            for (id, name, _) in list {
+                check_len(id, 128, "ext_id")?;
+                check_len(name, MAX_NAME, "ext_name")?;
+            }
+            Ok(())
+        }
+        EventWire::ExtensionAdded { id, name, why, .. } => {
+            check_len(id, 128, "ext_id")?;
+            check_len(name, MAX_NAME, "ext_name")?;
+            check_len(why, MAX_WHY, "why")
         }
         EventWire::WorldMessage { origin, payload, .. } => {
             check_len(origin, MAX_URL, "origin")?;

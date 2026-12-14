@@ -726,14 +726,12 @@ pub fn page_setup(_owner: isize, setup: &mut Setup) {
     let _ = portal_prepare_print(&conn, &owner, "Page Setup", setup);
 }
 
-/// Renders rows to PDF 1.4 and submits to XDG Print Portal, falling back to `/usr/bin/lp`.
-#[allow(clippy::too_many_arguments)]
-pub fn print(_owner: isize, setup: &mut Setup, title: &str, rows: &mut [Row], black_and_white: &mut bool, cols: usize, _family: &str, size_pt: f32) -> Result<bool, String> {
-    if *black_and_white {
-        crate::print::black_and_white(rows);
+/// Submits pre-rendered PDF bytes to XDG Print Portal, falling back to `/usr/bin/lp`.
+pub fn print_pdf(title: &str, setup: &mut Setup, pdf_bytes: &[u8]) -> Result<bool, String> {
+    if !pdf_bytes.starts_with(b"%PDF-") {
+        return Err("Invalid PDF document".to_string());
     }
-    let pdf_bytes = render_pdf(title, rows, cols, size_pt, setup);
-    let temp = TempPdf::create(&pdf_bytes)?;
+    let temp = TempPdf::create(pdf_bytes)?;
     let ro_file = temp.open_read_only()?;
     match try_portal_print(title, setup, ro_file) {
         PortalOutcome::Printed => Ok(true),
@@ -741,6 +739,16 @@ pub fn print(_owner: isize, setup: &mut Setup, title: &str, rows: &mut [Row], bl
         PortalOutcome::Failed(e) => Err(e),
         PortalOutcome::Unavailable => run_lp(title, setup.landscape, temp.path.path()),
     }
+}
+
+/// Renders rows to PDF 1.4 and submits to XDG Print Portal, falling back to `/usr/bin/lp`.
+#[allow(clippy::too_many_arguments)]
+pub fn print(_owner: isize, setup: &mut Setup, title: &str, rows: &mut [Row], black_and_white: &mut bool, cols: usize, _family: &str, size_pt: f32) -> Result<bool, String> {
+    if *black_and_white {
+        crate::print::black_and_white(rows);
+    }
+    let pdf_bytes = render_pdf(title, rows, cols, size_pt, setup);
+    print_pdf(title, setup, &pdf_bytes)
 }
 
 #[cfg(test)]
@@ -754,6 +762,13 @@ mod tests {
             runs: vec![Run { text: text.to_string(), fg, bg, bold, italic, underline, link: None, default_bg: false }],
             hard_end: true,
         }
+    }
+
+    #[test]
+    fn print_pdf_rejects_non_pdf_bytes() {
+        let mut setup = Setup::default();
+        let err = print_pdf("Web Page", &mut setup, b"not a pdf").unwrap_err();
+        assert_eq!(err, "Invalid PDF document");
     }
 
     #[test]
