@@ -1203,7 +1203,7 @@ mod tests {
         std::fs::write(td.path().join("termurion-web-gtk"), b"").unwrap();
         assert!(available_at(td.path()).is_ok());
         assert_eq!(webhost::runtime_outcome(Err(-1)), Runtime::Missing);
-        let text = crate::app::missing_runtime_banner_text(
+        let text = crate::app::browser_app::missing_runtime_banner_text(
             available_at(td.path()),
             missing_runtime_text(),
         );
@@ -1861,7 +1861,7 @@ mod tests {
             guard_local_schemes: true,
             redirect_file_urls: true,
             nav_gate: Some(Arc::clone(&nav_gate)),
-            ..ViewSetup::default()
+            ..Default::default()
         };
         let view = WebView::for_test_with_setup(helper.clone(), 7, tx, KeyGate::default(), setup);
         let mut hello_ok = true;
@@ -2060,7 +2060,7 @@ mod tests {
             8,
             tx,
             KeyGate::default(),
-            ViewSetup { new_windows: true, ..ViewSetup::default() },
+            ViewSetup { new_windows: true, ..Default::default() },
         );
         let mut hello_ok = true;
         let mut buf = [0u8; MAX_PACKET];
@@ -2182,7 +2182,7 @@ mod tests {
             12,
             tx,
             KeyGate::default(),
-            ViewSetup { downloads: true, ..ViewSetup::default() },
+            ViewSetup { downloads: true, ..Default::default() },
         );
         let mut hello_ok = true;
         let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];

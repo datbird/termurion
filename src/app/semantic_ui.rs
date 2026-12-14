@@ -932,6 +932,7 @@ mod tests {
         ("platform/windows/provision.rs", "run_watched", "the scripts' Python setup steps"),
         ("platform/unix/provision.rs", "run_watched", "the scripts' Python setup steps on Unix"),
         ("platform/linux/print.rs", "run_lp", "runs the system /usr/bin/lp or /bin/lp with a sanitized title and Termurion's own temp PDF file; never pane text"),
+        ("platform/linux/browser/helper.rs", "build_helper_command", "launches Termurion's own termurion-web-gtk helper binary beside current_exe(), with scrubbed env and fixed scale; never pane text"),
         ("update_fetch_win.rs", "fetch", "curl.exe from System32 with Termurion's own fixed arguments (update::fetch_args), https only"),
         ("platform/unix/update_fetch.rs", "fetch", "the system curl (/usr/bin or /bin, never PATH) with Termurion's own fixed arguments (update::fetch_args), https only"),
         ("app/tips_app.rs", "tip_learn_more", "a URL from the static tips, a fixed https page, through guard_open"),

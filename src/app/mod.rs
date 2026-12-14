@@ -176,10 +176,7 @@ mod metrics_ui;
 mod git_ui;
 mod toolbelt_ui;
 mod tool_web_ui;
-mod browser_app;
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use browser_app::missing_runtime_banner_text;
+pub(crate) mod browser_app;
 mod link_scheme_app;
 mod browser_find_app;
 mod browser_copymode_app;

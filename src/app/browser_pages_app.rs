@@ -666,7 +666,14 @@ mod tests {
         assert!(reset.contains("bv.page_root = None") && reset.contains("bv.page_url = None"));
         let router = &scripts[scripts.find("pub(super) fn browser_message").unwrap()..];
         let router = &router[..router.find("match r.handler.as_str()").unwrap()];
-        assert!(router.contains("b.page_root.is_some()") && router.contains("r.source") && router.contains("\"iterm2-file\" | \"iterm2-ssh\"") && router.contains("return;"), "dropped by pane state and by the message's own source");
+        assert!(
+            router.contains("b.page_root.is_some()")
+                && router.contains("source_reaches_no_handler(&r.source)")
+                && router.contains("return;")
+                && super::browser_scripts_app::source_reaches_no_handler("iterm2-file:///x")
+                && super::browser_scripts_app::source_reaches_no_handler("iterm2-ssh://h/x"),
+            "dropped by pane state and by the message's own source"
+        );
         // The root is set on the commit (the Source event), never at the start (Task 1 review, I1).
         let start_fn = &prod()[prod().find("pub(super) fn browser_page_starting").unwrap()..prod().find("pub(super) fn browser_page_nav_committed").unwrap()];
         assert!(!start_fn.contains("page_root ="), "a start sets the pending navigation only");

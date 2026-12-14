@@ -651,12 +651,6 @@ macro_rules! rlog {
 pub use crate::platform::log_store::{log_dirs, log_dirs_with, save, save_private};
 
 #[cfg(test)]
-pub(crate) fn global_guard() -> std::sync::MutexGuard<'static, ()> {
-    static G: Mutex<()> = Mutex::new(());
-    G.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -668,7 +662,8 @@ mod tests {
 
     /// The process-wide log is shared by tests that start it.
     pub(crate) fn global_guard() -> std::sync::MutexGuard<'static, ()> {
-        super::global_guard()
+        static G: Mutex<()> = Mutex::new(());
+        G.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A fake disk: records each call, and fails on request.
@@ -1301,3 +1296,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir.path());
     }
 }
+
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use tests::global_guard;
