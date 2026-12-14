@@ -79,29 +79,31 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file is left");
     }
 
-    /// Every direct dependency in Cargo.toml has its license in the list.
-    #[test]
-    fn every_dependency_is_listed() {
-        let manifest: toml::Table = toml::from_str(include_str!("../Cargo.toml")).unwrap();
-        // The list is built from this target's tree, so only this target's crates are checked
-        // (a macOS-only crate is not in a Windows build, and the other way round).
-        let applies = |key: &str| match key.strip_prefix("cfg").and_then(|k| k.strip_prefix('(')).and_then(|k| k.strip_suffix(')')).unwrap_or(key) {
+    fn target_applies(key: &str) -> bool {
+        match key.strip_prefix("cfg").and_then(|k| k.strip_prefix('(')).and_then(|k| k.strip_suffix(')')).unwrap_or(key) {
             "windows" => crate::platform::IS_WINDOWS,
             "unix" => !crate::platform::IS_WINDOWS,
             "target_os = \"macos\"" => crate::platform::OS_NAME == "macOS",
+            "target_os = \"linux\"" => crate::platform::OS_NAME == "Linux",
             "all(unix, not(target_os = \"macos\"))" => crate::platform::OS_NAME == "Linux",
             "any(windows, target_os = \"macos\")" => crate::platform::IS_WINDOWS || crate::platform::OS_NAME == "macOS",
             "not(target_os = \"macos\")" => crate::platform::OS_NAME != "macOS",
             other => panic!("teach this test the target {other}"),
-        };
-        let targets = manifest.get("target").and_then(|t| t.as_table()).into_iter().flat_map(|t| t.iter()).filter(|(key, _)| applies(key)).filter_map(|(_, v)| v.as_table());
+        }
+    }
+
+    fn check_manifest_licenses(manifest_toml: &str, min_linux_or_all: usize) {
+        let manifest: toml::Table = toml::from_str(manifest_toml).unwrap();
+        // The list is built from this target's tree, so only this target's crates are checked
+        // (a macOS-only crate is not in a Windows build, and the other way round).
+        let targets = manifest.get("target").and_then(|t| t.as_table()).into_iter().flat_map(|t| t.iter()).filter(|(key, _)| target_applies(key)).filter_map(|(_, v)| v.as_table());
         let mut names = Vec::new();
         for table in std::iter::once(&manifest).chain(targets) {
             if let Some(d) = table.get("dependencies").and_then(|d| d.as_table()) {
                 names.extend(d.keys().cloned());
             }
         }
-        assert!(names.len() > 10, "the scan found {} dependencies", names.len());
+        assert!(names.len() >= min_linux_or_all, "the scan found {} dependencies", names.len());
         let all = text();
         let lock = include_str!("../Cargo.lock");
         for n in names {
@@ -110,6 +112,19 @@ mod tests {
                 assert!(all.contains(&format!("\n{n} ")) || all.starts_with(&format!("{n} ")), "{n} has no license entry");
             }
         }
+    }
+
+    /// Every direct dependency in Cargo.toml has its license in the list.
+    #[test]
+    fn every_dependency_is_listed() {
+        check_manifest_licenses(include_str!("../Cargo.toml"), 11);
+    }
+
+    /// Every direct dependency of the Linux WebKitGTK helper crate has its license in the list.
+    #[test]
+    fn helper_dependencies_are_listed() {
+        let min = if crate::platform::OS_NAME == "Linux" { 5 } else { 0 };
+        check_manifest_licenses(include_str!("../crates/web-gtk/Cargo.toml"), min);
     }
 
     /// `AD:3735-3741`, `ThirdParty/Licenses.txt`: a header line, then the text.

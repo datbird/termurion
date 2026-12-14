@@ -1,0 +1,23 @@
+[package]
+name = "termurion-web-gtk"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "termurion-web-gtk"
+path = "src/main.rs"
+
+[[test]]
+name = "live"
+harness = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cairo-rs = "0.18"
+gdk = "0.18"
+glib = "0.18"
+gtk = "0.18"
+libc = "0.2"
+termurion-web-ipc = { path = "../web-ipc" }
+webkit2gtk = { version = "2.0", features = ["v2_40"] }

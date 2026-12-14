@@ -1,0 +1,400 @@
+#[cfg(target_os = "linux")]
+mod conn;
+#[cfg(target_os = "linux")]
+mod env;
+#[cfg(target_os = "linux")]
+mod frames;
+#[cfg(target_os = "linux")]
+mod input;
+#[cfg(target_os = "linux")]
+mod view;
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    std::process::exit(linux::run());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn schedule_out_flush(
+    conn: &std::rc::Rc<std::cell::RefCell<conn::Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    linux::schedule_out_flush(conn, main_loop);
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use crate::{conn, env, input, view};
+
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use termurion_web_ipc::{
+        EventWire, FromHelper, MAX_VIEWS, PROTO, ToHelper, check_hello,
+    };
+
+    use conn::{Conn, RecvOutcome, SendOutcome};
+    use env::Env;
+    use view::View;
+
+    pub fn probe_version_ok(major: u32, minor: u32) -> bool {
+        (major, minor) >= (2, 40)
+    }
+
+    fn webkit_version() -> (u32, u32, u32) {
+        unsafe {
+            (
+                webkit2gtk::ffi::webkit_get_major_version(),
+                webkit2gtk::ffi::webkit_get_minor_version(),
+                webkit2gtk::ffi::webkit_get_micro_version(),
+            )
+        }
+    }
+
+    pub fn schedule_out_flush(conn: &Rc<RefCell<Conn>>, main_loop: &glib::MainLoop) {
+        let raw_fd = {
+            let mut c = conn.borrow_mut();
+            if !c.has_pending_out() || c.out_watch_active {
+                return;
+            }
+            c.out_watch_active = true;
+            c.raw_fd()
+        };
+        let conn_out = conn.clone();
+        let loop_out = main_loop.clone();
+        glib::unix_fd_add_local(raw_fd, glib::IOCondition::OUT, move |_fd, _cond| {
+            let mut c = conn_out.borrow_mut();
+            if c.flush() == SendOutcome::Closed {
+                c.out_watch_active = false;
+                loop_out.quit();
+                return glib::ControlFlow::Break;
+            }
+            if c.has_pending_out() {
+                glib::ControlFlow::Continue
+            } else {
+                c.out_watch_active = false;
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    struct AppState {
+        greeted: bool,
+        exit_code: i32,
+        envs: HashMap<u32, Env>,
+        views: HashMap<u64, View>,
+    }
+
+    impl AppState {
+        fn new() -> Self {
+            Self {
+                greeted: false,
+                exit_code: 0,
+                envs: HashMap::new(),
+                views: HashMap::new(),
+            }
+        }
+    }
+
+    pub fn run() -> i32 {
+        let mut args = std::env::args().skip(1);
+        if let Some(arg) = args.next() {
+            if arg == "--probe" && args.next().is_none() {
+                let (major, minor, micro) = webkit_version();
+                println!("webkit {major}.{minor}.{micro}");
+                return if probe_version_ok(major, minor) { 0 } else { 3 };
+            }
+            return 2;
+        }
+
+        let parent_pid = unsafe { libc::getppid() };
+        if parent_pid <= 0 || conn::verify_parent_socket(3, parent_pid as u32).is_err() {
+            return 1;
+        }
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+            return 1;
+        }
+        if unsafe { libc::getppid() } != parent_pid {
+            return 1;
+        }
+        if !conn::harden_fd3(3) {
+            return 1;
+        }
+        conn::close_fds_above_3();
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        }
+
+        if gtk::init().is_err() {
+            return 2;
+        }
+
+        let main_loop = glib::MainLoop::new(None, false);
+        let conn = Rc::new(RefCell::new(unsafe { Conn::from_raw_fd3(3) }));
+        let state = Rc::new(RefCell::new(AppState::new()));
+
+        let webkit = webkit_version();
+        if conn.borrow_mut().send(
+            &FromHelper::Hello {
+                proto: PROTO,
+                webkit,
+            },
+            None,
+        ) == SendOutcome::Closed
+        {
+            return 0;
+        }
+
+        {
+            let state_to = state.clone();
+            let loop_to = main_loop.clone();
+            glib::timeout_add_local_once(Duration::from_secs(5), move || {
+                let mut st = state_to.borrow_mut();
+                if !st.greeted {
+                    st.exit_code = 4;
+                    st.views.clear();
+                    loop_to.quit();
+                }
+            });
+        }
+
+        {
+            let conn_io = conn.clone();
+            let state_io = state.clone();
+            let loop_io = main_loop.clone();
+            let raw_fd = conn.borrow().raw_fd();
+            glib::unix_fd_add_local(
+                raw_fd,
+                glib::IOCondition::IN | glib::IOCondition::HUP | glib::IOCondition::ERR,
+                move |_fd, cond| {
+                    if conn_io.borrow().has_pending_out()
+                        && conn_io.borrow_mut().flush() == SendOutcome::Closed
+                    {
+                        state_io.borrow_mut().views.clear();
+                        loop_io.quit();
+                        return glib::ControlFlow::Break;
+                    }
+
+                    let mut msgs = Vec::new();
+                    let outcome = conn_io.borrow().recv_batch(&mut msgs);
+                    if outcome == RecvOutcome::QuitClean {
+                        state_io.borrow_mut().views.clear();
+                        loop_io.quit();
+                        return glib::ControlFlow::Break;
+                    }
+                    if msgs.is_empty()
+                        && (cond.contains(glib::IOCondition::HUP)
+                            || cond.contains(glib::IOCondition::ERR))
+                    {
+                        state_io.borrow_mut().views.clear();
+                        loop_io.quit();
+                        return glib::ControlFlow::Break;
+                    }
+
+                    for msg in msgs {
+                        if !handle_msg(msg, &state_io, &conn_io, &loop_io) {
+                            loop_io.quit();
+                            return glib::ControlFlow::Break;
+                        }
+                    }
+
+                    glib::ControlFlow::Continue
+                },
+            );
+        }
+
+        main_loop.run();
+        let exit_code = state.borrow().exit_code;
+        exit_code
+    }
+
+    fn handle_msg(
+        msg: ToHelper,
+        state: &Rc<RefCell<AppState>>,
+        conn: &Rc<RefCell<Conn>>,
+        main_loop: &glib::MainLoop,
+    ) -> bool {
+        let greeted = state.borrow().greeted;
+        if !greeted {
+            return match msg {
+                ToHelper::Hello { proto } if check_hello(proto).is_ok() => {
+                    state.borrow_mut().greeted = true;
+                    true
+                }
+                _ => {
+                    let mut st = state.borrow_mut();
+                    st.exit_code = 4;
+                    st.views.clear();
+                    false
+                }
+            };
+        }
+
+        match msg {
+            ToHelper::Hello { .. } => true,
+            ToHelper::Quit => {
+                let views: Vec<View> = state.borrow_mut().views.drain().map(|(_, v)| v).collect();
+                for v in views {
+                    v.close();
+                }
+                false
+            }
+            ToHelper::CreateEnv {
+                env,
+                store,
+                data_dir,
+                ephemeral,
+                proxy,
+                scale,
+            } => {
+                let p = proxy.as_ref().map(|(h, port)| (h.as_str(), *port));
+                let created = Env::new(store, data_dir.as_deref(), ephemeral, p, scale);
+                state.borrow_mut().envs.insert(env, created);
+                true
+            }
+            ToHelper::CreateView {
+                env,
+                view,
+                setup,
+                w,
+                h,
+            } => {
+                let can_create = {
+                    let st = state.borrow();
+                    if st.views.len() >= MAX_VIEWS {
+                        Err("too many views")
+                    } else if st.views.contains_key(&view) {
+                        Err("duplicate view id")
+                    } else if !st.envs.contains_key(&env) {
+                        Err("unknown env")
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(why) = can_create {
+                    let _ = conn.borrow_mut().send(
+                        &FromHelper::Event {
+                            view,
+                            ev: EventWire::Failed {
+                                why: why.to_string(),
+                            },
+                        },
+                        None,
+                    );
+                    return true;
+                }
+                // Build View without holding a mutable borrow on `state` across GTK/WebKit signals.
+                let created = {
+                    let st = state.borrow();
+                    let env_ref = st.envs.get(&env).unwrap();
+                    View::create(env_ref, view, &setup, w, h, conn.clone(), main_loop.clone())
+                };
+                state.borrow_mut().views.insert(view, created);
+                true
+            }
+            ToHelper::Call { view, token, op } => {
+                let target = {
+                    let st = state.borrow();
+                    st.views
+                        .get(&view)
+                        .map(|v| (v.webview.clone(), v.offscreen.clone(), v.frames.clone()))
+                };
+                if let Some((wv, offscreen, frames)) = target {
+                    View::call(view, &offscreen, &wv, &frames, token, op, conn);
+                }
+                true
+            }
+            ToHelper::Input { view, ev } => {
+                let wv = state.borrow().views.get(&view).map(|v| v.webview.clone());
+                if let Some(wv) = wv {
+                    input::dispatch(&wv, ev);
+                }
+                true
+            }
+            ToHelper::Answer { .. } => true,
+            ToHelper::FrameAck { view, buf } => {
+                let target = {
+                    let st = state.borrow();
+                    st.views
+                        .get(&view)
+                        .map(|v| (v.offscreen.clone(), v.frames.clone()))
+                };
+                if let Some((offscreen, frames)) = target {
+                    View::frame_ack(&offscreen, &frames, buf, conn, main_loop);
+                }
+                true
+            }
+            ToHelper::CloseView { view } => {
+                let removed = state.borrow_mut().views.remove(&view);
+                if let Some(v) = removed {
+                    v.close();
+                }
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::fd::AsRawFd;
+
+        #[test]
+        fn refuses_a_peer_that_is_not_its_parent() {
+            let (a, _b) = termurion_web_ipc::pair().expect("pair");
+            let me = std::process::id();
+            assert_eq!(
+                super::conn::verify_parent_socket(a.as_raw_fd(), me + 1),
+                Err(super::conn::StartError::Refused)
+            );
+            assert_eq!(super::conn::verify_parent_socket(a.as_raw_fd(), me), Ok(()));
+            let mfd = termurion_web_ipc::memfd("not-a-sock", 16).expect("memfd");
+            assert_eq!(
+                super::conn::verify_parent_socket(mfd.as_raw_fd(), me),
+                Err(super::conn::StartError::Refused)
+            );
+        }
+
+        #[test]
+        fn probe_version_gate() {
+            assert!(!super::probe_version_ok(2, 38));
+            assert!(!super::probe_version_ok(2, 39));
+            assert!(super::probe_version_ok(2, 40));
+            assert!(super::probe_version_ok(2, 52));
+        }
+
+        #[test]
+        fn damage_merge_keeps_two_frames_in_flight() {
+            let mut q = crate::frames::FrameQueue::new(100, 100);
+            let f0 = q.push_damage([0, 0, 10, 10]).expect("first frame");
+            assert_eq!(f0.buf, 0);
+            assert!(f0.attach_fd);
+            assert_eq!(q.in_flight(), 1);
+            let f1 = q.push_damage([10, 10, 10, 10]).expect("second frame");
+            assert_eq!(f1.buf, 1);
+            assert!(f1.attach_fd);
+            assert_eq!(q.in_flight(), 2);
+            assert!(q.push_damage([20, 20, 5, 5]).is_none());
+            assert!(q.push_damage([30, 30, 10, 10]).is_none());
+            assert_eq!(q.in_flight(), 2);
+            let f2 = q.ack(0).expect("merged frame after ack 0");
+            assert_eq!(f2.buf, 0);
+            assert!(!f2.attach_fd);
+            assert_eq!(f2.damage, [20, 20, 20, 20]);
+            assert_eq!(q.in_flight(), 2);
+            q.resize(200, 100);
+            let f3 = q.ack(1);
+            assert!(f3.is_none());
+            let f4 = q.push_damage([0, 0, 50, 50]).expect("frame after resize");
+            assert_eq!(f4.buf, 1);
+            assert!(f4.attach_fd);
+            assert_eq!(f4.w, 200);
+            assert_eq!(f4.h, 100);
+            assert_eq!(q.in_flight(), 2);
+        }
+    }
+}

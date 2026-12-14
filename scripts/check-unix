@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
             [ $# -gt 0 ] || { echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2; }
             probe="$1"
             case "$probe" in
-                webkit) ;;
+                webkit|webkitgtk) ;;
                 *) echo "unknown probe: $probe" >&2; exit 2 ;;
             esac
             ;;
@@ -183,14 +183,26 @@ probe_report() {
     return 0
 }
 [ "$do_linux" = 1 ] && heal_disk linux "" "$repo/target"
-if [ "$do_linux" = 1 ] && [ "$do_test" = 1 ]; then
-    [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
-    # shellcheck disable=SC2086
-    test_report linux cargo test --lib -- $filter
-elif [ "$do_linux" = 1 ]; then
+if [ "$do_linux" = 1 ]; then
     # shellcheck disable=SC1090
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
-    report linux cargo check --all-targets --message-format short
+    # linux_build_has_no_gtk: Termurion talks to GTK/WebKitGTK only through the helper binary, so no GTK crate may be in its build.
+    tree=$(cargo tree -e normal -p termurion --target x86_64-unknown-linux-gnu --prefix none) || { echo "linux: linux_build_has_no_gtk did not run"; exit 2; }
+    [ -n "$tree" ] || { echo "linux: linux_build_has_no_gtk did not run (empty tree)"; exit 2; }
+    gtk_paths=$(printf '%s\n' "$tree" | grep -E '^(gtk|gdk|gdk-pixbuf|glib|gio|webkit2gtk|javascriptcore|soup|cairo|pango|atk)[a-z0-9-]* v' | sort -u || true)
+    if [ -n "$gtk_paths" ]; then
+        echo "linux: linux_build_has_no_gtk FAILED:"
+        printf '%s\n' "$gtk_paths" | head -20 | sed 's/^/  /'
+        bad=1
+    fi
+    if [ "$probe" = webkitgtk ]; then
+        probe_report linux xvfb-run -a cargo test -p termurion-web-gtk --test live
+    elif [ "$do_test" = 1 ]; then
+        # shellcheck disable=SC2086
+        test_report linux cargo test --lib -- $filter
+    else
+        report linux cargo check --all-targets --message-format short
+    fi
 fi
 if [ "$do_mac" = 1 ]; then
     host="${TERMURION_MAC_HOST:-${CHECK_UNIX_MAC_HOST:-}}"

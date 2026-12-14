@@ -55,6 +55,16 @@ docker run --rm -i -u "$(id -u):$(id -g)" -e HOME=/tmp/home -e CARGO_TARGET_DIR=
   -e BUNDLE="$bundle" -v "$repo:/src" -v termurion-cargo-registry:/opt/cargo/registry -w /src "$image" \
   bash -se <<'INNER' || die "build failed"
 cargo build --release --bins
+cargo build --release -p termurion-web-gtk
+# termurion_elf_needs_no_gtk: the main binary must not link GTK, GLib, or WebKitGTK.
+needed=$(readelf -d "$TGT/release/termurion" | awk '/\(NEEDED\)/ {print $NF}' | tr -d '[]')
+[ -n "$needed" ] || { echo "linux-appimage: termurion_elf_needs_no_gtk: readelf produced no NEEDED entries" >&2; exit 1; }
+bad_needed=$(printf '%s\n' "$needed" | grep -iE 'gtk|gdk|webkit|javascriptcore|soup|glib|gio|gobject' || true)
+if [ -n "$bad_needed" ]; then
+  echo "linux-appimage: termurion_elf_needs_no_gtk FAILED:" >&2
+  printf '%s\n' "$bad_needed" | sed 's/^/  /' >&2
+  exit 1
+fi
 rm -rf "$TGT/lib"; mkdir -p "$TGT/lib"
 for l in $BUNDLE; do
   cp -L "$(ldconfig -p | awk -v l="$l" '$1==l && /x86-64/ {print $NF; exit}')" "$TGT/lib/$l"
@@ -68,7 +78,7 @@ INNER
 app=target/linux/AppDir
 rm -rf "$app"
 mkdir -p "$app/usr/bin" "$app/usr/share/icons/hicolor/256x256/apps"
-for b in termurion termurion-host termurion-git termurion-utils cc-status it2 iterm2-keepassxc-adapter iterm2-bitwarden-adapter iterm2-keeper-adapter; do
+for b in termurion termurion-host termurion-git termurion-utils cc-status it2 iterm2-keepassxc-adapter iterm2-bitwarden-adapter iterm2-keeper-adapter termurion-web-gtk; do
   [ -x "$tgt/release/$b" ] || die "$b was not built"
   cp "$tgt/release/$b" "$app/usr/bin/"
 done

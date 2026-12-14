@@ -7,7 +7,7 @@ publish = false
 
 # glyphon and cosmic-text are members so their own tests run (`cargo test -p glyphon`, `-p cosmic-text`); the other vendored crates are not.
 [workspace]
-members = ["crates/glyphon", "crates/cosmic-text", "crates/web-ipc"]
+members = ["crates/glyphon", "crates/cosmic-text", "crates/web-ipc", "crates/web-gtk"]
 default-members = ["."]
 exclude = ["tools/protogen"]
 
