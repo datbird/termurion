@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
@@ -9,18 +9,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use glib::prelude::*;
 use gtk::prelude::*;
-use termurion_web_ipc::msg::{MAX_TITLE, MAX_URL};
-use termurion_web_ipc::{EventWire, FromHelper, MAX_BLOB, Op, PayloadWire, ViewSetupWire, map_ro};
+use termurion_web_ipc::msg::{
+    MAX_MESSAGE, MAX_SCRIPTS, MAX_TITLE, MAX_URL, MAX_WHY, WorldWire,
+};
+use termurion_web_ipc::{
+    EventWire, FrameResourcesWire, FromHelper, MAX_BLOB, MAX_PACKET, Op, PayloadWire,
+    ViewSetupWire, map_ro,
+};
 use webkit2gtk::{
     HardwareAccelerationPolicy, PrintOperation, PrintOperationExt, Settings, SettingsExt,
-    SnapshotOptions, SnapshotRegion, WebView, WebViewExt, WebsiteDataManager,
-    WebsiteDataManagerExtManual, WebsiteDataTypes, gio,
+    SnapshotOptions, SnapshotRegion, UserContentInjectedFrames, UserContentManagerExt, UserMessage,
+    UserMessageExt, UserScript, UserScriptInjectionTime, WebResourceExt, WebView, WebViewExt,
+    WebsiteDataManager, WebsiteDataManagerExtManual, WebsiteDataTypes, gio,
 };
 
 use crate::adblock::{self, AdblockState};
 use crate::conn::Conn;
 use crate::downloads::{self, DownloadRegistry};
 use crate::env::Env;
+use crate::ext_proto::{
+    self, ExtEvent, ExtReply, ExtWorld, HelperToExt, MAX_EVAL_SCRIPT, MAX_FRAME_KEYS,
+};
 use crate::frames::FrameBuffers;
 use crate::perms::{self, PermsState};
 use crate::policy::{self, PolicyState};
@@ -29,8 +38,41 @@ use crate::schemes::{self, SchemeRegistry};
 pub const LINUX_EXTENSIONS_NOTICE: &str = "Browser extensions are not available on Linux yet";
 const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INFLIGHT_PRINTS: usize = 8;
+const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;var send=h&&h.postMessage&&h.postMessage.bind(h);window.chrome.webview={postMessage:function(m){if(send)return send(m===undefined?null:m);}};}})();\n";
 static PRINT_SEQ: AtomicU64 = AtomicU64::new(1);
 static PRINT_DIR_OWNED: AtomicBool = AtomicBool::new(false);
+
+pub struct WorldState {
+    pub world_open: bool,
+    pub web_message: bool,
+    pub ext_key: [u8; 32],
+    pub next_script_seq: u64,
+    pub installed_scripts: HashMap<String, UserScript>,
+    pub live_subframes: HashSet<u64>,
+    pub page_frames: HashSet<u64>,
+    pub main_frame_alive: bool,
+}
+
+impl WorldState {
+    fn new(web_message: bool, ext_key: [u8; 32]) -> Self {
+        Self {
+            world_open: false,
+            web_message,
+            ext_key,
+            next_script_seq: 1,
+            installed_scripts: HashMap::new(),
+            live_subframes: HashSet::new(),
+            page_frames: HashSet::new(),
+            main_frame_alive: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.main_frame_alive = false;
+        self.live_subframes.clear();
+        self.page_frames.clear();
+    }
+}
 
 pub struct ActivePrint {
     op: Option<PrintOperation>,
@@ -147,6 +189,7 @@ pub struct View {
     pub downloads: Rc<RefCell<DownloadRegistry>>,
     pub adblock: Rc<RefCell<AdblockState>>,
     pub prints: Rc<RefCell<PrintRegistry>>,
+    pub world: Rc<RefCell<WorldState>>,
     closed: bool,
 }
 
@@ -205,11 +248,39 @@ impl View {
         let downloads = env.downloads.clone();
         let adblock = env.adblock.clone();
         let prints = Rc::new(RefCell::new(HashMap::new()));
+        let world = Rc::new(RefCell::new(WorldState::new(setup.web_message, env.ext_key)));
+
+        if let Some(ucm) = webview.user_content_manager() {
+            if setup.web_message {
+                let shim = UserScript::new(
+                    PAGE_WEB_MESSAGE_SHIM,
+                    UserContentInjectedFrames::AllFrames,
+                    UserScriptInjectionTime::Start,
+                    &[],
+                    &[],
+                );
+                ucm.add_script(&shim);
+            }
+            for s in setup.scripts.iter().take(MAX_SCRIPTS) {
+                let us = UserScript::new(
+                    s,
+                    UserContentInjectedFrames::TopFrame,
+                    UserScriptInjectionTime::Start,
+                    &[],
+                    &[],
+                );
+                ucm.add_script(&us);
+            }
+        }
 
         schemes::register_view(&schemes, webview.as_ptr() as usize, id, policy.clone());
         downloads::ensure_connected(&env.context, &downloads, &conn, &main_loop);
         downloads::register_view(&downloads, webview.as_ptr() as usize, id, setup.downloads);
         adblock::register_view(&adblock, id, &webview, setup.adblock);
+        connect_user_messages(&webview, id, &world, &conn, &main_loop);
+        if setup.web_message {
+            send_to_ext(&webview, &HelperToExt::Config { web_message: true }, |_| {});
+        }
         webview.set_size_request(w as i32, h as i32);
 
         let host = if is_wayland_display() {
@@ -394,6 +465,7 @@ impl View {
             downloads,
             adblock,
             prints,
+            world,
             closed: false,
         }
     }
@@ -408,6 +480,7 @@ impl View {
         downloads: &Rc<RefCell<DownloadRegistry>>,
         adblock: &Rc<RefCell<AdblockState>>,
         prints: &Rc<RefCell<PrintRegistry>>,
+        world: &Rc<RefCell<WorldState>>,
         token: u64,
         op: Op,
         fd: Option<OwnedFd>,
@@ -548,20 +621,87 @@ impl View {
                     }
                 }
             },
-            _ => {
-                crate::send_packet(
+            Op::OpenWorld => {
+                open_world_op(id, webview, world, token, conn, main_loop);
+            }
+            Op::InstallWorldScript {
+                world: target_world,
+                source,
+                all_frames,
+            } => {
+                install_world_script_op(
+                    id,
+                    webview,
+                    world,
+                    target_world,
+                    source,
+                    all_frames,
+                    fd,
+                    token,
                     conn,
                     main_loop,
-                    &FromHelper::Event {
-                        view: id,
-                        ev: EventWire::ScriptDone {
-                            token,
-                            ok: false,
-                            text: "not implemented yet".to_string(),
-                        },
-                    },
-                    None,
                 );
+            }
+            Op::RemoveWorldScript { id: script_id } => {
+                remove_world_script_op(webview, world, &script_id);
+            }
+            Op::SetWorldOpen { open } => {
+                world.borrow_mut().world_open = open;
+            }
+            Op::EvalInWorld { frame, script } => {
+                eval_op(
+                    id,
+                    webview,
+                    world,
+                    ExtWorld::Client,
+                    frame,
+                    script,
+                    fd,
+                    true,
+                    token,
+                    conn,
+                    main_loop,
+                );
+            }
+            Op::EvalInPage {
+                frame,
+                script,
+                await_promise,
+                ..
+            } => {
+                eval_op(
+                    id,
+                    webview,
+                    world,
+                    ExtWorld::Page,
+                    frame,
+                    script,
+                    fd,
+                    await_promise,
+                    token,
+                    conn,
+                    main_loop,
+                );
+            }
+            Op::ResourceTree => {
+                resource_tree_op(id, webview, world, token, conn, main_loop);
+            }
+            Op::ReadFrameResource { frame, url, cap } => {
+                read_frame_resource_op(id, webview, world, frame, url, cap, token, conn, main_loop);
+            }
+            Op::WatchFrames
+            | Op::PostJson { .. }
+            | Op::AllowScriptDialogs
+            | Op::SetPermissionState { .. }
+            | Op::ReadPermissionStates
+            | Op::InsertText { .. }
+            | Op::DispatchKey { .. }
+            | Op::DispatchMouse { .. }
+            | Op::ResetNavigationHistory
+            | Op::SetSuppressInterruptions { .. } => {
+                if token != 0 {
+                    send_script_done(conn, main_loop, id, token, false, "not implemented yet");
+                }
             }
         }
     }
@@ -602,6 +742,12 @@ impl View {
         adblock::close_view(&self.adblock, self.id);
         cleanup_prints(&self.prints);
         perms::close_view(&self.perms);
+        {
+            let mut ws = self.world.borrow_mut();
+            ws.world_open = false;
+            ws.installed_scripts.clear();
+            ws.reset();
+        }
         self.host.destroy();
     }
 
@@ -877,6 +1023,665 @@ fn print_view_pdf(
     }
 
     print_op.print();
+}
+
+fn send_script_done(
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+    view: u64,
+    token: u64,
+    ok: bool,
+    text: &str,
+) {
+    crate::send_packet(
+        conn,
+        main_loop,
+        &FromHelper::Event {
+            view,
+            ev: EventWire::ScriptDone {
+                token,
+                ok,
+                text: ext_proto::truncate_bytes(text, MAX_MESSAGE),
+            },
+        },
+        None,
+    );
+}
+
+fn read_payload(
+    p: PayloadWire,
+    fd: Option<OwnedFd>,
+    max_len: usize,
+) -> Result<String, &'static str> {
+    match p {
+        PayloadWire::Inline { text } => {
+            if text.len() > max_len {
+                return Err("script exceeds maximum size");
+            }
+            Ok(text)
+        }
+        PayloadWire::Blob { len } => {
+            if len > max_len || len > MAX_BLOB {
+                return Err("script exceeds maximum size");
+            }
+            let Some(mfd) = fd else {
+                return Err("missing script blob fd");
+            };
+            let mapping = map_ro(mfd.as_fd(), len).map_err(|_| "script blob map failed")?;
+            let text = std::str::from_utf8(&mapping.as_slice()[..len])
+                .map_err(|_| "script blob is not utf-8")?;
+            Ok(text.to_string())
+        }
+    }
+}
+
+fn send_to_ext(
+    webview: &WebView,
+    req: &HelperToExt,
+    cb: impl FnOnce(Result<UserMessage, glib::Error>) + 'static,
+) {
+    let Ok(json) = serde_json::to_string(req) else {
+        return;
+    };
+    let params = json.to_variant();
+    let msg = UserMessage::new(ext_proto::USER_MSG_NAME, Some(&params));
+    webview.send_message_to_page(&msg, gio::Cancellable::NONE, cb);
+}
+
+fn decode_ext_reply_msg(
+    reply: &UserMessage,
+    ext_key: &[u8; 32],
+    max_bytes: usize,
+) -> Result<(ExtReply, Option<Vec<u8>>), &'static str> {
+    if reply.name().as_deref() != Some(ext_proto::USER_MSG_NAME) {
+        return Err("unexpected extension reply name");
+    }
+    let Some(params) = reply.parameters() else {
+        return Err("missing extension reply parameters");
+    };
+    let ty = params.type_();
+    let ty_str = ty.as_str();
+    if ty_str != "(ays)" && ty_str != "(aysay)" {
+        return Err("invalid extension reply signature");
+    }
+    let key_var = params.child_value(0);
+    let Ok(key_bytes) = key_var.fixed_array::<u8>() else {
+        return Err("invalid extension reply key");
+    };
+    if !ext_proto::ct_eq_32(key_bytes, ext_key) {
+        return Err("extension key mismatch");
+    }
+    let json_var = params.child_value(1);
+    let Some(json_str) = json_var.str() else {
+        return Err("invalid extension reply json");
+    };
+    let parsed = ext_proto::decode_ext_reply(json_str.as_bytes(), max_bytes)?;
+    let blob = if ty_str == "(aysay)" {
+        let data_var = params.child_value(2);
+        let Ok(slice) = data_var.fixed_array::<u8>() else {
+            return Err("invalid extension reply blob");
+        };
+        Some(slice.to_vec())
+    } else {
+        None
+    };
+    Ok((parsed, blob))
+}
+
+fn handle_ext_event(
+    webview: &WebView,
+    view: u64,
+    world: &Rc<RefCell<WorldState>>,
+    ev: ExtEvent,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let mut resend_web_message = false;
+    let out_ev: Option<EventWire> = match ev {
+        ExtEvent::WorldReset {} => {
+            world.borrow_mut().reset();
+            Some(EventWire::WorldReset)
+        }
+        ExtEvent::FrameAlive { frame, main, .. } => {
+            let emit = {
+                let mut ws = world.borrow_mut();
+                if main {
+                    ws.main_frame_alive = true;
+                    if ws.web_message {
+                        resend_web_message = true;
+                    }
+                    true
+                } else if ws.live_subframes.contains(&frame) {
+                    false
+                } else if ws.live_subframes.len() < MAX_FRAME_KEYS {
+                    ws.live_subframes.insert(frame);
+                    true
+                } else {
+                    false
+                }
+            };
+            emit.then_some(EventWire::WorldFrame {
+                frame: (!main).then_some(frame),
+                alive: true,
+            })
+        }
+        ExtEvent::FrameGone { frame } => {
+            let removed = {
+                let mut ws = world.borrow_mut();
+                ws.page_frames.remove(&frame);
+                ws.live_subframes.remove(&frame)
+            };
+            removed.then_some(EventWire::WorldFrame {
+                frame: Some(frame),
+                alive: false,
+            })
+        }
+        ExtEvent::Msg {
+            world: msg_world,
+            frame,
+            main,
+            uri,
+            payload,
+        } => {
+            if payload.len() > MAX_MESSAGE {
+                None
+            } else {
+                match msg_world {
+                    ExtWorld::Client => {
+                        if ext_proto::is_hello_payload(&payload) {
+                            None
+                        } else {
+                            let allowed = {
+                                let ws = world.borrow();
+                                ws.world_open && (main || ws.live_subframes.contains(&frame))
+                            };
+                            allowed.then(|| EventWire::WorldMessage {
+                                frame: (!main).then_some(frame),
+                                origin: ext_proto::origin_for_world_msg(&uri),
+                                payload,
+                            })
+                        }
+                    }
+                    ExtWorld::Page => {
+                        let allowed = world.borrow().web_message;
+                        allowed.then(|| EventWire::Message {
+                            json: payload,
+                            source: ext_proto::truncate_bytes(&uri, MAX_URL),
+                        })
+                    }
+                }
+            }
+        }
+    };
+
+    if resend_web_message {
+        send_to_ext(webview, &HelperToExt::Config { web_message: true }, |_| {});
+    }
+    if let Some(ev) = out_ev {
+        crate::send_packet(conn, main_loop, &FromHelper::Event { view, ev }, None);
+    }
+}
+
+fn connect_user_messages(
+    webview: &WebView,
+    view: u64,
+    world: &Rc<RefCell<WorldState>>,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let world_cb = world.clone();
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    webview.connect_user_message_received(move |wv, msg| {
+        if msg.name().as_deref() != Some(ext_proto::USER_MSG_NAME) {
+            return false;
+        }
+        let Some(params) = msg.parameters() else {
+            return true;
+        };
+        if params.type_().as_str() != "(ays)" {
+            return true;
+        }
+        let key_var = params.child_value(0);
+        let Ok(key_bytes) = key_var.fixed_array::<u8>() else {
+            return true;
+        };
+        let ext_key = world_cb.borrow().ext_key;
+        if !ext_proto::ct_eq_32(key_bytes, &ext_key) {
+            return true;
+        }
+        let json_var = params.child_value(1);
+        let Some(json_str) = json_var.str() else {
+            return true;
+        };
+        let Ok(ev) = ext_proto::decode_ext_event(json_str.as_bytes()) else {
+            return true;
+        };
+        handle_ext_event(wv, view, &world_cb, ev, &conn_cb, &loop_cb);
+        true
+    });
+}
+
+fn open_world_op(
+    view: u64,
+    webview: &WebView,
+    world: &Rc<RefCell<WorldState>>,
+    token: u64,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let ext_key = world.borrow().ext_key;
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    send_to_ext(webview, &HelperToExt::OpenWorld, move |res| {
+        if token == 0 {
+            return;
+        }
+        match res {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+                Ok((ExtReply::Ok, None)) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, true, "{}");
+                }
+                Ok((ExtReply::Err { why }, _)) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, &why);
+                }
+                Ok(_) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, "unexpected extension reply");
+                }
+                Err(why) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, why);
+                }
+            },
+            Err(e) => {
+                send_script_done(&conn_cb, &loop_cb, view, token, false, &e.to_string());
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_world_script_op(
+    view: u64,
+    webview: &WebView,
+    world: &Rc<RefCell<WorldState>>,
+    target_world: WorldWire,
+    source: PayloadWire,
+    all_frames: bool,
+    fd: Option<OwnedFd>,
+    token: u64,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let src = match read_payload(source, fd, MAX_EVAL_SCRIPT) {
+        Ok(s) => s,
+        Err(why) => {
+            if token != 0 {
+                send_script_done(conn, main_loop, view, token, false, why);
+            }
+            return;
+        }
+    };
+    let (id, ext_key) = {
+        let mut ws = world.borrow_mut();
+        if ws.installed_scripts.len() >= MAX_SCRIPTS {
+            if token != 0 {
+                drop(ws);
+                send_script_done(conn, main_loop, view, token, false, "too many installed scripts");
+            }
+            return;
+        }
+        let seq = ws.next_script_seq;
+        ws.next_script_seq = seq.saturating_add(1);
+        let id = format!("ws-{seq}");
+        let injected = if all_frames {
+            UserContentInjectedFrames::AllFrames
+        } else {
+            UserContentInjectedFrames::TopFrame
+        };
+        let us = match target_world {
+            WorldWire::Client => UserScript::for_world(
+                &src,
+                injected,
+                UserScriptInjectionTime::Start,
+                ext_proto::WORLD_NAME,
+                &[],
+                &[],
+            ),
+            WorldWire::Page => {
+                UserScript::new(&src, injected, UserScriptInjectionTime::Start, &[], &[])
+            }
+        };
+        if let Some(ucm) = webview.user_content_manager() {
+            ucm.add_script(&us);
+        }
+        ws.installed_scripts.insert(id.clone(), us);
+        (id, ws.ext_key)
+    };
+
+    let ext_w = match target_world {
+        WorldWire::Client => ExtWorld::Client,
+        WorldWire::Page => ExtWorld::Page,
+    };
+    let req = HelperToExt::Eval {
+        world: ext_w,
+        frame: None,
+        script: src,
+        await_promise: false,
+        max_bytes: MAX_MESSAGE,
+    };
+    let wv_weak = webview.downgrade();
+    let world_weak = Rc::downgrade(world);
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    send_to_ext(webview, &req, move |res| {
+        let eval_res: Result<(), String> = match res {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+                Ok((ExtReply::EvalOk { .. }, None)) => Ok(()),
+                Ok((ExtReply::Err { why }, _)) => Err(why),
+                Ok(_) => Err("unexpected extension reply".to_string()),
+                Err(why) => Err(why.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        match eval_res {
+            Ok(()) => {
+                if token != 0 {
+                    let ok_json = serde_json::json!({ "id": id }).to_string();
+                    send_script_done(&conn_cb, &loop_cb, view, token, true, &ok_json);
+                }
+            }
+            Err(why) => {
+                if let Some(w_rc) = world_weak.upgrade()
+                    && let Some(us) = w_rc.borrow_mut().installed_scripts.remove(&id)
+                    && let Some(wv) = wv_weak.upgrade()
+                    && let Some(ucm) = wv.user_content_manager()
+                {
+                    ucm.remove_script(&us);
+                }
+                if token != 0 {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, &why);
+                }
+            }
+        }
+    });
+}
+
+fn remove_world_script_op(webview: &WebView, world: &Rc<RefCell<WorldState>>, id: &str) {
+    let removed = world.borrow_mut().installed_scripts.remove(id);
+    if let Some(us) = removed
+        && let Some(ucm) = webview.user_content_manager()
+    {
+        ucm.remove_script(&us);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_op(
+    view: u64,
+    webview: &WebView,
+    world: &Rc<RefCell<WorldState>>,
+    ext_world: ExtWorld,
+    frame: Option<u64>,
+    script: PayloadWire,
+    fd: Option<OwnedFd>,
+    await_promise: bool,
+    token: u64,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let src = match read_payload(script, fd, MAX_EVAL_SCRIPT) {
+        Ok(s) => s,
+        Err(why) => {
+            if token != 0 {
+                send_script_done(conn, main_loop, view, token, false, why);
+            }
+            return;
+        }
+    };
+    let ext_key = {
+        let ws = world.borrow();
+        if let Some(fid) = frame
+            && !ws.live_subframes.contains(&fid)
+            && !(ext_world == ExtWorld::Page && ws.page_frames.contains(&fid))
+        {
+            if token != 0 {
+                drop(ws);
+                send_script_done(conn, main_loop, view, token, false, "unknown frame");
+            }
+            return;
+        }
+        ws.ext_key
+    };
+    let req = HelperToExt::Eval {
+        world: ext_world,
+        frame,
+        script: src,
+        await_promise,
+        max_bytes: MAX_MESSAGE,
+    };
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    send_to_ext(webview, &req, move |res| {
+        if token == 0 {
+            return;
+        }
+        match res {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+                Ok((ExtReply::EvalOk { json }, None)) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, true, &json);
+                }
+                Ok((ExtReply::Err { why }, _)) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, &why);
+                }
+                Ok(_) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, "unexpected extension reply");
+                }
+                Err(why) => {
+                    send_script_done(&conn_cb, &loop_cb, view, token, false, why);
+                }
+            },
+            Err(e) => {
+                send_script_done(&conn_cb, &loop_cb, view, token, false, &e.to_string());
+            }
+        }
+    });
+}
+
+fn fit_resource_tree_packet(
+    view: u64,
+    token: u64,
+    mut frames: Vec<FrameResourcesWire>,
+) -> Vec<FrameResourcesWire> {
+    let fits = |fs: &[FrameResourcesWire]| -> bool {
+        let pkt = FromHelper::Event {
+            view,
+            ev: EventWire::ResourceTree {
+                token,
+                ok: true,
+                frames: fs.to_vec(),
+                err: None,
+            },
+        };
+        serde_json::to_vec(&pkt).is_ok_and(|b| b.len() <= MAX_PACKET)
+    };
+    while !fits(&frames) {
+        if let Some(last) = frames.iter_mut().rev().find(|f| !f.resources.is_empty()) {
+            let cut = (last.resources.len() / 2).max(1);
+            let new_len = last.resources.len().saturating_sub(cut);
+            last.resources.truncate(new_len);
+        } else if frames.pop().is_none() {
+            break;
+        }
+    }
+    frames
+}
+
+fn resource_tree_op(
+    view: u64,
+    webview: &WebView,
+    world: &Rc<RefCell<WorldState>>,
+    token: u64,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    let ext_key = world.borrow().ext_key;
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    send_to_ext(webview, &HelperToExt::Resources, move |res| {
+        let send_err = |why: &str| {
+            crate::send_packet(
+                &conn_cb,
+                &loop_cb,
+                &FromHelper::Event {
+                    view,
+                    ev: EventWire::ResourceTree {
+                        token,
+                        ok: false,
+                        frames: Vec::new(),
+                        err: Some(ext_proto::truncate_bytes(why, MAX_WHY)),
+                    },
+                },
+                None,
+            );
+        };
+        match res {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, 2 * 1024 * 1024) {
+                Ok((ExtReply::ResourcesOk { frames }, None)) => {
+                    let wire: Vec<FrameResourcesWire> = frames
+                        .into_iter()
+                        .map(|f| FrameResourcesWire {
+                            frame: f.frame,
+                            url: ext_proto::truncate_bytes(&f.url, MAX_URL),
+                            resources: f
+                                .resources
+                                .into_iter()
+                                .map(|(u, m)| {
+                                    (
+                                        ext_proto::truncate_bytes(&u, MAX_URL),
+                                        ext_proto::truncate_bytes(&m, ext_proto::MAX_MIME_LEN),
+                                    )
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                    let bounded = fit_resource_tree_packet(view, token, wire);
+                    crate::send_packet(
+                        &conn_cb,
+                        &loop_cb,
+                        &FromHelper::Event {
+                            view,
+                            ev: EventWire::ResourceTree {
+                                token,
+                                ok: true,
+                                frames: bounded,
+                                err: None,
+                            },
+                        },
+                        None,
+                    );
+                }
+                Ok((ExtReply::Err { why }, _)) => send_err(&why),
+                Ok(_) => send_err("unexpected extension reply"),
+                Err(why) => send_err(why),
+            },
+            Err(e) => send_err(&e.to_string()),
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_frame_resource_op(
+    view: u64,
+    webview: &WebView,
+    world: &Rc<RefCell<WorldState>>,
+    frame: Option<u64>,
+    url: String,
+    cap: usize,
+    token: u64,
+    conn: &Rc<RefCell<Conn>>,
+    main_loop: &glib::MainLoop,
+) {
+    if cap == 0 {
+        send_blob_err(view, token, "resource size cap is zero", conn, main_loop);
+        return;
+    }
+    let eff_cap = cap.min(MAX_BLOB);
+    let ext_key = {
+        let ws = world.borrow();
+        if let Some(fid) = frame
+            && !ws.live_subframes.contains(&fid)
+        {
+            drop(ws);
+            send_blob_err(view, token, "unknown frame", conn, main_loop);
+            return;
+        }
+        ws.ext_key
+    };
+
+    if frame.is_none()
+        && let Some(main_res) = webview.main_resource()
+        && let Some(res_uri) = main_res.uri()
+        && strip_fragment(res_uri.as_str()) == strip_fragment(&url)
+    {
+        let conn_cb = conn.clone();
+        let loop_cb = main_loop.clone();
+        WebResourceExt::data(&main_res, gio::Cancellable::NONE, move |res| match res {
+            Ok(bytes) => {
+                send_blob(
+                    view,
+                    token,
+                    "web-resource",
+                    &bytes,
+                    eff_cap,
+                    &conn_cb,
+                    &loop_cb,
+                );
+            }
+            Err(_) => {
+                send_blob_err(view, token, "main resource read failed", &conn_cb, &loop_cb);
+            }
+        });
+        return;
+    }
+
+    let req = HelperToExt::Fetch {
+        frame,
+        url,
+        cap: eff_cap,
+    };
+    let conn_cb = conn.clone();
+    let loop_cb = main_loop.clone();
+    send_to_ext(webview, &req, move |res| match res {
+        Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+            Ok((ExtReply::FetchOk, Some(bytes))) => {
+                send_blob(
+                    view,
+                    token,
+                    "web-resource",
+                    &bytes,
+                    eff_cap,
+                    &conn_cb,
+                    &loop_cb,
+                );
+            }
+            Ok((ExtReply::Err { why }, _)) => {
+                send_blob_err(view, token, &why, &conn_cb, &loop_cb);
+            }
+            Ok(_) => {
+                send_blob_err(view, token, "unexpected fetch reply", &conn_cb, &loop_cb);
+            }
+            Err(why) => {
+                send_blob_err(view, token, why, &conn_cb, &loop_cb);
+            }
+        },
+        Err(e) => {
+            send_blob_err(view, token, &e.to_string(), &conn_cb, &loop_cb);
+        }
+    });
+}
+
+fn strip_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
 }
 
 #[cfg(test)]

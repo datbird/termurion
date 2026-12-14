@@ -4694,10 +4694,20 @@ dependencies = [
  "glib",
  "gtk",
  "libc",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "soup3",
  "termurion-web-ipc",
  "webkit2gtk",
+]
+
+[[package]]
+name = "termurion-web-gtk-ext"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

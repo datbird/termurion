@@ -170,6 +170,12 @@ fn registry_roots() -> Vec<PathBuf> {
 
 /// Resolves a workspace/path crate under `crates/` by exact folder or `termurion-<dir>`.
 fn local_crate_dir(name: &str) -> Option<PathBuf> {
+    if name == "termurion-web-gtk-ext" {
+        let ext = Path::new("crates").join("web-gtk").join("ext");
+        if ext.is_dir() {
+            return Some(ext);
+        }
+    }
     let direct = Path::new("crates").join(name);
     if direct.is_dir() {
         return Some(direct);

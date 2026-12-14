@@ -1,0 +1,305 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+pub const WORLD_NAME: &str = "termurion-client";
+pub const USER_MSG_NAME: &str = "termurion";
+pub const MAX_MESSAGE: usize = 64 * 1024;
+pub const MAX_URL: usize = 8192;
+pub const MAX_WHY: usize = 1024;
+pub const MAX_EXT_EVENT_BYTES: usize = MAX_MESSAGE + MAX_URL + 1024;
+pub const MAX_FRAME_KEYS: usize = 256;
+pub const MAX_RESOURCE_FRAMES: usize = 256;
+pub const MAX_RESOURCES_PER_FRAME: usize = 1024;
+pub const MAX_MIME_LEN: usize = 256;
+pub const MAX_EVAL_SCRIPT: usize = 16 * 1024 * 1024;
+pub const MAX_JSON_NODES: usize = 65_536;
+pub const MAX_JSON_DEPTH: usize = 128;
+
+pub fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
+    if a.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtWorld {
+    Client,
+    Page,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtEvent {
+    FrameAlive {
+        frame: u64,
+        main: bool,
+        uri: String,
+    },
+    FrameGone {
+        frame: u64,
+    },
+    WorldReset {},
+    Msg {
+        world: ExtWorld,
+        frame: u64,
+        main: bool,
+        uri: String,
+        payload: String,
+    },
+}
+
+pub fn decode_ext_event(bytes: &[u8]) -> Result<ExtEvent, &'static str> {
+    if bytes.len() > MAX_EXT_EVENT_BYTES {
+        return Err("extension message over cap");
+    }
+    let ev: ExtEvent = serde_json::from_slice(bytes).map_err(|_| "invalid extension message")?;
+    match &ev {
+        ExtEvent::FrameAlive { frame, main, uri } => {
+            if uri.len() > MAX_URL {
+                return Err("uri over cap");
+            }
+            if !main && *frame == 0 {
+                return Err("invalid subframe id");
+            }
+        }
+        ExtEvent::FrameGone { frame } => {
+            if *frame == 0 {
+                return Err("invalid subframe id");
+            }
+        }
+        ExtEvent::WorldReset {} => {}
+        ExtEvent::Msg { frame, main, uri, payload, .. } => {
+            if uri.len() > MAX_URL {
+                return Err("uri over cap");
+            }
+            if payload.len() > MAX_MESSAGE {
+                return Err("payload over cap");
+            }
+            if !main && *frame == 0 {
+                return Err("invalid subframe id");
+            }
+        }
+    }
+    Ok(ev)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HelperToExt {
+    Config {
+        web_message: bool,
+    },
+    OpenWorld,
+    Eval {
+        world: ExtWorld,
+        frame: Option<u64>,
+        script: String,
+        await_promise: bool,
+        max_bytes: usize,
+    },
+    Resources,
+    Fetch {
+        frame: Option<u64>,
+        url: String,
+        cap: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtResourceFrame {
+    pub frame: Option<u64>,
+    pub url: String,
+    pub resources: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtReply {
+    Ok,
+    EvalOk { json: String },
+    Err { why: String },
+    ResourcesOk { frames: Vec<ExtResourceFrame> },
+    FetchOk,
+}
+
+pub fn decode_ext_reply(bytes: &[u8], max_bytes: usize) -> Result<ExtReply, &'static str> {
+    if bytes.len() > max_bytes.saturating_add(64 * 1024) {
+        return Err("extension reply over cap");
+    }
+    let reply: ExtReply = serde_json::from_slice(bytes).map_err(|_| "invalid extension reply")?;
+    match &reply {
+        ExtReply::Ok | ExtReply::FetchOk => {}
+        ExtReply::EvalOk { json } => {
+            if json.len() > max_bytes {
+                return Err("eval reply over cap");
+            }
+        }
+        ExtReply::Err { why } => {
+            if why.len() > MAX_WHY {
+                return Err("error reply over cap");
+            }
+        }
+        ExtReply::ResourcesOk { frames } => {
+            if frames.len() > MAX_RESOURCE_FRAMES {
+                return Err("too many resource frames");
+            }
+            for f in frames {
+                if f.url.len() > MAX_URL || f.resources.len() > MAX_RESOURCES_PER_FRAME {
+                    return Err("resource frame over cap");
+                }
+                for (u, m) in &f.resources {
+                    if u.len() > MAX_URL || m.len() > MAX_MIME_LEN {
+                        return Err("resource entry over cap");
+                    }
+                }
+            }
+        }
+    }
+    Ok(reply)
+}
+
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+pub fn url_origin(url: &str) -> Option<String> {
+    if url.chars().any(|c| c.is_control() || c == '\\') {
+        return None;
+    }
+    let (scheme_raw, rest) = url.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host_raw, port_opt) = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let tail = &authority[end + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else {
+            let p_str = tail.strip_prefix(':')?;
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = p_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host, Some(port))
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = p_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        (h, Some(port))
+    } else {
+        (authority, None)
+    };
+    if host_raw.is_empty() {
+        return None;
+    }
+    let host = host_raw.to_ascii_lowercase();
+    match port_opt {
+        Some(p) if !((scheme == "http" && p == 80) || (scheme == "https" && p == 443)) => {
+            Some(format!("{scheme}://{host}:{p}"))
+        }
+        _ => Some(format!("{scheme}://{host}")),
+    }
+}
+
+pub fn same_origin(frame_url: &str, target_url: &str) -> bool {
+    let Some(target) = url_origin(target_url) else {
+        return false;
+    };
+    let Some(frame) = url_origin(frame_url) else {
+        return false;
+    };
+    frame == target
+}
+
+pub fn origin_for_world_msg(uri: &str) -> String {
+    url_origin(uri).unwrap_or_else(|| truncate_bytes(uri, MAX_URL))
+}
+
+pub fn is_hello_payload(json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    v.as_object().is_some_and(|o| {
+        o.len() == 1 && o.get("t").and_then(serde_json::Value::as_str) == Some("hello")
+    })
+}
+
+pub struct BoundedFrameTable<T> {
+    next_id: u64,
+    frames: HashMap<u64, T>,
+}
+
+impl<T> Default for BoundedFrameTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> BoundedFrameTable<T> {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            frames: HashMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, value: T) -> Option<u64> {
+        if self.frames.len() >= MAX_FRAME_KEYS {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.frames.insert(id, value);
+        Some(id)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&T> {
+        self.frames.get(&id)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<T> {
+        self.frames.remove(&id)
+    }
+
+    pub fn clear(&mut self) -> Vec<T> {
+        self.frames.drain().map(|(_, v)| v).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &T)> {
+        self.frames.iter()
+    }
+}

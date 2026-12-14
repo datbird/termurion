@@ -1517,21 +1517,9 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             expected.then_some(Event::DataCleared { view, ok })
         }
         EventWire::FrameCreated { frame, name } => {
-            if let Ok(mut st) = helper.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    if entry.frame_ids.len() < crate::devtools::MAX_FRAMES {
-                        entry.frame_ids.push(webhost::FrameId(frame));
-                    }
-                }
-            }
             Some(Event::FrameCreated { view, frame: PageFrameId(frame), name })
         }
         EventWire::FrameGone { frame } => {
-            if let Ok(mut st) = helper.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    entry.frame_ids.retain(|f| f.0 != frame);
-                }
-            }
             Some(Event::FrameGone { view, frame: PageFrameId(frame) })
         }
         EventWire::FrameMessage { frame, json, source } => (json.len() <= webhost::MAX_MESSAGE)
@@ -1764,12 +1752,36 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
                 origin: webhost::cap_url(&origin).0,
                 payload,
             }),
-        EventWire::WorldFrame { frame, alive } => Some(Event::WorldFrame {
-            view,
-            frame: frame.map(webhost::FrameId),
-            alive,
-        }),
-        EventWire::WorldReset => Some(Event::WorldReset { view }),
+        EventWire::WorldFrame { frame, alive } => {
+            if let Some(fid) = frame
+                && let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                let wf = webhost::FrameId(fid);
+                if alive {
+                    if !entry.frame_ids.contains(&wf)
+                        && entry.frame_ids.len() < crate::devtools::MAX_FRAMES
+                    {
+                        entry.frame_ids.push(wf);
+                    }
+                } else {
+                    entry.frame_ids.retain(|f| *f != wf);
+                }
+            }
+            Some(Event::WorldFrame {
+                view,
+                frame: frame.map(webhost::FrameId),
+                alive,
+            })
+        }
+        EventWire::WorldReset => {
+            if let Ok(mut st) = helper.state.lock()
+                && let Some(entry) = st.views.get_mut(&view)
+            {
+                entry.frame_ids.clear();
+            }
+            Some(Event::WorldReset { view })
+        }
         EventWire::ResourceTree { token, ok, frames, err } => {
             let expected = if let Ok(mut st) = helper.state.lock() {
                 if st.views.contains_key(&view) && st.pending_trees.remove(&(view, token)) {

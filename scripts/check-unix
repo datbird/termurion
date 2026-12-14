@@ -196,6 +196,7 @@ if [ "$do_linux" = 1 ]; then
         bad=1
     fi
     if [ "$probe" = webkitgtk ]; then
+        cargo build -p termurion-web-gtk-ext || { echo "linux: termurion-web-gtk-ext build failed"; bad=1; }
         probe_report linux xvfb-run -a cargo test -p termurion-web-gtk --test live
     elif [ "$do_test" = 1 ]; then
         cargo fetch --locked --target x86_64-unknown-linux-gnu >/dev/null 2>&1 || true

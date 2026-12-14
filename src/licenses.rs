@@ -127,6 +127,13 @@ mod tests {
         check_manifest_licenses(include_str!("../crates/web-gtk/Cargo.toml"), min);
     }
 
+    /// Every direct dependency of the Linux WebKitGTK web-process extension has its license in the list.
+    #[test]
+    fn extension_dependencies_are_listed() {
+        let min = if crate::platform::OS_NAME == "Linux" { 2 } else { 0 };
+        check_manifest_licenses(include_str!("../crates/web-gtk/ext/Cargo.toml"), min);
+    }
+
     /// `AD:3735-3741`, `ThirdParty/Licenses.txt`: a header line, then the text.
     #[test]
     fn license_entries_follow_iterm2() {

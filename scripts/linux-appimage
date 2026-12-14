@@ -54,7 +54,8 @@ bundle="libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1"
 docker run --rm -i -u "$(id -u):$(id -g)" -e HOME=/tmp/home -e CARGO_TARGET_DIR="/src/$tgt" -e TGT="/src/$tgt" \
   -e BUNDLE="$bundle" -v "$repo:/src" -v termurion-cargo-registry:/opt/cargo/registry -w /src "$image" \
   bash -se <<'INNER' || die "build failed"
-# Build the helper first so Cargo populates the registry with helper dependencies before termurion's build.rs gathers licenses.
+# Build the helper and extension first so Cargo populates the registry with all dependencies before termurion's build.rs gathers licenses.
+cargo build --release -p termurion-web-gtk-ext
 cargo build --release -p termurion-web-gtk
 cargo build --release --bins
 # termurion_elf_needs_no_gtk: the main binary must not link GTK, GLib, or WebKitGTK.
@@ -83,6 +84,10 @@ for b in termurion termurion-host termurion-git termurion-utils cc-status it2 it
   [ -x "$tgt/release/$b" ] || die "$b was not built"
   cp "$tgt/release/$b" "$app/usr/bin/"
 done
+ext_so="$tgt/release/libtermurion_web_gtk_ext.so"
+[ -f "$ext_so" ] || die "$ext_so was not built"
+mkdir -p "$app/usr/lib/termurion"
+cp "$ext_so" "$app/usr/lib/termurion/libtermurion-web-gtk-ext.so"
 mkdir -p "$app/usr/lib"
 cp "$tgt"/lib/*.so* "$app/usr/lib/"
 cp packaging/linux/AppRun "$app/AppRun"

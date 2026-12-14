@@ -7,6 +7,10 @@ mod downloads;
 #[cfg(target_os = "linux")]
 mod env;
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../ext/src/proto.rs"]
+mod ext_proto;
+#[cfg(target_os = "linux")]
 mod frames;
 #[cfg(target_os = "linux")]
 mod input;
@@ -364,13 +368,14 @@ mod linux {
                             v.downloads.clone(),
                             v.adblock.clone(),
                             v.prints.clone(),
+                            v.world.clone(),
                         )
                     })
                 };
-                if let Some((wv, dm, host, frames, perms, dl, ab, pr)) = target {
+                if let Some((wv, dm, host, frames, perms, dl, ab, pr, world)) = target {
                     View::call(
-                        view, &host, &wv, &dm, &frames, &perms, &dl, &ab, &pr, token, op, fd, conn,
-                        main_loop,
+                        view, &host, &wv, &dm, &frames, &perms, &dl, &ab, &pr, &world, token, op,
+                        fd, conn, main_loop,
                     );
                 }
                 true
