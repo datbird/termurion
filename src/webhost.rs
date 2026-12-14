@@ -665,7 +665,7 @@ impl Event {
         }
         // A key Termurion took is already hidden from the page (`SetHandled(true)`): dropping it would
         // lose the press to both (final review minor 6). Only a person's key makes one.
-        matches!(self, Event::Source(..) | Event::Title(..) | Event::Favicon(..) | Event::Message { .. } | Event::FrameMessage { .. } | Event::FrameCreated { .. } | Event::FrameGone { .. } | Event::NewWindow { .. } | Event::ExternalUri { .. } | Event::Refused { .. } | Event::Key { taken: false, .. } | Event::History { .. } | Event::Loading(..))
+        matches!(self, Event::Source(..) | Event::Title(..) | Event::Favicon(..) | Event::Message { .. } | Event::FrameMessage { .. } | Event::WorldMessage { .. } | Event::FrameCreated { .. } | Event::FrameGone { .. } | Event::NewWindow { .. } | Event::ExternalUri { .. } | Event::Refused { .. } | Event::Key { taken: false, .. } | Event::History { .. } | Event::Loading(..))
     }
 
     /// The bytes an event holds that a page chose.
@@ -1569,7 +1569,7 @@ impl ViewGate {
     pub fn admit(self: &Arc<Self>, event: &Event) -> Result<Charge, ()> {
         let weight = event.weight();
         let console = event.is_console();
-        let message = !console && matches!(event, Event::Message { .. } | Event::FrameMessage { .. });
+        let message = !console && matches!(event, Event::Message { .. } | Event::FrameMessage { .. } | Event::WorldMessage { .. });
         let new_window = matches!(event, Event::NewWindow { .. });
         if event.droppable() {
             let over = self.events.load(Ordering::Acquire) >= MAX_QUEUED_EVENTS
@@ -2632,23 +2632,25 @@ mod tests {
         for lifecycle in [
             Event::WorldFrame { view: 1, frame: None, alive: true },
             Event::WorldReset { view: 1 },
-            Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: "{}".into() },
         ] {
             assert!(!lifecycle.droppable());
         }
-        let msg = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: "{}".into(), source: String::new() };
-        assert!(msg().droppable());
+        let world_msg = || Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: "{}".into() };
+        let frame_msg = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: "{}".into(), source: String::new() };
+        assert!(world_msg().droppable() && frame_msg().droppable());
         let gate = ViewGate::new();
         let mut held = Vec::new();
         for _ in 0..MAX_QUEUED_MESSAGES {
-            held.push(gate.admit(&msg()).expect("room"));
+            held.push(gate.admit(&world_msg()).expect("room"));
         }
-        assert!(gate.admit(&msg()).is_err(), "a frame message counts against the message cap");
+        assert!(gate.admit(&world_msg()).is_err(), "a world message counts against the message cap");
+        assert!(gate.admit(&frame_msg()).is_err(), "message cap is shared across page and world messages");
         for _ in 0..(MAX_QUEUED_EVENTS + 10) {
             held.push(gate.admit(&Event::WorldFrame { view: 1, frame: None, alive: false }).expect("lifecycle is never refused"));
+            held.push(gate.admit(&Event::WorldReset { view: 1 }).expect("reset is never refused"));
         }
         assert!(gate.admit(&Event::Message { view: 1, json: "{}".into(), source: String::new() }).is_err());
-        assert!(gate.admit(&Event::Message { view: 1, json: "x".repeat(MAX_MESSAGE + MAX_URL + 1), source: String::new() }).is_err());
+        assert!(gate.admit(&Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: "x".repeat(MAX_MESSAGE + MAX_URL + 1) }).is_err());
         assert_eq!(devtools_json_cap(), MAX_MESSAGE + MAX_URL);
         drop(held);
     }
@@ -2658,18 +2660,16 @@ mod tests {
     #[test]
     fn console_lines_do_not_starve_real_messages() {
         let console_page = || Event::Message { view: 1, json: r#"{"h":"iTerm2ConsoleLog","b":{"msg":"x","level":"log"}}"#.into(), source: String::new() };
-        let console_frame = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: r#"{"h":"iTerm2ConsoleLog","b":{"msg":"x","level":"debug"}}"#.into(), source: String::new() };
         let console_world = || Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: r#"{"h":"iTerm2ConsoleLog","b":{"msg":"x","level":"debug"}}"#.into() };
-        let register = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: r#"{"h":"iTerm2GraphDiscovery","b":{"type":"REGISTER_FRAME"}}"#.into(), source: String::new() };
         let world_reg = || Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: r#"{"h":"iTerm2GraphDiscovery","b":{"type":"REGISTER_FRAME"}}"#.into() };
         let page_message = || Event::Message { view: 1, json: r#"{"h":"x","b":1}"#.into(), source: String::new() };
-        assert!(console_page().is_console() && console_frame().is_console() && console_world().is_console());
-        assert!(!register().is_console() && !world_reg().is_console() && !page_message().is_console());
+        assert!(console_page().is_console() && console_world().is_console());
+        assert!(!world_reg().is_console() && !page_message().is_console());
         let gate = ViewGate::new();
         let mut held = Vec::new();
         let mut admitted = 0;
         for i in 0..200 {
-            let ev = if i % 2 == 0 { console_page() } else { console_frame() };
+            let ev = if i % 2 == 0 { console_page() } else { console_world() };
             if let Ok(c) = gate.admit(&ev) {
                 admitted += 1;
                 held.push(c);
@@ -2677,16 +2677,15 @@ mod tests {
         }
         assert_eq!(admitted, MAX_QUEUED_CONSOLE, "console lines stop at their own cap");
         assert!(gate.admit(&world_reg()).is_ok(), "a world registration is still admitted after 200 console lines");
-        assert!(gate.admit(&register()).is_ok(), "a frame registration is still admitted after 200 console lines");
         assert!(gate.admit(&page_message()).is_ok());
         // The ordinary message cap is untouched by the console lines.
         let mut real = Vec::new();
         for _ in 0..MAX_QUEUED_MESSAGES {
-            real.push(gate.admit(&register()).expect("room"));
+            real.push(gate.admit(&world_reg()).expect("room"));
         }
-        assert!(gate.admit(&register()).is_err());
+        assert!(gate.admit(&world_reg()).is_err());
         drop((held, real));
-        assert!(gate.admit(&console_page()).is_ok(), "room comes back");
+        assert!(gate.admit(&console_page()).is_ok() && gate.admit(&console_world()).is_ok(), "room comes back");
     }
 
     /// 13x2 Task 3 (B12): a menu request is never dropped (it holds a deferral), a pick is not
@@ -3201,14 +3200,21 @@ mod tests {
     }
 
     #[test]
-    fn world_message_is_never_dropped_and_weighs_its_text() {
+    fn world_message_is_droppable_and_weighs_its_text() {
         let m = Event::WorldMessage { view: 1, frame: Some(FrameId(3)), origin: "https://a.test".into(), payload: "hello".into() };
-        assert!(!m.droppable());
+        assert!(m.droppable());
+        assert!(!Event::WorldFrame { view: 1, frame: None, alive: true }.droppable());
+        assert!(!Event::WorldReset { view: 1 }.droppable());
         assert_eq!(m.weight(), "hello".len() + "https://a.test".len());
         let gate = ViewGate::new();
         let mut held = Vec::new();
+        for _ in 0..MAX_QUEUED_MESSAGES {
+            held.push(gate.admit(&m).expect("room for WorldMessage"));
+        }
+        assert!(gate.admit(&m).is_err(), "WorldMessage drops once MAX_QUEUED_MESSAGES is full");
         for _ in 0..(MAX_QUEUED_EVENTS + 2) {
-            held.push(gate.admit(&m).expect("WorldMessage is never dropped"));
+            held.push(gate.admit(&Event::WorldFrame { view: 1, frame: None, alive: true }).expect("WorldFrame never dropped"));
+            held.push(gate.admit(&Event::WorldReset { view: 1 }).expect("WorldReset never dropped"));
         }
         drop(held);
     }
