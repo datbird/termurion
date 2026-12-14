@@ -519,7 +519,7 @@ pub fn clone_body() -> String {
 pub enum Step {
     /// Run `extract_body()` in the page world and answer `on_urls`.
     Extract,
-    /// Read this URL from the page's loaded resources (`App::devtools_read`), answer `on_resource`.
+    /// Read this URL from the page's loaded resources (`App::resource_read`), answer `on_resource`.
     Fetch(String),
     /// Run this body in the page world, answer `on_attributes_added`. The app runs
     /// `Job::attributes_body()` at that moment, which is current if a write failed since.

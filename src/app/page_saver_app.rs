@@ -1,11 +1,11 @@
 //! Save Page As in a browser pane (milestone 13x4, Task 10): the dialog, the files and the alert.
 //!
-//! `Saving` is the whole flow with no `App` in it: it takes the answers of the page, of DevTools and
-//! of the file worker, and answers `Act`s for the app to carry out. That keeps the flow testable
-//! against the script seam and the real file system (an `App` cannot be built in a unit test). The
-//! app side (`impl App` below) is thin: it runs the page world through `browser_page_call`, the
-//! resource reads through `devtools_read` (the one door), and the files on a worker thread, so the
-//! UI thread never writes.
+//! `Saving` is the whole flow with no `App` in it: it takes the answers of the page, of the
+//! resource reader and of the file worker, and answers `Act`s for the app to carry out. That keeps
+//! the flow testable against the script seam and the real file system (an `App` cannot be built in
+//! a unit test). The app side (`impl App` below) is thin: it runs the page world through
+//! `browser_page_call`, the resource reads through `resource_read` (the one door), and the files on
+//! a worker thread, so the UI thread never writes.
 //!
 //! Rules this file keeps (Task 8 and 9 fixes):
 //! - every file is written through `inert_files::write_new_checked` (create-new, the one dangerous
@@ -14,16 +14,18 @@
 //!   nothing overwrites;
 //! - `Job::permits` is asked before EVERY step, and the pane's navigation epoch is bound at the start
 //!   and checked before every step and every answer; an abort drops the rest;
-//! - a resource is read only from the page's own loaded copy (`devtools_read`), the mapping and the
+//! - a resource is read only from the page's own loaded copy (`resource_read`), the mapping and the
 //!   saved-attribute script come from the job (`attributes_body`), names only from the sanitizer;
 //! - the alert shows `inert_files::display_text` of the failure; nothing saved is opened or run
 //!   (Explorer shows `index.html` selected, nothing more).
 
+use super::resource_read_app::{ResourceReply, ResourceReq};
 use super::scripts_alerts::{Then, ask};
 use super::*;
 use crate::page_saver::{self, Job, Step};
 use crate::warnings::Kind;
-use serde_json::{Value, json};
+use crate::webhost::{FrameId, FrameResources};
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
@@ -105,10 +107,10 @@ pub(super) fn page_save_worker(rx: std::sync::mpsc::Receiver<FileOp>, sink: &dyn
 pub(super) enum Act {
     /// Run this body in the page world (no bridge, no secret); answer `Saving::page_answer`.
     Page(String),
-    /// `Page.getResourceTree`; answer `Saving::tree_answer`.
+    /// Read the frame resource tree; answer `Saving::tree_answer`.
     Tree,
-    /// `Page.getResourceContent`; answer `Saving::content_answer`.
-    Content { frame: String, url: String },
+    /// Read a loaded resource; answer `Saving::content_answer`.
+    Content { frame: Option<FrameId>, url: String },
     /// Hand to the file worker; its result is `Saving::file_done`.
     File(FileOp),
     /// Show this file selected in Explorer. The save is over.
@@ -132,8 +134,8 @@ pub(super) struct Saving {
     pub(super) folder: PathBuf,
     /// The page's URL when the save was chosen: every file's `HostUrl`.
     url: String,
-    /// `Page.getResourceTree`, read once per save.
-    pub(super) tree: Option<Value>,
+    /// Frame resource tree, read once per save.
+    pub(super) tree: Option<Vec<FrameResources>>,
     /// Which save this is, so a worker event of a cancelled save is ignored.
     pub(super) id: u64,
     /// The file worker's queue (None in tests, where the harness runs each operation itself).
@@ -142,7 +144,7 @@ pub(super) struct Saving {
     waiting: Option<Waiting>,
     /// File operations handed out and not yet answered.
     outstanding: usize,
-    budget: crate::devtools::Budget,
+    resource_budget: crate::devtools::Budget,
     /// The error of the file operation that failed the save (a MakeDir, `index.html`), for the
     /// alert; a skipped resource's error is never kept (Task 10 review minor 3).
     io_error: Option<String>,
@@ -164,7 +166,7 @@ impl Saving {
             queue: VecDeque::new(),
             waiting: None,
             outstanding: 0,
-            budget: crate::devtools::Budget::with_limits(page_saver::MAX_REPLY_BYTES, page_saver::MAX_READ_TOTAL),
+            resource_budget: crate::devtools::Budget::with_limits(page_saver::MAX_REPLY_BYTES, page_saver::MAX_READ_TOTAL),
             io_error: None,
             over: false,
         }
@@ -294,7 +296,7 @@ impl Saving {
     /// The content read for `url`: only a URL the tree lists is asked for; the job hears None for
     /// any other.
     fn fetch(&mut self, url: &str) -> Option<Act> {
-        let frame = self.tree.as_ref().and_then(|t| crate::devtools::frame_for(t, url));
+        let frame = self.tree.as_ref().and_then(|t| crate::devtools::frame_for_url(t, url));
         match frame {
             Some(frame) => {
                 self.waiting = Some(Waiting::Content(url.to_string()));
@@ -335,13 +337,13 @@ impl Saving {
         self.run(more, now)
     }
 
-    /// `Page.getResourceTree` answered; an error leaves every resource unlisted (skipped).
-    pub(super) fn tree_answer(&mut self, r: Result<Value, String>, now: u64) -> Vec<Act> {
+    /// Frame resource tree answered; an error leaves every resource unlisted (skipped).
+    pub(super) fn tree_answer(&mut self, r: Result<Vec<FrameResources>, String>, now: u64) -> Vec<Act> {
         if self.guard(now) {
             return self.pump(now);
         }
         let Some(Waiting::Tree(url)) = self.waiting.take() else { return Vec::new() };
-        self.tree = Some(r.unwrap_or_else(|_| json!({})));
+        self.tree = Some(r.unwrap_or_default());
         let mut acts = Vec::new();
         if !self.over && self.job.permits(&Step::Fetch(url.clone())) {
             acts.extend(self.fetch(&url));
@@ -350,14 +352,14 @@ impl Saving {
         acts
     }
 
-    /// `Page.getResourceContent` answered: the bytes and the MIME of the page's own copy, or None.
-    pub(super) fn content_answer(&mut self, r: Result<Value, String>, now: u64) -> Vec<Act> {
+    /// Resource bytes answered: the bytes and the MIME of the page's own copy, or None.
+    pub(super) fn content_answer(&mut self, r: Result<Vec<u8>, String>, now: u64) -> Vec<Act> {
         if self.guard(now) {
             return self.pump(now);
         }
         let Some(Waiting::Content(url)) = self.waiting.take() else { return Vec::new() };
-        let got = r.ok().and_then(|v| self.budget.take(&v).ok()).map(|bytes| {
-            let mime = self.tree.as_ref().and_then(|t| crate::devtools::resource_mime(t, &url));
+        let got = r.ok().and_then(|bytes| self.resource_budget.take_bytes(bytes).ok()).map(|bytes| {
+            let mime = self.tree.as_ref().and_then(|t| crate::devtools::resource_mime_in(t, &url));
             (bytes, mime)
         });
         let more = self.job.on_resource(&url, got, &|_| false);
@@ -473,11 +475,22 @@ impl App {
                     self.browser_page_call_capped(pane, &body, page_saver::MAX_PAGE_RESULT, Box::new(move |app, pane, r| app.page_save_answer(pane, id, Answer::Page(r))));
                 }
                 Act::Tree => {
-                    self.devtools_read(pane, "Page.getResourceTree", json!({}), page_saver::MAX_REPLY_BYTES, Box::new(move |app, pane, r| app.page_save_answer(pane, id, Answer::Tree(r))));
+                    self.resource_read(pane, ResourceReq::Tree, Box::new(move |app, pane, r| {
+                        let tree = r.and_then(|res| match res {
+                            ResourceReply::Tree(t) => Ok(t),
+                            _ => Err("unexpected resource reply".into()),
+                        });
+                        app.page_save_answer(pane, id, Answer::Tree(tree));
+                    }));
                 }
                 Act::Content { frame, url } => {
-                    let params = crate::devtools::resource_content_params(&frame, &url);
-                    self.devtools_read(pane, "Page.getResourceContent", params, page_saver::MAX_REPLY_BYTES, Box::new(move |app, pane, r| app.page_save_answer(pane, id, Answer::Content(r))));
+                    self.resource_read(pane, ResourceReq::Content { frame, url, cap: page_saver::MAX_REPLY_BYTES }, Box::new(move |app, pane, r| {
+                        let content = r.and_then(|res| match res {
+                            ResourceReply::Content(b) => Ok(b),
+                            _ => Err("unexpected resource reply".into()),
+                        });
+                        app.page_save_answer(pane, id, Answer::Content(content));
+                    }));
                 }
                 Act::File(op) => {
                     let sent = self.page_saves.get(&pane).filter(|s| s.id == id).and_then(|s| s.worker.as_ref()).map(|w| w.send(op.clone()).is_ok());
@@ -509,7 +522,7 @@ impl App {
         }
     }
 
-    /// An answer of the page or DevTools, for save `id` (a cancelled save's answer is dropped).
+    /// An answer of the page or resource reader, for save `id` (a cancelled save's answer is dropped).
     fn page_save_answer(&mut self, pane: PaneId, id: u64, a: Answer) {
         if !self.page_saves.get(&pane).is_some_and(|s| s.id == id) {
             return;
@@ -554,8 +567,8 @@ impl App {
 
 enum Answer {
     Page(Result<Value, String>),
-    Tree(Result<Value, String>),
-    Content(Result<Value, String>),
+    Tree(Result<Vec<FrameResources>, String>),
+    Content(Result<Vec<u8>, String>),
 }
 
 #[cfg(test)]
@@ -564,6 +577,7 @@ mod tests {
     use super::super::browser_test_seam::{Runner, ScriptSeam};
     use super::*;
     use base64::Engine;
+    use serde_json::json;
 
     /// The Explorer command line a finished save runs: the one reveal form of `reveal_in_explorer`
     /// (`/select,"<path>"` through `semantic::explorer_select_arg`).
@@ -622,13 +636,15 @@ mod tests {
                         self.s.page_answer(r, now)
                     }
                     Act::Tree => {
-                        let r = self.seam.run(1, Runner::Engine, "Page.getResourceTree {}");
+                        let r = self.seam.run(1, Runner::Engine, "resource_tree").and_then(|v| crate::devtools::parse_resource_tree(&v.to_string()));
                         self.s.tree_answer(r, now)
                     }
                     Act::Content { frame, url } => {
-                        let params = crate::devtools::resource_content_params(&frame, &url);
-                        assert!(crate::devtools::refusal("Page.getResourceContent", &params).is_none());
-                        let r = self.seam.run(1, Runner::Engine, &format!("Page.getResourceContent {params}"));
+                        let fid = frame.map_or_else(|| "main".to_string(), |f| f.0.to_string());
+                        let r = self
+                            .seam
+                            .run(1, Runner::Engine, &format!("read_frame_resource {fid} {url}"))
+                            .and_then(|v| crate::devtools::decode_resource_body(&v.to_string(), page_saver::MAX_REPLY_BYTES));
                         self.s.content_answer(r, now)
                     }
                     Act::File(op) if self.hold_writes && op.kind == FileKind::Write => {
@@ -693,8 +709,8 @@ mod tests {
         let calls = h.calls();
         assert_eq!(calls.len(), 5, "{calls:?}");
         assert!(calls[0].starts_with("Page ") && calls[3].starts_with("Page ") && calls[4].starts_with("Page "));
-        assert_eq!(calls[1], "Engine Page.getResourceTree {}");
-        assert!(h.seam.calls[2].2.contains(r#""frameId":"F1""#) && h.seam.calls[2].2.contains("https://termurion.test/i.png"));
+        assert_eq!(calls[1], "Engine resource_tree");
+        assert!(h.seam.calls[2].2.contains("read_frame_resource main https://termurion.test/i.png"));
         // No saver body holds a view secret (page world: no bridge, no secret).
         let secret = crate::browser_js::new_secret();
         for (_, r, body) in &h.seam.calls {
@@ -858,7 +874,7 @@ mod tests {
         let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap()];
         assert!(prod.contains("self.browser_page_call_capped(pane, &body, page_saver::MAX_PAGE_RESULT,"));
         assert!(!prod.contains("self.browser_page_call("), "no saver call at the default cap");
-        assert!(prod.contains("\"Page.getResourceContent\", params, page_saver::MAX_REPLY_BYTES,"));
+        assert!(prod.contains("ResourceReq::Content { frame, url, cap: page_saver::MAX_REPLY_BYTES }"));
         assert!(prod.contains("crate::devtools::Budget::with_limits(page_saver::MAX_REPLY_BYTES, page_saver::MAX_READ_TOTAL)"));
         let r = include_str!("browser_scripts_app.rs");
         let done = &r[r.find("pub(super) fn browser_script_done").unwrap()..];
@@ -1082,7 +1098,7 @@ mod tests {
         answers.push(Ok(json!("<p>")));
         let mut h = Harness::new(folder.clone(), answers);
         h.go();
-        let reads = h.seam.calls.iter().filter(|(_, r, t)| *r == Runner::Engine && t.starts_with("Page.getResourceContent")).count();
+        let reads = h.seam.calls.iter().filter(|(_, r, t)| *r == Runner::Engine && t.starts_with("read_frame_resource")).count();
         assert!(reads <= page_saver::MAX_RESOURCES, "{reads}");
         assert_eq!(h.reveals.len(), 1, "{:?}", h.fails);
     }
@@ -1105,7 +1121,7 @@ mod tests {
         assert_eq!(prod.matches("write_new_checked_with(").count(), 1);
         assert!(prod.contains("self.job.permits(&step)") && prod.contains("self.job.check_epoch(now)") && prod.contains("self.job.attributes_body()"));
         assert!(prod.contains("self.browser_page_call_capped(pane, &body, page_saver::MAX_PAGE_RESULT,") && !prod.contains("browser_js_call("));
-        assert!(prod.contains("self.devtools_read(pane, \"Page.getResourceTree\"") && prod.contains("self.devtools_read(pane, \"Page.getResourceContent\""));
+        assert!(prod.contains("self.resource_read(pane, ResourceReq::Tree,") && prod.contains("self.resource_read(pane, ResourceReq::Content { frame, url, cap: page_saver::MAX_REPLY_BYTES }"));
         assert!(prod.contains("Kind::Persistent, Then::Nothing"));
         let ctx = include_str!("browser_ctx_app.rs");
         let ctx = &ctx[..ctx.find("#[cfg(test)]").unwrap()];

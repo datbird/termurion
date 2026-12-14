@@ -468,15 +468,6 @@ pub enum Event {
     /// `by_termurion`, `user`, `redirect` and `source` are how the handler judged it (the app judges the
     /// release again with them, never as Termurion's own); `history` is a back or forward step.
     Parked { view: ViewId, url: String, user: bool, redirect: bool, by_termurion: bool, history: bool, source: Option<String> },
-    /// A DevTools protocol event the view subscribed to (`devtools_subscribe`); `session` is the
-    /// child session that raised it, None for the view's own target. Never trusted as Termurion's:
-    /// `browser_world::Contexts` decides what a context is.
-    DevTools { view: ViewId, session: Option<String>, name: String, json: String },
-    /// The view's `browser_world::EventFilter` holds lifecycle events: the app takes them with
-    /// `WebView::take_devtools_held` (one is queued at a time; final review I4).
-    DevToolsHeld { view: ViewId },
-    /// An iframe of the page appeared (the page world's view of it: WebView2's frame id, the
-    /// `name` attribute, bounded). Posted only for a view that asked (`WebView::watch_frames`).
     FrameCreated { view: ViewId, frame: PageFrameId, name: String },
     FrameGone { view: ViewId, frame: PageFrameId },
     /// A Page-world `postMessage` from an iframe; `source` is the posting document's URL.
@@ -620,8 +611,6 @@ impl Event {
             | Event::DataCleared { view, .. }
             | Event::Parked { view, .. }
             | Event::ProcessFailed { view, .. }
-            | Event::DevTools { view, .. }
-            | Event::DevToolsHeld { view }
             | Event::FrameCreated { view, .. }
             | Event::FrameGone { view, .. }
             | Event::FrameMessage { view, .. }
@@ -653,13 +642,14 @@ impl Event {
     }
 
     /// A console line (`iTerm2ConsoleLog`) from the page world (`Message`, `FrameMessage`) or the
-    /// isolated world (a binding call, whose payload is a JSON string inside the event). Only a
-    /// shape check: a message that merely looks like one is held to the stricter console budget.
+    /// isolated world (`WorldMessage`). Only a shape check: a message that merely looks like one is
+    /// held to the stricter console budget.
     pub fn is_console(&self) -> bool {
         let handler = crate::browser_js::CONSOLE_HANDLER;
         match self {
-            Event::Message { json, .. } | Event::FrameMessage { json, .. } => json.get(..json.len().min(48)).is_some_and(|head| head.contains(&format!("\"h\":\"{handler}\""))),
-            Event::DevTools { name, json, .. } if name == BINDING_EVENT => json.contains(&format!("{{\\\"h\\\":\\\"{handler}\\\"")),
+            Event::Message { json, .. } | Event::FrameMessage { json, .. } | Event::WorldMessage { payload: json, .. } => {
+                json.get(..json.len().min(48)).is_some_and(|head| head.contains(&format!("\"h\":\"{handler}\"")))
+            }
             _ => false,
         }
     }
@@ -667,14 +657,6 @@ impl Event {
     /// An event the queue may drop when a page floods it. Lifecycle, navigation results, focus,
     /// script results and requests (each holds a COM deferral) are never dropped.
     pub fn droppable(&self) -> bool {
-        // Only a binding call (a page can make them at will) is droppable. A context or target
-        // lifecycle event never is: a lost Destroyed would leave a stale context in the table, and an
-        // attached child waits until it is resumed (B12, fix round 1). The host drops the ones the
-        // app ignores before they are queued and holds the rest behind one `DevToolsHeld` wake
-        // (`browser_world::EventFilter`, final review I4), which is never dropped either.
-        if let Event::DevTools { name, .. } = self {
-            return name == BINDING_EVENT;
-        }
         // A new audio state is corrected by the next change (and a new document resets it); the
         // permission and notification events hold a COM object or answer a request, so none is
         // dropped: the host bounds them where they are made (`PermissionLimiter`, `NotificationLimiter`).
@@ -696,7 +678,6 @@ impl Event {
             Event::Starting { url, .. } => url.len(),
             Event::DocumentMethod { method, .. } => method.len(),
             Event::ContextMenu { target: t, .. } => t.page_uri.len() + t.frame_uri.len() + t.link.as_ref().map_or(0, String::len) + t.link_text.as_ref().map_or(0, String::len) + t.source.as_ref().map_or(0, String::len) + t.selection.as_ref().map_or(0, String::len),
-            Event::DevTools { json, name, session, .. } => json.len() + name.len() + session.as_ref().map_or(0, |s| s.len()),
             Event::Navigated { url, .. } | Event::NewWindow { url, .. } | Event::ExternalUri { url, .. } | Event::Refused { url, .. } | Event::Parked { url, .. } => url.len(),
             Event::FileRedirect { uri, .. } => uri.len(),
             Event::Request { url, top_url, .. } => url.len() + top_url.len(),
@@ -1588,7 +1569,7 @@ impl ViewGate {
     pub fn admit(self: &Arc<Self>, event: &Event) -> Result<Charge, ()> {
         let weight = event.weight();
         let console = event.is_console();
-        let message = !console && (matches!(event, Event::Message { .. } | Event::FrameMessage { .. }) || matches!(event, Event::DevTools { name, .. } if name == BINDING_EVENT));
+        let message = !console && matches!(event, Event::Message { .. } | Event::FrameMessage { .. });
         let new_window = matches!(event, Event::NewWindow { .. });
         if event.droppable() {
             let over = self.events.load(Ordering::Acquire) >= MAX_QUEUED_EVENTS
@@ -2647,23 +2628,27 @@ mod tests {
     /// Fix round 1, item 1 (B12): only a binding call is droppable (and counts as a message); every
     /// context and target lifecycle event is admitted over any cap.
     #[test]
-    fn devtools_events_follow_the_caps() {
-        let ev = |name: &str, json: &str| Event::DevTools { view: 1, session: None, name: name.into(), json: json.into() };
-        for lifecycle in ["Runtime.executionContextCreated", "Runtime.executionContextDestroyed", "Runtime.executionContextsCleared", "Page.frameNavigated", "Target.attachedToTarget", "Target.detachedFromTarget"] {
-            assert!(!ev(lifecycle, "{}").droppable(), "{lifecycle}");
+    fn world_events_and_messages_follow_the_caps() {
+        for lifecycle in [
+            Event::WorldFrame { view: 1, frame: None, alive: true },
+            Event::WorldReset { view: 1 },
+            Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: "{}".into() },
+        ] {
+            assert!(!lifecycle.droppable());
         }
-        assert!(ev("Runtime.bindingCalled", "{}").droppable());
+        let msg = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: "{}".into(), source: String::new() };
+        assert!(msg().droppable());
         let gate = ViewGate::new();
         let mut held = Vec::new();
         for _ in 0..MAX_QUEUED_MESSAGES {
-            held.push(gate.admit(&ev("Runtime.bindingCalled", "{}")).expect("room"));
+            held.push(gate.admit(&msg()).expect("room"));
         }
-        assert!(gate.admit(&ev("Runtime.bindingCalled", "{}")).is_err(), "a binding call counts against the message cap");
+        assert!(gate.admit(&msg()).is_err(), "a frame message counts against the message cap");
         for _ in 0..(MAX_QUEUED_EVENTS + 10) {
-            held.push(gate.admit(&ev("Runtime.executionContextDestroyed", "{}")).expect("lifecycle is never refused"));
+            held.push(gate.admit(&Event::WorldFrame { view: 1, frame: None, alive: false }).expect("lifecycle is never refused"));
         }
         assert!(gate.admit(&Event::Message { view: 1, json: "{}".into(), source: String::new() }).is_err());
-        assert!(gate.admit(&ev("Runtime.bindingCalled", &"x".repeat(MAX_MESSAGE + MAX_URL + 1))).is_err());
+        assert!(gate.admit(&Event::Message { view: 1, json: "x".repeat(MAX_MESSAGE + MAX_URL + 1), source: String::new() }).is_err());
         assert_eq!(devtools_json_cap(), MAX_MESSAGE + MAX_URL);
         drop(held);
     }
@@ -2673,22 +2658,25 @@ mod tests {
     #[test]
     fn console_lines_do_not_starve_real_messages() {
         let console_page = || Event::Message { view: 1, json: r#"{"h":"iTerm2ConsoleLog","b":{"msg":"x","level":"log"}}"#.into(), source: String::new() };
-        let console_client = || Event::DevTools { view: 1, session: None, name: BINDING_EVENT.into(), json: r#"{"name":"termurionBinding","payload":"{\"h\":\"iTerm2ConsoleLog\",\"b\":{\"msg\":\"x\",\"level\":\"debug\"}}","executionContextId":3}"#.into() };
-        let register = || Event::DevTools { view: 1, session: None, name: BINDING_EVENT.into(), json: r#"{"name":"termurionBinding","payload":"{\"h\":\"iTerm2GraphDiscovery\",\"b\":{\"type\":\"REGISTER_FRAME\"}}","executionContextId":3}"#.into() };
+        let console_frame = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: r#"{"h":"iTerm2ConsoleLog","b":{"msg":"x","level":"debug"}}"#.into(), source: String::new() };
+        let console_world = || Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: r#"{"h":"iTerm2ConsoleLog","b":{"msg":"x","level":"debug"}}"#.into() };
+        let register = || Event::FrameMessage { view: 1, frame: PageFrameId(3), json: r#"{"h":"iTerm2GraphDiscovery","b":{"type":"REGISTER_FRAME"}}"#.into(), source: String::new() };
+        let world_reg = || Event::WorldMessage { view: 1, frame: None, origin: String::new(), payload: r#"{"h":"iTerm2GraphDiscovery","b":{"type":"REGISTER_FRAME"}}"#.into() };
         let page_message = || Event::Message { view: 1, json: r#"{"h":"x","b":1}"#.into(), source: String::new() };
-        assert!(console_page().is_console() && console_client().is_console());
-        assert!(!register().is_console() && !page_message().is_console());
+        assert!(console_page().is_console() && console_frame().is_console() && console_world().is_console());
+        assert!(!register().is_console() && !world_reg().is_console() && !page_message().is_console());
         let gate = ViewGate::new();
         let mut held = Vec::new();
         let mut admitted = 0;
         for i in 0..200 {
-            let ev = if i % 2 == 0 { console_page() } else { console_client() };
+            let ev = if i % 2 == 0 { console_page() } else { console_frame() };
             if let Ok(c) = gate.admit(&ev) {
                 admitted += 1;
                 held.push(c);
             }
         }
         assert_eq!(admitted, MAX_QUEUED_CONSOLE, "console lines stop at their own cap");
+        assert!(gate.admit(&world_reg()).is_ok(), "a world registration is still admitted after 200 console lines");
         assert!(gate.admit(&register()).is_ok(), "a frame registration is still admitted after 200 console lines");
         assert!(gate.admit(&page_message()).is_ok());
         // The ordinary message cap is untouched by the console lines.

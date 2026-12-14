@@ -187,7 +187,7 @@ mod bookmark_tags_app;
 mod browser_pages_app;
 mod browser_perms_app;
 mod browser_reader_app;
-mod devtools_read_app;
+mod resource_read_app;
 mod view_source_app;
 mod page_saver_app;
 mod page_save_remote_app;

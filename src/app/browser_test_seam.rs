@@ -79,12 +79,17 @@ mod tests {
     /// The runners consult the seam first, in test builds only, and only for a pane with no view.
     #[test]
     fn the_runners_consult_the_seam() {
-        let src = include_str!("browser_scripts_app.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap().to_string();
-        for (name, runner) in [("pub(super) fn browser_js_call(", "Runner::World"), ("pub(super) fn browser_page_call(", "Runner::Page"), ("pub(super) fn browser_page_call_capped(", "Runner::Page"), ("pub(super) fn browser_devtools(", "Runner::Engine"), ("pub(super) fn browser_devtools_capped(", "Runner::Engine")] {
-            let body = &src[src.find(name).unwrap()..];
+        let scripts = include_str!("browser_scripts_app.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap().to_string();
+        for (name, runner) in [("pub(super) fn browser_js_call(", "Runner::World"), ("pub(super) fn browser_page_call(", "Runner::Page"), ("pub(super) fn browser_page_call_capped(", "Runner::Page")] {
+            let body = &scripts[scripts.find(name).unwrap()..];
             let body = &body[..body.find("\n    }\n").unwrap()];
             assert!(body.contains("self.seam_intercept(pane, super::browser_test_seam::") && body.contains(&format!("{runner}, ")), "{name}");
             assert!(body[body.find(") {\n").unwrap() + 4..].trim_start().starts_with("let Some(done) = self.seam_intercept"), "{name}: the seam is the first step");
         }
+        let input = include_str!("browser_input_app.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let body = &input[input.find("pub(super) fn browser_engine_call(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("self.seam_intercept(pane, super::browser_test_seam::Runner::Engine,"));
+        assert!(body[body.find(") {\n").unwrap() + 4..].trim_start().starts_with("let Some(done) = self.seam_intercept"), "browser_engine_call: the seam is the first step");
     }
 }

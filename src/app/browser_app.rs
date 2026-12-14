@@ -11,7 +11,7 @@ use crate::layout::Rect;
 use crate::palette::Rgb;
 use crate::text_edit::{self, EditKey, EditOut};
 use winit::keyboard::{Key as WKey, NamedKey};
-use crate::webhost::{self, Event, ParentFate, Runtime, ViewId};
+use crate::webhost::{self, Event, ParentFate, Runtime, ViewId, WebEngine};
 use crate::platform::browser::{ViewSetup, WebView};
 
 /// The view of one browser pane.
@@ -62,6 +62,8 @@ pub(super) struct BrowserView {
     pub(super) dom_secret: String,
     /// Calls waiting for an answer, by token (`browser_scripts_app::JsDone`).
     pub(super) pending_js: HashMap<u64, super::browser_scripts_app::JsDone>,
+    /// Resource tree and frame-resource reads waiting for an answer, by token (`resource_read_app::ReadDone`).
+    pub(super) pending_reads: HashMap<u64, super::resource_read_app::ReadDone>,
     /// A larger answer cap for one call than the runner's default (`MAX_RESULT`), by token: Save
     /// Page As reads resources and the page's HTML up to its own stated caps (final review minor 2).
     pub(super) result_caps: HashMap<u64, usize>,
@@ -297,7 +299,7 @@ impl App {
         self.install_pane(id, pane, p, false);
         crate::rlog!("browser pane {} started: profile {} dev null {}", id, crate::dlog::name(&name), dev_null);
         let view = self.next_view_id();
-        self.browser_views.insert(id, BrowserView { perms: Default::default(), view: None, id: view, pending_url: Some(url), parent: 0, restarts: webhost::Restarts::default(), stopped: false, settled: false, last_title: None, pending_source: None, status: 0, source_nav: false, last_failed: None, pending_error: None, blocked_url: None, error_burst: Default::default(), bar: BarState::default(), replay: super::web_replay_app::Recorder::new(), secret: crate::browser_js::new_secret(), dom_secret: crate::browser_js::new_secret(), pending_js: HashMap::new(), result_caps: HashMap::new(), frames: Vec::new(), page_frames: Vec::new(), eval_waiting: Default::default(), client_world: crate::browser_world::ClientWorld::Setting, world_scripts: Vec::new(), next_token: super::browser_scripts_app::TOKEN_BASE, world: Default::default(), editing: false, selection: None, selection_gate: Default::default(), graph: Default::default(), menu: None, bars: HashMap::new(), find: crate::browser_find::fresh_model(), find_out: Default::default(), global_gen: 0, page_root: None, page_url: None, nav_root: None, nav_url: None, nav_id: 0, gate: Default::default(), gate_sig: None, copy_mode: None, reader: Default::default(), menu_pending: false, marks_method: Default::default(), marks_page: crate::browser_marks::PageState::new(crate::browser_js::new_secret()), triggers: None, trigger_gate: Default::default(), pointer_sig: None, pointer_down: None, receiving_broadcast: 0, receiving_since: None, echo: Default::default(), autofill: Default::default(), password: Default::default(), onboarding: Default::default(), settings: Default::default() });
+        self.browser_views.insert(id, BrowserView { perms: Default::default(), view: None, id: view, pending_url: Some(url), parent: 0, restarts: webhost::Restarts::default(), stopped: false, settled: false, last_title: None, pending_source: None, status: 0, source_nav: false, last_failed: None, pending_error: None, blocked_url: None, error_burst: Default::default(), bar: BarState::default(), replay: super::web_replay_app::Recorder::new(), secret: crate::browser_js::new_secret(), dom_secret: crate::browser_js::new_secret(), pending_js: HashMap::new(), pending_reads: HashMap::new(), result_caps: HashMap::new(), frames: Vec::new(), page_frames: Vec::new(), eval_waiting: Default::default(), client_world: crate::browser_world::ClientWorld::Setting, world_scripts: Vec::new(), next_token: super::browser_scripts_app::TOKEN_BASE, world: Default::default(), editing: false, selection: None, selection_gate: Default::default(), graph: Default::default(), menu: None, bars: HashMap::new(), find: crate::browser_find::fresh_model(), find_out: Default::default(), global_gen: 0, page_root: None, page_url: None, nav_root: None, nav_url: None, nav_id: 0, gate: Default::default(), gate_sig: None, copy_mode: None, reader: Default::default(), menu_pending: false, marks_method: Default::default(), marks_page: crate::browser_marks::PageState::new(crate::browser_js::new_secret()), triggers: None, trigger_gate: Default::default(), pointer_sig: None, pointer_down: None, receiving_broadcast: 0, receiving_since: None, echo: Default::default(), autofill: Default::default(), password: Default::default(), onboarding: Default::default(), settings: Default::default() });
         self.browser_triggers_init(id);
         true
     }
@@ -628,8 +630,11 @@ impl App {
                         bv.restarts.succeeded();
                     }
                     // The check's about:blank is not a page to go back to (review I1).
-                    if self.browser_views.get_mut(&pane).is_some_and(|b| b.world.history.loaded()) {
-                        self.browser_devtools(pane, crate::browser_world::RESET_HISTORY, serde_json::json!({}), Box::new(|_, _, _| {}));
+                    if let Some(bv) = self.browser_views.get_mut(&pane)
+                        && let Some(v) = &bv.view
+                        && should_reset_history(&mut bv.world.history, v.caps())
+                    {
+                        v.reset_navigation_history();
                     }
                     self.browser_record_visit(pane);
                     self.adblock_inject(pane);
@@ -1950,6 +1955,11 @@ pub(super) fn restored_url(session: &toml::Value) -> Option<String> {
     browser::arrangement_url(session.get(browser::URL_KEY)?.as_str()?)
 }
 
+/// Clears the check's `about:blank` from navigation history only on engines that run `Check::Reload`.
+pub(super) fn should_reset_history(history: &mut crate::browser_world::HistoryReset, caps: webhost::EngineCaps) -> bool {
+    history.loaded() && caps.check_reload
+}
+
 #[cfg(test)]
 mod tests {
     /// Task 5 review I1 (redesign): Back, Forward and the history pick ask the pane's own record first and
@@ -2160,5 +2170,30 @@ mod tests {
             let row = crate::schema::find_global(key).unwrap_or_else(|| panic!("{key}"));
             assert_eq!((row.tab.as_str(), row.section.as_str()), ("Advanced", "Warnings"), "{key}");
         }
+    }
+
+    #[test]
+    fn history_reset_only_after_a_check_reload() {
+        let caps = |check_reload| webhost::EngineCaps {
+            engine: if check_reload { "WebView2" } else { "WebKit" },
+            check_reload,
+            native_mute: false,
+            native_permission_store: false,
+            extensions: webhost::ExtensionSupport::Unsupported("n/a"),
+        };
+        let mut h = crate::browser_world::HistoryReset::default();
+        assert!(!should_reset_history(&mut h, caps(true)), "not armed yet");
+        h.arm();
+        assert!(!should_reset_history(&mut h, caps(false)), "WebKit has no check_reload about:blank");
+        assert!(!should_reset_history(&mut h, caps(true)), "arming was consumed once");
+        h.arm();
+        assert!(should_reset_history(&mut h, caps(true)), "WebView2 resets once after its check_reload");
+        assert!(!should_reset_history(&mut h, caps(true)), "never twice for one arming");
+
+        let src = include_str!("browser_app.rs");
+        let p = &src[..src.find("#[cfg(test)]").unwrap()];
+        let nav = &p[p.find("Event::Navigated { ok, nav, .. } => {").unwrap()..p.find("Event::History { back, forward, .. } =>").unwrap()];
+        assert!(nav.contains("should_reset_history(") && nav.contains("reset_navigation_history()"));
+        assert!(!nav.contains("browser_devtools") && !nav.contains("RESET_HISTORY"));
     }
 }

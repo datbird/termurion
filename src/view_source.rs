@@ -202,23 +202,19 @@ pub fn source_choice(url: &str, status: i32) -> Choice {
 #[derive(Debug, PartialEq)]
 pub enum Next {
     Nothing,
-    /// A DevTools read through `devtools_read`; its answer goes to `after_tree` or `after_content`.
-    Read { method: &'static str, params: Value, stage: Stage },
+    /// Read the frame resource tree through `App::resource_read`; its answer goes to `after_tree`.
+    Tree,
+    /// Read a frame's loaded resource through `App::resource_read`; its answer goes to `after_content`.
+    Content { frame: Option<crate::webhost::FrameId>, url: String },
     /// The page-world DOM read of `DOM_BODY`; its answer goes to `after_dom`.
     Dom,
     Show(Pending),
     Log(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    Tree,
-    Content,
-}
-
 pub fn start(choice: Choice) -> Next {
     match choice {
-        Choice::Cached => Next::Read { method: "Page.getResourceTree", params: serde_json::json!({}), stage: Stage::Tree },
+        Choice::Cached => Next::Tree,
         Choice::Dom => Next::Dom,
         Choice::Nothing => Next::Nothing,
     }
@@ -226,17 +222,16 @@ pub fn start(choice: Choice) -> Next {
 
 /// The main frame's own URL, never the fragment-bearing page URL (review M4a). Without a frame the
 /// network read has failed: the DOM (`BM:1678-1697`).
-pub fn after_tree(reply: Result<Value, String>) -> Next {
-    match reply.ok().and_then(|t| crate::devtools::main_frame(&t)) {
-        Some((id, url)) => Next::Read { method: "Page.getResourceContent", params: crate::devtools::resource_content_params(&id, &url), stage: Stage::Content },
+pub fn after_tree(reply: Result<Vec<crate::webhost::FrameResources>, String>) -> Next {
+    match reply.ok().and_then(|frames| frames.into_iter().find(|f| f.frame.is_none())) {
+        Some(main) => Next::Content { frame: main.frame, url: main.url },
         None => Next::Dom,
     }
 }
 
-/// The bytes as UTF-8 with replacement (DevTools answers text resources already decoded); a failed
-/// or empty read falls back to the DOM.
-pub fn after_content(reply: Result<Value, String>, page_url: &str) -> Next {
-    let text = reply.ok().and_then(|r| crate::devtools::content_bytes(&r)).map(|b| String::from_utf8_lossy(&b).into_owned()).filter(|t| !t.is_empty());
+/// The bytes as UTF-8 with replacement; a failed or empty read falls back to the DOM.
+pub fn after_content(reply: Result<Vec<u8>, String>, page_url: &str) -> Next {
+    let text = reply.ok().map(|b| String::from_utf8_lossy(&b).into_owned()).filter(|t| !t.is_empty());
     match text {
         Some(t) => show(t, page_url),
         None => Next::Dom,

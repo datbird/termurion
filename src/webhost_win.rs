@@ -651,17 +651,16 @@ struct Inner {
     /// Host-side isolated world state (`WebEngine`, Wave G Task 3).
     contexts: browser_world::Contexts,
     world_open: bool,
-    /// Temporary Task 3->4 flag: true once `WebEngine::open_world` drives the world inside the host.
-    world_semantic: bool,
     world_epoch: u64,
     open_world: Option<OpenWorld>,
     /// Client scripts for child frame sessions: `(installed_id, source)`.
     client_sources: Vec<(String, String)>,
-    installed_scripts: Vec<(crate::browser_js::World, String)>,
     live_sessions: std::collections::HashSet<String>,
     sessions: HashMap<String, ChildSession>,
     /// CDP frame ids from the latest `Page.getResourceTree`, indexed by `FrameId(idx)`.
     resource_frames: Vec<Option<String>>,
+    #[cfg(test)]
+    probe_devtools: Option<std::sync::mpsc::Sender<(Option<String>, String, String)>>,
 }
 
 /// One WebView2 controller. Dropping it closes the controller; `close` says so.
@@ -725,14 +724,14 @@ impl WebView {
             muted: false,
             contexts: browser_world::Contexts::default(),
             world_open: false,
-            world_semantic: false,
             world_epoch: 0,
             open_world: None,
             client_sources: Vec::new(),
-            installed_scripts: Vec::new(),
             live_sessions: std::collections::HashSet::new(),
             sessions: HashMap::new(),
             resource_frames: Vec::new(),
+            #[cfg(test)]
+            probe_devtools: None,
         }));
         let weak = Rc::downgrade(&inner);
         // Every view is known to the process teardown (`close_all`), whatever owns it.
@@ -912,35 +911,9 @@ impl WebView {
         });
     }
 
-    // TEMPORARY Task 3->4 shim: deleted by Task 4 when src/app/ migrates to WebEngine.
-    /// `ICoreWebView2::CallDevToolsProtocolMethod`: `Event::ScriptDone { token, .. }` carries the
-    /// result JSON or the error text. The DevTools protocol is reached only from Rust (no debugging port).
-    #[deprecated(note = "temporary Task 3->4 shim; Task 4 deletes")]
-    pub(crate) fn devtools_call(&self, method: &str, params_json: &str, token: u64) {
-        self.devtools_post(None, method, params_json, token);
-    }
-
-    // TEMPORARY Task 3->4 shim: deleted by Task 4 when src/app/ migrates to WebEngine.
-    /// `ICoreWebView2_11::CallDevToolsProtocolMethodForSession`: the same, in a child session
-    /// (a cross-site frame attached with `Target.setAutoAttach`).
-    #[deprecated(note = "temporary Task 3->4 shim; Task 4 deletes")]
-    pub(crate) fn devtools_call_for_session(&self, session: &str, method: &str, params_json: &str, token: u64) {
-        self.devtools_post(Some(session.to_string()), method, params_json, token);
-    }
-
-    // TEMPORARY Task 3->4 shim: deleted by Task 4 when src/app/ migrates to WebEngine.
-    /// The lifecycle events the view's filter holds, oldest first (after an `Event::DevToolsHeld`,
-    /// and before a binding call is routed, so a context is known before its first call).
-    #[deprecated(note = "temporary Task 3->4 shim; Task 4 deletes")]
-    pub(crate) fn take_devtools_held(&self) -> Vec<(Option<String>, String, String)> {
-        self.inner.borrow_mut().devtools_filter.take()
-    }
-
-    // TEMPORARY Task 3->4 shim visibility (`pub(crate)` -> private `fn` in Task 4):
     /// Subscribes to `event` on the view's target and its attached children. Through `EventFilter`
     /// and `cdp::world_events`, semantic mode posts only `WorldFrame` / `WorldReset` / `WorldMessage`.
-    #[deprecated(note = "temporary Task 3->4 shim; Task 4 makes private")]
-    pub(crate) fn devtools_subscribe(&self, event: &str) {
+    fn devtools_subscribe(&self, event: &str) {
         if self.inner.borrow().devtools.contains_key(event) {
             return;
         }
@@ -960,24 +933,13 @@ impl WebView {
                 }
                 // An empty session id means the view's own target.
                 let session = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>().ok().and_then(|a| pwstr_out(|p| unsafe { a.SessionId(p) })).filter(|s| !s.is_empty());
-                // Only what the host acts on passes the filter; lifecycle events wait or coalesce here.
-                let (offer, semantic) = {
-                    let mut i = inner.borrow_mut();
-                    (i.devtools_filter.offer(session.as_deref(), &ev_name, &json), i.world_semantic)
-                };
-                if !semantic {
-                    let (poster, id) = {
-                        let i = inner.borrow();
-                        (i.poster.clone(), i.id)
-                    };
-                    match offer {
-                        browser_world::Offer::Post => poster.post(Event::DevTools { view: id, session, name: ev_name.clone(), json }),
-                        browser_world::Offer::Wake => poster.post(Event::DevToolsHeld { view: id }),
-                        browser_world::Offer::Hold => {}
-                        browser_world::Offer::Drop => poster.gate.note_dropped(),
-                    }
+                #[cfg(test)]
+                if let Some(tx) = inner.borrow().probe_devtools.as_ref().cloned() {
+                    let _ = tx.send((session, ev_name.clone(), json));
                     return Ok(());
                 }
+                // Only what the host acts on passes the filter; lifecycle events wait or coalesce here.
+                let offer = inner.borrow_mut().devtools_filter.offer(session.as_deref(), &ev_name, &json);
                 match offer {
                     browser_world::Offer::Drop => inner.borrow().poster.gate.note_dropped(),
                     browser_world::Offer::Hold => {}
@@ -1858,7 +1820,6 @@ fn pump_open_world(inner: &Rc<RefCell<Inner>>, epoch: u64, completed: Option<(&'
 }
 
 fn finish_world_script_install(
-    installed_scripts: &mut Vec<(crate::browser_js::World, String)>,
     client_sources: &mut Vec<(String, String)>,
     world_epoch: u64,
     epoch: u64,
@@ -1881,7 +1842,6 @@ fn finish_world_script_install(
     let Some(script_id) = script_id else {
         return (Err("script identifier missing".into()), None);
     };
-    installed_scripts.push((world, script_id.clone()));
     if world == crate::browser_js::World::Client
         && let Some(src) = source
         && client_sources.len() < 128 {
@@ -1965,11 +1925,14 @@ fn shut(inner: &Rc<RefCell<Inner>>) {
     i.world_epoch = i.world_epoch.wrapping_add(1);
     i.open_world = None;
     i.client_sources.clear();
-    i.installed_scripts.clear();
     i.live_sessions.clear();
     i.sessions.clear();
     i.contexts = browser_world::Contexts::default();
     i.resource_frames.clear();
+    #[cfg(test)]
+    {
+        i.probe_devtools = None;
+    }
     let (pending, core, receivers) = (std::mem::take(&mut i.pending), i.core.take(), std::mem::take(&mut i.devtools));
     let (frames, watch) = (std::mem::take(&mut i.frames), i.frame_watch.take());
     let menus = std::mem::take(&mut i.menus);
@@ -2090,18 +2053,15 @@ impl webhost::WebEngine for WebView {
 
     fn open_world(&self, token: u64) {
         for name in browser_world::EVENTS {
-            #[allow(deprecated)]
             self.devtools_subscribe(name);
         }
         let epoch = {
             let mut i = self.inner.borrow_mut();
-            i.world_semantic = true;
             i.world_open = false;
             i.world_epoch = i.world_epoch.wrapping_add(1);
             let epoch = i.world_epoch;
             i.contexts = browser_world::Contexts::default();
             i.client_sources.clear();
-            i.installed_scripts.clear();
             i.devtools_filter = browser_world::EventFilter::default();
             i.open_world = Some(OpenWorld {
                 token,
@@ -2128,8 +2088,7 @@ impl webhost::WebEngine for WebView {
             let (out, late_id) = {
                 let mut i = inner.borrow_mut();
                 let we = i.world_epoch;
-                let Inner { installed_scripts, client_sources, .. } = &mut *i;
-                finish_world_script_install(installed_scripts, client_sources, we, epoch, world, src_copy.as_deref(), res)
+                finish_world_script_install(&mut i.client_sources, we, epoch, world, src_copy.as_deref(), res)
             };
             if let Some(script_id) = late_id {
                 devtools_call_in(&inner, None, "Page.removeScriptToEvaluateOnNewDocument", &serde_json::json!({ "identifier": script_id }).to_string(), |_| {});
@@ -2139,11 +2098,7 @@ impl webhost::WebEngine for WebView {
     }
 
     fn remove_world_script(&self, id: &str) {
-        {
-            let mut i = self.inner.borrow_mut();
-            i.installed_scripts.retain(|(_, sid)| sid != id);
-            i.client_sources.retain(|(sid, _)| sid != id);
-        }
+        self.inner.borrow_mut().client_sources.retain(|(sid, _)| sid != id);
         devtools_call_in(&self.inner, None, "Page.removeScriptToEvaluateOnNewDocument", &serde_json::json!({ "identifier": id }).to_string(), |_| {});
     }
 
@@ -3903,8 +3858,15 @@ mod tests {
     fn no_public_devtools_sender() {
         let src = include_str!("webhost_win.rs");
         let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(!live.contains("pub fn devtools_"), "no public DevTools sender or subscriber remains");
-        assert!(!live.contains("pub fn take_devtools_held"), "no public held-event drain remains");
+        for line in live.lines().map(str::trim_start) {
+            let vis_pub = line.starts_with("pub fn ") || line.starts_with("pub(");
+            assert!(!(vis_pub && line.contains("fn devtools_")), "no public or crate DevTools sender or subscriber remains: {line}");
+            assert!(!(vis_pub && line.contains("fn take_devtools_held")), "no public or crate held-event drain remains: {line}");
+        }
+        assert!(
+            !live.contains("fn devtools_call(") && !live.contains("fn devtools_call_for_session(") && !live.contains("fn take_devtools_held("),
+            "temporary Task 3 DevTools shims are removed"
+        );
     }
 
     #[test]
@@ -4013,7 +3975,7 @@ mod tests {
         let ow_start = live.find("fn open_world(&self").expect("open_world");
         let ow = &live[ow_start..ow_start + live[ow_start..].find("\n    }\n").unwrap()];
         assert!(ow.contains("i.world_open = false"), "open_world keeps world_open closed until ready");
-        assert!(ow.contains("i.client_sources.clear()") && ow.contains("i.installed_scripts.clear()"));
+        assert!(ow.contains("i.client_sources.clear()"));
 
         let mut ctx = browser_world::Contexts::default();
         ctx.set_main_frame("M");
@@ -4029,11 +3991,9 @@ mod tests {
 
     #[test]
     fn install_world_script_maps_identifier_to_id_and_never_leaks_failed_client_sources() {
-        let mut installed = Vec::new();
         let mut sources = Vec::new();
 
         let (out, late) = finish_world_script_install(
-            &mut installed,
             &mut sources,
             1,
             1,
@@ -4043,11 +4003,9 @@ mod tests {
         );
         assert_eq!(out, Ok(r#"{"id":"script-1"}"#.into()));
         assert_eq!(late, None);
-        assert_eq!(installed, vec![(crate::browser_js::World::Client, "script-1".into())]);
         assert_eq!(sources, vec![("script-1".into(), "C1".into())]);
 
         let (out_err, late_err) = finish_world_script_install(
-            &mut installed,
             &mut sources,
             1,
             1,
@@ -4060,7 +4018,6 @@ mod tests {
         assert_eq!(sources.len(), 1, "failed install never leaks into client_sources");
 
         let (out_missing, _) = finish_world_script_install(
-            &mut installed,
             &mut sources,
             1,
             1,
@@ -4072,7 +4029,6 @@ mod tests {
         assert_eq!(sources.len(), 1);
 
         let (out_stale_ok, late_stale) = finish_world_script_install(
-            &mut installed,
             &mut sources,
             2,
             1,
@@ -4084,7 +4040,6 @@ mod tests {
         assert_eq!(late_stale, Some("script-late".into()));
 
         let (out_stale_err, late_stale_none) = finish_world_script_install(
-            &mut installed,
             &mut sources,
             2,
             1,
@@ -4417,8 +4372,15 @@ mod tests {
         let Some(Event::Request { token, .. }) = pump_until(&rx, 10, |e| matches!(e, Event::Request { view: 1, .. })) else { panic!("a request for the page") };
         view.answer_request(token, Answer::Respond { status: 200, mime: "text/html".into(), body: b"<body style='margin:0'>hello</body>".to_vec(), headers: vec![] });
         assert!(pump_until(&rx, 10, |e| matches!(e, Event::Navigated { view: 1, .. })).is_some());
-        for kind in ["mousePressed", "mouseReleased"] {
-            view.devtools_call("Input.dispatchMouseEvent", &format!(r#"{{"type":"{kind}","x":20,"y":20,"button":"right","clickCount":1}}"#), 50);
+        for kind in [webhost::MouseKind::Pressed, webhost::MouseKind::Released] {
+            webhost::WebEngine::dispatch_mouse(&view, &webhost::MouseEvent {
+                kind,
+                x: 20.0,
+                y: 20.0,
+                button: webhost::MouseButton::Right,
+                clicks: 1,
+                mods: 0,
+            }, 50);
         }
         match pump_until(&rx, 5, |e| matches!(e, Event::ContextMenu { .. })) {
             None => println!("WebView2 raised no ContextMenuRequested for synthesized input; nothing to check"),
@@ -4616,6 +4578,9 @@ mod probe {
         view: Option<WebView>,
         env: Option<Env>,
         rx: mpsc::Receiver<Posted>,
+        probe_rx: mpsc::Receiver<(Option<String>, String, String)>,
+        resource_trees: HashMap<u64, Result<Vec<webhost::FrameResources>, String>>,
+        resource_reads: HashMap<u64, Result<Vec<u8>, String>>,
         pages: HashMap<String, String>,
         not_served: Vec<String>,
         /// `starting <url>` and `request <context> <url>` in the order the host saw them.
@@ -4757,12 +4722,16 @@ mod probe {
             let _td = TempDir::new("probe");
             let folder = _td.to_path_buf();
             let (tx, rx) = mpsc::channel::<Posted>();
+            let (probe_tx, probe_rx) = mpsc::channel::<(Option<String>, String, String)>();
             let mut p = Probe {
                 hwnd,
                 folder: folder.clone(),
                 view: None,
                 env: None,
                 rx,
+                probe_rx,
+                resource_trees: HashMap::new(),
+                resource_reads: HashMap::new(),
                 pages: pages.iter().map(|(u, b)| (u.to_string(), b.clone())).collect(),
                 not_served: Vec::new(),
                 order: Vec::new(),
@@ -4818,6 +4787,7 @@ mod probe {
             assert!(p.wait(20, |_| cell.borrow().is_some()), "an environment within 20 s");
             let env = cell.borrow_mut().take().unwrap().expect("the environment");
             let view = WebView::create(&env, hwnd.0 as isize, 1, (0, 0, 400, 300), setup, tx);
+            view.inner.borrow_mut().probe_devtools = Some(probe_tx);
             p.env = Some(env);
             p.view = Some(view);
             assert!(p.wait(20, |p| p.created), "Created within 20 s");
@@ -4850,10 +4820,7 @@ mod probe {
         fn call(&mut self, session: Option<&str>, method: &str, params: &Value) -> u64 {
             let (t, ps) = (self.token(), params.to_string());
             self.log.push(format!("{method} {}{ps}", session.map(|s| format!("[{s}] ")).unwrap_or_default()));
-            match session {
-                None => self.view().devtools_call(method, &ps, t),
-                Some(s) => self.view().devtools_call_for_session(s, method, &ps, t),
-            }
+            self.view().devtools_post(session.map(str::to_string), method, &ps, t);
             t
         }
 
@@ -5071,11 +5038,12 @@ mod probe {
                         self.answers.insert(token, json);
                     }
                 }
-                Event::DevTools { session, name, json, .. } => {
-                    self.devtools_held();
-                    self.devtools(session, &name, &json);
+                Event::ResourceTree { token, result, .. } => {
+                    self.resource_trees.insert(token, result);
                 }
-                Event::DevToolsHeld { .. } => self.devtools_held(),
+                Event::ResourceRead { token, result, .. } => {
+                    self.resource_reads.insert(token, result);
+                }
                 Event::Refused { url, user, .. } => self.order.push(format!("refused user={user} {url}")),
                 _ => {}
             }
@@ -5115,12 +5083,6 @@ mod probe {
         /// The graph ids the world's `REGISTER_FRAME` messages named, with the frame each came from.
         fn graph_ids(&self) -> Vec<(Option<u64>, String)> {
             self.clients(crate::browser_frames::HANDLER).into_iter().filter(|(_, b)| b["type"] == "REGISTER_FRAME").filter_map(|(f, b)| b["frameId"].as_str().map(|id| (f, id.to_string()))).collect()
-        }
-
-        fn devtools_held(&mut self) {
-            for (session, name, json) in self.view().take_devtools_held() {
-                self.devtools(session, &name, &json);
-            }
         }
 
         fn devtools(&mut self, session: Option<String>, name: &str, json: &str) {
@@ -5180,6 +5142,9 @@ mod probe {
                     if let Some(e) = p.event {
                         self.handle(e);
                     }
+                }
+                while let Ok((session, name, json)) = self.probe_rx.try_recv() {
+                    self.devtools(session, &name, &json);
                 }
                 assert!(self.failed.is_empty(), "the view failed: {:?}", self.failed);
                 if cond(self) {
@@ -5671,7 +5636,11 @@ mod probe {
         let text = crate::browser_keys::BroadcastEvent::Insert("hi".into());
         let enter = crate::browser_keys::BroadcastEvent::Key { key: "Enter".into(), code: "Enter".into(), key_code: 13, mods: 0 };
         for e in [&text, &enter] {
-            for (method, params) in crate::browser_keys::replay_calls(e) {
+            for step in crate::browser_keys::replay_events(e) {
+                let (method, params) = match step {
+                    crate::browser_keys::ReplayStep::Insert(s) => ("Input.insertText", browser_world::cdp::insert_params(&s)),
+                    crate::browser_keys::ReplayStep::Key(k) => ("Input.dispatchKeyEvent", browser_world::cdp::key_params(&k)),
+                };
                 p.call_wait(None, method, &params).expect("the replay call runs");
             }
         }
@@ -6399,14 +6368,29 @@ mod probe {
 
     /// View Source's cached read, as the app's flow runs it: the tree, then the main frame's content.
     fn view_source_cached(p: &mut Probe, page_url: &str) -> Option<String> {
-        use crate::view_source::{Next, Stage};
+        use crate::view_source::Next;
         let mut next = crate::view_source::start(crate::view_source::Choice::Cached);
         for _ in 0..4 {
             match next {
-                Next::Read { method, params, stage } => {
-                    assert!(crate::devtools::refusal(method, &params).is_none());
-                    let r = p.call_wait(None, method, &params).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).ok_or_else(|| "no answer".to_string());
-                    next = if stage == Stage::Tree { crate::view_source::after_tree(r) } else { crate::view_source::after_content(r, page_url) };
+                Next::Tree => {
+                    let t = p.token();
+                    webhost::WebEngine::resource_tree(p.view(), t);
+                    let r = if p.wait(10, |p| p.resource_trees.contains_key(&t)) {
+                        p.resource_trees.remove(&t).unwrap()
+                    } else {
+                        Err("no answer".into())
+                    };
+                    next = crate::view_source::after_tree(r);
+                }
+                Next::Content { frame, url } => {
+                    let t = p.token();
+                    webhost::WebEngine::read_frame_resource(p.view(), frame, &url, crate::devtools::MAX_RESOURCE, t);
+                    let r = if p.wait(10, |p| p.resource_reads.contains_key(&t)) {
+                        p.resource_reads.remove(&t).unwrap()
+                    } else {
+                        Err("no answer".into())
+                    };
+                    next = crate::view_source::after_content(r, page_url);
                 }
                 Next::Show(pending) => return Some(pending.raw),
                 _ => return None,

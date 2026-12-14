@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 use crate::browser_js::{self, Inject, UserScript, World};
+#[cfg(test)]
 use crate::browser_world;
 use crate::copymode::{self, Action};
 

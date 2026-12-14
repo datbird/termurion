@@ -941,7 +941,6 @@ mod tests {
             o.push('"');
             o
         }
-        let session = Some("0".repeat(64));
         for unit in ["\u{691c}\u{7d22}\u{8a9e} ", "e\u{301}\u{e9}\u{e8}\"\\a", "\u{1f600}\u{4e2d}"] {
             let payload = |n: usize| serde_json::json!({"h": "iTermCustomFind", "b": {"action": "resultsUpdated", "data": {"totalMatches": 6000, "contexts": [{"contextBefore": unit.repeat(n), "contextAfter": ""}]}}}).to_string();
             let base = weigh(&payload(0));
@@ -949,10 +948,9 @@ mod tests {
             let n = (CAP_BUDGET - base) / step;
             let p = payload(n);
             assert!(weigh(&p) <= CAP_BUDGET && weigh(&p) + step > CAP_BUDGET, "near the limit: {}", weigh(&p));
-            let event = format!("{{\"name\":\"{}\",\"payload\":{},\"executionContextId\":-2147483648}}", crate::browser_world::BINDING, devtools_string(&p));
             assert_eq!(devtools_string(&p).len() - 2, weigh(&p), "the escaped payload is the weight");
             let gate = crate::webhost::ViewGate::new();
-            let e = crate::webhost::Event::DevTools { view: 1, session: session.clone(), name: crate::webhost::BINDING_EVENT.into(), json: event };
+            let e = crate::webhost::Event::Message { view: 1, json: p.clone(), source: "https://o.invalid".into() };
             assert!(gate.admit(&e).is_ok(), "a capped result is admitted ({unit:?}, {} bytes)", e.weight());
             assert!(p.len() <= MAX_MESSAGE, "and its decoded size is within the message limit");
             assert!(route(&p, World::Client, None, "o").is_some());

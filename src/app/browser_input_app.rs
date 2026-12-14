@@ -4,16 +4,16 @@
 //! synchronously whether Termurion takes the key before the page sees it; this side repeats the route
 //! and runs what iTerm2's browser would (`BAP`): scroll, send text into the focused field, extend
 //! the selection, copy or paste, or hand the binding to the session. Bound text goes through
-//! `Input.insertText` or iTerm2's insert-text.js, never to a pty (a browser pane has none).
+//! `WebEngine::insert_text` or iTerm2's insert-text.js, never to a pty (a browser pane has none).
 
 use super::*;
-use crate::browser_keys::{self, Do, Facts, GateState, KeyAct, Owner};
+use crate::browser_keys::{self, Do, Facts, GateState, KeyAct, Owner, ReplayStep};
 use super::browser_scripts_app::{JsDone, PageOpen};
 use crate::browser_pointer::{self, Press, PointerAct};
 use crate::browser_smart::WebMatch;
 use crate::keyroute::Route;
 use crate::pointer::{self, Down, PointerBinding, Up};
-use crate::webhost;
+use crate::webhost::{self, WebEngine};
 
 /// What a Smart Selection answers with (`WebMatch` or none).
 pub(super) type SmartDone = Box<dyn FnOnce(&mut App, PaneId, Option<WebMatch>)>;
@@ -262,9 +262,9 @@ impl App {
         }
     }
 
-    /// Types `text` into the focused field of the page: insert-text.js first, and DevTools
-    /// `Input.insertText` when the page reports it did not insert (`WVA:40-67`; Decision: no
-    /// clipboard hack). Only a person's key or pointer binding calls this, never page script.
+    /// Types `text` into the focused field of the page: insert-text.js first, and `WebEngine::insert_text`
+    /// when the page reports it did not insert (`WVA:40-67`; Decision: no clipboard hack). Only a
+    /// person's key or pointer binding calls this, never page script.
     pub(super) fn browser_send_text(&mut self, pane: PaneId, text: &str) {
         if text.is_empty() || text.len() > MAX_TEXT {
             return;
@@ -281,9 +281,23 @@ impl App {
         );
     }
 
-    /// DevTools `Input.insertText` into whatever has the focus.
+    pub(super) fn browser_engine_call(&mut self, pane: PaneId, seam_label: &str, done: JsDone, send: impl FnOnce(&crate::platform::browser::WebView, u64)) {
+        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::Engine, seam_label, done) else { return };
+        let Some(bv) = self.browser_views.get_mut(&pane) else { return done(self, pane, Err("no view".into())) };
+        if bv.view.is_none() {
+            return done(self, pane, Err("no view".into()));
+        }
+        let token = bv.next_token;
+        bv.next_token += 1;
+        bv.pending_js.insert(token, done);
+        if let Some(view) = &bv.view {
+            send(view, token);
+        }
+    }
+
+    /// Engine `insert_text` into whatever has the focus.
     fn browser_insert_raw(&mut self, pane: PaneId, text: &str) {
-        self.browser_devtools(pane, "Input.insertText", serde_json::json!({ "text": text }), Box::new(|_, _, _| {}));
+        self.browser_engine_call(pane, &format!("insert_text {text}"), Box::new(|_, _, _| {}), |v, t| v.insert_text(text, t));
     }
 
     /// Copies the page's selection (Decision: its text, not the page's copy command, which needs a
@@ -504,17 +518,17 @@ impl App {
         }
     }
 
-    /// The right click iTerm2's Open Context Menu is (`BVC:1494-1500`): a trusted right press through
-    /// DevTools at the point, so the page may intercept it and WebView2 shows its menu with Termurion's
-    /// items (Task 3). Not done when the right button has a binding of its own (the gate would take it).
+    /// The right click iTerm2's Open Context Menu is (`BVC:1494-1500`): a trusted right press and
+    /// release through `WebEngine::dispatch_mouse` at the point, so the page may intercept it and
+    /// the engine shows its menu with Termurion's items (Task 3). Not done when the right button has
+    /// a binding of its own (the gate would take it).
     fn browser_context_menu_at(&mut self, pane: PaneId, js: (f64, f64)) {
         let (keys, _, _) = self.browser_pointer_table();
         if keys.contains(&browser_pointer::js_press_key(1, 1, &pointer::Mods::default())) {
             return;
         }
-        for kind in ["mousePressed", "mouseReleased"] {
-            let params = serde_json::json!({ "type": kind, "x": js.0, "y": js.1, "button": "right", "clickCount": 1 });
-            self.browser_devtools(pane, "Input.dispatchMouseEvent", params, Box::new(|_, _, _| {}));
+        for ev in context_menu_mouse_events(js.0, js.1) {
+            self.browser_engine_call(pane, &format!("dispatch_mouse {ev:?}"), Box::new(|_, _, _| {}), |v, t| v.dispatch_mouse(&ev, t));
         }
     }
 
@@ -628,24 +642,24 @@ impl App {
     }
 
     /// Types what the person typed in `sender` into the other browser panes of the broadcast set
-    /// (`BM:882-899`). The replay goes to each target page's focused element through DevTools, which
+    /// (`BM:882-899`). The replay goes to each target page's focused element through `WebEngine`, which
     /// is trusted in the page, so the suppression is native (`receiving_broadcast`); the target's
     /// view is never focused and OS focus stays where the person is typing.
     pub(super) fn browser_broadcast(&mut self, sender: PaneId, e: browser_keys::BroadcastEvent) {
-        let calls = browser_keys::replay_calls(&e);
+        let steps = browser_keys::replay_events(&e);
         for target in self.browser_broadcast_targets(sender) {
             if let Some(bv) = self.browser_views.get_mut(&target) {
                 bv.echo.note(&e, Instant::now());
             }
-            self.browser_replay(sender, target, e.clone(), calls.clone());
+            self.browser_replay(sender, target, e.clone(), steps.clone());
         }
     }
 
     /// One event's replay on one target: the count goes up first, then the target asks whether its
-    /// focused field holds a secret (then nothing is typed there), then the calls run in order; the
+    /// focused field holds a secret (then nothing is typed there), then the steps run in order; the
     /// count goes down when the last one answers, or when any step fails. A replay that types nothing
     /// (the guard refused, a step failed) forgets the echo it noted (final review minor 5).
-    fn browser_replay(&mut self, sender: PaneId, target: PaneId, e: browser_keys::BroadcastEvent, calls: Vec<(&'static str, serde_json::Value)>) {
+    fn browser_replay(&mut self, sender: PaneId, target: PaneId, e: browser_keys::BroadcastEvent, steps: Vec<ReplayStep>) {
         let Some(bv) = self.browser_views.get_mut(&target) else { return };
         let stale = bv.receiving_since.is_none_or(|t| t.elapsed().as_secs() >= browser_keys::RECEIVING_STALE_SECS);
         if stale {
@@ -659,7 +673,7 @@ impl App {
             serde_json::Value::Null,
             Box::new(move |a, p, r| {
                 if matches!(r, Ok(serde_json::Value::Bool(false))) {
-                    a.browser_replay_step(sender, p, e, calls);
+                    a.browser_replay_step(sender, p, e, steps);
                 } else {
                     a.browser_replay_forget(p, &e);
                     a.browser_replay_done(p);
@@ -668,28 +682,31 @@ impl App {
         );
     }
 
-    /// The next call of a replay. A target that left `sender`'s broadcast set (or broadcast is off)
+    /// The next step of a replay. A target that left `sender`'s broadcast set (or broadcast is off)
     /// gets no more of it (deferred minor 221) and forgets the echo it noted (final residual 2).
-    fn browser_replay_step(&mut self, sender: PaneId, pane: PaneId, e: browser_keys::BroadcastEvent, mut calls: Vec<(&'static str, serde_json::Value)>) {
+    fn browser_replay_step(&mut self, sender: PaneId, pane: PaneId, e: browser_keys::BroadcastEvent, mut steps: Vec<ReplayStep>) {
         let still = self.browser_broadcast_targets(sender).contains(&pane);
-        let go = self.browser_views.get_mut(&pane).is_some_and(|bv| browser_keys::replay_continues(&mut bv.echo, &e, !calls.is_empty(), still));
+        let go = self.browser_views.get_mut(&pane).is_some_and(|bv| browser_keys::replay_continues(&mut bv.echo, &e, !steps.is_empty(), still));
         if !go {
             return self.browser_replay_done(pane);
         }
-        let (method, params) = calls.remove(0);
-        self.browser_devtools(
-            pane,
-            method,
-            params,
-            Box::new(move |a, p, r| {
-                if r.is_ok() {
-                    a.browser_replay_step(sender, p, e, calls)
-                } else {
-                    a.browser_replay_forget(p, &e);
-                    a.browser_replay_done(p)
-                }
-            }),
-        );
+        let step = steps.remove(0);
+        let done: JsDone = Box::new(move |a, p, r| {
+            if r.is_ok() {
+                a.browser_replay_step(sender, p, e, steps)
+            } else {
+                a.browser_replay_forget(p, &e);
+                a.browser_replay_done(p)
+            }
+        });
+        match step {
+            ReplayStep::Insert(text) => {
+                self.browser_engine_call(pane, &format!("insert_text {text}"), done, |v, t| v.insert_text(&text, t));
+            }
+            ReplayStep::Key(k) => {
+                self.browser_engine_call(pane, &format!("dispatch_key {k:?}"), done, |v, t| v.dispatch_key(&k, t));
+            }
+        }
     }
 
     /// The replay of `e` typed nothing in `pane`: no echo will come.
@@ -708,8 +725,31 @@ impl App {
     }
 }
 
+fn context_menu_mouse_events(x: f64, y: f64) -> [webhost::MouseEvent; 2] {
+    [webhost::MouseKind::Pressed, webhost::MouseKind::Released].map(|kind| webhost::MouseEvent {
+        kind,
+        x,
+        y,
+        button: webhost::MouseButton::Right,
+        clicks: 1,
+        mods: 0,
+    })
+}
+
+#[cfg(test)]
+fn run_replay_step_on_seam(seam: &mut super::browser_test_seam::ScriptSeam, pane: PaneId, step: &ReplayStep) -> Result<serde_json::Value, String> {
+    let label = match step {
+        ReplayStep::Insert(text) => format!("insert_text {text}"),
+        ReplayStep::Key(k) => format!("dispatch_key {k:?}"),
+    };
+    seam.run(pane, super::browser_test_seam::Runner::Engine, &label)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{context_menu_mouse_events, run_replay_step_on_seam};
+    use crate::browser_keys;
+
     fn prod() -> &'static str {
         let src = include_str!("browser_input_app.rs");
         &src[..src.find("#[cfg(test)]").unwrap()]
@@ -730,8 +770,8 @@ mod tests {
         assert!(bind.contains("is_browser_profile(p)") && bind.contains("set_profile_on"), "Set Profile only to a browser profile");
         assert!(bind.contains("self.toggle_setting(&json)") && bind.contains("browser_copy_mode_commands"));
         assert!(bind.contains("has-selection.js") && bind.contains("browser_eval_in_frame"), "the selection is asked in Termurion's world");
-        let send = &p[p.find("pub(super) fn browser_send_text").unwrap()..p.find("fn browser_insert_raw").unwrap()];
-        assert!(send.contains("insert_script(text)") && send.contains("Bool(true)") && send.contains("browser_insert_raw"), "insert-text.js, then DevTools");
+        let send = &p[p.find("pub(super) fn browser_send_text").unwrap()..p.find("pub(super) fn browser_engine_call").unwrap()];
+        assert!(send.contains("insert_script(text)") && send.contains("Bool(true)") && send.contains("browser_insert_raw"), "insert-text.js, then engine insert");
         assert!(!p.contains("send_to_focused") && !p.contains("execCommand"), "no pty, no execCommand");
         let paste = &p[p.find("fn browser_paste_text").unwrap()..p.find("// --- Pointer bindings (Task 7) ---").unwrap()];
         assert!(paste.contains("sanitize(&job, &prefs)") && paste.contains("flags &= !crate::paste::BRACKET"));
@@ -852,6 +892,64 @@ mod tests {
         assert!(replay.matches("a.browser_replay_forget(").count() >= 2, "a refused guard and a failed step forget the note");
         let step = &p[p.find("fn browser_replay_step").unwrap()..p.find("fn browser_replay_done").unwrap()];
         assert!(step.contains("self.browser_broadcast_targets(sender).contains(&pane)"), "membership is checked again before every call (221)");
-        assert!(step.contains("browser_keys::replay_continues(&mut bv.echo, &e, !calls.is_empty(), still)") && step.find("replay_continues").unwrap() < step.find("calls.remove(0)").unwrap(), "a target that left forgets its echo (final residual 2)");
+        assert!(step.contains("browser_keys::replay_continues(&mut bv.echo, &e, !steps.is_empty(), still)") && step.find("replay_continues").unwrap() < step.find("steps.remove(0)").unwrap(), "a target that left forgets its echo (final residual 2)");
+    }
+
+    #[test]
+    fn context_menu_is_a_right_press_and_release() {
+        use super::super::browser_test_seam::{Runner, ScriptSeam};
+        use crate::webhost::{MouseButton, MouseEvent, MouseKind};
+
+        let mut seam = ScriptSeam::default();
+        seam.answers.push_back(Ok(serde_json::Value::Null));
+        seam.answers.push_back(Ok(serde_json::Value::Null));
+        let events = context_menu_mouse_events(12.5, 34.0);
+        assert_eq!(
+            events,
+            [
+                MouseEvent { kind: MouseKind::Pressed, x: 12.5, y: 34.0, button: MouseButton::Right, clicks: 1, mods: 0 },
+                MouseEvent { kind: MouseKind::Released, x: 12.5, y: 34.0, button: MouseButton::Right, clicks: 1, mods: 0 },
+            ]
+        );
+        for ev in events {
+            let _ = seam.run(9, Runner::Engine, &format!("dispatch_mouse {ev:?}"));
+        }
+        assert_eq!(seam.calls.len(), 2);
+        assert!(seam.calls.iter().all(|(p, r, t)| *p == 9 && *r == Runner::Engine && t.starts_with("dispatch_mouse ")));
+        let p = prod();
+        let ctx = &p[p.find("fn browser_context_menu_at").unwrap()..p.find("fn browser_point_script").unwrap()];
+        assert!(ctx.contains("context_menu_mouse_events(") && ctx.contains("dispatch_mouse("));
+        assert!(!ctx.contains("browser_devtools") && !ctx.contains("Input.dispatchMouseEvent"));
+    }
+
+    #[test]
+    fn replay_follows_replay_events() {
+        use super::super::browser_test_seam::{Runner, ScriptSeam};
+        use crate::browser_keys::{BroadcastEvent, ReplayStep};
+        use crate::webhost::{KeyEvent, KeyKind};
+
+        let enter = BroadcastEvent::Key { key: "Enter".into(), code: "Enter".into(), key_code: 13, mods: 0 };
+        let steps = browser_keys::replay_events(&enter);
+        assert_eq!(
+            steps,
+            vec![
+                ReplayStep::Key(KeyEvent { kind: KeyKind::Down, key: "Enter".into(), code: "Enter".into(), vk: 13, text: Some("\r".into()), mods: 0 }),
+                ReplayStep::Key(KeyEvent { kind: KeyKind::Up, key: "Enter".into(), code: "Enter".into(), vk: 13, text: None, mods: 0 }),
+            ]
+        );
+        let mut seam = ScriptSeam::default();
+        seam.answers.push_back(Ok(serde_json::Value::Null));
+        seam.answers.push_back(Ok(serde_json::Value::Null));
+        for step in &steps {
+            let _ = run_replay_step_on_seam(&mut seam, 4, step);
+        }
+        assert_eq!(seam.calls.len(), 2);
+        assert!(seam.calls[0].1 == Runner::Engine && seam.calls[0].2.contains("kind: Down") && seam.calls[0].2.contains(r#"text: Some("\r")"#));
+        assert!(seam.calls[1].1 == Runner::Engine && seam.calls[1].2.contains("kind: Up") && seam.calls[1].2.contains("text: None"));
+        let p = prod();
+        let b = &p[p.find("// --- Broadcast between browser panes").unwrap()..];
+        assert!(b.contains("browser_keys::replay_events(") && b.contains("ReplayStep::Insert") && b.contains("ReplayStep::Key"));
+        assert!(b.contains("insert_text(") && b.contains("dispatch_key("));
+        assert!(!b.contains("replay_calls") && !b.contains("browser_devtools"));
     }
 }

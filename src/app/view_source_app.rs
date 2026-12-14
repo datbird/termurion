@@ -3,8 +3,9 @@
 //! policy; the source in it is a web page's text, escaped by `view_source`. The page posts nothing
 //! (`browser_pages::route` knows no `source` page), so it has no use of the bridge.
 
+use super::resource_read_app::{ResourceReply, ResourceReq};
 use super::*;
-use crate::view_source::{self, Next, Stage, Verdict};
+use crate::view_source::{self, Next, Verdict};
 use serde_json::json;
 use crate::webhost::Answer;
 
@@ -82,16 +83,30 @@ impl App {
                 }
                 self.browser_navigate(pane, view_source::SOURCE_URL);
             }
-            Next::Read { method, params, stage } => {
-                self.devtools_read(pane, method, params, crate::devtools::MAX_RESOURCE, Box::new(move |app, pane, r| {
+            Next::Tree => {
+                self.resource_read(pane, ResourceReq::Tree, Box::new(move |app, pane, r| {
                     if !app.browser_views.get(&pane).is_some_and(|b| b.reader.current(epoch)) {
                         return;
                     }
-                    let next = match stage {
-                        Stage::Tree => view_source::after_tree(r),
-                        Stage::Content => view_source::after_content(r, &url),
-                    };
-                    app.view_source_step(pane, url, epoch, next)
+                    let tree = r.and_then(|res| match res {
+                        ResourceReply::Tree(t) => Ok(t),
+                        _ => Err("unexpected resource reply".into()),
+                    });
+                    let next = view_source::after_tree(tree);
+                    app.view_source_step(pane, url, epoch, next);
+                }));
+            }
+            Next::Content { frame, url: res_url } => {
+                self.resource_read(pane, ResourceReq::Content { frame, url: res_url, cap: crate::devtools::MAX_RESOURCE }, Box::new(move |app, pane, r| {
+                    if !app.browser_views.get(&pane).is_some_and(|b| b.reader.current(epoch)) {
+                        return;
+                    }
+                    let content = r.and_then(|res| match res {
+                        ResourceReply::Content(b) => Ok(b),
+                        _ => Err("unexpected resource reply".into()),
+                    });
+                    let next = view_source::after_content(content, &url);
+                    app.view_source_step(pane, url, epoch, next);
                 }));
             }
             // The page world, no bridge and no secret (R13x45-2).
@@ -152,10 +167,16 @@ mod tests {
         let mut next = start(choice);
         loop {
             next = match next {
-                Next::Read { method, params, stage } => {
-                    assert!(crate::devtools::refusal(method, &params).is_none(), "devtools_read would send {method} {params}");
-                    let r = seam.run(1, Runner::Engine, &format!("{method} {params}"));
-                    if stage == Stage::Tree { after_tree(r) } else { after_content(r, page_url) }
+                Next::Tree => {
+                    let r = seam.run(1, Runner::Engine, "resource_tree").and_then(|v| crate::devtools::parse_resource_tree(&v.to_string()));
+                    after_tree(r)
+                }
+                Next::Content { frame, url } => {
+                    let fid = frame.map_or_else(|| "main".to_string(), |f| f.0.to_string());
+                    let r = seam
+                        .run(1, Runner::Engine, &format!("read_frame_resource {fid} {url}"))
+                        .and_then(|v| crate::devtools::decode_resource_body(&v.to_string(), MAX_SOURCE));
+                    after_content(r, page_url)
                 }
                 Next::Dom => {
                     let r = seam.run(1, Runner::Page, DOM_BODY);
@@ -175,7 +196,7 @@ mod tests {
         let p = "https://a/#frag";
         // Cached: the tree, then the content of the main frame's own URL (never the fragment's).
         let (calls, end) = drive(Choice::Cached, p, vec![Ok(tree("https://a/")), Ok(serde_json::json!({"content": "<p>orig</p>", "base64Encoded": false}))]);
-        assert_eq!(calls, vec!["Engine Page.getResourceTree {}".to_string(), "Engine Page.getResourceContent {\"frameId\":\"F1\",\"url\":\"https://a/\"}".to_string()]);
+        assert_eq!(calls, vec!["Engine resource_tree".to_string(), "Engine read_frame_resource main https://a/".to_string()]);
         assert_eq!(end, Next::Show(Pending { raw: "<p>orig</p>".into(), url: p.into() }));
         // Base64 and invalid UTF-8 decode with replacement.
         let b64 = {
@@ -217,13 +238,13 @@ mod tests {
     }
 
     /// The flow's wiring: only a menu pick starts it, every asynchronous answer is checked against the
-    /// navigation epoch, the DOM read is in the page world and the DevTools reads use the one door.
+    /// navigation epoch, the DOM read is in the page world and the resource reads use the one door.
     #[test]
     fn view_source_is_wired_safely() {
         let src = include_str!("view_source_app.rs");
         let prod = &src[..src.find("#[cfg(test)]").unwrap()];
-        assert_eq!(prod.matches("reader.current(epoch)").count(), 3);
-        assert!(prod.contains("self.devtools_read(pane, method, params,") && !prod.contains("browser_devtools(") && !prod.contains("browser_js_call("));
+        assert_eq!(prod.matches("reader.current(epoch)").count(), 4);
+        assert!(prod.contains("self.resource_read(pane,") && !prod.contains("devtools_read(") && !prod.contains("browser_devtools(") && !prod.contains("browser_js_call("));
         assert!(prod.contains("self.browser_page_call(pane, view_source::DOM_BODY, json!({}),"));
         assert!(!prod.contains("format!"), "page data is never built into text with format!");
         let ctx = include_str!("browser_ctx_app.rs");

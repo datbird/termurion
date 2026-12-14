@@ -1,10 +1,10 @@
 //! The page-script host on the app side (milestone 13x2, Task 1): Termurion's isolated world for each
 //! browser view, the message router, calls into the page and into the world, and the one funnel
 //! that opens a URL a page supplied. Web content is untrusted: a message is World::Client only
-//! when it arrives through `Runtime.bindingCalled` from a context `browser_world::Contexts` knows
-//! as Termurion's (never because of its JSON), the per-view secrets exist only in Client scripts and
-//! in expressions the world evaluates, a script call is never logged (only the kind of its failure),
-//! and no page-world code can make Termurion evaluate anything.
+//! when it arrives through `Event::WorldMessage` from the engine's isolated world (never because of
+//! its JSON), the per-view secrets exist only in Client scripts and in expressions the world
+//! evaluates, a script call is never logged (only the kind of its failure), and no page-world code
+//! can make Termurion evaluate anything.
 
 // The calls and fields below are the host's API for the plans that build on it (13x3 to 13x8).
 #![allow(dead_code)]
@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 /// What a script call hands back: the value, or the error text (a kind, never page text).
 pub(super) type JsDone = Box<dyn FnOnce(&mut App, PaneId, Result<Value, String>)>;
 
-/// Tokens of Termurion's own script and DevTools calls start here: far from 0, 1 (the popovers') and
-/// `web_replay`'s two.
+/// Tokens of Termurion's own script, resource-read, and engine input calls start here: far from
+/// 0, 1 (the popovers') and `web_replay`'s two.
 pub(super) const TOKEN_BASE: u64 = 1 << 32;
 /// How long the world's setup and checks may take before the view loads without it.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,7 +76,7 @@ pub(super) struct WorldState {
     pub(super) drop_logged: Option<Instant>,
     /// The check's about:blank is cleared from the back list after the first load (review I1).
     pub(super) history: browser_world::HistoryReset,
-    /// Tokens of the setup's own DevTools calls: they outlive the navigation that starts the page
+    /// Tokens of the setup's own engine calls: they outlive the navigation that starts the page
     /// load (review I3), so a late identifier is still seen and removed.
     pub(super) setup_calls: HashSet<u64>,
     /// The view's controller has been created (a restart's setup starts its timer at once).
@@ -120,7 +120,7 @@ impl WorldState {
 
 /// The text a script sees for a failed `browser_eval_js` evaluation: the page going away or
 /// navigating has iTerm2's own words. The wrapper catches the script's own exceptions, so any
-/// other failure is Termurion's own plumbing (the isolated world, a DevTools call): its text
+/// other failure is Termurion's own plumbing (the isolated world, an engine call): its text
 /// is never handed to a script.
 pub(super) fn eval_js_error(err: &str) -> String {
     match failure_kind(err) {
@@ -246,6 +246,7 @@ impl App {
     /// `Err("view closed")`). Runs at every site that makes or drops a view (B4).
     pub(super) fn browser_reset_world(&mut self, pane: PaneId) {
         let mut dones = Vec::new();
+        let mut read_dones = HashMap::new();
         if let Some(bv) = self.browser_views.get_mut(&pane) {
             bv.secret = browser_js::new_secret();
             bv.dom_secret = browser_js::new_secret();
@@ -271,6 +272,7 @@ impl App {
             bv.copy_mode = None;
             bv.reader.reset();
             dones = bv.pending_js.drain().map(|(_, d)| d).collect();
+            read_dones = std::mem::take(&mut bv.pending_reads);
             bv.result_caps.clear();
             bv.marks_method.reset();
             bv.marks_page.rotate(browser_js::new_secret());
@@ -297,6 +299,7 @@ impl App {
         for done in dones {
             done(self, pane, Err("view closed".into()));
         }
+        super::resource_read_app::fail_pending_reads(&mut read_dones, |done, r| done(self, pane, r));
     }
 
     // --- Setup ---
@@ -541,57 +544,6 @@ impl App {
         }
     }
 
-    // Temporary Task 5 shim; Task 5 deletes.
-
-    /// The one DevTools sender of the app: `done` gets the answer (the result object) or the error.
-    /// A method outside `browser_world::ALLOWED` is refused here and in the host.
-    pub(super) fn devtools_send(&mut self, pane: PaneId, session: Option<&str>, method: &str, params: &Value, done: JsDone) -> Option<u64> {
-        self.devtools_send_capped(pane, session, method, params, MAX_RESULT, done)
-    }
-
-    /// `devtools_send` with the answer read up to `cap` bytes of JSON text instead of `MAX_RESULT`.
-    pub(super) fn devtools_send_capped(&mut self, pane: PaneId, session: Option<&str>, method: &str, params: &Value, cap: usize, done: JsDone) -> Option<u64> {
-        self.devtools_send_text(pane, session, method, &params.to_string(), cap, done)
-    }
-
-    /// The sender itself: `params` is the JSON text.
-    fn devtools_send_text(&mut self, pane: PaneId, session: Option<&str>, method: &str, params: &str, cap: usize, done: JsDone) -> Option<u64> {
-        let why = match self.browser_views.get_mut(&pane) {
-            Some(bv) if bv.view.is_some() && browser_world::method_allowed(method) => {
-                let token = bv.next_token;
-                bv.next_token += 1;
-                bv.pending_js.insert(token, done);
-                if cap != MAX_RESULT {
-                    bv.result_caps.insert(token, cap);
-                }
-                if let Some(v) = &bv.view {
-                    #[allow(deprecated)]
-                    match session {
-                        None => v.devtools_call(method, params, token),
-                        Some(s) => v.devtools_call_for_session(s, method, params, token),
-                    }
-                }
-                return Some(token);
-            }
-            Some(bv) if bv.view.is_some() => "that DevTools method is not allowed",
-            _ => "no view",
-        };
-        done(self, pane, Err(why.into()));
-        None
-    }
-
-    /// A DevTools call for Task 5 callers: the method must be in `browser_world::ALLOWED`.
-    pub(super) fn browser_devtools(&mut self, pane: PaneId, method: &str, params: Value, done: JsDone) {
-        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::Engine, &format!("{method} {params}"), done) else { return };
-        self.devtools_send(pane, None, method, &params, done);
-    }
-
-    /// `browser_devtools` with the answer read up to `cap` bytes of JSON text (`devtools_read`).
-    pub(super) fn browser_devtools_capped(&mut self, pane: PaneId, method: &str, params: Value, cap: usize, done: JsDone) {
-        let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::Engine, &format!("{method} {params}"), done) else { return };
-        self.devtools_send_capped(pane, None, method, &params, cap, done);
-    }
-
     /// The frames with a Termurion world changed: the graph forgets the ones that lost it.
     fn browser_frames_changed(bv: &mut super::browser_app::BrowserView) {
         let now: Vec<u64> = bv.view.as_ref().map(|v| v.list_frames().into_iter().map(|f| f.0).collect()).unwrap_or_default();
@@ -788,7 +740,7 @@ impl App {
         }
     }
 
-    /// An answer to a script or DevTools call that Termurion made: resolves its callback. A page-world
+    /// An answer to a script or engine call that Termurion made: resolves its callback. A page-world
     /// answer is parsed as JSON (it is page-controlled); an answer over `MAX_RESULT` is an error.
     pub(super) fn browser_script_done(&mut self, pane: PaneId, token: u64, json: &Result<String, String>) -> bool {
         let Some(bv) = self.browser_views.get_mut(&pane) else { return false };
@@ -903,20 +855,24 @@ impl App {
                 self.browser_copy_mode_set(pane, false);
                 // The rows Find Globally holds for this pane are the old page's text.
                 self.global_pane_gone(pane);
-                let dones: Vec<JsDone> = match self.browser_views.get_mut(&pane) {
+                let (dones, read_dones): (Vec<JsDone>, Vec<super::resource_read_app::ReadDone>) = match self.browser_views.get_mut(&pane) {
                     // The setup's own calls and checks are not a page's: they are kept.
                     Some(bv) if bv.world.setup.is_none() => {
                         bv.eval_waiting.clear();
                         // The setup's own calls that are still out (a timed-out setup) stay: their
-                        // late answers are removed by `late_removal`.
+                        // late answers are removed by `late_install_removal`.
                         let dones = bv.world.take_navigated(&mut bv.pending_js);
                         let pending = &bv.pending_js;
                         bv.result_caps.retain(|t, _| pending.contains_key(t));
-                        dones
+                        let read_dones = bv.pending_reads.drain().map(|(_, d)| d).collect();
+                        (dones, read_dones)
                     }
-                    _ => Vec::new(),
+                    _ => (Vec::new(), Vec::new()),
                 };
                 for d in dones {
+                    d(self, pane, Err("navigated".into()));
+                }
+                for d in read_dones {
                     d(self, pane, Err("navigated".into()));
                 }
                 // The link under the pointer belongs to the page that is going.
@@ -924,6 +880,12 @@ impl App {
                 false
             }
             Event::ScriptDone { token, json, .. } if self.browser_owns_token(pane, *token) => self.browser_script_done(pane, *token, json),
+            Event::ResourceTree { token, result, .. } if self.browser_owns_read(pane, *token) => {
+                self.browser_read_done(pane, *token, result.clone().map(super::resource_read_app::ResourceReply::Tree))
+            }
+            Event::ResourceRead { token, result, .. } if self.browser_owns_read(pane, *token) => {
+                self.browser_read_done(pane, *token, result.clone().map(super::resource_read_app::ResourceReply::Content))
+            }
             _ => false,
         }
     }
@@ -1069,7 +1031,7 @@ mod tests {
         }
     }
 
-    /// The origin lookup maps both of the DevTools layer's closed-view texts to "closed".
+    /// The origin lookup maps both closed-view texts to "closed".
     #[test]
     fn a_closed_view_is_closed_whichever_text_says_so() {
         use crate::builtin_fns as bf;
@@ -1299,7 +1261,7 @@ mod tests {
         let app = include_str!("browser_app.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap()];
         let nav = &app[app.find("Event::Navigated { ok, nav, .. } => {").unwrap()..app.find("Event::History { back, forward, .. } =>").unwrap()];
-        assert!(nav.contains("world.history.loaded()") && nav.contains("browser_world::RESET_HISTORY"));
+        assert!(nav.contains("should_reset_history(") && nav.contains("reset_navigation_history()"));
     }
 
     /// Review I2: a navigation that arrives while the world is being set up is kept (the latest
@@ -1371,32 +1333,12 @@ mod tests {
     #[test]
     fn app_never_speaks_cdp() {
         let banned = ["\"Runtime.", "\"Page.", "\"Input.", "\"Target.", "devtools_call", "devtools_send", "browser_devtools", "uniqueContextId"];
-        // Task 5 removes this allowlist
-        let allow = ["browser_input_app.rs", "browser_app.rs", "devtools_read_app.rs", "browser_scripts_app.rs", "page_saver_app.rs"];
         for (rel, src) in app_sources() {
             let name = rel.strip_prefix("app/").unwrap_or(&rel);
             let live = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-            if allow.contains(&name) {
-                continue;
-            }
             for tok in banned {
                 assert!(!live.contains(tok), "{name} still speaks CDP ({tok})");
             }
-        }
-        let scripts = prod();
-        for tok in ["\"Runtime.", "\"Page.", "\"Input.", "\"Target.", "uniqueContextId"] {
-            assert!(!scripts.contains(tok), "browser_scripts_app.rs still speaks CDP ({tok})");
-        }
-        let saver = include_str!("page_saver_app.rs");
-        let saver = &saver[..saver.find("#[cfg(test)]").unwrap_or(saver.len())];
-        for tok in ["\"Runtime.", "\"Input.", "\"Target.", "devtools_call", "devtools_send", "browser_devtools", "uniqueContextId"] {
-            assert!(!saver.contains(tok), "page_saver_app.rs still speaks CDP ({tok})");
-        }
-        let mut rest = saver;
-        while let Some(i) = rest.find("\"Page.") {
-            let tail = &rest[i..];
-            assert!(tail.starts_with("\"Page.getResourceTree\"") || tail.starts_with("\"Page.getResourceContent\""), "page_saver_app.rs unexpected Page.*: {}", &tail[..tail.len().min(40)]);
-            rest = &tail[6..];
         }
     }
 

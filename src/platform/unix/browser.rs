@@ -140,21 +140,6 @@ impl WebView {
         match self.never {}
     }
 
-    pub fn devtools_call(&self, _method: &str, _params_json: &str, _token: u64) {
-        match self.never {}
-    }
-
-    pub fn devtools_call_for_session(&self, _session: &str, _method: &str, _params_json: &str, _token: u64) {
-        match self.never {}
-    }
-
-    pub fn take_devtools_held(&self) -> Vec<(Option<String>, String, String)> {
-        match self.never {}
-    }
-
-    pub fn devtools_subscribe(&self, _event: &str) {
-        match self.never {}
-    }
 
     pub fn watch_frames(&self) {
         match self.never {}

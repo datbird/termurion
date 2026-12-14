@@ -1,12 +1,11 @@
-//! The two read-only DevTools calls milestone 13x4 makes (Task 5): `Page.getResourceTree` and
+//! The two read-only resource calls milestone 13x4 makes (Task 5): `Page.getResourceTree` and
 //! `Page.getResourceContent`. Pure: the calls are built and the replies parsed here, and
-//! `App::devtools_read` (`src/app/devtools_read_app.rs`) sends them through the app's one DevTools
-//! sender.
+//! `App::resource_read` (`src/app/resource_read_app.rs`) sends them through `WebEngine`.
 //!
 //! Security (preflight B1, accepted): both methods are in `browser_world::ALLOWED` (the one list the
 //! app and the host read), but they are host-initiated reads only. Termurion's Rust code calls them; no
 //! page or isolated-world script can trigger them, name their arguments or receive a raw result: a
-//! page message never reaches a DevTools sender, the `frameId` and `url` of a content read come from
+//! page message never reaches a resource reader, the `frameId` and `url` of a content read come from
 //! Termurion's own resource tree read, and every reply is page-derived data, size-capped here.
 
 use serde_json::{Value, json};
@@ -214,6 +213,24 @@ pub fn decode_resource_body(json: &str, cap: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The frame id of the first frame in `tree`, depth first, that lists a resource with `url` or
+/// whose document URL is `url`.
+pub fn frame_for_url(tree: &[crate::webhost::FrameResources], url: &str) -> Option<Option<crate::webhost::FrameId>> {
+    tree.iter()
+        .find(|f| f.url == url || f.resources.iter().any(|(u, _)| u == url))
+        .map(|f| f.frame)
+}
+
+/// The `mimeType` of the first frame resource or frame document in `tree` whose `url` matches.
+pub fn resource_mime_in(tree: &[crate::webhost::FrameResources], url: &str) -> Option<String> {
+    tree.iter().find_map(|f| {
+        f.resources
+            .iter()
+            .find(|(u, m)| u == url && !m.is_empty())
+            .map(|(_, m)| m.clone())
+    })
+}
+
 /// The running total of one read job (View Source reads one body, Save Page As reads many).
 #[derive(Debug)]
 pub struct Budget {
@@ -246,6 +263,20 @@ impl Budget {
             return Err(OVER_BUDGET);
         }
         let bytes = decode_content(reply).ok_or("no content")?;
+        self.used += w;
+        Ok(bytes)
+    }
+
+    /// Takes already-decoded resource bytes against the same per-resource and total caps.
+    /// A refused reply costs nothing.
+    pub fn take_bytes(&mut self, bytes: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+        let w = bytes.len();
+        if w > self.per {
+            return Err(TOO_LARGE);
+        }
+        if self.used.saturating_add(w) > self.total {
+            return Err(OVER_BUDGET);
+        }
         self.used += w;
         Ok(bytes)
     }
@@ -344,6 +375,17 @@ mod tests {
         let mut b = Budget::default();
         assert_eq!(b.take(&big), Err(TOO_LARGE));
         assert_eq!(b.used(), 0, "a refused reply costs nothing");
+        let mut tb = Budget::with_limits(8, 12);
+        assert_eq!(tb.take_bytes(vec![1; 9]), Err(TOO_LARGE));
+        assert_eq!(tb.take_bytes(vec![1; 8]), Ok(vec![1; 8]));
+        assert_eq!(tb.take_bytes(vec![1; 5]), Err(OVER_BUDGET));
+        assert_eq!(tb.used(), 8);
+        let parsed = parse_resource_tree(&tree().to_string()).unwrap();
+        assert_eq!(frame_for_url(&parsed, "https://b/i.png"), Some(Some(crate::webhost::FrameId(1))));
+        assert_eq!(frame_for_url(&parsed, "https://a/s.css"), Some(None));
+        assert_eq!(frame_for_url(&parsed, "https://c/x"), None);
+        assert_eq!(resource_mime_in(&parsed, "https://b/i.png"), Some("image/png".into()));
+        assert_eq!(resource_mime_in(&parsed, "https://a/"), Some("text/html".into()));
         let mut taken = 0;
         while b.take(&fit).is_ok() {
             taken += 1;

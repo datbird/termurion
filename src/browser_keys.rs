@@ -457,17 +457,6 @@ pub fn replay_events(e: &BroadcastEvent) -> Vec<ReplayStep> {
     }
 }
 
-/// Forwarding shim for callers migrating to `WebEngine` in Tasks 5 and 6.
-pub(crate) fn replay_calls(e: &BroadcastEvent) -> Vec<(&'static str, serde_json::Value)> {
-    replay_events(e)
-        .into_iter()
-        .map(|step| match step {
-            ReplayStep::Insert(text) => ("Input.insertText", crate::browser_world::cdp::insert_params(&text)),
-            ReplayStep::Key(k) => ("Input.dispatchKeyEvent", crate::browser_world::cdp::key_params(&k)),
-        })
-        .collect()
-}
-
 /// What the app knows of a pane that could receive a broadcast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
@@ -990,10 +979,19 @@ mod tests {
             assert_eq!(broadcast_of(&bad), None, "{bad}");
         }
         assert_eq!(broadcast_of(&json!({"t": "insert", "text": "x".repeat(MAX_BROADCAST_TEXT + 1)})), None, "bounded");
-        // The replay: text through Input.insertText, a key as rawKeyDown then keyUp.
-        assert_eq!(replay_calls(&BroadcastEvent::Insert("ab".into())), vec![("Input.insertText", json!({"text": "ab"}))]);
+        // The replay: text through Insert, a key as rawKeyDown then keyUp.
+        let as_calls = |e: &BroadcastEvent| -> Vec<(&'static str, serde_json::Value)> {
+            replay_events(e)
+                .into_iter()
+                .map(|step| match step {
+                    ReplayStep::Insert(text) => ("Input.insertText", crate::browser_world::cdp::insert_params(&text)),
+                    ReplayStep::Key(k) => ("Input.dispatchKeyEvent", crate::browser_world::cdp::key_params(&k)),
+                })
+                .collect()
+        };
+        assert_eq!(as_calls(&BroadcastEvent::Insert("ab".into())), vec![("Input.insertText", json!({"text": "ab"}))]);
         let enter = BroadcastEvent::Key { key: "Enter".into(), code: "Enter".into(), key_code: 13, mods: 0 };
-        let calls = replay_calls(&enter);
+        let calls = as_calls(&enter);
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].0, "Input.dispatchKeyEvent");
         // Review I2 (iTerm2's `insertNewline:` submits forms): Enter is a keyDown with text "\r", never a
@@ -1003,8 +1001,8 @@ mod tests {
         assert_eq!(calls[0].1["unmodifiedText"], "\r");
         assert_eq!(calls[0].1["windowsVirtualKeyCode"], 13);
         let tab = BroadcastEvent::Key { key: "Tab".into(), code: "Tab".into(), key_code: 9, mods: 0 };
-        assert_eq!(replay_calls(&tab)[0].1["type"], "rawKeyDown", "the other keys stay raw keys");
-        assert!(replay_calls(&tab)[0].1.get("text").is_none());
+        assert_eq!(as_calls(&tab)[0].1["type"], "rawKeyDown", "the other keys stay raw keys");
+        assert!(as_calls(&tab)[0].1.get("text").is_none());
         assert_eq!(calls[0].1["key"], "Enter");
         assert_eq!(calls[0].1["code"], "Enter");
         assert_eq!(calls[0].1["modifiers"], 0);
@@ -1012,10 +1010,10 @@ mod tests {
         assert_eq!(calls[1].1["windowsVirtualKeyCode"], 13);
         // Termurion's bits (Shift 1, Ctrl 2, Alt 4, Win 8) become DevTools' (Alt 1, Ctrl 2, Meta 4, Shift 8).
         let all = BroadcastEvent::Key { key: "Tab".into(), code: "Tab".into(), key_code: 9, mods: SHIFT | CTRL | ALT | WIN };
-        assert_eq!(replay_calls(&all)[0].1["modifiers"], 15);
+        assert_eq!(as_calls(&all)[0].1["modifiers"], 15);
         for (mods, want) in [(SHIFT, 8), (CTRL, 2), (ALT, 1), (WIN, 4), (SHIFT | ALT, 9), (0, 0)] {
             let e = BroadcastEvent::Key { key: "Tab".into(), code: "Tab".into(), key_code: 9, mods };
-            assert_eq!(replay_calls(&e)[1].1["modifiers"], want, "{mods}");
+            assert_eq!(as_calls(&e)[1].1["modifiers"], want, "{mods}");
         }
         assert_eq!(BROADCAST_HANDLER, "termurionBroadcastInput");
     }
