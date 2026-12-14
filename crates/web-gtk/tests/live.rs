@@ -2947,7 +2947,7 @@ mod linux {
         let body = "<!doctype html><html><head><title>main</title></head><body><iframe src=\"iterm2-about:history\"></iframe></body></html>";
         let next_body = "<!doctype html><html><head><title>next</title></head><body>next</body></html>";
         let srv = std::thread::spawn(move || {
-            for stream in listener.incoming().take(5) {
+            for stream in listener.incoming().take(6) {
                 if let Ok(mut s) = stream {
                     let mut req = [0u8; 2048];
                     let n = s.read(&mut req).unwrap_or(0);
@@ -3052,6 +3052,52 @@ mod linux {
         }
         if saw_iframe_scheme_req {
             return Err("blocked iframe iterm2-about:history still reached scheme handler".to_string());
+        }
+
+        // Verify window.name = "x" + <a target="x"> is NOT misclassified as is_main_frame = false.
+        let named_url = format!("http://127.0.0.1:{port}/named");
+        h.send_msg(&ToHelper::Call {
+            view: 1,
+            token: 10,
+            op: Op::EvalInPage {
+                frame: None,
+                script: PayloadWire::Inline {
+                    text: format!(
+                        "window.name='x';var a=document.createElement('a');a.href='{named_url}';a.target='x';document.body.appendChild(a);a.click();"
+                    ),
+                },
+                await_promise: false,
+                allow_unsafe_eval: false,
+            },
+        })?;
+        let deadline_named = Instant::now() + Duration::from_secs(5);
+        let mut saw_named_main = false;
+        while Instant::now() < deadline_named {
+            let rem = deadline_named.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, info } } => {
+                    if info.target == named_url {
+                        if !info.is_main_frame {
+                            return Err("window.name + target='x' navigation had is_main_frame=false".to_string());
+                        }
+                        saw_named_main = true;
+                    }
+                    h.send_msg(&ToHelper::Answer {
+                        view: 1,
+                        token,
+                        answer: AnswerWire::Policy { act: PolicyActWire::Ignore },
+                    })?;
+                    if saw_named_main {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !saw_named_main {
+            return Err("window.name + target='x' did not reach Policy".to_string());
         }
 
         // Now navigate to /next, then GoBack and verify is_history=true and Starting { kind: 1 }.

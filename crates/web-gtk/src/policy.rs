@@ -55,6 +55,118 @@ pub struct PolicyState {
     pub held: HashMap<u64, HeldPolicy>,
 }
 
+pub fn canonical_nav_uri(raw: &str, strip_fragment: bool) -> String {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    fn norm_pct(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                let v = (hi << 4) | lo;
+                if v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_' | b'~') {
+                    out.push(v as char);
+                } else {
+                    use std::fmt::Write;
+                    let _ = write!(out, "%{v:02X}");
+                }
+                i += 3;
+            } else if b == b' ' || b < 0x20 || b >= 0x80 || matches!(b, b'"' | b'<' | b'>' | b'`')
+            {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+                i += 1;
+            } else {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    let trimmed = raw.trim();
+    let trimmed = if strip_fragment {
+        trimmed.split('#').next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let (scheme, rest) = match trimmed.find(':') {
+        Some(colon)
+            if colon > 0
+                && trimmed[..colon]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            (
+                Some(trimmed[..colon].to_ascii_lowercase()),
+                &trimmed[colon + 1..],
+            )
+        }
+        _ => (None, trimmed),
+    };
+    if let Some(after_slashes) = rest.strip_prefix("//") {
+        let auth_end = after_slashes.find(['/', '?', '#']).unwrap_or(after_slashes.len());
+        let auth = &after_slashes[..auth_end];
+        let tail = &after_slashes[auth_end..];
+        let norm_auth = match auth.rfind('@') {
+            Some(at) => format!("{}@{}", &auth[..at], auth[at + 1..].to_ascii_lowercase()),
+            None => auth.to_ascii_lowercase(),
+        };
+        let norm_tail = if tail.is_empty() || tail.starts_with(['?', '#']) {
+            format!("/{}", norm_pct(tail))
+        } else {
+            norm_pct(tail)
+        };
+        match scheme {
+            Some(s) => format!("{s}://{norm_auth}{norm_tail}"),
+            None => format!("//{norm_auth}{norm_tail}"),
+        }
+    } else {
+        match scheme {
+            Some(s) => format!("{s}:{}", norm_pct(rest)),
+            None => norm_pct(rest),
+        }
+    }
+}
+
+fn decide_is_main_frame(
+    dest_sub: bool,
+    is_app_nav: bool,
+    user: bool,
+    nav_type: NavigationType,
+    target: &str,
+    source: Option<&str>,
+) -> bool {
+    let scheme_prefix = target
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let internal_or_file = matches!(
+        scheme_prefix.as_str(),
+        "iterm2-about" | "iterm2-file" | "iterm2-ssh" | "file"
+    );
+    let source_is_about =
+        source.is_some_and(|s| s.len() >= 13 && s[..13].eq_ignore_ascii_case("iterm2-about:"));
+    let implicit_subframe = !is_app_nav
+        && !user
+        && nav_type == NavigationType::Other
+        && internal_or_file
+        && !source_is_about;
+    !(dest_sub || implicit_subframe)
+}
+
 impl PolicyState {
     pub fn new() -> Self {
         Self {
@@ -88,18 +200,11 @@ impl PolicyState {
     }
 
     fn take_app_nav(&mut self, target: &str, nav_type: NavigationType) -> bool {
-        fn norm(u: &str) -> String {
-            let b = u.trim().split('#').next().unwrap_or(u);
-            match b.find("://").map(|i| i + 3) {
-                Some(a) if !b[a..].contains(['/', '?']) => format!("{b}/"),
-                _ => b.to_string(),
-            }
-        }
-        let want = norm(target);
+        let want = canonical_nav_uri(target, true);
         if let Some(pos) = self
             .pending_app_uris
             .iter()
-            .position(|u| norm(u) == want)
+            .position(|u| canonical_nav_uri(u, true) == want)
         {
             self.pending_app_uris.remove(pos);
             return true;
@@ -171,7 +276,7 @@ pub fn connect_signals(
             PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
                 let new_window = dtype == PolicyDecisionType::NewWindowAction;
                 let source = wv.uri().map(|s| truncate_bytes(&s, MAX_URL));
-                let (target, user, redirect, is_history, nav_type, named_sub, dest_sub) =
+                let (target, user, redirect, is_history, nav_type, dest_sub) =
                     if let Some(nav_dec) = decision.downcast_ref::<NavigationPolicyDecision>()
                         && let Some(mut action) = nav_dec.navigation_action()
                     {
@@ -185,19 +290,12 @@ pub fn connect_signals(
                         let redirect = !new_window && action.is_redirect();
                         let nav_type = action.navigation_type();
                         let is_history = !new_window && nav_type == NavigationType::BackForward;
-                        let fname = action.frame_name().or_else(|| {
-                            #[allow(deprecated)]
-                            nav_dec.frame_name()
-                        });
-                        let named_sub = fname.as_deref().is_some_and(|n| {
-                            !n.is_empty() && !matches!(n, "_self" | "_top" | "_parent")
-                        });
                         let dest_sub = req
                             .as_ref()
                             .and_then(|r| r.http_headers())
                             .and_then(|h| h.one("Sec-Fetch-Dest"))
                             .is_some_and(|d| matches!(d.as_str(), "iframe" | "frame"));
-                        (target, user, redirect, is_history, nav_type, named_sub, dest_sub)
+                        (target, user, redirect, is_history, nav_type, dest_sub)
                     } else {
                         (
                             String::new(),
@@ -205,7 +303,6 @@ pub fn connect_signals(
                             false,
                             false,
                             NavigationType::Other,
-                            false,
                             false,
                         )
                     };
@@ -216,25 +313,18 @@ pub fn connect_signals(
                         None
                     } else {
                         let is_app_nav = !new_window && st.take_app_nav(&target, nav_type);
-                        let scheme_prefix = target
-                            .split(':')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        let internal_or_file = matches!(
-                            scheme_prefix.as_str(),
-                            "iterm2-about" | "iterm2-file" | "iterm2-ssh" | "file"
-                        );
-                        let source_is_about = source
-                            .as_deref()
-                            .is_some_and(|s| s.len() >= 13 && s[..13].eq_ignore_ascii_case("iterm2-about:"));
-                        let implicit_subframe = !is_app_nav
-                            && ((redirect && !st.in_main_provisional)
-                                || (!user
-                                    && nav_type == NavigationType::Other
-                                    && internal_or_file
-                                    && !source_is_about));
-                        let is_main_frame = !(named_sub || dest_sub || implicit_subframe);
+                        let is_main_frame = if new_window {
+                            true
+                        } else {
+                            decide_is_main_frame(
+                                dest_sub,
+                                is_app_nav,
+                                user,
+                                nav_type,
+                                &target,
+                                source.as_deref(),
+                            )
+                        };
                         let nav = if new_window || !is_main_frame {
                             0
                         } else if redirect && st.in_main_provisional {
@@ -793,5 +883,76 @@ pub fn close_view(state: &Rc<RefCell<PolicyState>>) {
     };
     for h in drained {
         h.decision.ignore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PolicyState, canonical_nav_uri, decide_is_main_frame};
+    use webkit2gtk::NavigationType;
+
+    #[test]
+    fn canonical_uri_normalizes_scheme_host_and_percent_spaces() {
+        assert_eq!(
+            canonical_nav_uri("file:///tmp/my file.txt", true),
+            canonical_nav_uri("FILE:///tmp/my%20file.txt#top", true)
+        );
+        assert_eq!(
+            canonical_nav_uri("iterm2-ssh://MyHost/path", false),
+            canonical_nav_uri("ITERM2-SSH://myhost/path", false)
+        );
+        assert_eq!(
+            canonical_nav_uri("https://Example.COM", false),
+            "https://example.com/"
+        );
+    }
+
+    #[test]
+    fn take_app_nav_matches_canonicalized_file_and_ssh_uris() {
+        let mut st = PolicyState::new();
+        st.note_app_navigate("file:///tmp/my file.txt");
+        st.note_app_navigate("iterm2-ssh://MyHost/path");
+        assert!(st.take_app_nav("file:///tmp/my%20file.txt", NavigationType::Other));
+        assert!(st.take_app_nav("iterm2-ssh://myhost/path", NavigationType::Other));
+        assert!(!st.take_app_nav("https://evil.test/", NavigationType::Other));
+    }
+
+    #[test]
+    fn decide_is_main_frame_never_downgrades_main_nav_by_name_or_redirect() {
+        // Post-load redirect or named target (e.g. window.name = "x"; <a target="x">) still hits
+        // decide_is_main_frame without any named_sub/redirect downgrade: must remain true.
+        assert!(decide_is_main_frame(
+            false,
+            false,
+            true,
+            NavigationType::LinkClicked,
+            "https://evil.test/exfil",
+            Some("iterm2-file:///tmp/a.html"),
+        ));
+        assert!(decide_is_main_frame(
+            false,
+            false,
+            false,
+            NavigationType::Other,
+            "https://evil.test/redir",
+            Some("https://example.com/"),
+        ));
+        // Subframe signals still flag subframes.
+        assert!(!decide_is_main_frame(
+            true,
+            false,
+            true,
+            NavigationType::LinkClicked,
+            "https://example.com/sub",
+            Some("https://example.com/"),
+        ));
+        assert!(!decide_is_main_frame(
+            false,
+            false,
+            false,
+            NavigationType::Other,
+            "iterm2-about:history",
+            Some("https://example.com/"),
+        ));
     }
 }

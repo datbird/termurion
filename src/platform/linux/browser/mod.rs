@@ -2761,4 +2761,312 @@ mod tests {
         assert!(nav_accepted <= 256, "Starting flood not bounded: {nav_accepted}");
         assert!(!keep_going && helper.is_dead(), "hard abuse threshold must fail helper");
     }
+
+    #[test]
+    fn subframe_policy_enforces_nav_gate_and_local_page_isolation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use termurion_web_ipc::{
+            AnswerWire, EventWire, FromHelper, MAX_PACKET, NavInfoWire, PolicyActWire, ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let nav_gate = Arc::new(AtomicBool::new(false));
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            nav_gate: Some(Arc::clone(&nav_gate)),
+            ..Default::default()
+        };
+        let _view = WebView::for_test_with_setup(helper.clone(), 24, tx, KeyGate::default(), setup);
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        // 1. Even if is_main_frame == false, closed nav_gate (false) must Ignore and emit no Parked.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 24,
+                ev: EventWire::Policy {
+                    token: 1,
+                    info: NavInfoWire {
+                        target: "https://evil.test/steal".into(),
+                        source: Some("https://example.test/".into()),
+                        user: true,
+                        redirect: false,
+                        new_window: false,
+                        nav: 0,
+                        is_history: false,
+                        is_main_frame: false,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 24, token: 1, answer: AnswerWire::Policy { act: PolicyActWire::Ignore } }
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // 2. Open nav_gate; local page (iterm2-file:/iterm2-ssh:) cannot leave to https even if !is_main_frame.
+        nav_gate.store(true, Ordering::SeqCst);
+        for (i, src) in ["iterm2-file:///tmp/secret.html", "iterm2-ssh://box/secret.html"].iter().enumerate() {
+            let tok = 10 + i as u64;
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 24,
+                    ev: EventWire::Policy {
+                        token: tok,
+                        info: NavInfoWire {
+                            target: "https://evil.test/exfil".into(),
+                            source: Some((*src).into()),
+                            user: true,
+                            redirect: false,
+                            new_window: false,
+                            nav: 0,
+                            is_history: false,
+                            is_main_frame: false,
+                        },
+                    },
+                },
+                Vec::new(),
+            ));
+            let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+            assert!(matches!(
+                termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+                ToHelper::Answer { view: 24, token: t, answer: AnswerWire::Policy { act: PolicyActWire::Ignore } } if t == tok
+            ));
+        }
+
+        // 3. Same bare URL reload on iterm2-file: is still blocked in a subframe (frame_nav_cancelled),
+        // while a main-frame reload remains allowed.
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 24,
+                ev: EventWire::Policy {
+                    token: 20,
+                    info: NavInfoWire {
+                        target: "iterm2-file:///tmp/secret.html#top".into(),
+                        source: Some("iterm2-file:///tmp/secret.html".into()),
+                        user: false,
+                        redirect: false,
+                        new_window: false,
+                        nav: 0,
+                        is_history: false,
+                        is_main_frame: false,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 24, token: 20, answer: AnswerWire::Policy { act: PolicyActWire::Ignore } }
+        ));
+
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 24,
+                ev: EventWire::Policy {
+                    token: 21,
+                    info: NavInfoWire {
+                        target: "iterm2-file:///tmp/secret.html#top".into(),
+                        source: Some("iterm2-file:///tmp/secret.html".into()),
+                        user: false,
+                        redirect: false,
+                        new_window: false,
+                        nav: 3,
+                        is_history: false,
+                        is_main_frame: true,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 24, token: 21, answer: AnswerWire::Policy { act: PolicyActWire::Use } }
+        ));
+    }
+
+    #[test]
+    fn navigate_termurion_canonicalizes_spaces_and_host_case() {
+        use termurion_web_ipc::{
+            AnswerWire, EventWire, FromHelper, MAX_PACKET, NavInfoWire, PolicyActWire, ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, _rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            redirect_file_urls: false,
+            ..Default::default()
+        };
+        let view = WebView::for_test_with_setup(helper.clone(), 25, tx, KeyGate::default(), setup);
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        // 1. file:///tmp/my file.txt -> WebKit reports file:///tmp/my%20file.txt even with is_main_frame=false.
+        view.navigate_termurion("file:///tmp/my file.txt");
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv nav");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 25,
+                ev: EventWire::Policy {
+                    token: 1,
+                    info: NavInfoWire {
+                        target: "file:///tmp/my%20file.txt".into(),
+                        source: Some("https://example.com/".into()),
+                        user: false,
+                        redirect: false,
+                        new_window: false,
+                        nav: 1,
+                        is_history: false,
+                        is_main_frame: false,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 25, token: 1, answer: AnswerWire::Policy { act: PolicyActWire::Use } }
+        ));
+
+        // 2. iterm2-ssh://MyHost/path -> WebKit reports iterm2-ssh://myhost/path even with is_main_frame=false.
+        view.navigate_termurion("iterm2-ssh://MyHost/path");
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv nav");
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            FromHelper::Event {
+                view: 25,
+                ev: EventWire::Policy {
+                    token: 2,
+                    info: NavInfoWire {
+                        target: "iterm2-ssh://myhost/path".into(),
+                        source: Some("https://example.com/".into()),
+                        user: false,
+                        redirect: false,
+                        new_window: false,
+                        nav: 2,
+                        is_history: false,
+                        is_main_frame: false,
+                    },
+                },
+            },
+            Vec::new(),
+        ));
+        let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+            ToHelper::Answer { view: 25, token: 2, answer: AnswerWire::Policy { act: PolicyActWire::Use } }
+        ));
+    }
+
+    #[test]
+    fn web_page_cannot_navigate_to_iterm2_about() {
+        use termurion_web_ipc::{
+            AnswerWire, EventWire, FromHelper, MAX_PACKET, NavInfoWire, PolicyActWire, ToHelper,
+        };
+
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, _rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            ..Default::default()
+        };
+        let view = WebView::for_test_with_setup(helper.clone(), 26, tx, KeyGate::default(), setup);
+        let mut hello_ok = true;
+        let mut buf = [0u8; MAX_PACKET];
+
+        // 1. Web page clicking iterm2-about:view-source or iterm2-about:history must be refused.
+        for (i, target) in ["iterm2-about:view-source", "iterm2-about:history"].iter().enumerate() {
+            let tok = 1 + i as u64;
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 26,
+                    ev: EventWire::Policy {
+                        token: tok,
+                        info: NavInfoWire {
+                            target: (*target).into(),
+                            source: Some("https://example.com/".into()),
+                            user: true,
+                            redirect: false,
+                            new_window: false,
+                            nav: tok,
+                            is_history: false,
+                            is_main_frame: true,
+                        },
+                    },
+                },
+                Vec::new(),
+            ));
+            let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+            assert!(matches!(
+                termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+                ToHelper::Answer { view: 26, token: t, answer: AnswerWire::Policy { act: PolicyActWire::Ignore } } if t == tok
+            ));
+        }
+
+        // 2. source == None, source == iterm2-about:, or by_termurion == true remain allowed.
+        for (i, (src, by_t)) in [
+            (None, false),
+            (Some("iterm2-about:home"), false),
+            (Some("https://example.com/"), true),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tok = 10 + i as u64;
+            if *by_t {
+                view.navigate_termurion("iterm2-about:view-source");
+                let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv nav");
+            }
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event {
+                    view: 26,
+                    ev: EventWire::Policy {
+                        token: tok,
+                        info: NavInfoWire {
+                            target: "iterm2-about:view-source".into(),
+                            source: src.map(str::to_string),
+                            user: true,
+                            redirect: false,
+                            new_window: false,
+                            nav: tok,
+                            is_history: false,
+                            is_main_frame: true,
+                        },
+                    },
+                },
+                Vec::new(),
+            ));
+            let (n, _) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("pkt");
+            assert!(matches!(
+                termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"),
+                ToHelper::Answer { view: 26, token: t, answer: AnswerWire::Policy { act: PolicyActWire::Use } } if t == tok
+            ));
+        }
+    }
 }
