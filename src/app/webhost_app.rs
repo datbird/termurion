@@ -180,9 +180,11 @@ impl App {
     /// The WebView2 Runtime, cached for 30 seconds (iTerm2's gateway cache).
     pub(super) fn web_runtime(&self) -> Runtime {
         if let Some((at, r)) = self.web_envs.runtime.borrow().as_ref()
-            && at.elapsed() < RUNTIME_TTL {
-                return r.clone();
-            }
+            && at.elapsed() < RUNTIME_TTL
+            && *r != Runtime::Found("pending".to_string())
+        {
+            return r.clone();
+        }
         let (r, fixed, refusal) = runtime_now(&self.globals.string("BrowserPluginPathHint"));
         let changed = self.web_envs.runtime.borrow().as_ref().is_none_or(|(_, old)| *old != r);
         if changed {
@@ -291,6 +293,7 @@ impl App {
         }
         self.web_focus_recheck();
         self.web_popover_tick();
+        browser_host::web_tick();
         self.browser_tip_tick(event_loop);
         self.browser_gates_sync();
         self.files_tick();
@@ -317,6 +320,21 @@ impl App {
         }
         // Grouping works across one drain (a camera and microphone request may be two events).
         self.flush_permission_requests();
+        let dirty_panes: Vec<PaneId> = self
+            .browser_views
+            .iter()
+            .filter_map(|(pane, bv)| {
+                bv.view.as_ref().and_then(|_| browser_host::take_frame_dirty(bv.id).then_some(*pane))
+            })
+            .collect();
+        for pane in dirty_panes {
+            self.in_pane_window(pane, |a| {
+                if let Some(g) = a.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+                a.redraw();
+            });
+        }
     }
 
     /// A held focus (a web view has keyboard focus, so the parent saw `Focused(false)` while still the

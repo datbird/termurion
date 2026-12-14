@@ -155,6 +155,10 @@ impl WebPopover {
         self.hwnd().is_some_and(|own| webhost_win_foreground() == Some(own))
     }
 
+    pub fn tick(&mut self) -> bool {
+        false
+    }
+
     /// Physical screen rectangle `(left, top, right, bottom)` of the popover window.
     pub fn screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
         let pos = self.host.window.outer_position().ok()?;

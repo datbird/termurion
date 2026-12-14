@@ -10,6 +10,68 @@ pub fn available() -> Result<(), Unsupported> {
     Ok(())
 }
 
+pub fn missing_runtime_text() -> &'static str {
+    crate::browser::UPSELL_TEXT
+}
+
+pub fn frame_quad(_view: u64, _rect: crate::layout::Rect) -> Option<crate::scene::ImageQuad> {
+    None
+}
+
+pub fn take_frame_dirty(_view: u64) -> bool {
+    false
+}
+
+pub fn handles_winit_input() -> bool {
+    false
+}
+
+pub fn note_monitor_scale(_scale: f64) {}
+
+pub fn note_foreground_window(_handle: Option<isize>) {}
+
+pub fn web_tick() {}
+
+pub fn forward_winit_key(
+    _view: &WebView,
+    _physical: winit::keyboard::PhysicalKey,
+    _logical: winit::keyboard::Key,
+    _text: Option<&str>,
+    _pressed: bool,
+    _mods: crate::mouse::Mods,
+) -> bool {
+    false
+}
+
+pub fn forward_winit_text(_view: &WebView, _text: &str) {}
+
+pub fn forward_winit_mouse_button(
+    _view: &WebView,
+    _button: winit::event::MouseButton,
+    _pressed: bool,
+    _x_phys: f64,
+    _y_phys: f64,
+    _mods: crate::mouse::Mods,
+) {}
+
+pub fn forward_winit_mouse_move(
+    _view: &WebView,
+    _x_phys: f64,
+    _y_phys: f64,
+    _mods: crate::mouse::Mods,
+) {}
+
+pub fn forward_winit_wheel(
+    _view: &WebView,
+    _dx: f64,
+    _dy: f64,
+    _x_phys: f64,
+    _y_phys: f64,
+    _mods: crate::mouse::Mods,
+) {}
+
+pub fn forward_winit_focus(_view: &WebView, _gained: bool) {}
+
 pub fn default_view_in_private() -> bool {
     crate::webhost_win::ViewSetup::default().in_private
 }

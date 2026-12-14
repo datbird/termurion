@@ -264,6 +264,9 @@ impl ImagePipeline {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if q.repeat { &self.repeat_sampler } else { &self.sampler }) },
                 ],
             });
+            if (q.key.0 & crate::platform::browser::STREAM_IMAGE_TAG) != 0 {
+                self.cache.retain(|&(k, _), _| k.0 != q.key.0 || k.1 == q.key.1);
+            }
             self.cache.insert((q.key, q.repeat), (group, self.frames));
             self.uploads += 1;
         }

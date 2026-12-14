@@ -4,7 +4,6 @@ pub mod a11y;
 #[cfg(not(target_os = "macos"))]
 pub mod app_events;
 pub mod approval_key;
-pub mod browser;
 pub mod caption;
 pub mod chrome;
 pub mod clipboard;

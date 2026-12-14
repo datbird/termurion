@@ -219,6 +219,7 @@ impl App {
             return;
         }
         if p.has_view() {
+            let _ = p.tick();
             return;
         }
         if p.age() > VIEW_WAIT {

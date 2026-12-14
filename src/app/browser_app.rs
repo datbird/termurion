@@ -252,6 +252,17 @@ pub(super) fn browser_setup(dev_null: bool, adblock: bool, page_scripts: Vec<Str
 }
 
 
+/// The banner shown when the embedded browser runtime is missing or disabled here.
+pub(crate) fn missing_runtime_banner_text(
+    available: Result<(), crate::platform::Unsupported>,
+    hint: &str,
+) -> String {
+    match available {
+        Err(u) => u.to_string(),
+        Ok(()) => hint.to_string(),
+    }
+}
+
 impl App {
     /// Whether a profile starts a browser pane: a Browser profile with `BrowserProfiles` on.
     pub(super) fn is_browser_profile(&self, p: &Profile) -> bool {
@@ -281,10 +292,10 @@ impl App {
         };
         if self.web_runtime() == Runtime::Missing {
             // Where no embedded browser exists at all, say so instead of offering a runtime to install.
-            let text = match crate::platform::browser::available() {
-                Err(u) => u.to_string(),
-                Ok(()) => browser::UPSELL_TEXT.to_string(),
-            };
+            let text = missing_runtime_banner_text(
+                crate::platform::browser::available(),
+                crate::platform::browser::missing_runtime_text(),
+            );
             self.banners.set_standing("webview2", text, "the runtime is looked for at start");
             return false;
         }
@@ -1666,6 +1677,11 @@ impl App {
             k => k,
         };
         self.browser_field_edit(pane, key)
+    }
+
+    /// Typing committed text into the focused address field.
+    pub(super) fn browser_bar_type_text(&mut self, pane: PaneId, text: &str) -> bool {
+        self.browser_field_edit(pane, EditKey::Text(one_line(text)))
     }
 
     /// One editing key for the field.

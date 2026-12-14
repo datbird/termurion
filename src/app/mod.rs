@@ -177,6 +177,9 @@ mod git_ui;
 mod toolbelt_ui;
 mod tool_web_ui;
 mod browser_app;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use browser_app::missing_runtime_banner_text;
 mod link_scheme_app;
 mod browser_find_app;
 mod browser_copymode_app;
@@ -410,6 +413,8 @@ enum Drag {
     FloatMove { pane: PaneId, from: (f32, f32), start: crate::floating::CellRect, began: bool },
     /// A left press on a floating pane's edge/corner resize band (`floating_ui`).
     FloatResize { pane: PaneId, edges: crate::floating::Edges, from: (f32, f32), start: crate::floating::CellRect },
+    /// A pointer drag inside a streamed Linux browser pane.
+    Browser { pane: PaneId, button: MouseButton },
 }
 
 use crate::gpu_window::{FxFrame, RenderError, WindowGpu};
@@ -7108,7 +7113,13 @@ impl App {
         }
         // The API's key up and flags changed notifications.
         self.api_key_early(ev);
-        if self.protocol_key_event(ev) || ev.state != ElementState::Pressed {
+        if self.protocol_key_event(ev) {
+            return;
+        }
+        if self.browser_winit_key(ev) {
+            return;
+        }
+        if ev.state != ElementState::Pressed {
             return;
         }
         if self.tab_switcher_key(ev, event_loop) {
@@ -7572,6 +7583,9 @@ impl App {
         if b == 0 || self.globals.bool("FocusOnRightOrMiddleClick") {
             self.focus_stamped(id);
         }
+        if self.browser_winit_mouse_press(id, rect, button, x, y) {
+            return;
+        }
         // The press makes the terminal first responder (`notifyActive`): the focused pane's
         // Auto Composer takes the keyboard back; the press still selects in the output.
         if self.focused_id() == Some(id) {
@@ -7855,6 +7869,10 @@ impl App {
             }
             // A scrollbar drag ends with the press; the view stays where the thumb left it.
             Drag::Scrollbar { .. } => {}
+            Drag::Browser { pane, button } => {
+                let (x, y) = self.cursor;
+                self.browser_winit_mouse_release(pane, button, x, y);
+            }
             _ => {}
         }
         self.redraw();
@@ -7971,6 +7989,10 @@ impl App {
                 }
                 self.send_motion(pane, Some(button), x, y);
             }
+            Drag::Browser { pane, .. } => {
+                let pane = *pane;
+                self.browser_winit_mouse_move(pane, x, y, false);
+            }
             Drag::None => {
                 if let Some((id, _)) = self.pane_at(x, y) {
                     // The pointer reached a terminal pane (not chrome, not an overlay) after
@@ -7979,6 +8001,7 @@ impl App {
                         self.ffm_enter();
                     }
                     self.ffm_pane_focus(id, (x, y));
+                    self.browser_winit_mouse_move(id, x, y, true);
                     if self.modes(id).tracking == Tracking::Any && self.report_gate(id, mouse::Kind::Hover) {
                         self.send_motion(id, None, x, y);
                     }
@@ -8027,6 +8050,9 @@ impl App {
             return;
         }
         let Some((id, rect)) = self.pane_at(x, y) else { return };
+        if self.browser_winit_wheel(id, rect, delta, x, y) {
+            return;
+        }
         // Ctrl+wheel is the pinch gesture: the font size, over a pane only.
         if self.pinch(ev) {
             return;
@@ -8210,6 +8236,12 @@ impl App {
                 if self.is_browser_pane(id) {
                     if let Some(p) = self.panes.get(&id) {
                         frame.quads.push(scene::Quad { rect, color: scene::rgba(p.screen().palette.bg, 1.0) });
+                    }
+                    if let Some(bv) = self.browser_views.get(&id) {
+                        let web_rect = self.browser_web_rect(id, rect);
+                        if let Some(quad) = crate::platform::browser::frame_quad(bv.id, web_rect) {
+                            frame.images.push(quad);
+                        }
                     }
                     if let Some(bar) = self.browser_strip(tab, id) {
                         self.draw_browser_bar(&mut frame, id, bar, rect, self.cell());
@@ -9220,6 +9252,8 @@ impl ApplicationHandler<UserEvent> for App {
                 let k = windows_ui::key(gpu.window.id());
                 self.last_window = Some(gpu.window.id());
                 self.gpu = Some(gpu);
+                crate::platform::browser::note_monitor_scale(self.scale() as f64);
+                crate::platform::browser::note_foreground_window(self.hwnd());
                 self.load_cursors(event_loop);
                 self.windows.start(k);
                 // A resident start has no window in the list until a tab makes it one.
@@ -10101,6 +10135,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.sync_menu_hidden();
             }
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
+                crate::platform::browser::note_monitor_scale(self.scale() as f64);
                 self.refresh_display_hz();
                 self.reevaluate_hdr();
                 // winit is about to size the window for a title bar the caption subclass removes:
@@ -10763,6 +10798,13 @@ impl App {
     /// `web_focus_recheck`, because the real deactivation sends the parent nothing.
     fn window_focus(&mut self, id: WindowId, f: bool) {
         crate::platform::notify::set_active(f);
+        crate::platform::browser::note_monitor_scale(self.scale() as f64);
+        let win_hwnd = self.hwnd();
+        if f {
+            crate::platform::browser::note_foreground_window(win_hwnd);
+        } else if win_hwnd.is_some() && win_hwnd == crate::platform::browser::foreground_root() {
+            crate::platform::browser::note_foreground_window(None);
+        }
         if !f {
             self.menu_peek.clear();
         }

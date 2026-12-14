@@ -1303,10 +1303,14 @@ impl Sink {
 
     pub fn send(&self, posted: Posted) -> Result<(), std::sync::mpsc::SendError<Posted>> {
         self.tx.send(posted)?;
+        self.wake_now();
+        Ok(())
+    }
+
+    pub fn wake_now(&self) {
         if let Some(wake) = &self.wake {
             wake();
         }
-        Ok(())
     }
 }
 

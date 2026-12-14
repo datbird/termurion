@@ -36,6 +36,9 @@ impl App {
             }
             Step::Store(p) => {
                 self.ime_handback = None;
+                if self.browser_page_owns_key(id) {
+                    return;
+                }
                 self.ime.store(id, p);
                 self.redraw();
             }
@@ -60,7 +63,7 @@ impl App {
     /// Whether a toolbelt tool has the keyboard, as (a text entry, no text entry): the Notes
     /// editor, Codecierge's goal and reply and a tool's search field take typed text; a tool's
     /// list takes the key and does nothing with text. A tool that let go owns nothing.
-    fn ime_belt_owner(&self) -> (bool, bool) {
+    pub(super) fn ime_belt_owner(&self) -> (bool, bool) {
         let Some((tool, focus)) = self.belt.focus else { return (false, false) };
         if !self.belt.visible || !self.belt.split.expanded(tool) {
             return (false, false);
@@ -127,6 +130,16 @@ impl App {
             Dest::Drop => {}
             Dest::Find => self.find_type_text(id, text),
             _ => {
+                if self.is_browser_pane(id) {
+                    if self.browser_views.get(&id).is_some_and(|b| b.bar.keys) {
+                        self.browser_bar_type_text(id, text);
+                        return;
+                    }
+                    if crate::platform::browser::handles_winit_input() {
+                        self.browser_insert_raw(id, text);
+                    }
+                    return;
+                }
                 self.completion_typed_text();
                 if self.terminal_refuses_keys() {
                     return;

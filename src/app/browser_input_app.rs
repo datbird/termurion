@@ -32,6 +32,139 @@ pub(super) enum PageNext {
 const MAX_TEXT: usize = 1_048_576;
 
 impl App {
+    /// True when a browser pane's page (not its address bar or an open overlay) owns keyboard input.
+    pub(super) fn browser_page_owns_key(&self, pane: PaneId) -> bool {
+        if !self.is_browser_pane(pane) {
+            return false;
+        }
+        if self.browser_views.get(&pane).is_some_and(|b| b.bar.keys) {
+            return false;
+        }
+        if self.tab_switcher.is_some()
+            || self.shortcuts.is_some()
+            || self.chat_picker.is_some()
+            || self.typing_in_find().is_some()
+            || self.inline_has_keys(pane)
+            || self.clips.get(&pane).is_some_and(|c| c.keys && c.model.visible)
+            || self.paste_view.contains_key(&pane)
+        {
+            return false;
+        }
+        let (composer, _) = self.composer_keys_owner();
+        let (_, belt) = self.ime_belt_owner();
+        !composer && !belt
+    }
+
+    pub(super) fn browser_winit_key(&mut self, ev: &KeyEvent) -> bool {
+        if !crate::platform::browser::handles_winit_input() {
+            return false;
+        }
+        let Some(pane) = self.focused_id().filter(|p| self.browser_page_owns_key(*p)) else {
+            return false;
+        };
+        let Some(view) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) else {
+            return false;
+        };
+        let pressed = ev.state == ElementState::Pressed;
+        let _ = crate::platform::browser::forward_winit_key(
+            view,
+            ev.physical_key,
+            ev.logical_key.clone(),
+            ev.text.as_deref(),
+            pressed,
+            self.mods,
+        );
+        true
+    }
+
+    pub(super) fn browser_winit_mouse_press(
+        &mut self,
+        pane: PaneId,
+        rect: Rect,
+        button: MouseButton,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if !self.is_browser_pane(pane) || !crate::platform::browser::handles_winit_input() {
+            return false;
+        }
+        let mut blurred_bar = false;
+        if let Some(bv) = self.browser_views.get_mut(&pane)
+            && bv.bar.keys
+        {
+            bv.bar.keys = false;
+            bv.bar.suggestions.clear();
+            bv.bar.selected = None;
+            blurred_bar = true;
+        }
+        if blurred_bar {
+            self.browser_gate_refresh(pane);
+            self.sync_web_keyboard();
+        }
+        let web_rect = self.browser_web_rect(pane, rect);
+        if web_rect.contains(x, y)
+            && let Some(view) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref())
+        {
+            let lx = f64::from(x - web_rect.x);
+            let ly = f64::from(y - web_rect.y);
+            crate::platform::browser::forward_winit_focus(view, true);
+            crate::platform::browser::forward_winit_mouse_button(view, button, true, lx, ly, self.mods);
+            self.drag = Drag::Browser { pane, button };
+        }
+        self.redraw();
+        true
+    }
+
+    pub(super) fn browser_winit_mouse_release(&mut self, pane: PaneId, button: MouseButton, x: f32, y: f32) {
+        if !crate::platform::browser::handles_winit_input() {
+            return;
+        }
+        let Some(rect) = self.pane_rect(pane) else { return };
+        let web_rect = self.browser_web_rect(pane, rect);
+        if let Some(view) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) {
+            let lx = f64::from(x - web_rect.x);
+            let ly = f64::from(y - web_rect.y);
+            crate::platform::browser::forward_winit_mouse_button(view, button, false, lx, ly, self.mods);
+        }
+    }
+
+    pub(super) fn browser_winit_mouse_move(&mut self, pane: PaneId, x: f32, y: f32, require_inside: bool) {
+        if !self.is_browser_pane(pane) || !crate::platform::browser::handles_winit_input() {
+            return;
+        }
+        let Some(rect) = self.pane_rect(pane) else { return };
+        let web_rect = self.browser_web_rect(pane, rect);
+        if require_inside && !web_rect.contains(x, y) {
+            return;
+        }
+        if let Some(view) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) {
+            let lx = f64::from(x - web_rect.x);
+            let ly = f64::from(y - web_rect.y);
+            crate::platform::browser::forward_winit_mouse_move(view, lx, ly, self.mods);
+        }
+    }
+
+    pub(super) fn browser_winit_wheel(&mut self, pane: PaneId, rect: Rect, delta: MouseScrollDelta, x: f32, y: f32) -> bool {
+        if !self.is_browser_pane(pane) || !crate::platform::browser::handles_winit_input() {
+            return false;
+        }
+        let web_rect = self.browser_web_rect(pane, rect);
+        if !web_rect.contains(x, y) {
+            return true;
+        }
+        if let Some(view) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) {
+            let scale = self.scale() as f64;
+            let (dx, dy) = match delta {
+                MouseScrollDelta::LineDelta(lx, ly) => (f64::from(lx) * 40.0, f64::from(ly) * 40.0),
+                MouseScrollDelta::PixelDelta(p) => (p.x / scale, p.y / scale),
+            };
+            let lx = f64::from(x - web_rect.x);
+            let ly = f64::from(y - web_rect.y);
+            crate::platform::browser::forward_winit_wheel(view, dx, dy, lx, ly, self.mods);
+        }
+        true
+    }
+
     /// The gate pane `pane`'s view asks.
     #[allow(dead_code)] // the pointer gate of Task 7 and 13y1's peers reach it too
     pub(super) fn browser_key_gate(&self, pane: PaneId) -> webhost::KeyGate {
@@ -296,7 +429,7 @@ impl App {
     }
 
     /// Engine `insert_text` into whatever has the focus.
-    fn browser_insert_raw(&mut self, pane: PaneId, text: &str) {
+    pub(super) fn browser_insert_raw(&mut self, pane: PaneId, text: &str) {
         self.browser_engine_call(pane, &format!("insert_text {text}"), Box::new(|_, _, _| {}), |v, t| v.insert_text(text, t));
     }
 

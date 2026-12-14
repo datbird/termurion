@@ -291,10 +291,14 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("pane.rs", 3),
     ("perm_queue.rs", 1),
     ("platform/linux/app_entry.rs", 4),
+    ("platform/linux/browser/frames.rs", 10),
+    ("platform/linux/browser/helper.rs", 5),
     ("platform/linux/hotkey.rs", 1),
     ("platform/linux/notify.rs", 1),
     ("platform/linux/quarantine.rs", 2),
     ("platform/linux/tray.rs", 5),
+    ("platform/macos/browser/adblock.rs", 1),
+    ("platform/macos/browser/store.rs", 2),
     ("platform/macos/notify.rs", 1),
     ("platform/unix/clipboard.rs", 2),
     ("platform/unix/clock.rs", 2),
@@ -647,6 +651,12 @@ macro_rules! rlog {
 pub use crate::platform::log_store::{log_dirs, log_dirs_with, save, save_private};
 
 #[cfg(test)]
+pub(crate) fn global_guard() -> std::sync::MutexGuard<'static, ()> {
+    static G: Mutex<()> = Mutex::new(());
+    G.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -657,9 +667,8 @@ mod tests {
     use crate::platform::windows::log_store::{prepare, remove_old_files, save_in, save_in_capped, Prepared, SAVE};
 
     /// The process-wide log is shared by tests that start it.
-    fn global_guard() -> std::sync::MutexGuard<'static, ()> {
-        static G: Mutex<()> = Mutex::new(());
-        G.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn global_guard() -> std::sync::MutexGuard<'static, ()> {
+        super::global_guard()
     }
 
     /// A fake disk: records each call, and fails on request.

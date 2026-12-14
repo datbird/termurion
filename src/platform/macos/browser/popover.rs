@@ -175,6 +175,10 @@ impl WebPopover {
             .is_some_and(|own| super::foreground_root() == Some(own))
     }
 
+    pub fn tick(&mut self) -> bool {
+        false
+    }
+
     pub fn screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
         let pos = self.host.window.outer_position().ok()?;
         let size = self.host.window.outer_size();

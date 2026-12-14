@@ -1,0 +1,1310 @@
+//! Embedded browser on Linux via the isolated `termurion-web-gtk` helper process.
+
+mod frames;
+mod helper;
+mod input;
+mod popover;
+mod raster;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use termurion_web_ipc::msg::MAX_DIMENSION;
+use termurion_web_ipc::{
+    AnswerWire, MenuEntryWire, NoteReportWire, Op, StoreWire, ViewSetupWire, WorldWire,
+};
+
+use super::super::Unsupported;
+use crate::layout::Rect;
+use crate::platform::browser::{NoteReport, ViewSetup};
+use crate::scene::ImageQuad;
+use crate::webhost::{
+    Answer, EngineCaps, EnvOptions, Event, ExtensionSupport, FrameId, KeyEvent, KeyGate,
+    MenuEntry, MouseEvent, PageEval, PageFrameId, PermAnswer, Posted, Sink, Store, ViewGate,
+    ViewId, WebEngine,
+};
+
+pub use popover::WebPopover;
+pub use raster::Rasterizer;
+
+pub const LINUX_WEBKIT_HINT: &str = "Browser panes need WebKitGTK 2.40 or later. Install libwebkit2gtk-4.1-0 (Debian, Ubuntu), webkit2gtk4.1 (Fedora) or webkit2gtk-4.1 (Arch), then open the pane again.";
+
+static NEXT_ENV_ID: AtomicU32 = AtomicU32::new(1);
+static FOREGROUND_WIN: AtomicIsize = AtomicIsize::new(0);
+static MAX_SCALE: AtomicU32 = AtomicU32::new(1);
+
+pub fn available_at(dir: &Path) -> Result<(), Unsupported> {
+    let bin = dir.join("termurion-web-gtk");
+    let present = crate::localfs::LocalPath::judge(&bin)
+        .is_some_and(|j| crate::localfs::is_file(&j));
+    if present {
+        Ok(())
+    } else {
+        Err(Unsupported { feature: "Browser", plural: false })
+    }
+}
+
+fn helper_bin_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    available_at(dir).ok()?;
+    Some(dir.join("termurion-web-gtk"))
+}
+
+pub fn available() -> Result<(), Unsupported> {
+    let Some(exe) = std::env::current_exe().ok() else {
+        return Err(Unsupported { feature: "Browser", plural: false });
+    };
+    let Some(dir) = exe.parent() else {
+        return Err(Unsupported { feature: "Browser", plural: false });
+    };
+    available_at(dir)
+}
+
+pub fn missing_runtime_text() -> &'static str {
+    LINUX_WEBKIT_HINT
+}
+
+pub fn runtime_version(_fixed: Option<&Path>) -> Result<String, i32> {
+    helper::probe_runtime_version(helper_bin_path())
+}
+
+pub fn fixed_runtime_check(_hint: &str) -> Result<PathBuf, String> {
+    Err("WebKitGTK is loaded from the system.".to_string())
+}
+
+pub fn local_appdata() -> Option<PathBuf> {
+    Some(crate::platform::unix::paths::data_base())
+}
+
+pub fn prepare_folder(path: &Path) -> Result<(), String> {
+    let judged = crate::localfs::LocalPath::judge(path)
+        .ok_or_else(|| "browser data folder refused".to_string())?;
+    crate::localfs::create_dir_all(&judged).map_err(|e| e.to_string())
+}
+
+pub fn cleanup_files() {}
+
+pub fn close_all() -> usize {
+    helper::close_all_helpers();
+    0
+}
+
+pub fn foreground_root() -> Option<isize> {
+    let h = FOREGROUND_WIN.load(Ordering::Relaxed);
+    (h != 0).then_some(h)
+}
+
+pub fn note_foreground_window(handle: Option<isize>) {
+    match handle {
+        Some(h) if h != 0 => FOREGROUND_WIN.store(h, Ordering::Relaxed),
+        _ => FOREGROUND_WIN.store(0, Ordering::Relaxed),
+    }
+}
+
+pub fn note_monitor_scale(scale: f64) {
+    if scale.is_finite() && scale > 0.0 {
+        let s = scale.ceil().clamp(1.0, 16.0) as u32;
+        MAX_SCALE.fetch_max(s, Ordering::Relaxed);
+    }
+}
+
+fn current_scale() -> u32 {
+    MAX_SCALE.load(Ordering::Relaxed).clamp(1, 16)
+}
+
+pub fn focus_window(_parent: isize) {}
+
+pub fn default_browser_name() -> Option<String> {
+    None
+}
+
+pub fn https_handler_name() -> Option<String> {
+    None
+}
+
+pub fn default_view_in_private() -> bool {
+    ViewSetup::default().in_private
+}
+
+pub fn handles_winit_input() -> bool {
+    true
+}
+
+pub fn web_tick() {
+    helper::web_tick_helpers();
+}
+
+pub fn take_frame_dirty(view: u64) -> bool {
+    helper::take_any_frame_dirty(view)
+}
+
+pub fn frame_quad(view: u64, rect: Rect) -> Option<ImageQuad> {
+    helper::any_frame_quad(view, rect)
+}
+
+pub fn forward_winit_key(
+    view: &WebView,
+    physical: winit::keyboard::PhysicalKey,
+    logical: winit::keyboard::Key,
+    text: Option<&str>,
+    pressed: bool,
+    mods: crate::mouse::Mods,
+) -> bool {
+    view.forward_winit_key(physical, logical, text, pressed, mods)
+}
+
+pub fn forward_winit_text(view: &WebView, text: &str) {
+    view.forward_winit_text(text);
+}
+
+pub fn forward_winit_mouse_button(
+    view: &WebView,
+    button: winit::event::MouseButton,
+    pressed: bool,
+    x_phys: f64,
+    y_phys: f64,
+    mods: crate::mouse::Mods,
+) {
+    view.forward_winit_mouse_button(button, pressed, x_phys, y_phys, mods);
+}
+
+pub fn forward_winit_mouse_move(
+    view: &WebView,
+    x_phys: f64,
+    y_phys: f64,
+    mods: crate::mouse::Mods,
+) {
+    view.forward_winit_mouse_move(x_phys, y_phys, mods);
+}
+
+pub fn forward_winit_wheel(
+    view: &WebView,
+    dx: f64,
+    dy: f64,
+    x_phys: f64,
+    y_phys: f64,
+    mods: crate::mouse::Mods,
+) {
+    view.forward_winit_wheel(dx, dy, x_phys, y_phys, mods);
+}
+
+pub fn forward_winit_focus(view: &WebView, gained: bool) {
+    view.forward_winit_focus(gained);
+}
+
+pub struct Env {
+    helper: Arc<helper::Helper>,
+    env_id: u32,
+}
+
+impl Env {
+    pub fn create(
+        store: Store,
+        folder: &Path,
+        _fixed: Option<&Path>,
+        opts: &EnvOptions,
+        done: Box<dyn FnOnce(Result<Env, String>)>,
+    ) {
+        let Some(bin) = helper_bin_path() else {
+            done(Err(LINUX_WEBKIT_HINT.to_string()));
+            return;
+        };
+        let store_wire = match store {
+            Store::Default => StoreWire::Default,
+            Store::Browser => StoreWire::Browser,
+            Store::BrowserDevNull => StoreWire::BrowserDevNull,
+        };
+        let ephemeral = store == Store::BrowserDevNull;
+        let data_dir = (!ephemeral).then_some(folder);
+        let proxy = if store == Store::Default {
+            None
+        } else {
+            helper::parse_proxy_args(&opts.args)
+        };
+        let env_id = NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed);
+        let scale = current_scale();
+        match helper::Helper::spawn(&bin, env_id, store_wire, data_dir, ephemeral, proxy, scale) {
+            Ok(helper) => done(Ok(Env { helper, env_id })),
+            Err(_) => done(Err(LINUX_WEBKIT_HINT.to_string())),
+        }
+    }
+}
+
+pub struct WebView {
+    helper: Arc<helper::Helper>,
+    id: ViewId,
+    scale: f64,
+    muted: AtomicBool,
+    taken_vks: Mutex<HashSet<u32>>,
+    gate: RefCell<KeyGate>,
+    sink: Sink,
+    view_gate: Arc<ViewGate>,
+}
+
+impl WebView {
+    pub fn create(
+        env: &Env,
+        _hwnd: isize,
+        id: ViewId,
+        bounds: (i32, i32, i32, i32),
+        setup: ViewSetup,
+        sink: impl Into<Sink>,
+    ) -> WebView {
+        let scale_u32 = current_scale();
+        let scale = f64::from(scale_u32).max(1.0);
+        let sink = sink.into();
+        let view_gate = ViewGate::new();
+        env.helper
+            .register_view(id, sink.clone(), Arc::clone(&view_gate), scale, None);
+
+        let (css_w, css_h) = css_size(bounds.2, bounds.3, scale);
+        let wire_setup = ViewSetupWire {
+            user_agent: setup.user_agent,
+            scripts: setup.scripts,
+            devtools: setup.devtools,
+            new_windows: setup.new_windows,
+            resource_filters: setup.resource_filters,
+            transparent: setup.transparent,
+            scale: setup.scale,
+            in_private: setup.in_private,
+            web_message: setup.web_message,
+            favicon: setup.favicon,
+            context_menu: setup.context_menu,
+            permissions: setup.permissions,
+            fail_cert_errors: setup.fail_cert_errors,
+            basic_auth: setup.basic_auth,
+            downloads: setup.downloads,
+            adblock: setup.adblock,
+            suppress_interruptions: setup.suppress_interruptions.is_some(),
+            register_schemes: true,
+        };
+        env.helper.create_view(env.env_id, id, wire_setup, css_w, css_h);
+
+        WebView {
+            helper: Arc::clone(&env.helper),
+            id,
+            scale,
+            muted: AtomicBool::new(false),
+            taken_vks: Mutex::new(HashSet::new()),
+            gate: RefCell::new(KeyGate::default()),
+            sink,
+            view_gate,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(helper: Arc<helper::Helper>, id: ViewId, sink: impl Into<Sink>) -> Self {
+        Self::for_test_with_gate(helper, id, sink, KeyGate::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_gate(
+        helper: Arc<helper::Helper>,
+        id: ViewId,
+        sink: impl Into<Sink>,
+        gate: KeyGate,
+    ) -> Self {
+        let sink = sink.into();
+        let view_gate = ViewGate::new();
+        helper.register_view(id, sink.clone(), Arc::clone(&view_gate), 1.0, None);
+        Self {
+            helper,
+            id,
+            scale: 1.0,
+            muted: AtomicBool::new(false),
+            taken_vks: Mutex::new(HashSet::new()),
+            gate: RefCell::new(gate),
+            sink,
+            view_gate,
+        }
+    }
+
+    pub fn id(&self) -> ViewId {
+        self.id
+    }
+
+    pub fn execute_script(&self, js: &str, token: u64) {
+        <Self as WebEngine>::eval_in_page(self, None, js, PageEval::default(), token);
+    }
+
+    pub fn close(self) {}
+
+    pub fn navigate(&self, url: &str) {
+        <Self as WebEngine>::navigate(self, url);
+    }
+
+    pub fn navigate_model(&self, url: &str) {
+        <Self as WebEngine>::navigate_model(self, url);
+    }
+
+    pub fn navigate_termurion(&self, url: &str) {
+        <Self as WebEngine>::navigate_termurion(self, url);
+    }
+
+    pub fn set_bounds(&self, b: (i32, i32, i32, i32)) {
+        <Self as WebEngine>::set_bounds(self, b);
+    }
+
+    pub fn set_visible(&self, on: bool) {
+        <Self as WebEngine>::set_visible(self, on);
+    }
+
+    pub fn set_parent(&self, hwnd: isize) {
+        <Self as WebEngine>::set_parent(self, hwnd);
+    }
+
+    pub fn set_key_gate(&self, gate: KeyGate) {
+        <Self as WebEngine>::set_key_gate(self, gate);
+    }
+
+    pub fn engine_autofill(&self) -> Option<(bool, bool)> {
+        <Self as WebEngine>::engine_autofill(self)
+    }
+
+    pub fn focus(&self) {
+        <Self as WebEngine>::focus(self);
+    }
+
+    pub fn post_json(&self, json: &str) {
+        <Self as WebEngine>::post_json(self, json);
+    }
+
+    pub fn go_back(&self) {
+        <Self as WebEngine>::go_back(self);
+    }
+
+    pub fn go_forward(&self) {
+        <Self as WebEngine>::go_forward(self);
+    }
+
+    pub fn reload(&self) {
+        <Self as WebEngine>::reload(self);
+    }
+
+    pub fn stop(&self) {
+        <Self as WebEngine>::stop(self);
+    }
+
+    pub fn set_zoom(&self, factor: f64) {
+        <Self as WebEngine>::set_zoom(self, factor);
+    }
+
+    pub fn delete_all_cookies(&self) {
+        <Self as WebEngine>::delete_all_cookies(self);
+    }
+
+    pub fn clear_browsing_data(&self) {
+        <Self as WebEngine>::clear_browsing_data(self);
+    }
+
+    pub fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>) {
+        <Self as WebEngine>::set_local_root(self, root);
+    }
+
+    pub fn local_root(&self) -> Option<crate::browser_pages::PageRoot> {
+        <Self as WebEngine>::local_root(self)
+    }
+
+    pub fn add_extension(&self, folder: &Path) {
+        <Self as WebEngine>::add_extension(self, folder);
+    }
+
+    pub fn list_extensions(&self) {
+        <Self as WebEngine>::list_extensions(self);
+    }
+
+    pub fn set_extension_enabled(&self, ext_id: &str, on: bool) {
+        <Self as WebEngine>::set_extension_enabled(self, ext_id, on);
+    }
+
+    pub fn remove_extension(&self, ext_id: &str) {
+        <Self as WebEngine>::remove_extension(self, ext_id);
+    }
+
+    pub fn capture_png(&self, token: u64) {
+        <Self as WebEngine>::capture_png(self, token);
+    }
+
+    pub fn capture(&self, token: u64, jpeg: bool) {
+        <Self as WebEngine>::capture(self, token, jpeg);
+    }
+
+    pub fn answer_request(&self, token: u64, answer: Answer) {
+        <Self as WebEngine>::answer_request(self, token, answer);
+    }
+
+    pub fn print_ui(&self) {
+        <Self as WebEngine>::print_ui(self);
+    }
+
+    pub fn answer_context_menu(&self, token: u64, entries: Vec<MenuEntry>) {
+        <Self as WebEngine>::answer_context_menu(self, token, entries);
+    }
+
+    pub fn answer_permission(&self, token: u64, answer: PermAnswer) {
+        <Self as WebEngine>::answer_permission(self, token, answer);
+    }
+
+    pub fn answer_basic_auth(&self, token: u64, answer: Option<(String, crate::pwm::Secret)>) {
+        <Self as WebEngine>::answer_basic_auth(self, token, answer);
+    }
+
+    pub fn answer_download(&self, token: u64, id: u64, path: Option<&Path>) {
+        <Self as WebEngine>::answer_download(self, token, id, path);
+    }
+
+    pub fn cancel_download(&self, id: u64) {
+        <Self as WebEngine>::cancel_download(self, id);
+    }
+
+    pub fn allow_script_dialogs(&self) {
+        <Self as WebEngine>::allow_script_dialogs(self);
+    }
+
+    pub fn notification_report(&self, token: u64, r: NoteReport) {
+        <Self as WebEngine>::notification_report(self, token, r);
+    }
+
+    pub fn set_muted(&self, on: bool) {
+        <Self as WebEngine>::set_muted(self, on);
+    }
+
+    pub fn is_muted(&self) -> bool {
+        <Self as WebEngine>::is_muted(self)
+    }
+
+    pub fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) {
+        <Self as WebEngine>::set_permission_state(self, seq, kind, origin, state);
+    }
+
+    pub fn read_permission_states(&self) {
+        <Self as WebEngine>::read_permission_states(self);
+    }
+
+    pub fn workers_cleared(&self) -> bool {
+        <Self as WebEngine>::workers_cleared(self)
+    }
+
+    pub fn watch_frames(&self) {
+        <Self as WebEngine>::watch_frames(self);
+    }
+
+    pub fn caps(&self) -> EngineCaps {
+        <Self as WebEngine>::caps(self)
+    }
+
+    pub fn open_world(&self, token: u64) {
+        <Self as WebEngine>::open_world(self, token);
+    }
+
+    pub fn install_world_script(
+        &self,
+        world: crate::browser_js::World,
+        source: &str,
+        all_frames: bool,
+        token: u64,
+    ) {
+        <Self as WebEngine>::install_world_script(self, world, source, all_frames, token);
+    }
+
+    pub fn remove_world_script(&self, id: &str) {
+        <Self as WebEngine>::remove_world_script(self, id);
+    }
+
+    pub fn set_world_open(&self, open: bool) {
+        <Self as WebEngine>::set_world_open(self, open);
+    }
+
+    pub fn eval_in_world(&self, frame: Option<FrameId>, script: &str, token: u64) {
+        <Self as WebEngine>::eval_in_world(self, frame, script, token);
+    }
+
+    pub fn eval_in_world_secret(&self, frame: Option<FrameId>, script: &crate::pwm::Secret, token: u64) {
+        <Self as WebEngine>::eval_in_world_secret(self, frame, script, token);
+    }
+
+    pub fn eval_in_page(&self, frame: Option<PageFrameId>, script: &str, how: PageEval, token: u64) {
+        <Self as WebEngine>::eval_in_page(self, frame, script, how, token);
+    }
+
+    pub fn list_frames(&self) -> Vec<FrameId> {
+        <Self as WebEngine>::list_frames(self)
+    }
+
+    pub fn resource_tree(&self, token: u64) {
+        <Self as WebEngine>::resource_tree(self, token);
+    }
+
+    pub fn read_frame_resource(&self, frame: Option<FrameId>, url: &str, cap: usize, token: u64) {
+        <Self as WebEngine>::read_frame_resource(self, frame, url, cap, token);
+    }
+
+    pub fn insert_text(&self, text: &str, token: u64) {
+        <Self as WebEngine>::insert_text(self, text, token);
+    }
+
+    pub fn dispatch_key(&self, e: &KeyEvent, token: u64) {
+        <Self as WebEngine>::dispatch_key(self, e, token);
+    }
+
+    pub fn dispatch_mouse(&self, e: &MouseEvent, token: u64) {
+        <Self as WebEngine>::dispatch_mouse(self, e, token);
+    }
+
+    pub fn reset_navigation_history(&self) {
+        <Self as WebEngine>::reset_navigation_history(self);
+    }
+
+    pub fn set_adblock_rules(&self, json: Option<&str>) {
+        <Self as WebEngine>::set_adblock_rules(self, json);
+    }
+
+    pub fn frame_quad(&self, rect: Rect) -> Option<ImageQuad> {
+        self.helper.frame_quad(self.id, rect)
+    }
+
+    pub(crate) fn latest_rgba(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        self.helper.latest_rgba(self.id)
+    }
+
+    pub(crate) fn send_input(&self, ev: termurion_web_ipc::InputWire) {
+        self.helper.send_input(self.id, ev);
+    }
+
+    pub(crate) fn asks_gate(&self, vk: u32, mods: u8) -> bool {
+        self.gate.borrow().takes(vk, mods)
+    }
+
+    pub(crate) fn note_taken_vk(&self, vk: u32, add: bool) -> bool {
+        let Ok(mut set) = self.taken_vks.lock() else { return false };
+        if add {
+            set.insert(vk);
+            true
+        } else {
+            set.remove(&vk)
+        }
+    }
+
+    pub(crate) fn post_local_event(&self, ev: Event) {
+        if let Ok(c) = self.view_gate.admit(&ev) {
+            let _ = self.sink.send(Posted::event(ev, Some(c)));
+        }
+    }
+
+    pub(crate) fn forward_winit_key(
+        &self,
+        physical: winit::keyboard::PhysicalKey,
+        logical: winit::keyboard::Key,
+        text: Option<&str>,
+        pressed: bool,
+        mods: crate::mouse::Mods,
+    ) -> bool {
+        input::forward_key(self, physical, logical, text, pressed, mods)
+    }
+
+    pub(crate) fn forward_winit_text(&self, text: &str) {
+        input::forward_text(self, text);
+    }
+
+    pub(crate) fn forward_winit_mouse_button(
+        &self,
+        button: winit::event::MouseButton,
+        pressed: bool,
+        x_phys: f64,
+        y_phys: f64,
+        mods: crate::mouse::Mods,
+    ) {
+        let s = self.scale.max(1.0);
+        input::forward_mouse_button(self, button, pressed, x_phys / s, y_phys / s, 1, mods);
+    }
+
+    pub(crate) fn forward_winit_mouse_move(&self, x_phys: f64, y_phys: f64, mods: crate::mouse::Mods) {
+        let s = self.scale.max(1.0);
+        input::forward_mouse_move(self, x_phys / s, y_phys / s, mods);
+    }
+
+    pub(crate) fn forward_winit_wheel(&self, dx: f64, dy: f64, x_phys: f64, y_phys: f64, mods: crate::mouse::Mods) {
+        let s = self.scale.max(1.0);
+        input::forward_wheel(self, dx, dy, x_phys / s, y_phys / s, mods);
+    }
+
+    pub(crate) fn forward_winit_focus(&self, gained: bool) {
+        input::forward_focus(self, gained);
+    }
+
+    pub fn set_suppress_interruptions(&self, suppress: bool) {
+        self.send_call_op(0, Op::SetSuppressInterruptions { suppress }, None, false);
+    }
+
+    fn send_call_op(
+        &self,
+        token: u64,
+        op: Op,
+        fd: Option<std::os::fd::OwnedFd>,
+        expects_reply: bool,
+    ) {
+        self.helper.send_call(
+            self.id,
+            token,
+            op,
+            fd,
+            expects_reply,
+            Some((&self.sink, &self.view_gate)),
+        );
+    }
+}
+
+impl Drop for WebView {
+    fn drop(&mut self) {
+        self.helper.unregister_view(self.id);
+    }
+}
+
+fn css_size(w_phys: i32, h_phys: i32, scale: f64) -> (u32, u32) {
+    let w = (f64::from(w_phys.max(1)) / scale.max(1.0))
+        .round()
+        .clamp(1.0, f64::from(MAX_DIMENSION)) as u32;
+    let h = (f64::from(h_phys.max(1)) / scale.max(1.0))
+        .round()
+        .clamp(1.0, f64::from(MAX_DIMENSION)) as u32;
+    (w, h)
+}
+
+impl WebEngine for WebView {
+    fn navigate(&self, url: &str) {
+        self.send_call_op(0, Op::Navigate { url: url.to_string() }, None, false);
+    }
+
+    fn navigate_model(&self, url: &str) {
+        self.send_call_op(0, Op::NavigateModel { url: url.to_string() }, None, false);
+    }
+
+    fn navigate_termurion(&self, url: &str) {
+        self.send_call_op(0, Op::NavigateTermurion { url: url.to_string() }, None, false);
+    }
+
+    fn set_bounds(&self, b: (i32, i32, i32, i32)) {
+        let (w, h) = css_size(b.2, b.3, self.scale);
+        self.send_call_op(0, Op::Resize { w, h }, None, false);
+    }
+
+    fn set_visible(&self, on: bool) {
+        self.send_call_op(0, Op::SetVisible { on }, None, false);
+    }
+
+    fn set_parent(&self, _hwnd: isize) {}
+
+    fn set_key_gate(&self, gate: KeyGate) {
+        *self.gate.borrow_mut() = gate;
+    }
+
+    fn engine_autofill(&self) -> Option<(bool, bool)> {
+        None
+    }
+
+    fn focus(&self) {
+        self.send_call_op(0, Op::Focus, None, false);
+    }
+
+    fn post_json(&self, json: &str) {
+        self.send_call_op(0, Op::PostJson { json: json.to_string() }, None, false);
+    }
+
+    fn go_back(&self) {
+        self.send_call_op(0, Op::GoBack, None, false);
+    }
+
+    fn go_forward(&self) {
+        self.send_call_op(0, Op::GoForward, None, false);
+    }
+
+    fn reload(&self) {
+        self.send_call_op(0, Op::Reload, None, false);
+    }
+
+    fn stop(&self) {
+        self.send_call_op(0, Op::Stop, None, false);
+    }
+
+    fn set_zoom(&self, factor: f64) {
+        self.send_call_op(0, Op::SetZoom { factor }, None, false);
+    }
+
+    fn delete_all_cookies(&self) {
+        self.send_call_op(0, Op::DeleteAllCookies, None, false);
+    }
+
+    fn clear_browsing_data(&self) {
+        self.send_call_op(0, Op::ClearBrowsingData, None, false);
+    }
+
+    fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>) {
+        self.view_gate.set_local_root(root.clone());
+        if let Ok(mut st) = self.helper.state.lock() {
+            if let Some(entry) = st.views.get_mut(&self.id) {
+                entry.local_root = root;
+            }
+        }
+    }
+
+    fn local_root(&self) -> Option<crate::browser_pages::PageRoot> {
+        self.view_gate.local_root()
+    }
+
+    fn add_extension(&self, folder: &Path) {
+        self.send_call_op(
+            0,
+            Op::AddExtension { folder: folder.to_string_lossy().into_owned() },
+            None,
+            false,
+        );
+    }
+
+    fn list_extensions(&self) {
+        self.send_call_op(0, Op::ListExtensions, None, false);
+    }
+
+    fn set_extension_enabled(&self, ext_id: &str, on: bool) {
+        self.send_call_op(
+            0,
+            Op::SetExtensionEnabled { id: ext_id.to_string(), on },
+            None,
+            false,
+        );
+    }
+
+    fn remove_extension(&self, ext_id: &str) {
+        self.send_call_op(
+            0,
+            Op::RemoveExtension { id: ext_id.to_string() },
+            None,
+            false,
+        );
+    }
+
+    fn capture_png(&self, token: u64) {
+        self.capture(token, false);
+    }
+
+    fn capture(&self, token: u64, jpeg: bool) {
+        self.send_call_op(token, Op::Capture { jpeg }, None, true);
+    }
+
+    fn answer_request(&self, token: u64, answer: Answer) {
+        let (wire, fd) = match answer {
+            Answer::Continue => (AnswerWire::RequestContinue, None),
+            Answer::Block => (AnswerWire::RequestBlock, None),
+            Answer::Respond { status, mime, body, headers } => match helper::pack_bytes(&body) {
+                Ok((wire_body, mfd)) => (
+                    AnswerWire::RequestRespond { status, mime, body: wire_body, headers },
+                    mfd,
+                ),
+                Err(_) => (AnswerWire::RequestBlock, None),
+            },
+        };
+        self.helper.send_answer(self.id, token, wire, fd);
+    }
+
+    fn print_ui(&self) {
+        self.send_call_op(0, Op::PrintPdf, None, false);
+    }
+
+    fn answer_context_menu(&self, token: u64, entries: Vec<MenuEntry>) {
+        let wire_entries = entries
+            .into_iter()
+            .map(|e| match e {
+                MenuEntry::Custom { id, label, enabled, icon_png } => {
+                    MenuEntryWire::Custom { id, label, enabled, icon_png }
+                }
+                MenuEntry::Separator => MenuEntryWire::Separator,
+                MenuEntry::Native => MenuEntryWire::Native,
+            })
+            .collect();
+        self.helper.send_answer(
+            self.id,
+            token,
+            AnswerWire::ContextMenu { entries: wire_entries },
+            None,
+        );
+    }
+
+    fn answer_permission(&self, token: u64, answer: PermAnswer) {
+        let allow = matches!(
+            answer,
+            PermAnswer::State { state, .. } if state == crate::browser_perms::STATE_ALLOW
+        );
+        self.helper
+            .send_answer(self.id, token, AnswerWire::Permission { allow }, None);
+    }
+
+    fn answer_basic_auth(&self, token: u64, answer: Option<(String, crate::pwm::Secret)>) {
+        let credentials = answer.map(|(u, p)| (u, p.expose().to_string()));
+        self.helper
+            .send_answer(self.id, token, AnswerWire::BasicAuth { credentials }, None);
+    }
+
+    fn answer_download(&self, token: u64, id: u64, path: Option<&Path>) {
+        let path = path.map(|p| p.to_string_lossy().into_owned());
+        self.helper
+            .send_answer(self.id, token, AnswerWire::Download { id, path }, None);
+    }
+
+    fn cancel_download(&self, id: u64) {
+        self.send_call_op(0, Op::CancelDownload { id }, None, false);
+    }
+
+    fn allow_script_dialogs(&self) {
+        self.send_call_op(0, Op::AllowScriptDialogs, None, false);
+    }
+
+    fn notification_report(&self, token: u64, r: NoteReport) {
+        let report = match r {
+            NoteReport::Shown => NoteReportWire::Shown,
+            NoteReport::Closed => NoteReportWire::Closed,
+            NoteReport::Release => NoteReportWire::Release,
+        };
+        self.send_call_op(
+            0,
+            Op::NotificationReport { report_token: token, report },
+            None,
+            false,
+        );
+    }
+
+    fn set_muted(&self, on: bool) {
+        self.muted.store(on, Ordering::Relaxed);
+        if let Ok(mut st) = self.helper.state.lock() {
+            if let Some(entry) = st.views.get_mut(&self.id) {
+                entry.muted = on;
+            }
+        }
+        self.send_call_op(0, Op::SetMuted { on }, None, false);
+    }
+
+    fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
+    fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) {
+        self.send_call_op(
+            0,
+            Op::SetPermissionState { seq, kind, origin: origin.to_string(), state },
+            None,
+            false,
+        );
+    }
+
+    fn read_permission_states(&self) {
+        self.send_call_op(0, Op::ReadPermissionStates, None, false);
+    }
+
+    fn workers_cleared(&self) -> bool {
+        true
+    }
+
+    fn watch_frames(&self) {
+        self.send_call_op(0, Op::WatchFrames, None, false);
+    }
+
+    fn caps(&self) -> EngineCaps {
+        EngineCaps {
+            engine: "WebKitGTK",
+            check_reload: false,
+            native_mute: true,
+            native_permission_store: false,
+            extensions: ExtensionSupport::Unsupported(
+                "Browser extensions are not available on Linux yet",
+            ),
+        }
+    }
+
+    fn open_world(&self, token: u64) {
+        self.send_call_op(token, Op::OpenWorld, None, true);
+    }
+
+    fn install_world_script(
+        &self,
+        world: crate::browser_js::World,
+        source: &str,
+        all_frames: bool,
+        token: u64,
+    ) {
+        let wire_world = match world {
+            crate::browser_js::World::Page => WorldWire::Page,
+            crate::browser_js::World::Client => WorldWire::Client,
+        };
+        match helper::pack_payload(source) {
+            Ok((wire_src, fd)) => self.send_call_op(
+                token,
+                Op::InstallWorldScript { world: wire_world, source: wire_src, all_frames },
+                fd,
+                token != 0,
+            ),
+            Err(why) => {
+                if token != 0 {
+                    self.post_local_event(Event::ScriptDone {
+                        view: self.id,
+                        token,
+                        json: Err(why.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    fn remove_world_script(&self, id: &str) {
+        self.send_call_op(0, Op::RemoveWorldScript { id: id.to_string() }, None, false);
+    }
+
+    fn set_world_open(&self, open: bool) {
+        self.send_call_op(0, Op::SetWorldOpen { open }, None, false);
+    }
+
+    fn eval_in_world(&self, frame: Option<FrameId>, script: &str, token: u64) {
+        match helper::pack_payload(script) {
+            Ok((wire_script, fd)) => self.send_call_op(
+                token,
+                Op::EvalInWorld { frame: frame.map(|f| f.0), script: wire_script },
+                fd,
+                true,
+            ),
+            Err(why) => self.post_local_event(Event::ScriptDone {
+                view: self.id,
+                token,
+                json: Err(why.to_string()),
+            }),
+        }
+    }
+
+    fn eval_in_world_secret(&self, frame: Option<FrameId>, script: &crate::pwm::Secret, token: u64) {
+        self.eval_in_world(frame, script.expose(), token);
+    }
+
+    fn eval_in_page(&self, frame: Option<PageFrameId>, script: &str, how: PageEval, token: u64) {
+        if let Some(why) = self.helper.fast_busy() {
+            self.post_local_event(Event::ScriptDone {
+                view: self.id,
+                token,
+                json: Err(why.to_string()),
+            });
+            return;
+        }
+        match helper::pack_payload(script) {
+            Ok((wire_script, fd)) => self.send_call_op(
+                token,
+                Op::EvalInPage {
+                    frame: frame.map(|f| f.0),
+                    script: wire_script,
+                    await_promise: how.await_promise,
+                    allow_unsafe_eval: how.allow_unsafe_eval,
+                },
+                fd,
+                true,
+            ),
+            Err(why) => self.post_local_event(Event::ScriptDone {
+                view: self.id,
+                token,
+                json: Err(why.to_string()),
+            }),
+        }
+    }
+
+    fn list_frames(&self) -> Vec<FrameId> {
+        let Ok(st) = self.helper.state.lock() else { return Vec::new() };
+        st.views.get(&self.id).map_or_else(Vec::new, |v| v.frame_ids.clone())
+    }
+
+    fn resource_tree(&self, token: u64) {
+        self.send_call_op(token, Op::ResourceTree, None, true);
+    }
+
+    fn read_frame_resource(&self, frame: Option<FrameId>, url: &str, cap: usize, token: u64) {
+        self.send_call_op(
+            token,
+            Op::ReadFrameResource {
+                frame: frame.map(|f| f.0),
+                url: url.to_string(),
+                cap,
+            },
+            None,
+            true,
+        );
+    }
+
+    fn insert_text(&self, text: &str, token: u64) {
+        self.send_call_op(
+            token,
+            Op::InsertText { text: text.to_string() },
+            None,
+            token != 0,
+        );
+    }
+
+    fn dispatch_key(&self, e: &KeyEvent, token: u64) {
+        self.send_call_op(
+            token,
+            Op::DispatchKey { event: input::key_event_to_wire(e) },
+            None,
+            token != 0,
+        );
+    }
+
+    fn dispatch_mouse(&self, e: &MouseEvent, token: u64) {
+        self.send_call_op(
+            token,
+            Op::DispatchMouse { event: input::mouse_event_to_wire(e) },
+            None,
+            token != 0,
+        );
+    }
+
+    fn reset_navigation_history(&self) {
+        self.send_call_op(0, Op::ResetNavigationHistory, None, false);
+    }
+
+    fn set_adblock_rules(&self, json: Option<&str>) {
+        match json {
+            None => self.send_call_op(0, Op::SetAdblockRules { json: None }, None, false),
+            Some(s) => {
+                if let Ok((wire, fd)) = helper::pack_payload(s) {
+                    self.send_call_op(0, Op::SetAdblockRules { json: Some(wire) }, fd, false);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::fd::AsFd;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use crate::mouse::Mods;
+    use crate::test_tmp::TempDir;
+    use crate::webhost::{self, Event, KeyGate, KeyTable, Posted, Runtime, WebEngine};
+
+    #[test]
+    fn missing_webkit_shows_the_install_hint() {
+        let td = TempDir::new("webkit-hint");
+        std::fs::write(td.path().join("termurion-web-gtk"), b"").unwrap();
+        assert!(available_at(td.path()).is_ok());
+        assert_eq!(webhost::runtime_outcome(Err(-1)), Runtime::Missing);
+        let text = crate::app::missing_runtime_banner_text(
+            available_at(td.path()),
+            missing_runtime_text(),
+        );
+        assert_eq!(text, LINUX_WEBKIT_HINT);
+    }
+
+    #[test]
+    fn available_needs_only_the_helper_file() {
+        let td = TempDir::new("avail-helper");
+        assert!(available_at(td.path()).is_err());
+        std::fs::write(td.path().join("termurion-web-gtk"), b"").unwrap();
+        assert!(available_at(td.path()).is_ok());
+    }
+
+    #[test]
+    fn linux_browser_available_with_helper() {
+        let td = TempDir::new("linux-avail");
+        let err = available_at(td.path()).unwrap_err().to_string();
+        assert!(err.contains("Browser is not available"));
+        std::fs::write(td.path().join("termurion-web-gtk"), b"").unwrap();
+        assert!(available_at(td.path()).is_ok());
+        assert_eq!(default_browser_name(), None);
+        assert!(!default_view_in_private());
+        assert!(fixed_runtime_check("x").is_err());
+        assert!(prepare_folder(td.path()).is_ok());
+    }
+
+    #[test]
+    fn send_never_blocks_when_helper_stalls() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper, 1, tx);
+        let start = Instant::now();
+        for tok in 1..=10_000u64 {
+            view.eval_in_page(None, "1+1", webhost::PageEval::default(), tok);
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(50), "10000 calls took {elapsed:?}");
+        let mut busy = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            if let Some(Event::ScriptDone { json: Err(why), .. }) = p.event
+                && why == "browser helper is busy"
+            {
+                busy += 1;
+            }
+        }
+        assert!(busy > 0, "expected browser helper is busy errors once socket fills");
+    }
+
+    #[test]
+    fn helper_hang_fails_views_within_budget() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = child.id();
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, child_pid);
+        let v1 = WebView::for_test(helper.clone(), 1, tx.clone());
+        let v2 = WebView::for_test(helper.clone(), 2, tx);
+        v1.eval_in_page(None, "1", webhost::PageEval::default(), 77);
+        let t0 = Instant::now();
+        helper::check_timeouts_at(
+            &[helper.clone()],
+            t0 + helper::HELPER_REPLY_BUDGET - Duration::from_millis(10),
+        );
+        assert!(rx.try_recv().is_err(), "must not fail before HELPER_REPLY_BUDGET");
+        helper::check_timeouts_at(
+            &[helper],
+            t0 + helper::HELPER_REPLY_BUDGET + Duration::from_millis(10),
+        );
+        let mut failed_views = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            if let Some(Event::ProcessFailed { view, kind }) = p.event {
+                assert_eq!(kind, webhost::PROCESS_BROWSER_EXITED);
+                failed_views.push(view);
+            }
+        }
+        failed_views.sort();
+        assert_eq!(failed_views, vec![1, 2]);
+        let status = child.wait().expect("wait child");
+        assert!(!status.success(), "child pid {child_pid} should be killed");
+        drop((v1, v2));
+    }
+
+    #[test]
+    fn frame_larger_than_its_buffer_is_dropped() {
+        let _g = crate::dlog::global_guard();
+        let _ = crate::dlog::stop();
+        crate::dlog::start_logging("test\n".to_string(), false);
+        let mfd = termurion_web_ipc::memfd("small-frame", 4096).expect("memfd");
+        let mut frames = frames::ViewFrames::default();
+        let applied = frames.apply_frame(1, 0, 100, 100, 400, [0, 0, 100, 100], Some(mfd.as_fd()));
+        assert!(!applied);
+        assert!(frames.current().is_none(), "no texture update");
+        let (_, body, _) = crate::dlog::stop().expect("dlog body");
+        assert_eq!(body.lines().count(), 1, "expected one log line, got: {body}");
+    }
+
+    #[test]
+    fn forwarded_key_asks_the_gate_first() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let gate = KeyGate::default();
+        gate.0.replace(KeyTable {
+            take: Box::new(|vk, mods| {
+                vk == u32::from(b'T')
+                    && (mods & crate::browser_keys::CTRL != 0)
+                    && (mods & crate::browser_keys::SHIFT != 0)
+            }),
+        });
+        let view = WebView::for_test_with_gate(helper, 1, tx, gate);
+        let ctrl_shift = Mods { shift: true, ctrl: true, alt: false, cmd: false };
+        let taken = input::forward_key(
+            &view,
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyT),
+            winit::keyboard::Key::Character("T".into()),
+            None,
+            true,
+            ctrl_shift,
+        );
+        assert!(taken);
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        assert!(matches!(termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf), Ok(None)));
+        assert!(matches!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::Key { view: 1, vk: 0x54, taken: true, .. })
+        ));
+
+        let plain = Mods::default();
+        let taken_a = input::forward_key(
+            &view,
+            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyA),
+            winit::keyboard::Key::Character("a".into()),
+            Some("a"),
+            true,
+            plain,
+        );
+        assert!(!taken_a);
+        let got = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv")
+            .expect("packet sent");
+        let msg = termurion_web_ipc::decode_to_helper(&buf[..got.0]).expect("decode");
+        assert!(matches!(
+            msg,
+            termurion_web_ipc::ToHelper::Input {
+                view: 1,
+                ev: termurion_web_ipc::InputWire::Key { vk: 0x41, .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn helper_env_is_scrubbed() {
+        let vars: Vec<(OsString, OsString)> = vec![
+            ("DISPLAY".into(), ":0".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+            ("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()),
+            ("HOME".into(), "/home/test".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("LC_ALL".into(), "C.UTF-8".into()),
+            ("LC_CTYPE".into(), "en_US.UTF-8".into()),
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("LD_LIBRARY_PATH".into(), "/tmp/evil".into()),
+            ("GTK_MODULES".into(), "evil".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
+            ("PATH".into(), "/usr/bin".into()),
+        ];
+        let cmd = helper::build_helper_command(Path::new("/usr/bin/termurion-web-gtk"), 2, &vars);
+        let keys: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
+            .collect();
+        for k in &keys {
+            let allowed = matches!(
+                k.as_str(),
+                "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR" | "HOME" | "LANG" | "GDK_SCALE"
+            ) || k.starts_with("LC_");
+            assert!(allowed, "unexpected env var in helper command: {k}");
+        }
+        assert!(keys.contains(&"GDK_SCALE".to_string()));
+        assert!(!keys.contains(&"LD_PRELOAD".to_string()));
+        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
+    }
+
+    #[test]
+    fn ui_side_never_blocks() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/platform/linux/browser");
+        let banned = [".recv()", "read_exact", "thread::sleep", ".wait()"];
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let name = path.file_name().unwrap().to_string_lossy();
+                let src = std::fs::read_to_string(&path).unwrap();
+                let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                let checked = if name == "helper.rs" {
+                    prod.split("// --- reader_thread ---").next().unwrap_or(prod)
+                } else {
+                    prod
+                };
+                for pat in banned {
+                    assert!(!checked.contains(pat), "{name} contains blocking pattern {pat}");
+                }
+            }
+        }
+    }
+}

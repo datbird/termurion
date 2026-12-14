@@ -1,0 +1,1230 @@
+//! Lifecycle, scrubbed spawning, non-blocking IPC, timeout watchdog, and probe runner for
+//! `termurion-web-gtk`.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use termurion_web_ipc::msg::MAX_INLINE_BYTES;
+use termurion_web_ipc::{
+    AnswerWire, BytesWire, EncodeError, EventWire, FromHelper, InputWire, MAX_BLOB, MAX_PACKET,
+    Op, PROTO, PayloadWire, SendError, StoreWire, ToHelper, ViewSetupWire, check_hello,
+    decode_from_helper, encode_to_helper,
+};
+
+use super::frames::ViewFrames;
+use crate::layout::Rect;
+use crate::scene::ImageQuad;
+use crate::webhost::{
+    self, Event, FrameResources, MenuTarget, PageFrameId, Posted, Sink, ViewGate,
+};
+
+/// Maximum wall-clock wait for any unanswered helper request before killing the helper.
+pub(crate) const HELPER_REPLY_BUDGET: Duration = Duration::from_secs(10);
+
+const PROBE_DEADLINE: Duration = Duration::from_secs(3);
+const MAX_PENDING_ACKS: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingKey {
+    Hello,
+    CreateView(u64),
+    Call(u64, u64),
+}
+
+struct PendingReq {
+    at: Instant,
+    key: PendingKey,
+}
+
+pub(crate) struct ViewEntry {
+    pub sink: Sink,
+    pub view_gate: Arc<ViewGate>,
+    pub frames: ViewFrames,
+    pub scale: f64,
+    pub local_root: Option<crate::browser_pages::PageRoot>,
+    pub muted: bool,
+    pub frame_ids: Vec<webhost::FrameId>,
+}
+
+#[derive(Default)]
+pub(crate) struct HelperState {
+    pub views: HashMap<u64, ViewEntry>,
+    pending: VecDeque<PendingReq>,
+    pending_acks: VecDeque<(u64, u8)>,
+    pending_closes: VecDeque<u64>,
+}
+
+pub(crate) struct Helper {
+    sock: OwnedFd,
+    pid: u32,
+    child: Mutex<Option<Child>>,
+    dead: AtomicBool,
+    congested: AtomicBool,
+    congested_probes: AtomicU32,
+    wake_write: Option<OwnedFd>,
+    pub state: Mutex<HelperState>,
+}
+
+static HELPERS: OnceLock<Mutex<Vec<Arc<Helper>>>> = OnceLock::new();
+
+fn helpers_reg() -> &'static Mutex<Vec<Arc<Helper>>> {
+    HELPERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+enum ProbeState {
+    Idle,
+    Running,
+    Done(Result<String, i32>),
+}
+
+static PROBE_CACHE: OnceLock<Mutex<ProbeState>> = OnceLock::new();
+
+fn probe_cache() -> &'static Mutex<ProbeState> {
+    PROBE_CACHE.get_or_init(|| Mutex::new(ProbeState::Idle))
+}
+
+/// Builds the helper `Command` with a scrubbed environment containing only the display, locale,
+/// home, and clamped `GDK_SCALE` variables needed by GTK and WebKitGTK.
+pub(crate) fn build_helper_command(
+    bin: &Path,
+    gdk_scale: u32,
+    env_vars: &[(OsString, OsString)],
+) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear();
+    for (k, v) in env_vars {
+        let Some(ks) = k.to_str() else { continue };
+        let keep = matches!(
+            ks,
+            "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR" | "HOME" | "LANG"
+        ) || ks.starts_with("LC_");
+        if keep {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("GDK_SCALE", gdk_scale.clamp(1, 16).to_string());
+    cmd
+}
+
+pub(crate) fn current_env_pairs() -> Vec<(OsString, OsString)> {
+    std::env::vars_os().collect()
+}
+
+pub(crate) fn parse_proxy_args(args: &str) -> Option<(String, u16)> {
+    if args.is_empty() || !crate::adblock::proxy_args_ok(args) {
+        return None;
+    }
+    let rest = args.strip_prefix("--proxy-server=http://")?;
+    let (host, port_str) = rest.rsplit_once(':')?;
+    let port: u16 = port_str.parse().ok()?;
+    let clean_host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    Some((clean_host.to_string(), port))
+}
+
+fn pipe_nonblock_cloexec() -> Result<(OwnedFd, OwnedFd), std::io::Error> {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+fn write_all_fd(fd: std::os::fd::BorrowedFd<'_>, mut bytes: &[u8]) -> Result<(), ()> {
+    while !bytes.is_empty() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+            )
+        };
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+            continue;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(());
+    }
+    Ok(())
+}
+
+pub(crate) fn pack_payload(text: &str) -> Result<(PayloadWire, Option<OwnedFd>), &'static str> {
+    if text.len() <= MAX_INLINE_BYTES {
+        return Ok((PayloadWire::Inline { text: text.to_string() }, None));
+    }
+    if text.len() > MAX_BLOB {
+        return Err("payload too large");
+    }
+    let mfd = termurion_web_ipc::memfd_unsealed("web-script", text.len())
+        .map_err(|_| "memfd failed")?;
+    write_all_fd(mfd.as_fd(), text.as_bytes()).map_err(|_| "memfd write failed")?;
+    termurion_web_ipc::seal_ro(mfd.as_fd()).map_err(|_| "memfd seal failed")?;
+    Ok((PayloadWire::Blob { len: text.len() }, Some(mfd)))
+}
+
+pub(crate) fn pack_bytes(data: &[u8]) -> Result<(BytesWire, Option<OwnedFd>), &'static str> {
+    if data.len() <= MAX_INLINE_BYTES {
+        return Ok((BytesWire::Inline { data: data.to_vec() }, None));
+    }
+    if data.len() > MAX_BLOB {
+        return Err("body too large");
+    }
+    let mfd = termurion_web_ipc::memfd_unsealed("web-body", data.len())
+        .map_err(|_| "memfd failed")?;
+    write_all_fd(mfd.as_fd(), data).map_err(|_| "memfd write failed")?;
+    termurion_web_ipc::seal_ro(mfd.as_fd()).map_err(|_| "memfd seal failed")?;
+    Ok((BytesWire::Blob { len: data.len() }, Some(mfd)))
+}
+
+impl Helper {
+    pub(crate) fn spawn(
+        bin: &Path,
+        env_id: u32,
+        store: StoreWire,
+        data_dir: Option<&Path>,
+        ephemeral: bool,
+        proxy: Option<(String, u16)>,
+        gdk_scale: u32,
+    ) -> Result<Arc<Self>, String> {
+        let (parent_fd, child_fd) =
+            termurion_web_ipc::pair().map_err(|e| format!("ipc pair failed: {e}"))?;
+        let raw_child_fd = child_fd.as_raw_fd();
+
+        let mut cmd = build_helper_command(bin, gdk_scale, &current_env_pairs());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: `pre_exec` performs only async-signal-safe `dup2`/`fcntl` syscalls on
+        // `raw_child_fd` to expose the socketpair endpoint on fd 3 after `exec`.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || {
+                if raw_child_fd != 3 {
+                    if libc::dup2(raw_child_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else {
+                    let flags = libc::fcntl(3, libc::F_GETFD);
+                    if flags < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if (flags & libc::FD_CLOEXEC) != 0
+                        && libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().map_err(|e| format!("spawn helper failed: {e}"))?;
+        drop(child_fd);
+
+        let pid = child.id();
+        if !termurion_web_ipc::peer_is(parent_fd.as_fd(), std::process::id()) {
+            if pid > 0 && pid <= i32::MAX as u32 {
+                // SAFETY: `child` has not been reaped yet (`pid` still refers to our child).
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+            let _ = child.try_wait();
+            return Err("helper socket peer verification failed".to_string());
+        }
+
+        let (wake_read, wake_write) =
+            pipe_nonblock_cloexec().map_err(|e| format!("wake pipe failed: {e}"))?;
+
+        let helper = Arc::new(Self {
+            sock: parent_fd,
+            pid,
+            child: Mutex::new(Some(child)),
+            dead: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
+            congested_probes: AtomicU32::new(0),
+            wake_write: Some(wake_write),
+            state: Mutex::new(HelperState::default()),
+        });
+
+        // Handshake + CreateEnv are non-blocking; if either cannot send, abort cleanly.
+        if let Err(why) = helper.send_raw(&ToHelper::Hello { proto: PROTO }, None) {
+            helper.fail_all_views(why);
+            return Err(why.to_string());
+        }
+        helper.push_pending(PendingKey::Hello);
+
+        let data_str = data_dir.and_then(|p| p.to_str()).map(str::to_string);
+        if let Err(why) = helper.send_raw(
+            &ToHelper::CreateEnv {
+                env: env_id,
+                store,
+                data_dir: data_str,
+                ephemeral,
+                proxy,
+                scale: gdk_scale.clamp(1, 16),
+            },
+            None,
+        ) {
+            helper.fail_all_views(why);
+            return Err(why.to_string());
+        }
+
+        spawn_reader(Arc::clone(&helper), wake_read);
+        if let Ok(mut reg) = helpers_reg().lock() {
+            reg.retain(|h| !h.is_dead());
+            reg.push(Arc::clone(&helper));
+        }
+        Ok(helper)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(sock: OwnedFd, pid: u32) -> Arc<Self> {
+        // Keep the test socket buffer small so `SendError::Full` engages immediately rather than
+        // buffering ~1,500 packets in the default 425 KiB Linux `SO_SNDBUF`.
+        let small: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const small).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        Arc::new(Self {
+            sock,
+            pid,
+            child: Mutex::new(None),
+            dead: AtomicBool::new(false),
+            congested: AtomicBool::new(false),
+            congested_probes: AtomicU32::new(0),
+            wake_write: None,
+            state: Mutex::new(HelperState::default()),
+        })
+    }
+
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+
+    fn poll_writable(&self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.sock.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc < 0 || (pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
+    }
+
+    /// Fast non-blocking check for whether the helper socket is currently backpressured.
+    pub(crate) fn fast_busy(&self) -> Option<&'static str> {
+        if self.is_dead() {
+            return Some("browser helper exited");
+        }
+        if !self.congested.load(Ordering::Relaxed) {
+            return None;
+        }
+        if (self.congested_probes.fetch_add(1, Ordering::Relaxed) & 255) != 255 {
+            return Some("browser helper is busy");
+        }
+        if !self.poll_writable() {
+            return Some("browser helper is busy");
+        }
+        self.congested.store(false, Ordering::Relaxed);
+        None
+    }
+
+    fn push_pending(&self, key: PendingKey) {
+        if let Ok(mut st) = self.state.lock() {
+            st.pending.push_back(PendingReq { at: Instant::now(), key });
+        }
+    }
+
+    fn remove_pending(&self, key: PendingKey) {
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(pos) = st.pending.iter().position(|r| r.key == key) {
+                st.pending.remove(pos);
+            }
+        }
+    }
+
+    pub(crate) fn register_view(
+        &self,
+        view: u64,
+        sink: Sink,
+        view_gate: Arc<ViewGate>,
+        scale: f64,
+        local_root: Option<crate::browser_pages::PageRoot>,
+    ) {
+        view_gate.set_local_root(local_root.clone());
+        if let Ok(mut st) = self.state.lock() {
+            st.views.insert(
+                view,
+                ViewEntry {
+                    sink,
+                    view_gate,
+                    frames: ViewFrames::default(),
+                    scale: scale.max(1.0),
+                    local_root,
+                    muted: false,
+                    frame_ids: Vec::new(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn unregister_view(&self, view: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.views.remove(&view);
+            st.pending.retain(|r| match r.key {
+                PendingKey::CreateView(v) | PendingKey::Call(v, _) => v != view,
+                PendingKey::Hello => true,
+            });
+            st.pending_acks.retain(|(v, _)| *v != view);
+        }
+        if !self.is_dead() {
+            if let Err("browser helper is busy") = self.send_raw(&ToHelper::CloseView { view }, None)
+            {
+                if let Ok(mut st) = self.state.lock() {
+                    if st.pending_closes.len() < MAX_PENDING_ACKS {
+                        st.pending_closes.push_back(view);
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_raw(
+        &self,
+        msg: &ToHelper,
+        fd: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> Result<(), &'static str> {
+        if let Some(why) = self.fast_busy() {
+            return Err(why);
+        }
+        let pkt = match encode_to_helper(msg) {
+            Ok(p) => p,
+            Err(EncodeError::TooBig) => return Err("packet too big"),
+            Err(EncodeError::Json) => return Err("packet encode failed"),
+        };
+        let fds: &[std::os::fd::BorrowedFd<'_>] = match &fd {
+            Some(f) => std::slice::from_ref(f),
+            None => &[],
+        };
+        match termurion_web_ipc::send(self.sock.as_fd(), &pkt, fds) {
+            Ok(()) => Ok(()),
+            Err(SendError::Full) => {
+                self.congested.store(true, Ordering::Relaxed);
+                Err("browser helper is busy")
+            }
+            Err(SendError::Closed) => Err("browser helper exited"),
+            Err(SendError::TooBig) => Err("packet too big"),
+            Err(SendError::Io(_)) => Err("browser helper io error"),
+        }
+    }
+
+    pub(crate) fn create_view(
+        &self,
+        env_id: u32,
+        view: u64,
+        setup: ViewSetupWire,
+        w: u32,
+        h: u32,
+    ) {
+        let msg = ToHelper::CreateView { env: env_id, view, setup, w, h };
+        match self.send_raw(&msg, None) {
+            Ok(()) => self.push_pending(PendingKey::CreateView(view)),
+            Err(why) => {
+                self.post_event(view, Event::Failed(view, why.to_string()));
+            }
+        }
+    }
+
+    pub(crate) fn send_call(
+        &self,
+        view: u64,
+        token: u64,
+        op: Op,
+        fd: Option<OwnedFd>,
+        expects_reply: bool,
+        direct: Option<(&Sink, &Arc<ViewGate>)>,
+    ) {
+        let kind_for_err = match &op {
+            Op::ResourceTree => 1,
+            Op::ReadFrameResource { .. } => 2,
+            Op::AddExtension { folder } => {
+                let path = std::path::PathBuf::from(folder);
+                let msg = ToHelper::Call { view, token, op };
+                if let Err(why) = self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())) {
+                    self.post_event_direct(
+                        view,
+                        direct,
+                        Event::ExtensionAdded { view, folder: path, result: Err(why.to_string()) },
+                    );
+                }
+                return;
+            }
+            _ => 0,
+        };
+        let msg = ToHelper::Call { view, token, op };
+        match self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())) {
+            Ok(()) => {
+                if expects_reply {
+                    self.push_pending(PendingKey::Call(view, token));
+                }
+            }
+            Err(why) => {
+                if token != 0 || expects_reply {
+                    let ev = match kind_for_err {
+                        1 => Event::ResourceTree { view, token, result: Err(why.to_string()) },
+                        2 => Event::ResourceRead { view, token, result: Err(why.to_string()) },
+                        _ => Event::ScriptDone { view, token, json: Err(why.to_string()) },
+                    };
+                    self.post_event_direct(view, direct, ev);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn post_event_direct(
+        &self,
+        view: u64,
+        direct: Option<(&Sink, &Arc<ViewGate>)>,
+        ev: Event,
+    ) {
+        if let Some((sink, vg)) = direct {
+            if let Ok(charge) = vg.admit(&ev) {
+                let _ = sink.send(Posted::event(ev, Some(charge)));
+            }
+            return;
+        }
+        self.post_event(view, ev);
+    }
+
+    pub(crate) fn send_input(&self, view: u64, ev: InputWire) {
+        let _ = self.send_raw(&ToHelper::Input { view, ev }, None);
+    }
+
+    pub(crate) fn send_answer(
+        &self,
+        view: u64,
+        token: u64,
+        answer: AnswerWire,
+        fd: Option<OwnedFd>,
+    ) {
+        let _ = self.send_raw(
+            &ToHelper::Answer { view, token, answer },
+            fd.as_ref().map(|f| f.as_fd()),
+        );
+    }
+
+    pub(crate) fn post_event(&self, view: u64, ev: Event) {
+        let target = if let Ok(st) = self.state.lock() {
+            st.views.get(&view).map(|e| (e.sink.clone(), Arc::clone(&e.view_gate)))
+        } else {
+            None
+        };
+        if let Some((sink, vg)) = target {
+            if let Ok(charge) = vg.admit(&ev) {
+                let _ = sink.send(Posted::event(ev, Some(charge)));
+            }
+        }
+    }
+
+    fn kill_pid_and_reap(&self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    if self.pid > 0 && self.pid <= i32::MAX as u32 {
+                        // SAFETY: `child.try_wait()` returned `Ok(None)`, so `self.pid` is still our live child.
+                        unsafe {
+                            libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.try_wait();
+                }
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    *guard = None;
+                }
+                return;
+            }
+        }
+        // Test-only path where `Helper::for_test` holds a child pid owned outside `Helper`.
+        if self.pid > 0 && self.pid <= i32::MAX as u32 {
+            // SAFETY: called at most once before `self.dead` prevents re-entry.
+            unsafe {
+                libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
+    pub(crate) fn fail_all_views(&self, _why: &str) {
+        if self.dead.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        crate::rlog!("webhost: helper process {} failed", self.pid);
+        self.kill_pid_and_reap();
+        if let Some(w) = &self.wake_write {
+            let b = [1u8; 1];
+            let _ = unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
+        }
+        let targets: Vec<(u64, Sink, Arc<ViewGate>)> = if let Ok(mut st) = self.state.lock() {
+            st.pending.clear();
+            st.pending_acks.clear();
+            st.pending_closes.clear();
+            st.views
+                .drain()
+                .map(|(id, e)| (id, e.sink, e.view_gate))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (view, sink, vg) in targets {
+            let ev = Event::ProcessFailed {
+                view,
+                kind: webhost::PROCESS_BROWSER_EXITED,
+            };
+            if let Ok(charge) = vg.admit(&ev) {
+                let _ = sink.send(Posted::event(ev, Some(charge)));
+            }
+        }
+    }
+
+    pub(crate) fn frame_quad(&self, view: u64, rect: Rect) -> Option<ImageQuad> {
+        let st = self.state.lock().ok()?;
+        st.views.get(&view)?.frames.frame_quad(view, rect)
+    }
+
+    pub(crate) fn take_frame_dirty(&self, view: u64) -> bool {
+        let Ok(mut st) = self.state.lock() else { return false };
+        st.views
+            .get_mut(&view)
+            .is_some_and(|v| v.frames.take_dirty())
+    }
+
+    pub(crate) fn latest_rgba(&self, view: u64) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        let st = self.state.lock().ok()?;
+        let cur = st.views.get(&view)?.frames.current()?;
+        Some((cur.w, cur.h, Arc::clone(&cur.pixels)))
+    }
+
+    fn flush_pending(&self) {
+        loop {
+            let ack = if let Ok(mut st) = self.state.lock() {
+                st.pending_acks.pop_front()
+            } else {
+                None
+            };
+            let Some((view, buf)) = ack else { break };
+            if let Err("browser helper is busy") = self.send_raw(&ToHelper::FrameAck { view, buf }, None) {
+                if let Ok(mut st) = self.state.lock() {
+                    st.pending_acks.push_front((view, buf));
+                }
+                break;
+            }
+        }
+        loop {
+            let view = if let Ok(mut st) = self.state.lock() {
+                st.pending_closes.pop_front()
+            } else {
+                None
+            };
+            let Some(view) = view else { break };
+            if let Err("browser helper is busy") = self.send_raw(&ToHelper::CloseView { view }, None) {
+                if let Ok(mut st) = self.state.lock() {
+                    st.pending_closes.push_front(view);
+                }
+                break;
+            }
+        }
+    }
+
+    fn oldest_pending(&self) -> Option<Instant> {
+        let st = self.state.lock().ok()?;
+        st.pending.front().map(|r| r.at)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.send_raw(&ToHelper::Quit, None);
+        if let Some(w) = &self.wake_write {
+            let b = [1u8; 1];
+            let _ = unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    if self.pid > 0 && self.pid <= i32::MAX as u32 {
+                        unsafe {
+                            libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                    let _ = child.try_wait();
+                }
+            }
+        }
+    }
+}
+
+/// Checks helper reply deadlines against `now`. Any helper whose oldest unanswered request
+/// exceeds `HELPER_REPLY_BUDGET` is killed by PID and all its views receive `ProcessFailed`.
+pub(crate) fn check_timeouts_at(helpers: &[Arc<Helper>], now: Instant) {
+    for h in helpers {
+        if h.is_dead() {
+            continue;
+        }
+        if let Some(oldest) = h.oldest_pending() {
+            if now.saturating_duration_since(oldest) > HELPER_REPLY_BUDGET {
+                h.fail_all_views("helper reply timeout");
+            }
+        }
+    }
+}
+
+pub(crate) fn web_tick_helpers() {
+    let live: Vec<Arc<Helper>> = if let Ok(mut reg) = helpers_reg().lock() {
+        reg.retain(|h| !h.is_dead());
+        reg.clone()
+    } else {
+        return;
+    };
+    for h in &live {
+        if h.congested.load(Ordering::Relaxed) && h.poll_writable() {
+            h.congested.store(false, Ordering::Relaxed);
+        }
+        h.flush_pending();
+        if let Ok(mut guard) = h.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    *guard = None;
+                    drop(guard);
+                    h.fail_all_views("helper exited");
+                    continue;
+                }
+            }
+        }
+    }
+    check_timeouts_at(&live, Instant::now());
+}
+
+pub(crate) fn close_all_helpers() {
+    let list: Vec<Arc<Helper>> = if let Ok(mut reg) = helpers_reg().lock() {
+        std::mem::take(&mut *reg)
+    } else {
+        Vec::new()
+    };
+    for h in list {
+        h.fail_all_views("shutdown");
+    }
+}
+
+pub(crate) fn take_any_frame_dirty(view: u64) -> bool {
+    let Ok(reg) = helpers_reg().lock() else { return false };
+    for h in reg.iter() {
+        if h.take_frame_dirty(view) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn any_frame_quad(view: u64, rect: Rect) -> Option<ImageQuad> {
+    let Ok(reg) = helpers_reg().lock() else { return None };
+    for h in reg.iter() {
+        if let Some(q) = h.frame_quad(view, rect) {
+            return Some(q);
+        }
+    }
+    None
+}
+
+/// Non-blocking WebKitGTK runtime check. Spawns at most one background probe worker running
+/// `termurion-web-gtk --probe` with a 3-second deadline and returns `Ok("pending")` while running.
+pub(crate) fn probe_runtime_version(helper_bin: Option<std::path::PathBuf>) -> Result<String, i32> {
+    let mut cache = probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match &*cache {
+        ProbeState::Done(res) => return res.clone(),
+        ProbeState::Running => return Ok("pending".to_string()),
+        ProbeState::Idle => {}
+    }
+    let Some(bin) = helper_bin else {
+        return Err(-1);
+    };
+    *cache = ProbeState::Running;
+    drop(cache);
+    let started = std::thread::Builder::new()
+        .name("web-gtk-probe".into())
+        .spawn(move || {
+            let res = run_probe_with_deadline(&bin);
+            let mut cache = probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+            *cache = ProbeState::Done(res);
+        });
+    if started.is_err() {
+        let mut cache = probe_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *cache = ProbeState::Done(Err(-1));
+        return Err(-1);
+    }
+    Ok("pending".to_string())
+}
+
+fn parse_probe_output(text: &str) -> Result<String, i32> {
+    let line = text.lines().next().unwrap_or("").trim();
+    let ver = line.strip_prefix("webkit ").ok_or(-1)?.trim();
+    let mut parts = ver.split('.');
+    let maj: u32 = parts.next().ok_or(-1)?.parse().map_err(|_| -1)?;
+    let min: u32 = parts.next().ok_or(-1)?.parse().map_err(|_| -1)?;
+    let mic: u32 = parts.next().ok_or(-1)?.parse().map_err(|_| -1)?;
+    if parts.next().is_some() {
+        return Err(-1);
+    }
+    if maj > 2 || (maj == 2 && min >= 40) {
+        Ok(format!("{maj}.{min}.{mic}"))
+    } else {
+        Err(-1)
+    }
+}
+
+fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
+    match ev {
+        EventWire::Created => {
+            helper.remove_pending(PendingKey::CreateView(view));
+            Some(Event::Created(view))
+        }
+        EventWire::Failed { why } => {
+            helper.remove_pending(PendingKey::CreateView(view));
+            Some(Event::Failed(view, why))
+        }
+        EventWire::ProcessFailed { kind } => Some(Event::ProcessFailed { view, kind }),
+        EventWire::Navigated { ok, status, http, url, nav } => Some(Event::Navigated {
+            view,
+            ok,
+            status,
+            http,
+            url: webhost::cap_url(&url).0,
+            nav,
+        }),
+        EventWire::Source { url } => Some(Event::Source(view, webhost::cap_url(&url).0)),
+        EventWire::Title { title } => Some(Event::Title(view, webhost::clean_title(&title))),
+        EventWire::Favicon { bytes } => webhost::favicon_ok(&bytes).then_some(Event::Favicon(view, bytes)),
+        EventWire::Message { json, source } => (json.len() <= webhost::MAX_MESSAGE)
+            .then(|| Event::Message { view, json, source: webhost::cap_url(&source).0 }),
+        EventWire::ScriptDone { token, ok, text } => {
+            helper.remove_pending(PendingKey::Call(view, token));
+            Some(Event::ScriptDone {
+                view,
+                token,
+                json: if ok { Ok(text) } else { Err(text) },
+            })
+        }
+        EventWire::NewWindow { url } => Some(Event::NewWindow { view, url: webhost::cap_url(&url).0 }),
+        EventWire::Key { vk, mods, taken } => Some(Event::Key { view, vk, mods, taken }),
+        EventWire::Focus { gained } => Some(Event::Focus(view, gained)),
+        EventWire::History { back, forward } => Some(Event::History { view, back, forward }),
+        EventWire::Loading { loading } => Some(Event::Loading(view, loading)),
+        EventWire::Request { token, url, context, top_url } => Some(Event::Request {
+            view,
+            token,
+            url: webhost::cap_url(&url).0,
+            context,
+            top_url: webhost::cap_url(&top_url).0,
+        }),
+        EventWire::ExternalUri { url, user } => Some(Event::ExternalUri { view, url: webhost::cap_url(&url).0, user }),
+        EventWire::Refused { url, user } => Some(Event::Refused { view, url: webhost::cap_url(&url).0, user }),
+        EventWire::DataCleared { ok } => Some(Event::DataCleared { view, ok }),
+        EventWire::FrameCreated { frame, name } => {
+            if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    if entry.frame_ids.len() < crate::devtools::MAX_FRAMES {
+                        entry.frame_ids.push(webhost::FrameId(frame));
+                    }
+                }
+            }
+            Some(Event::FrameCreated { view, frame: PageFrameId(frame), name })
+        }
+        EventWire::FrameGone { frame } => {
+            if let Ok(mut st) = helper.state.lock() {
+                if let Some(entry) = st.views.get_mut(&view) {
+                    entry.frame_ids.retain(|f| f.0 != frame);
+                }
+            }
+            Some(Event::FrameGone { view, frame: PageFrameId(frame) })
+        }
+        EventWire::FrameMessage { frame, json, source } => (json.len() <= webhost::MAX_MESSAGE)
+            .then(|| Event::FrameMessage {
+                view,
+                frame: PageFrameId(frame),
+                json,
+                source: webhost::cap_url(&source).0,
+            }),
+        EventWire::Starting { url, kind, user, redirect, nav } => Some(Event::Starting {
+            view,
+            url: webhost::cap_url(&url).0,
+            kind,
+            user,
+            redirect,
+            nav,
+        }),
+        EventWire::Policy { .. } => None,
+        EventWire::DocumentMethod { nav, method } => {
+            Some(Event::DocumentMethod { view, nav, method: webhost::bounded_method(&method) })
+        }
+        EventWire::ContextMenu { token, target } => {
+            let target = MenuTarget {
+                kind: target.kind,
+                editable: target.editable,
+                main_frame: target.main_frame,
+                page_uri: target.page_uri,
+                frame_uri: target.frame_uri,
+                link: target.link,
+                link_text: target.link_text,
+                source: target.source,
+                selection: target.selection,
+                x: target.x,
+                y: target.y,
+            }
+            .capped();
+            Some(Event::ContextMenu { view, token, target })
+        }
+        EventWire::ContextMenuPicked { token, id } => Some(Event::ContextMenuPicked { view, token, id }),
+        EventWire::Permission { token, kind, uri } => {
+            Some(Event::Permission { view, token, kind, uri: webhost::cap_url(&uri).0 })
+        }
+        EventWire::NotificationShown { token, origin, title, body } => Some(Event::NotificationShown {
+            view,
+            token,
+            origin: webhost::cap_url(&origin).0,
+            title: webhost::cap_note_title(&title),
+            body: webhost::cap_note_body(&body),
+        }),
+        EventWire::NotificationClosed { token } => Some(Event::NotificationClosed { view, token }),
+        EventWire::AudioPlaying { playing } => Some(Event::AudioPlaying { view, playing }),
+        EventWire::Committed { nav } => Some(Event::Committed { view, nav }),
+        EventWire::Response { nav, status } => Some(Event::Response { view, nav, status }),
+        EventWire::BasicAuth { token, uri, challenge } => Some(Event::BasicAuth {
+            view,
+            token,
+            uri: webhost::cap_url(&uri).0,
+            challenge: webhost::cap_note_body(&challenge),
+        }),
+        EventWire::DownloadStarting { token, url, total } => Some(Event::DownloadStarting {
+            view,
+            token,
+            url: webhost::cap_url(&url).0,
+            total,
+        }),
+        EventWire::DownloadProgress { id, received, total } => {
+            Some(Event::DownloadProgress { view, id, received, total })
+        }
+        EventWire::DownloadDone { id, ok, why } => Some(Event::DownloadDone {
+            view,
+            id,
+            result: if ok {
+                Ok(())
+            } else {
+                Err(why.unwrap_or_else(|| "download failed".to_string()))
+            },
+        }),
+        EventWire::DownloadRefused => Some(Event::DownloadRefused { view }),
+        EventWire::WorldMessage { frame, origin, payload } => (payload.len() <= webhost::MAX_MESSAGE)
+            .then(|| Event::WorldMessage {
+                view,
+                frame: frame.map(webhost::FrameId),
+                origin: webhost::cap_url(&origin).0,
+                payload,
+            }),
+        EventWire::WorldFrame { frame, alive } => Some(Event::WorldFrame {
+            view,
+            frame: frame.map(webhost::FrameId),
+            alive,
+        }),
+        EventWire::WorldReset => Some(Event::WorldReset { view }),
+        EventWire::ResourceTree { token, ok, frames, err } => {
+            helper.remove_pending(PendingKey::Call(view, token));
+            let result = if ok {
+                Ok(frames
+                    .into_iter()
+                    .map(|f| FrameResources {
+                        frame: f.frame.map(webhost::FrameId),
+                        url: f.url,
+                        resources: f.resources,
+                    })
+                    .collect())
+            } else {
+                Err(err.unwrap_or_else(|| "resource tree failed".to_string()))
+            };
+            Some(Event::ResourceTree { view, token, result })
+        }
+        EventWire::ResourceReadFailed { token, why } => {
+            helper.remove_pending(PendingKey::Call(view, token));
+            Some(Event::ResourceRead { view, token, result: Err(why) })
+        }
+    }
+}
+
+// --- reader_thread ---
+
+fn run_probe_with_deadline(bin: &Path) -> Result<String, i32> {
+    let mut cmd = build_helper_command(bin, 1, &current_env_pairs());
+    cmd.arg("--probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|_| -1)?;
+    let pid = child.id();
+    let Some(stdout) = child.stdout.take() else {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        let _ = child.wait();
+        return Err(-1);
+    };
+    let out_fd = stdout.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(out_fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(out_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let start = Instant::now();
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    let mut timed_out = false;
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= PROBE_DEADLINE {
+            timed_out = true;
+            break;
+        }
+        let rem_ms = (PROBE_DEADLINE - elapsed).as_millis().min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd { fd: out_fd, events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            timed_out = true;
+            break;
+        }
+        if len < buf.len() {
+            let n = unsafe { libc::read(out_fd, buf[len..].as_mut_ptr().cast(), buf.len() - len) };
+            if n > 0 {
+                len += n as usize;
+                continue;
+            }
+            if n == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) || err == Some(libc::EAGAIN) {
+                continue;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    drop(stdout);
+    if timed_out && pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    let status = match child.try_wait() {
+        Ok(Some(st)) => Some(st),
+        _ => {
+            if !timed_out {
+                // Probe wrote EOF; wait briefly before killing.
+                let mut pfd = libc::pollfd { fd: -1, events: 0, revents: 0 };
+                let _ = unsafe { libc::poll(&mut pfd, 0, 50) };
+                if let Ok(Some(st)) = child.try_wait() {
+                    Some(st)
+                } else {
+                    if pid > 0 && pid <= i32::MAX as u32 {
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                    child.wait().ok()
+                }
+            } else {
+                child.wait().ok()
+            }
+        }
+    };
+    if timed_out || !status.is_some_and(|s| s.success()) {
+        return Err(-1);
+    }
+    let text = std::str::from_utf8(&buf[..len]).map_err(|_| -1)?;
+    parse_probe_output(text)
+}
+
+fn spawn_reader(helper: Arc<Helper>, wake_read: OwnedFd) {
+    let _ = std::thread::Builder::new()
+        .name("web-gtk-reader".into())
+        .spawn(move || reader_loop(&helper, wake_read));
+}
+
+fn reader_loop(helper: &Helper, wake_read: OwnedFd) {
+    let mut buf = Box::new([0u8; MAX_PACKET]);
+    let mut hello_ok = false;
+    loop {
+        if helper.is_dead() {
+            break;
+        }
+        let mut pfds = [
+            libc::pollfd { fd: helper.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            helper.fail_all_views("helper poll failed");
+            break;
+        }
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            break;
+        }
+        if (pfds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            helper.fail_all_views("helper socket error");
+            break;
+        }
+        loop {
+            let pkt = match termurion_web_ipc::recv(helper.sock.as_fd(), &mut *buf) {
+                Ok(Some(got)) => {
+                    helper.congested.store(false, Ordering::Relaxed);
+                    got
+                }
+                Ok(None) => {
+                    if (pfds[0].revents & libc::POLLHUP) != 0 {
+                        helper.fail_all_views("helper exited");
+                        return;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    helper.fail_all_views("helper socket closed");
+                    return;
+                }
+            };
+            let msg = match decode_from_helper(&buf[..pkt.0]) {
+                Ok(m) => m,
+                Err(_) => {
+                    crate::dlog!("webhost: malformed helper packet");
+                    helper.fail_all_views("malformed helper packet");
+                    return;
+                }
+            };
+            match msg {
+                FromHelper::Hello { proto, webkit } => {
+                    helper.remove_pending(PendingKey::Hello);
+                    if check_hello(proto).is_err()
+                        || !(webkit.0 > 2 || (webkit.0 == 2 && webkit.1 >= 40))
+                    {
+                        helper.fail_all_views("incompatible helper");
+                        return;
+                    }
+                    hello_ok = true;
+                }
+                FromHelper::Frame { view, buf: slot, w, h, stride, damage } => {
+                    if !hello_ok {
+                        helper.fail_all_views("helper protocol order");
+                        return;
+                    }
+                    let mut wake_sink = None;
+                    let applied = if let Ok(mut st) = helper.state.lock() {
+                        if let Some(entry) = st.views.get_mut(&view) {
+                            let ok = entry.frames.apply_frame(
+                                view,
+                                slot,
+                                w,
+                                h,
+                                stride,
+                                damage,
+                                pkt.1.first().map(|f| f.as_fd()),
+                            );
+                            if ok {
+                                wake_sink = Some(entry.sink.clone());
+                            }
+                            ok
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if applied {
+                        if let Err("browser helper is busy") =
+                            helper.send_raw(&ToHelper::FrameAck { view, buf: slot }, None)
+                        {
+                            if let Ok(mut st) = helper.state.lock() {
+                                if st.pending_acks.len() < MAX_PENDING_ACKS {
+                                    st.pending_acks.push_back((view, slot));
+                                }
+                            }
+                        }
+                        if let Some(sink) = wake_sink {
+                            sink.wake_now();
+                        }
+                    }
+                }
+                FromHelper::Blob { view, token, len } => {
+                    if !hello_ok {
+                        helper.fail_all_views("helper protocol order");
+                        return;
+                    }
+                    helper.remove_pending(PendingKey::Call(view, token));
+                    let result = if len > MAX_BLOB {
+                        crate::dlog!("web blob dropped: view {} oversized", view);
+                        Err("resource blob oversized".to_string())
+                    } else if let Some(fd) = pkt.1.first() {
+                        match termurion_web_ipc::map_ro(fd.as_fd(), len) {
+                            Ok(mapping) => Ok(mapping.as_slice()[..len].to_vec()),
+                            Err(_) => {
+                                crate::dlog!("web blob dropped: view {} unmapped", view);
+                                Err("bad resource blob".to_string())
+                            }
+                        }
+                    } else {
+                        crate::dlog!("web blob dropped: view {} missing fd", view);
+                        Err("missing resource blob".to_string())
+                    };
+                    helper.post_event(view, Event::ResourceRead { view, token, result });
+                }
+                FromHelper::Event { view, ev } => {
+                    if !hello_ok {
+                        helper.fail_all_views("helper protocol order");
+                        return;
+                    }
+                    if let Some(mapped) = map_event_wire(helper, view, ev) {
+                        helper.post_event(view, mapped);
+                    }
+                }
+                FromHelper::Fatal { why } => {
+                    helper.fail_all_views(&why);
+                    return;
+                }
+            }
+        }
+    }
+}

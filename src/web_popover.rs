@@ -311,6 +311,19 @@ pub fn paint_chrome(
     current: Option<&str>,
     close_rect: &mut Option<egui::Rect>,
 ) -> Act {
+    paint_chrome_with(host, kind, layout, current, close_rect, |_| {})
+}
+
+/// Paints the shared Quick Look / BrowserQuickLook header chrome inside `host`, running
+/// `web_body` inside the central panel before the header controls.
+pub fn paint_chrome_with(
+    host: &mut crate::egui_host::EguiHost,
+    kind: &Kind,
+    layout: Layout,
+    current: Option<&str>,
+    close_rect: &mut Option<egui::Rect>,
+    mut web_body: impl FnMut(&mut egui::Ui),
+) -> Act {
     let mut act = Act::Keep;
     let title = match kind {
         Kind::QuickLook { browser, .. } => Some(open_in_title(browser.as_deref())),
@@ -326,6 +339,7 @@ pub fn paint_chrome(
     let mut next_close_rect = *close_rect;
     host.paint(|ui| {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            web_body(ui);
             if let (Some(b), Some(t)) = (layout.button, &title) {
                 let r = egui::Rect::from_min_size(egui::pos2(b.x, b.y), egui::vec2(b.w, b.h));
                 if ui.put(r, egui::Button::new(t.as_str())).clicked() {
