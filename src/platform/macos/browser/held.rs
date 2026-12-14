@@ -72,6 +72,15 @@ impl<T> Held<T> {
         self.entries.contains_key(&token)
     }
 
+    pub fn find_mut(&mut self, mut pred: impl FnMut(&mut T) -> bool) -> Option<u64> {
+        for (&tok, entry) in &mut self.entries {
+            if pred(&mut entry.value) {
+                return Some(tok);
+            }
+        }
+        None
+    }
+
     /// Removes and returns refusal closures for every entry matching `pred`.
     pub fn drain_if(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<Box<dyn FnOnce()>>
     where

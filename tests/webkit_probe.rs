@@ -35,14 +35,15 @@ mod macos {
     use serde_json::{Value, json};
     use termurion::browser_js::{self, Inject, UserScript, World};
     use termurion::browser_keys;
+    use termurion::browser_perms;
     use termurion::browser_world::{self, Check, ClientWorld, Setup, Step};
     use termurion::platform::browser::{
-        Env, ViewSetup, WebEngine, WebView, focus_window, foreground_root,
+        Env, NoteReport, ViewSetup, WebEngine, WebView, focus_window, foreground_root,
     };
     use termurion::pwm::Secret;
     use termurion::webhost::{
         self, Answer, EnvOptions, Event, FrameId, KeyEvent, KeyGate, KeyKind, KeyTable, MenuEntry,
-        MouseButton, MouseEvent, MouseKind, PageEval, Posted, Store,
+        MouseButton, MouseEvent, MouseKind, PageEval, PermAnswer, Posted, Store,
     };
 
     const HOSTILE: &str = include_str!("pages/hostile.html");
@@ -2047,6 +2048,431 @@ mod macos {
         res
     }
 
+    fn silent_wav_bytes() -> Vec<u8> {
+        let data_len: u32 = 8000;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8000u32.to_le_bytes());
+        out.extend_from_slice(&8000u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 128);
+        out
+    }
+
+    fn start_audio_server(html: String) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let wav = silent_wav_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let handle = thread::spawn(move || {
+            let html_bytes = html.into_bytes();
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let (ct, body) = if path == "/tone.wav" {
+                            ("audio/wav", wav.as_slice())
+                        } else {
+                            ("text/html; charset=utf-8", html_bytes.as_slice())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}/", addr.port()), stop, handle)
+    }
+
+    fn test_camera_request_waits_for_the_app(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><script>window.__gum = 'idle'; window.__ask = function() { if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') { return 'no-md:secure=' + window.isSecureContext + ',href=' + location.href + ',md=' + typeof navigator.mediaDevices; } window.__gum = 'pending'; navigator.mediaDevices.getUserMedia({ video: true }).then(function() { window.__gum = 'ok'; }).catch(function(e) { window.__gum = e && e.name ? e.name : String(e); }); return 'started'; };</script></body></html>";
+        let env = make_env()?;
+        let (win, parent) = make_window(mtm)?;
+        win.makeKeyAndOrderFront(None);
+        let (tx, rx) = channel();
+        let setup = ViewSetup {
+            guard_local_schemes: true,
+            main_responses: true,
+            permissions: true,
+            ..Default::default()
+        };
+        let view = WebView::create(&env, parent, 33, (0, 0, 800, 600), setup, tx);
+        if let Some(wv) = view.probe_web_view() {
+            // Headless test VM has no Info.plist usage descriptions or physical camera.
+            unsafe {
+                let prefs = wv.configuration().preferences();
+                let yes = objc2_foundation::NSNumber::new_bool(true);
+                let _: () = msg_send![&*prefs, setValue: &*yes, forKey: &*NSString::from_str("mediaDevicesEnabled")];
+                let _: () = msg_send![&*prefs, setValue: &*yes, forKey: &*NSString::from_str("mockCaptureDevicesEnabled")];
+            }
+        }
+        let mut h = ProbeHarness::new(&view, &rx);
+        h.drive_setup(&[])?;
+        h.main_ready = false;
+        let url = "https://probe.test/";
+        view.probe_load_simulated_html(url, html);
+        if !h.wait(Duration::from_secs(10), |h| {
+            h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+        }) {
+            return Err(format!("https test page did not load: {:?}", h.events));
+        }
+        let started = h.eval_page("window.__ask()")?;
+        if started != json!("started") {
+            return Err(format!("unexpected __ask result: {started}"));
+        }
+        if !h.wait(Duration::from_secs(5), |h| {
+            h.events.iter().any(|e| matches!(e, Event::Permission { kind: 2, .. }))
+        }) {
+            let gum = h.eval_page("window.__gum")?;
+            return Err(format!("expected Event::Permission kind=2, gum={gum}, events={:?}", h.events));
+        }
+        let (tok, uri) = h.events.iter().find_map(|e| match e {
+            Event::Permission { token, kind: 2, uri, .. } => Some((*token, uri.clone())),
+            _ => None,
+        }).unwrap();
+        if uri != "https://probe.test" {
+            return Err(format!("expected permission origin https://probe.test, got {uri}"));
+        }
+        let _ = h.wait(Duration::from_millis(250), |_| false);
+        let still_pending = h.eval_page("window.__gum")?;
+        if still_pending != json!("pending") {
+            return Err(format!("getUserMedia resolved before answer_permission: {still_pending}"));
+        }
+        view.answer_permission(tok, PermAnswer::Deny);
+        let mut got = json!("pending");
+        for _ in 0..40 {
+            let _ = h.wait(Duration::from_millis(50), |_| false);
+            got = h.eval_page("window.__gum")?;
+            if got != json!("pending") {
+                break;
+            }
+        }
+        if got != json!("NotAllowedError") {
+            return Err(format!("expected NotAllowedError after Deny, got {got}"));
+        }
+        Ok(())
+    }
+
+    fn test_notification_goes_through_termurion(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><script>window.__perm = 'none'; window.__ask = function() { Notification.requestPermission().then(function(r) { window.__perm = r; }); return 'ok'; };</script></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let before_shown = termurion::platform::notify::shown_count();
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 34, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            view.read_permission_states();
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::PermissionStates { complete: true, workers_cleared: true, .. }))
+            }) {
+                return Err(format!("expected PermissionStates complete/workers_cleared: {:?}", h.events));
+            }
+
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+
+            let _ = h.eval_page("window.__ask()")?;
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Permission { kind: 4, .. }))
+            }) {
+                return Err(format!("expected Event::Permission kind=4: {:?}", h.events));
+            }
+            let perm_tok = h.events.iter().find_map(|e| match e {
+                Event::Permission { token, kind: 4, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.answer_permission(
+                perm_tok,
+                PermAnswer::State {
+                    state: browser_perms::STATE_ALLOW,
+                    saves: true,
+                },
+            );
+            let mut perm_val = json!("none");
+            for _ in 0..40 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                perm_val = h.eval_page("window.__perm")?;
+                if perm_val == json!("granted") {
+                    break;
+                }
+            }
+            if perm_val != json!("granted") {
+                return Err(format!("expected Notification.permission 'granted', got {perm_val}"));
+            }
+
+            let _ = h.eval_page("window.__n = new Notification('Hello Title', { body: 'Hello Body' }); 'ok'")?;
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::NotificationShown { .. }))
+            }) {
+                return Err(format!("expected Event::NotificationShown: {:?}", h.events));
+            }
+            let (note_tok, note_origin, title, body) = h.events.iter().find_map(|e| match e {
+                Event::NotificationShown { token, origin, title, body, .. } => {
+                    Some((*token, origin.clone(), title.clone(), body.clone()))
+                }
+                _ => None,
+            }).unwrap();
+            if note_origin != origin_of_url(&url) || title != "Hello Title" || body != "Hello Body" {
+                return Err(format!("unexpected NotificationShown: origin={note_origin}, title={title}, body={body}"));
+            }
+            view.notification_report(note_tok, NoteReport::Shown);
+            if termurion::platform::notify::shown_count() != before_shown {
+                return Err("notification touched native macOS Notification Center".to_string());
+            }
+            let _ = h.eval_page("window.__n.close(); 'ok'")?;
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::NotificationClosed { token, .. } if *token == note_tok))
+            }) {
+                return Err(format!("expected Event::NotificationClosed: {:?}", h.events));
+            }
+            view.notification_report(note_tok, NoteReport::Closed);
+
+            // set_permission_state mirrors pre-granted origins on commit as well.
+            view.set_permission_state(77, 4, &origin_of_url(&url), browser_perms::STATE_ALLOW);
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::PermissionWritten { seq: 77, ok: true, .. }))
+            }) {
+                return Err(format!("expected PermissionWritten seq=77 ok=true: {:?}", h.events));
+            }
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("second load did not finish".to_string());
+            }
+            let mut mirrored = json!("default");
+            for _ in 0..40 {
+                mirrored = h.eval_page("Notification.permission")?;
+                if mirrored == json!("granted") {
+                    break;
+                }
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+            }
+            if mirrored != json!("granted") {
+                return Err(format!("expected mirrored Notification.permission 'granted', got {mirrored}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_page_cannot_forge_a_notification_report(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><p>forge-note</p></body></html>";
+        let (url, stop, srv) = start_http_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 35, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let _ = h.eval_page(
+                "(function() { \
+                    if (window.iTermNotificationHandler) { \
+                        window.iTermNotificationHandler.setPermission('forged', 'granted'); \
+                        window.iTermNotificationHandler.handlePermissionResponse('forged', 1, 'granted'); \
+                    } \
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.iTermNotification) { \
+                        window.webkit.messageHandlers.iTermNotification.postMessage({ type: 'show', id: 'f1', title: 'Forged', body: 'Forged', sessionSecret: 'forged' }); \
+                        window.webkit.messageHandlers.iTermNotification.postMessage({ type: 'requestPermission', requestId: 99, sessionSecret: '' }); \
+                    } \
+                    return Notification.permission; \
+                })()",
+            )?;
+            let _ = h.wait(Duration::from_millis(300), |_| false);
+            if h.eval_page("Notification.permission")? != json!("default") {
+                return Err("forged setPermission changed Notification.permission".to_string());
+            }
+            if h.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::NotificationShown { .. }
+                        | Event::NotificationClosed { .. }
+                        | Event::Permission { .. }
+                )
+            }) {
+                return Err(format!("forged notification message produced event: {:?}", h.events));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_mute_silences_media(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\" loop></audio></body></html>".to_string();
+        let (url, stop, srv) = start_audio_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 36, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let t_play = h.tok();
+            view.eval_in_page(
+                None,
+                "const a = document.getElementById('a'); try { await a.play(); } catch (e) {} return a.muted;",
+                PageEval { await_promise: true, allow_unsafe_eval: false },
+                t_play,
+            );
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_play)) {
+                return Err("play eval timed out".to_string());
+            }
+            let _ = h.script_done.remove(&t_play).unwrap()?;
+            if h.eval_world(None, "document.getElementById('a').muted")? != json!(false) {
+                return Err("audio started muted unexpectedly".to_string());
+            }
+
+            view.set_muted(true);
+            if !view.is_muted() {
+                return Err("is_muted() returned false after set_muted(true)".to_string());
+            }
+            let mut muted = json!(false);
+            for _ in 0..40 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                muted = h.eval_world(None, "document.getElementById('a').muted")?;
+                if muted == json!(true) {
+                    break;
+                }
+            }
+            if muted != json!(true) {
+                return Err(format!("expected client world muted === true, got {muted}"));
+            }
+
+            view.set_muted(false);
+            if view.is_muted() {
+                return Err("is_muted() returned true after set_muted(false)".to_string());
+            }
+            let mut unmuted = json!(true);
+            for _ in 0..40 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                unmuted = h.eval_world(None, "document.getElementById('a').muted")?;
+                if unmuted == json!(false) {
+                    break;
+                }
+            }
+            if unmuted != json!(false) {
+                return Err(format!("expected client world muted === false after unmute, got {unmuted}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_audio_playing_is_reported(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\"></audio></body></html>".to_string();
+        let (url, stop, srv) = start_audio_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 37, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let t_play = h.tok();
+            view.eval_in_page(
+                None,
+                "const a = document.getElementById('a'); try { await a.play(); } catch (e) {} return 'ok';",
+                PageEval { await_promise: true, allow_unsafe_eval: false },
+                t_play,
+            );
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_play)) {
+                return Err("play eval timed out".to_string());
+            }
+            let _ = h.script_done.remove(&t_play).unwrap()?;
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::AudioPlaying { playing: true, .. }))
+            }) {
+                return Err(format!("expected Event::AudioPlaying(true): {:?}", h.events));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -2056,7 +2482,7 @@ mod macos {
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 26] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 31] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -2083,6 +2509,11 @@ mod macos {
             ("webkit_probe::shortcut_never_reaches_the_page", test_shortcut_never_reaches_the_page),
             ("webkit_probe::right_press_opens_termurion_menu", test_right_press_opens_termurion_menu),
             ("webkit_probe::zoom_scales_the_page", test_zoom_scales_the_page),
+            ("webkit_probe::camera_request_waits_for_the_app", test_camera_request_waits_for_the_app),
+            ("webkit_probe::notification_goes_through_termurion", test_notification_goes_through_termurion),
+            ("webkit_probe::page_cannot_forge_a_notification_report", test_page_cannot_forge_a_notification_report),
+            ("webkit_probe::mute_silences_media", test_mute_silences_media),
+            ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
         ];
         let mut failed = 0;
         for (name, f) in tests {

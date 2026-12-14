@@ -16,9 +16,10 @@ use objc2_foundation::{
     NSDictionary, NSError, NSHTTPURLResponse, NSKeyValueChangeKey, NSRect, NSString,
 };
 use objc2_web_kit::{
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
     WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
-    WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+    WKWindowFeatures,
 };
 
 use super::{Inner, NavRecord, PendingNav, Poster};
@@ -450,8 +451,8 @@ define_class!(
                         view: i.id,
                         nav: nav_id,
                     });
-                    if let Some(u) = current_url {
-                        evs.push(Event::Source(i.id, webhost::cap_url(&u).0));
+                    if let Some(ref u) = current_url {
+                        evs.push(Event::Source(i.id, webhost::cap_url(u).0));
                     }
                 }
                 (i.poster.clone(), evs)
@@ -459,6 +460,7 @@ define_class!(
             for ev in to_post.1 {
                 to_post.0.post(ev);
             }
+            super::perms::on_commit(&inner_rc, current_url.as_deref());
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
@@ -596,6 +598,22 @@ define_class!(
                 }
             }
             None
+        }
+
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        unsafe fn request_media_capture_permission(
+            &self,
+            _web_view: &WKWebView,
+            origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            capture_type: WKMediaCaptureType,
+            decision_handler: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            let Some(inner_rc) = self.ivars().inner.upgrade() else {
+                decision_handler.call((WKPermissionDecision::Deny,));
+                return;
+            };
+            super::perms::request_media_capture(&inner_rc, origin, capture_type, decision_handler);
         }
     }
 );

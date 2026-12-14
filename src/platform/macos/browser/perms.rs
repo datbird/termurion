@@ -1,0 +1,1787 @@
+//! macOS browser permissions, notifications, geolocation, and audio muting via iTerm2 polyfills.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use block2::RcBlock;
+use objc2::encode::{Encode, Encoding, RefEncode};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_foundation::{
+    NSArray, NSData, NSDate, NSDictionary, NSError, NSJSONReadingOptions, NSJSONSerialization,
+    NSString,
+};
+use objc2_web_kit::{
+    WKContentWorld, WKFrameInfo, WKMediaCaptureType, WKPermissionDecision, WKScriptMessageHandlerWithReply,
+    WKSecurityOrigin, WKUserContentController,
+};
+use serde_json::{Value, json};
+
+use super::delegate::DelegateIvars;
+use super::held::Held;
+use super::world::{self, ScriptMessageHandler};
+use super::{Inner, Poster};
+use crate::browser_js;
+use crate::browser_perms;
+use crate::platform::browser::NoteReport;
+use crate::webhost::{self, Event, PermAnswer};
+
+#[link(name = "CoreLocation", kind = "framework")]
+unsafe extern "C" {
+    static kCLLocationAccuracyBest: f64;
+    static kCLLocationAccuracyKilometer: f64;
+}
+
+/// WebView2 `COREWEBVIEW2_PERMISSION_KIND` numbers shared across Termurion's permission table.
+pub const COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: i32 = 1;
+pub const COREWEBVIEW2_PERMISSION_KIND_CAMERA: i32 = 2;
+pub const COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION: i32 = 3;
+pub const COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS: i32 = 4;
+
+pub const NOTIFICATION_HANDLER_NAME: &str = "iTermNotification";
+pub const GEOLOCATION_HANDLER_NAME: &str = "iTermGeolocation";
+pub const AUDIO_HANDLER_NAME: &str = "iTerm2AudioHandler";
+
+const MEDIA_DENY_BEFORE_MACOS12_JS: &str = "(function(){'use strict';if(typeof navigator==='undefined'||!navigator.mediaDevices)return;var deny=function(){return Promise.reject(new DOMException('Permission denied','NotAllowedError'));};var proto=Object.getPrototypeOf(navigator.mediaDevices);['getUserMedia','getDisplayMedia'].forEach(function(n){try{if(typeof navigator.mediaDevices[n]==='function')Object.defineProperty(navigator.mediaDevices,n,{value:deny,writable:false,configurable:false});if(proto&&typeof proto[n]==='function')Object.defineProperty(proto,n,{value:deny,writable:false,configurable:false});}catch(_e){}});})();";
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CLLocationCoordinate2D {
+    latitude: f64,
+    longitude: f64,
+}
+
+unsafe impl Encode for CLLocationCoordinate2D {
+    const ENCODING: Encoding =
+        Encoding::Struct("CLLocationCoordinate2D", &[f64::ENCODING, f64::ENCODING]);
+}
+
+unsafe impl RefEncode for CLLocationCoordinate2D {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+}
+
+/// Maps WebKit's `WKMediaCaptureType` to WebView2 permission kind numbers.
+pub fn media_capture_kinds(capture_type: WKMediaCaptureType) -> &'static [i32] {
+    match capture_type {
+        WKMediaCaptureType::Camera => &[COREWEBVIEW2_PERMISSION_KIND_CAMERA],
+        WKMediaCaptureType::Microphone => &[COREWEBVIEW2_PERMISSION_KIND_MICROPHONE],
+        WKMediaCaptureType::CameraAndMicrophone => &[
+            COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+            COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+        ],
+        _ => &[],
+    }
+}
+
+/// Constant-time comparison for per-view 32-char secrets.
+fn secret_matches(expected: &str, provided: &str) -> bool {
+    if expected.is_empty() || expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(provided.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// JS guard injected before macOS 12 where WebKit's media capture delegate does not exist.
+pub fn pre_macos12_media_deny_script(macos_major: u32) -> Option<&'static str> {
+    (macos_major < 12).then_some(MEDIA_DENY_BEFORE_MACOS12_JS)
+}
+
+#[derive(Clone)]
+pub struct PermsScriptConfig {
+    pub enabled: bool,
+    pub note_secret: String,
+    pub geo_secret: String,
+    pub audio_secret: String,
+    pub muted: bool,
+    pub macos_major: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GeoAskKind {
+    GetCurrentPosition,
+    WatchPosition,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GeoOptions {
+    pub enable_high_accuracy: bool,
+    pub maximum_age: Duration,
+}
+
+impl GeoOptions {
+    fn from_value(v: Option<&Value>) -> Self {
+        let enable_high_accuracy = v
+            .and_then(|o| o.get("enableHighAccuracy"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_ms = v
+            .and_then(|o| o.get("maximumAge"))
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(0.0);
+        Self {
+            enable_high_accuracy,
+            maximum_age: Duration::from_secs_f64((max_ms / 1000.0).min(3600.0)),
+        }
+    }
+}
+
+struct MediaJoinInner {
+    remaining: u8,
+    granted: bool,
+    handler: Option<RcBlock<dyn Fn(WKPermissionDecision)>>,
+}
+
+impl MediaJoinInner {
+    fn resolve(&mut self, allow: bool) {
+        if self.remaining == 0 || self.handler.is_none() {
+            return;
+        }
+        self.remaining -= 1;
+        if !allow {
+            self.granted = false;
+            if let Some(h) = self.handler.take() {
+                h.call((WKPermissionDecision::Deny,));
+            }
+            return;
+        }
+        if self.remaining == 0
+            && let Some(h) = self.handler.take()
+        {
+            let decision = if self.granted {
+                WKPermissionDecision::Grant
+            } else {
+                WKPermissionDecision::Deny
+            };
+            h.call((decision,));
+        }
+    }
+}
+
+impl Drop for MediaJoinInner {
+    fn drop(&mut self) {
+        if let Some(h) = self.handler.take() {
+            h.call((WKPermissionDecision::Deny,));
+        }
+    }
+}
+
+pub enum PendingPerm {
+    Media(Rc<RefCell<MediaJoinInner>>),
+    Notification {
+        request_id: i64,
+        frame: Retained<WKFrameInfo>,
+    },
+    Geolocation {
+        kind: GeoAskKind,
+        id: i64,
+        options: GeoOptions,
+        frame: Retained<WKFrameInfo>,
+    },
+}
+
+pub struct HeldNote {
+    pub js_id: String,
+    pub frame: Retained<WKFrameInfo>,
+    pub closed_posted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct GeoCoords {
+    latitude: f64,
+    longitude: f64,
+    altitude: Option<f64>,
+    accuracy: f64,
+    altitude_accuracy: Option<f64>,
+    heading: Option<f64>,
+    speed: Option<f64>,
+    timestamp_ms: i64,
+}
+
+impl GeoCoords {
+    fn to_json(&self) -> Value {
+        json!({
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "altitude": self.altitude,
+            "accuracy": self.accuracy,
+            "altitudeAccuracy": self.altitude_accuracy,
+            "heading": self.heading,
+            "speed": self.speed,
+        })
+    }
+}
+
+struct GeoPendingOp {
+    id: i64,
+    options: GeoOptions,
+    frame: Retained<WKFrameInfo>,
+}
+
+struct GeoWatch {
+    id: i64,
+    options: GeoOptions,
+    frame: Retained<WKFrameInfo>,
+}
+
+struct GeoAuthorizedWait {
+    kind: GeoAskKind,
+    id: i64,
+    options: GeoOptions,
+    frame: Retained<WKFrameInfo>,
+}
+
+#[derive(Default)]
+struct GeoState {
+    manager: Option<Retained<AnyObject>>,
+    delegate: Option<Retained<GeoDelegate>>,
+    pending_auth: Vec<GeoAuthorizedWait>,
+    pending_ops: HashMap<i64, GeoPendingOp>,
+    active_watches: HashMap<i64, GeoWatch>,
+    last_location: Option<(GeoCoords, Instant)>,
+}
+
+pub struct PermsState {
+    pub enabled: bool,
+    pub note_secret: String,
+    pub geo_secret: String,
+    pub audio_secret: String,
+    pub perm_limit: webhost::PermissionLimiter,
+    pub note_limit: webhost::NotificationLimiter,
+    pub held_perms: Held<PendingPerm>,
+    pub held_notes: Held<HeldNote>,
+    pub muted: bool,
+    pub mirrored_states: HashMap<(i32, String), i32>,
+    geo: GeoState,
+}
+
+impl PermsState {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            note_secret: browser_js::new_secret(),
+            geo_secret: browser_js::new_secret(),
+            audio_secret: browser_js::new_secret(),
+            perm_limit: webhost::PermissionLimiter::default(),
+            note_limit: webhost::NotificationLimiter::default(),
+            held_perms: Held::new(),
+            held_notes: Held::new(),
+            muted: false,
+            mirrored_states: HashMap::new(),
+            geo: GeoState::default(),
+        }
+    }
+
+    pub fn script_config(&self) -> PermsScriptConfig {
+        PermsScriptConfig {
+            enabled: self.enabled,
+            note_secret: self.note_secret.clone(),
+            geo_secret: self.geo_secret.clone(),
+            audio_secret: self.audio_secret.clone(),
+            muted: self.muted,
+            macos_major: super::store::macos_version().0,
+        }
+    }
+}
+
+fn json_to_ns_dict(val: &Value) -> Option<Retained<NSDictionary<NSString, AnyObject>>> {
+    let bytes = serde_json::to_vec(val).ok()?;
+    let data = NSData::with_bytes(&bytes);
+    let obj = NSJSONSerialization::JSONObjectWithData_options_error(
+        &data,
+        NSJSONReadingOptions::empty(),
+    )
+    .ok()?;
+    let dict = obj.downcast::<NSDictionary>().ok()?;
+    Some(unsafe { Retained::cast_unchecked::<NSDictionary<NSString, AnyObject>>(dict) })
+}
+
+fn call_js_in_world(
+    wv: &objc2_web_kit::WKWebView,
+    mtm: MainThreadMarker,
+    in_client_world: bool,
+    frame: Option<&WKFrameInfo>,
+    body: &str,
+    args: Value,
+) {
+    let ns_body = NSString::from_str(body);
+    let ns_args = json_to_ns_dict(&args);
+    let world = if in_client_world {
+        world::client_world(mtm)
+    } else {
+        unsafe { WKContentWorld::pageWorld(mtm) }
+    };
+    let block = RcBlock::new(move |_val: *mut AnyObject, _err: *mut NSError| {});
+    unsafe {
+        wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &ns_body,
+            ns_args.as_deref(),
+            frame,
+            &world,
+            Some(&block),
+        );
+    }
+}
+
+fn call_page_js(
+    wv: &objc2_web_kit::WKWebView,
+    mtm: MainThreadMarker,
+    frame: Option<&WKFrameInfo>,
+    body: &str,
+    args: Value,
+) {
+    call_js_in_world(wv, mtm, false, frame, body, args);
+}
+
+pub fn install_handlers(
+    ucc: &WKUserContentController,
+    handler: &ScriptMessageHandler,
+    permissions: bool,
+    mtm: MainThreadMarker,
+) {
+    if !permissions {
+        return;
+    }
+    let proto: &ProtocolObject<dyn WKScriptMessageHandlerWithReply> =
+        ProtocolObject::from_ref(handler);
+    let page = unsafe { WKContentWorld::pageWorld(mtm) };
+    let client = world::client_world(mtm);
+    for name in [
+        NOTIFICATION_HANDLER_NAME,
+        GEOLOCATION_HANDLER_NAME,
+        AUDIO_HANDLER_NAME,
+    ] {
+        unsafe {
+            ucc.addScriptMessageHandlerWithReply_contentWorld_name(
+                proto,
+                &page,
+                &NSString::from_str(name),
+            );
+        }
+    }
+    unsafe {
+        ucc.addScriptMessageHandlerWithReply_contentWorld_name(
+            proto,
+            &client,
+            &NSString::from_str(AUDIO_HANDLER_NAME),
+        );
+    }
+}
+
+pub fn install_user_scripts(
+    ucc: &WKUserContentController,
+    cfg: &PermsScriptConfig,
+    mtm: MainThreadMarker,
+) {
+    let page = unsafe { WKContentWorld::pageWorld(mtm) };
+    let client = world::client_world(mtm);
+
+    if let Some(deny_js) = pre_macos12_media_deny_script(cfg.macos_major) {
+        world::add_user_script(mtm, ucc, deny_js, true, &page);
+    }
+
+    if cfg.enabled {
+        let fill = |name: &str, secret: &str| -> String {
+            let src = browser_js::resource(name).unwrap_or_default();
+            browser_js::fill_template(src, &[("SECRET", secret)])
+        };
+        world::add_user_script(
+            mtm,
+            ucc,
+            &fill("notification-bridge.js", &cfg.note_secret),
+            true,
+            &page,
+        );
+        world::add_user_script(
+            mtm,
+            ucc,
+            &fill("geolocation-bridge.js", &cfg.geo_secret),
+            true,
+            &page,
+        );
+        world::add_user_script(
+            mtm,
+            ucc,
+            &fill("monitor-play.js", &cfg.audio_secret),
+            true,
+            &page,
+        );
+        world::add_user_script(
+            mtm,
+            ucc,
+            &fill("monitor-audio-context.js", &cfg.audio_secret),
+            true,
+            &client,
+        );
+    }
+
+    if cfg.enabled || cfg.muted {
+        let mute_src = browser_js::resource("mute-audio.js").unwrap_or_default();
+        let mute_js = browser_js::fill_template(mute_src, &[("SECRET", &cfg.audio_secret)]);
+        world::add_user_script(mtm, ucc, &mute_js, true, &page);
+        if cfg.muted {
+            let init_mute = format!(
+                "(function(){{if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute({});}})();",
+                browser_js::js_string(&cfg.audio_secret)
+            );
+            world::add_user_script(mtm, ucc, &init_mute, true, &page);
+        }
+    }
+}
+
+pub fn is_perms_handler(name: &str) -> bool {
+    matches!(
+        name,
+        NOTIFICATION_HANDLER_NAME | GEOLOCATION_HANDLER_NAME | AUDIO_HANDLER_NAME
+    )
+}
+
+pub fn message_world_allowed(name: &str, msg_world_name: Option<&str>) -> bool {
+    match name {
+        NOTIFICATION_HANDLER_NAME | GEOLOCATION_HANDLER_NAME => msg_world_name.is_none(),
+        AUDIO_HANDLER_NAME => {
+            msg_world_name.is_none() || msg_world_name == Some(crate::browser_world::WORLD_NAME)
+        }
+        _ => false,
+    }
+}
+
+pub fn handle_script_message(
+    inner: &Rc<RefCell<Inner>>,
+    name: &str,
+    body_json: &str,
+    frame_info: Retained<WKFrameInfo>,
+    origin: String,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(body_json) else {
+        return;
+    };
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let provided_secret = obj
+        .get("sessionSecret")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match name {
+        NOTIFICATION_HANDLER_NAME => {
+            handle_notification_message(inner, obj, provided_secret, frame_info, origin);
+        }
+        GEOLOCATION_HANDLER_NAME => {
+            handle_geolocation_message(inner, obj, provided_secret, frame_info, origin);
+        }
+        AUDIO_HANDLER_NAME => {
+            handle_audio_message(inner, obj, provided_secret);
+        }
+        _ => {}
+    }
+}
+
+fn handle_audio_message(
+    inner: &Rc<RefCell<Inner>>,
+    obj: &serde_json::Map<String, Value>,
+    provided_secret: &str,
+) {
+    let to_post = {
+        let i = inner.borrow();
+        if !i.perms.enabled || !secret_matches(&i.perms.audio_secret, provided_secret) {
+            None
+        } else {
+            let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
+            match ev {
+                "play" | "audioContextCreated" => Some((
+                    i.poster.clone(),
+                    Event::AudioPlaying {
+                        view: i.id,
+                        playing: true,
+                    },
+                )),
+                _ => None,
+            }
+        }
+    };
+    if let Some((poster, ev)) = to_post {
+        poster.post(ev);
+    }
+}
+
+fn handle_notification_message(
+    inner: &Rc<RefCell<Inner>>,
+    obj: &serde_json::Map<String, Value>,
+    provided_secret: &str,
+    frame_info: Retained<WKFrameInfo>,
+    origin: String,
+) {
+    let Some(msg_type) = obj.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match msg_type {
+        "requestPermission" => {
+            let Some(request_id) = obj.get("requestId").and_then(Value::as_i64) else {
+                return;
+            };
+            enum Action {
+                Ignore,
+                DenyNow(Retained<super::delegate::TermurionWebView>, String),
+                Post(Poster, Event),
+            }
+            let frame_clone = frame_info.clone();
+            let action = {
+                let mut i = inner.borrow_mut();
+                let pending = i.perms.held_perms.len();
+                if !secret_matches(&i.perms.note_secret, provided_secret) {
+                    Action::Ignore
+                } else if !i.perms.enabled
+                    || !i.perms.perm_limit.allow(Instant::now(), pending)
+                {
+                    match i.web_view.clone() {
+                        Some(wv) => Action::DenyNow(wv, i.perms.note_secret.clone()),
+                        None => Action::Ignore,
+                    }
+                } else {
+                    let tok = i.perms.held_perms.insert(
+                        PendingPerm::Notification {
+                            request_id,
+                            frame: frame_clone,
+                        },
+                        |_| {},
+                    );
+                    let view = i.id;
+                    let uri = webhost::cap_url(&origin).0;
+                    Action::Post(
+                        i.poster.clone(),
+                        Event::Permission {
+                            view,
+                            token: tok,
+                            kind: COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                            uri,
+                        },
+                    )
+                }
+            };
+            match action {
+                Action::Ignore => {}
+                Action::DenyNow(wv, secret) => {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let wk: &objc2_web_kit::WKWebView = &wv;
+                        call_page_js(
+                            wk,
+                            mtm,
+                            Some(&frame_info),
+                            "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handlePermissionResponse(s,id,p);",
+                            json!({ "s": secret, "id": request_id, "p": "denied" }),
+                        );
+                    }
+                }
+                Action::Post(poster, ev) => poster.post(ev),
+            }
+        }
+        "show" => {
+            let Some(js_id) = obj.get("id").and_then(Value::as_str).map(str::to_string) else {
+                return;
+            };
+            let Some(title) = obj.get("title").and_then(Value::as_str).map(str::to_string) else {
+                return;
+            };
+            let body = obj
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            enum ShowAction {
+                Ignore,
+                RejectLimit(Retained<super::delegate::TermurionWebView>, String),
+                Post(Poster, Event),
+            }
+            let frame_clone = frame_info.clone();
+            let action = {
+                let mut i = inner.borrow_mut();
+                let held = i.perms.held_notes.len();
+                if !i.perms.enabled || !secret_matches(&i.perms.note_secret, provided_secret) {
+                    ShowAction::Ignore
+                } else if !i.perms.note_limit.allow(Instant::now(), held)
+                {
+                    match i.web_view.clone() {
+                        Some(wv) => ShowAction::RejectLimit(wv, i.perms.note_secret.clone()),
+                        None => ShowAction::Ignore,
+                    }
+                } else {
+                    let tok = i.perms.held_notes.insert(
+                        HeldNote {
+                            js_id,
+                            frame: frame_clone,
+                            closed_posted: false,
+                        },
+                        |_| {},
+                    );
+                    let view = i.id;
+                    ShowAction::Post(
+                        i.poster.clone(),
+                        Event::NotificationShown {
+                            view,
+                            token: tok,
+                            origin: webhost::cap_url(&origin).0,
+                            title: webhost::cap_note_title(&title),
+                            body: webhost::cap_note_body(&body),
+                        },
+                    )
+                }
+            };
+            match action {
+                ShowAction::Ignore => {}
+                ShowAction::RejectLimit(wv, secret) => {
+                    if let Some(mtm) = MainThreadMarker::new() {
+                        let wk: &objc2_web_kit::WKWebView = &wv;
+                        call_page_js(
+                            wk,
+                            mtm,
+                            Some(&frame_info),
+                            "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+                            json!({ "s": secret, "id": obj.get("id").and_then(Value::as_str).unwrap_or("") }),
+                        );
+                    }
+                }
+                ShowAction::Post(poster, ev) => poster.post(ev),
+            }
+        }
+        "close" => {
+            let Some(js_id) = obj.get("id").and_then(Value::as_str) else {
+                return;
+            };
+            let to_post = {
+                let mut i = inner.borrow_mut();
+                if !i.perms.enabled || !secret_matches(&i.perms.note_secret, provided_secret) {
+                    None
+                } else {
+                    let found_tok = i.perms.held_notes.find_mut(|h| {
+                        if h.js_id == js_id && !h.closed_posted {
+                            h.closed_posted = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    found_tok.map(|token| {
+                        (
+                            i.poster.clone(),
+                            Event::NotificationClosed { view: i.id, token },
+                        )
+                    })
+                }
+            };
+            if let Some((poster, ev)) = to_post {
+                poster.post(ev);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_geolocation_message(
+    inner: &Rc<RefCell<Inner>>,
+    obj: &serde_json::Map<String, Value>,
+    provided_secret: &str,
+    frame_info: Retained<WKFrameInfo>,
+    origin: String,
+) {
+    let Some(msg_type) = obj.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match msg_type {
+        "clearWatch" => {
+            let Some(watch_id) = obj.get("watchId").and_then(Value::as_i64) else {
+                return;
+            };
+            let stop_mgr = {
+                let mut i = inner.borrow_mut();
+                if !secret_matches(&i.perms.geo_secret, provided_secret) {
+                    None
+                } else {
+                    i.perms.geo.active_watches.remove(&watch_id);
+                    i.perms
+                        .geo
+                        .pending_auth
+                        .retain(|w| !(matches!(w.kind, GeoAskKind::WatchPosition) && w.id == watch_id));
+                    if i.perms.geo.active_watches.is_empty()
+                        && i.perms.geo.pending_ops.is_empty()
+                        && i.perms.geo.pending_auth.is_empty()
+                    {
+                        i.perms.geo.manager.clone()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(mgr) = stop_mgr {
+                let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+            }
+        }
+        "cancelOperation" => {
+            let Some(op_id) = obj.get("operationId").and_then(Value::as_i64) else {
+                return;
+            };
+            let stop_mgr = {
+                let mut i = inner.borrow_mut();
+                if !secret_matches(&i.perms.geo_secret, provided_secret) {
+                    None
+                } else {
+                    i.perms.geo.pending_ops.remove(&op_id);
+                    i.perms
+                        .geo
+                        .pending_auth
+                        .retain(|w| !(matches!(w.kind, GeoAskKind::GetCurrentPosition) && w.id == op_id));
+                    if i.perms.geo.active_watches.is_empty()
+                        && i.perms.geo.pending_ops.is_empty()
+                        && i.perms.geo.pending_auth.is_empty()
+                    {
+                        i.perms.geo.manager.clone()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(mgr) = stop_mgr {
+                let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+            }
+        }
+        "getCurrentPosition" | "watchPosition" => {
+            let kind = if msg_type == "getCurrentPosition" {
+                GeoAskKind::GetCurrentPosition
+            } else {
+                GeoAskKind::WatchPosition
+            };
+            let id_key = if matches!(kind, GeoAskKind::GetCurrentPosition) {
+                "operationId"
+            } else {
+                "watchId"
+            };
+            let Some(req_id) = obj.get(id_key).and_then(Value::as_i64) else {
+                return;
+            };
+            let options = GeoOptions::from_value(obj.get("options"));
+            enum GeoAskAction {
+                Ignore,
+                DenyNow(Retained<super::delegate::TermurionWebView>, String),
+                Post(Poster, Event),
+            }
+            let frame_clone = frame_info.clone();
+            let action = {
+                let mut i = inner.borrow_mut();
+                let pending = i.perms.held_perms.len();
+                if !secret_matches(&i.perms.geo_secret, provided_secret) {
+                    GeoAskAction::Ignore
+                } else if !i.perms.enabled
+                    || !i.perms.perm_limit.allow(Instant::now(), pending)
+                {
+                    match i.web_view.clone() {
+                        Some(wv) => GeoAskAction::DenyNow(wv, i.perms.geo_secret.clone()),
+                        None => GeoAskAction::Ignore,
+                    }
+                } else {
+                    let tok = i.perms.held_perms.insert(
+                        PendingPerm::Geolocation {
+                            kind,
+                            id: req_id,
+                            options,
+                            frame: frame_clone,
+                        },
+                        |_| {},
+                    );
+                    let view = i.id;
+                    let uri = webhost::cap_url(&origin).0;
+                    GeoAskAction::Post(
+                        i.poster.clone(),
+                        Event::Permission {
+                            view,
+                            token: tok,
+                            kind: COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+                            uri,
+                        },
+                    )
+                }
+            };
+            match action {
+                GeoAskAction::Ignore => {}
+                GeoAskAction::DenyNow(wv, secret) => {
+                    send_geo_denial(&wv, &frame_info, &secret, kind, req_id);
+                }
+                GeoAskAction::Post(poster, ev) => poster.post(ev),
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn request_media_capture(
+    inner: &Rc<RefCell<Inner>>,
+    origin: &WKSecurityOrigin,
+    capture_type: WKMediaCaptureType,
+    decision_handler: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
+) {
+    let kinds = media_capture_kinds(capture_type);
+    if kinds.is_empty() {
+        decision_handler.call((WKPermissionDecision::Deny,));
+        return;
+    }
+
+    let scheme = unsafe { origin.protocol() }.to_string();
+    let host = unsafe { origin.host() }.to_string();
+    let port = unsafe { origin.port() };
+    let origin_str = world::format_origin(&scheme, &host, port);
+    let uri = webhost::cap_url(&origin_str).0;
+
+    enum MediaAction {
+        Deny,
+        Post(Poster, Vec<Event>),
+    }
+
+    let block = decision_handler.copy();
+    let action = {
+        let mut i = inner.borrow_mut();
+        let pending = i.perms.held_perms.len();
+        if !i.perms.enabled
+            || pending + kinds.len() > webhost::MAX_PENDING_PERMISSIONS
+            || !i.perms.perm_limit.allow(Instant::now(), pending)
+        {
+            MediaAction::Deny
+        } else {
+            let join = Rc::new(RefCell::new(MediaJoinInner {
+                remaining: kinds.len() as u8,
+                granted: true,
+                handler: Some(block),
+            }));
+            let view = i.id;
+            let mut events = Vec::with_capacity(kinds.len());
+            for &kind in kinds {
+                let join_ref = join.clone();
+                let tok = i.perms.held_perms.insert(
+                    PendingPerm::Media(join_ref),
+                    |pending| {
+                        if let PendingPerm::Media(j) = pending {
+                            j.borrow_mut().resolve(false);
+                        }
+                    },
+                );
+                events.push(Event::Permission {
+                    view,
+                    token: tok,
+                    kind,
+                    uri: uri.clone(),
+                });
+            }
+            MediaAction::Post(i.poster.clone(), events)
+        }
+    };
+
+    match action {
+        MediaAction::Deny => decision_handler.call((WKPermissionDecision::Deny,)),
+        MediaAction::Post(poster, events) => {
+            for ev in events {
+                poster.post(ev);
+            }
+        }
+    }
+}
+
+pub fn answer_permission(inner: &Rc<RefCell<Inner>>, token: u64, answer: PermAnswer) {
+    let allow = matches!(
+        answer,
+        PermAnswer::State { state, .. } if state == browser_perms::STATE_ALLOW
+    );
+
+    let (pending, wv_opt, note_secret, geo_secret) = {
+        let mut i = inner.borrow_mut();
+        let mut removed = None;
+        i.perms.held_perms.answer(token, |p| removed = Some(p));
+        (
+            removed,
+            i.web_view.clone(),
+            i.perms.note_secret.clone(),
+            i.perms.geo_secret.clone(),
+        )
+    };
+    let Some(pending) = pending else {
+        return;
+    };
+
+    match pending {
+        PendingPerm::Media(join) => {
+            join.borrow_mut().resolve(allow);
+        }
+        PendingPerm::Notification { request_id, frame } => {
+            if let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) {
+                let wk: &objc2_web_kit::WKWebView = &wv;
+                let perm = if allow { "granted" } else { "denied" };
+                call_page_js(
+                    wk,
+                    mtm,
+                    Some(&frame),
+                    "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handlePermissionResponse(s,id,p);",
+                    json!({ "s": note_secret, "id": request_id, "p": perm }),
+                );
+            }
+        }
+        PendingPerm::Geolocation {
+            kind,
+            id,
+            options,
+            frame,
+        } => {
+            if let Some(ref wv) = wv_opt
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                let wk: &objc2_web_kit::WKWebView = wv;
+                let perm = if allow { "granted" } else { "denied" };
+                call_page_js(
+                    wk,
+                    mtm,
+                    Some(&frame),
+                    "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.setPermission(s,p);",
+                    json!({ "s": geo_secret, "p": perm }),
+                );
+            }
+            if !allow {
+                if let Some(ref wv) = wv_opt {
+                    send_geo_denial(wv, &frame, &geo_secret, kind, id);
+                }
+                return;
+            }
+            start_authorized_geolocation(inner, kind, id, options, frame);
+        }
+    }
+}
+
+pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport) {
+    if r == NoteReport::Shown {
+        return;
+    }
+    let (held, wv_opt, secret) = {
+        let mut i = inner.borrow_mut();
+        let mut removed = None;
+        i.perms.held_notes.answer(token, |h| removed = Some(h));
+        (removed, i.web_view.clone(), i.perms.note_secret.clone())
+    };
+    let Some(held) = held else {
+        return;
+    };
+    if r == NoteReport::Closed
+        && !held.closed_posted
+        && let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new())
+    {
+        let wk: &objc2_web_kit::WKWebView = &wv;
+        call_page_js(
+            wk,
+            mtm,
+            Some(&held.frame),
+            "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+            json!({ "s": secret, "id": held.js_id }),
+        );
+    }
+}
+
+pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
+    let (
+        wv_opt,
+        audio_secret,
+        setup_web_message,
+        setup_scripts,
+        world_opened,
+        world_scripts,
+        perms_cfg,
+        subframes,
+    ) = {
+        let mut i = inner.borrow_mut();
+        i.perms.muted = on;
+        let subframes: Vec<Retained<WKFrameInfo>> = i
+            .page_frames
+            .all_infos()
+            .into_iter()
+            .chain(i.frames.all_infos())
+            .collect();
+        (
+            i.web_view.clone(),
+            i.perms.audio_secret.clone(),
+            i.setup.web_message,
+            i.setup.scripts.clone(),
+            i.world_opened,
+            i.world_scripts.clone(),
+            i.perms.script_config(),
+            subframes,
+        )
+    };
+    let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) else {
+        return;
+    };
+    world::rebuild_user_scripts(
+        &wv,
+        mtm,
+        setup_web_message,
+        &setup_scripts,
+        world_opened,
+        &world_scripts,
+        &perms_cfg,
+    );
+    let body = if on {
+        "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);"
+    } else {
+        "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.unmute(s);"
+    };
+    let wk: &objc2_web_kit::WKWebView = &wv;
+    call_page_js(wk, mtm, None, body, json!({ "s": audio_secret }));
+    for frame in subframes {
+        call_page_js(wk, mtm, Some(&frame), body, json!({ "s": audio_secret }));
+    }
+}
+
+pub fn is_muted(inner: &Rc<RefCell<Inner>>) -> bool {
+    inner.borrow().perms.muted
+}
+
+pub fn set_permission_state(
+    inner: &Rc<RefCell<Inner>>,
+    seq: u64,
+    kind: i32,
+    origin: &str,
+    state: i32,
+) {
+    let norm = browser_perms::normalize_origin(origin);
+    let (poster, view, wv_opt, note_secret, geo_secret, enabled) = {
+        let mut i = inner.borrow_mut();
+        if let Some(ref o) = norm {
+            if state == browser_perms::STATE_DEFAULT {
+                i.perms.mirrored_states.remove(&(kind, o.clone()));
+            } else {
+                i.perms.mirrored_states.insert((kind, o.clone()), state);
+            }
+        }
+        (
+            i.poster.clone(),
+            i.id,
+            i.web_view.clone(),
+            i.perms.note_secret.clone(),
+            i.perms.geo_secret.clone(),
+            i.perms.enabled,
+        )
+    };
+
+    if enabled
+        && let (Some(wv), Some(o), Some(mtm)) = (wv_opt, norm, MainThreadMarker::new())
+    {
+        let current = unsafe { wv.URL() }
+            .and_then(|u| u.absoluteString())
+            .map(|s| s.to_string())
+            .and_then(|u| browser_perms::normalize_origin(&u));
+        if current.as_deref() == Some(o.as_str()) {
+            let wk: &objc2_web_kit::WKWebView = &wv;
+            push_mirrored_state(wk, mtm, kind, state, &note_secret, &geo_secret);
+        }
+    }
+
+    poster.post(Event::PermissionWritten {
+        view,
+        seq,
+        ok: true,
+    });
+}
+
+pub fn read_permission_states(inner: &Rc<RefCell<Inner>>) {
+    let (poster, view) = {
+        let i = inner.borrow();
+        (i.poster.clone(), i.id)
+    };
+    poster.post(Event::PermissionStates {
+        view,
+        states: Vec::new(),
+        complete: true,
+        workers_cleared: true,
+    });
+}
+
+fn push_mirrored_state(
+    wv: &objc2_web_kit::WKWebView,
+    mtm: MainThreadMarker,
+    kind: i32,
+    state: i32,
+    note_secret: &str,
+    geo_secret: &str,
+) {
+    match kind {
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => {
+            let perm = match state {
+                browser_perms::STATE_ALLOW => "granted",
+                browser_perms::STATE_DENY => "denied",
+                _ => "default",
+            };
+            call_page_js(
+                wv,
+                mtm,
+                None,
+                "if(window.iTermNotificationHandler)window.iTermNotificationHandler.setPermission(s,p);",
+                json!({ "s": note_secret, "p": perm }),
+            );
+        }
+        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => {
+            let perm = match state {
+                browser_perms::STATE_ALLOW => "granted",
+                browser_perms::STATE_DENY => "denied",
+                _ => "prompt",
+            };
+            call_page_js(
+                wv,
+                mtm,
+                None,
+                "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.setPermission(s,p);",
+                json!({ "s": geo_secret, "p": perm }),
+            );
+        }
+        _ => {}
+    }
+}
+
+pub fn on_commit(inner: &Rc<RefCell<Inner>>, current_url: Option<&str>) {
+    let origin = current_url.and_then(browser_perms::normalize_origin);
+    let (wv_opt, mgr_to_stop, enabled, note_secret, geo_secret, audio_secret, muted, states) = {
+        let mut i = inner.borrow_mut();
+        i.perms.geo.pending_auth.clear();
+        i.perms.geo.pending_ops.clear();
+        i.perms.geo.active_watches.clear();
+        let mgr = i.perms.geo.manager.clone();
+        let states = if let Some(ref o) = origin {
+            let mut v = Vec::new();
+            for kind in [
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+            ] {
+                if let Some(&st) = i.perms.mirrored_states.get(&(kind, o.clone())) {
+                    v.push((kind, st));
+                }
+            }
+            v
+        } else {
+            Vec::new()
+        };
+        (
+            i.web_view.clone(),
+            mgr,
+            i.perms.enabled,
+            i.perms.note_secret.clone(),
+            i.perms.geo_secret.clone(),
+            i.perms.audio_secret.clone(),
+            i.perms.muted,
+            states,
+        )
+    };
+    if let Some(mgr) = mgr_to_stop {
+        let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+    }
+    let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) else {
+        return;
+    };
+    let wk: &objc2_web_kit::WKWebView = &wv;
+    if enabled {
+        for (kind, state) in states {
+            push_mirrored_state(wk, mtm, kind, state, &note_secret, &geo_secret);
+        }
+    }
+    if muted {
+        call_page_js(
+            wk,
+            mtm,
+            None,
+            "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);",
+            json!({ "s": audio_secret }),
+        );
+    }
+}
+
+pub fn drain_shutdown(
+    inner: &Rc<RefCell<Inner>>,
+) -> (Vec<Box<dyn FnOnce()>>, Option<Retained<AnyObject>>) {
+    let mut i = inner.borrow_mut();
+    let mut refusals = i.perms.held_perms.drain_refusals();
+    refusals.extend(i.perms.held_notes.drain_refusals());
+    i.perms.geo.pending_auth.clear();
+    i.perms.geo.pending_ops.clear();
+    i.perms.geo.active_watches.clear();
+    i.perms.geo.delegate.take();
+    let mgr = i.perms.geo.manager.take();
+    (refusals, mgr)
+}
+
+pub fn finish_shutdown(refusals: Vec<Box<dyn FnOnce()>>, mgr: Option<Retained<AnyObject>>) {
+    for refuse in refusals {
+        refuse();
+    }
+    if let Some(mgr) = mgr {
+        let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+        let _: () = unsafe { msg_send![&mgr, setDelegate: std::ptr::null::<AnyObject>()] };
+    }
+}
+
+// --- CoreLocation bridge ---
+
+fn send_geo_denial(
+    wv: &super::delegate::TermurionWebView,
+    frame: &WKFrameInfo,
+    secret: &str,
+    kind: GeoAskKind,
+    id: i64,
+) {
+    send_geo_error(
+        wv,
+        frame,
+        secret,
+        kind,
+        id,
+        1,
+        "User denied the request for Geolocation.",
+    );
+}
+
+fn send_geo_error(
+    wv: &super::delegate::TermurionWebView,
+    frame: &WKFrameInfo,
+    secret: &str,
+    kind: GeoAskKind,
+    id: i64,
+    code: i32,
+    message: &str,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let wk: &objc2_web_kit::WKWebView = wv;
+    let body = match kind {
+        GeoAskKind::GetCurrentPosition => {
+            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handlePositionError(s,id,code,msg);"
+        }
+        GeoAskKind::WatchPosition => {
+            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handleWatchError(s,id,code,msg);"
+        }
+    };
+    call_page_js(
+        wk,
+        mtm,
+        Some(frame),
+        body,
+        json!({ "s": secret, "id": id, "code": code, "msg": message }),
+    );
+}
+
+fn send_geo_success(
+    wv: &super::delegate::TermurionWebView,
+    frame: &WKFrameInfo,
+    secret: &str,
+    kind: GeoAskKind,
+    id: i64,
+    coords: &GeoCoords,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let wk: &objc2_web_kit::WKWebView = wv;
+    let body = match kind {
+        GeoAskKind::GetCurrentPosition => {
+            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handlePositionSuccess(s,id,coords,ts);"
+        }
+        GeoAskKind::WatchPosition => {
+            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handleWatchPositionUpdate(s,id,coords,ts);"
+        }
+    };
+    call_page_js(
+        wk,
+        mtm,
+        Some(frame),
+        body,
+        json!({
+            "s": secret,
+            "id": id,
+            "coords": coords.to_json(),
+            "ts": coords.timestamp_ms,
+        }),
+    );
+}
+
+fn ensure_location_manager(
+    inner: &Rc<RefCell<Inner>>,
+    mtm: MainThreadMarker,
+) -> Option<Retained<AnyObject>> {
+    let existing = {
+        let i = inner.borrow();
+        i.perms.geo.manager.clone()
+    };
+    if existing.is_some() {
+        return existing;
+    }
+    let cls = AnyClass::get(c"CLLocationManager")?;
+    let mgr: Retained<AnyObject> = unsafe { msg_send![cls, new] };
+    let delegate = GeoDelegate::new(mtm, Rc::downgrade(inner));
+    let proto: &NSObject = delegate.as_ref();
+    let _: () = unsafe { msg_send![&mgr, setDelegate: proto] };
+    let stored = {
+        let mut i = inner.borrow_mut();
+        if i.perms.geo.manager.is_none() {
+            i.perms.geo.manager = Some(mgr.clone());
+            i.perms.geo.delegate = Some(delegate);
+        }
+        i.perms.geo.manager.clone()
+    };
+    stored
+}
+
+fn cl_authorization_status(mgr: &AnyObject) -> i32 {
+    let responds: bool = unsafe { msg_send![mgr, respondsToSelector: objc2::sel!(authorizationStatus)] };
+    if responds {
+        unsafe { msg_send![mgr, authorizationStatus] }
+    } else if let Some(cls) = AnyClass::get(c"CLLocationManager") {
+        unsafe { msg_send![cls, authorizationStatus] }
+    } else {
+        0
+    }
+}
+
+fn start_authorized_geolocation(
+    inner: &Rc<RefCell<Inner>>,
+    kind: GeoAskKind,
+    id: i64,
+    options: GeoOptions,
+    frame: Retained<WKFrameInfo>,
+) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(mgr) = ensure_location_manager(inner, mtm) else {
+        let (wv_opt, secret) = {
+            let i = inner.borrow();
+            (i.web_view.clone(), i.perms.geo_secret.clone())
+        };
+        if let Some(wv) = wv_opt {
+            send_geo_error(
+                &wv,
+                &frame,
+                &secret,
+                kind,
+                id,
+                2,
+                "Location information is unavailable.",
+            );
+        }
+        return;
+    };
+
+    let status = cl_authorization_status(&mgr);
+    if status == 1 || status == 2 {
+        let (wv_opt, secret) = {
+            let i = inner.borrow();
+            (i.web_view.clone(), i.perms.geo_secret.clone())
+        };
+        if let Some(wv) = wv_opt {
+            send_geo_denial(&wv, &frame, &secret, kind, id);
+        }
+        return;
+    }
+
+    if status == 0 {
+        let should_request = {
+            let mut i = inner.borrow_mut();
+            i.perms.geo.pending_auth.push(GeoAuthorizedWait {
+                kind,
+                id,
+                options,
+                frame,
+            });
+            i.perms.geo.pending_auth.len() == 1
+        };
+        if should_request {
+            let responds: bool = unsafe {
+                msg_send![&mgr, respondsToSelector: objc2::sel!(requestWhenInUseAuthorization)]
+            };
+            if responds {
+                let _: () = unsafe { msg_send![&mgr, requestWhenInUseAuthorization] };
+            } else {
+                let _: () = unsafe { msg_send![&mgr, startUpdatingLocation] };
+            }
+        }
+        return;
+    }
+
+    run_authorized_geo_request(inner, &mgr, kind, id, options, frame);
+}
+
+fn run_authorized_geo_request(
+    inner: &Rc<RefCell<Inner>>,
+    mgr: &AnyObject,
+    kind: GeoAskKind,
+    id: i64,
+    options: GeoOptions,
+    frame: Retained<WKFrameInfo>,
+) {
+    let (cached, wv_opt, secret, accuracy) = {
+        let mut i = inner.borrow_mut();
+        let cached = i.perms.geo.last_location.as_ref().and_then(|(c, at)| {
+            (at.elapsed() <= options.maximum_age && options.maximum_age > Duration::ZERO)
+                .then(|| c.clone())
+        });
+        let wv = i.web_view.clone();
+        let sec = i.perms.geo_secret.clone();
+        let acc = unsafe {
+            if options.enable_high_accuracy {
+                kCLLocationAccuracyBest
+            } else {
+                kCLLocationAccuracyKilometer
+            }
+        };
+        match kind {
+            GeoAskKind::GetCurrentPosition => {
+                if cached.is_none() {
+                    i.perms.geo.pending_ops.insert(
+                        id,
+                        GeoPendingOp {
+                            id,
+                            options,
+                            frame: frame.clone(),
+                        },
+                    );
+                }
+            }
+            GeoAskKind::WatchPosition => {
+                i.perms.geo.active_watches.insert(
+                    id,
+                    GeoWatch {
+                        id,
+                        options,
+                        frame: frame.clone(),
+                    },
+                );
+            }
+        }
+        (cached, wv, sec, acc)
+    };
+
+    if let (Some(coords), Some(wv)) = (&cached, &wv_opt) {
+        send_geo_success(wv, &frame, &secret, kind, id, coords);
+        if matches!(kind, GeoAskKind::GetCurrentPosition) {
+            return;
+        }
+    }
+
+    let _: () = unsafe { msg_send![mgr, setDesiredAccuracy: accuracy] };
+    let _: () = unsafe { msg_send![mgr, startUpdatingLocation] };
+}
+
+fn on_geo_auth_changed(weak: &Weak<RefCell<Inner>>) {
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    let (mgr_opt, waiting, wv_opt, secret) = {
+        let mut i = inner.borrow_mut();
+        let mgr = i.perms.geo.manager.clone();
+        let waiting = std::mem::take(&mut i.perms.geo.pending_auth);
+        (mgr, waiting, i.web_view.clone(), i.perms.geo_secret.clone())
+    };
+    let Some(mgr) = mgr_opt else {
+        return;
+    };
+    let status = cl_authorization_status(&mgr);
+    if status == 0 {
+        let mut i = inner.borrow_mut();
+        i.perms.geo.pending_auth.extend(waiting);
+        return;
+    }
+    if status >= 3 {
+        for req in waiting {
+            run_authorized_geo_request(
+                &inner,
+                &mgr,
+                req.kind,
+                req.id,
+                req.options,
+                req.frame,
+            );
+        }
+    } else if let Some(wv) = wv_opt {
+        for req in waiting {
+            send_geo_denial(&wv, &req.frame, &secret, req.kind, req.id);
+        }
+    }
+}
+
+fn extract_cl_location(loc: &AnyObject) -> GeoCoords {
+    let coord: CLLocationCoordinate2D = unsafe { msg_send![loc, coordinate] };
+    let altitude: f64 = unsafe { msg_send![loc, altitude] };
+    let horizontal: f64 = unsafe { msg_send![loc, horizontalAccuracy] };
+    let vertical: f64 = unsafe { msg_send![loc, verticalAccuracy] };
+    let course: f64 = unsafe { msg_send![loc, course] };
+    let speed: f64 = unsafe { msg_send![loc, speed] };
+    let ts_obj: Option<Retained<NSDate>> = unsafe { msg_send![loc, timestamp] };
+    let ts_ms = ts_obj
+        .map(|d| (d.timeIntervalSince1970() * 1000.0) as i64)
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        });
+    GeoCoords {
+        latitude: coord.latitude,
+        longitude: coord.longitude,
+        altitude: (altitude >= 0.0).then_some(altitude),
+        accuracy: horizontal,
+        altitude_accuracy: (vertical >= 0.0).then_some(vertical),
+        heading: (course >= 0.0).then_some(course),
+        speed: (speed >= 0.0).then_some(speed),
+        timestamp_ms: ts_ms,
+    }
+}
+
+fn on_geo_locations(weak: &Weak<RefCell<Inner>>, locations: &NSArray<AnyObject>) {
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    let count = locations.count();
+    if count == 0 {
+        return;
+    }
+    let last = locations.objectAtIndex(count - 1);
+    let coords = extract_cl_location(&last);
+
+    let (wv_opt, secret, ops, watches, stop_mgr) = {
+        let mut i = inner.borrow_mut();
+        i.perms.geo.last_location = Some((coords.clone(), Instant::now()));
+        let ops: Vec<GeoPendingOp> = i.perms.geo.pending_ops.drain().map(|(_, v)| v).collect();
+        let watches: Vec<(i64, Retained<WKFrameInfo>)> = i
+            .perms
+            .geo
+            .active_watches
+            .values()
+            .map(|w| (w.id, w.frame.clone()))
+            .collect();
+        let stop_mgr = if watches.is_empty() {
+            i.perms.geo.manager.clone()
+        } else {
+            None
+        };
+        (
+            i.web_view.clone(),
+            i.perms.geo_secret.clone(),
+            ops,
+            watches,
+            stop_mgr,
+        )
+    };
+
+    if let Some(wv) = wv_opt {
+        for op in ops {
+            let _ = op.options;
+            send_geo_success(
+                &wv,
+                &op.frame,
+                &secret,
+                GeoAskKind::GetCurrentPosition,
+                op.id,
+                &coords,
+            );
+        }
+        for (watch_id, frame) in watches {
+            send_geo_success(
+                &wv,
+                &frame,
+                &secret,
+                GeoAskKind::WatchPosition,
+                watch_id,
+                &coords,
+            );
+        }
+    }
+    if let Some(mgr) = stop_mgr {
+        let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+    }
+}
+
+fn on_geo_error(weak: &Weak<RefCell<Inner>>, error: &NSError) {
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    // kCLErrorDenied = 1 in CoreLocation's CLError enum.
+    let code = if error.code() == 1 { 1 } else { 2 };
+    let msg = if code == 1 {
+        "User denied the request for Geolocation.".to_string()
+    } else {
+        format!(
+            "Location information is unavailable: {}",
+            error.localizedDescription()
+        )
+    };
+    let (wv_opt, secret, ops, watches, mgr_opt) = {
+        let mut i = inner.borrow_mut();
+        let ops: Vec<GeoPendingOp> = i.perms.geo.pending_ops.drain().map(|(_, v)| v).collect();
+        let watches: Vec<GeoWatch> = i.perms.geo.active_watches.drain().map(|(_, v)| v).collect();
+        (
+            i.web_view.clone(),
+            i.perms.geo_secret.clone(),
+            ops,
+            watches,
+            i.perms.geo.manager.clone(),
+        )
+    };
+    if let Some(wv) = wv_opt {
+        for op in ops {
+            send_geo_error(
+                &wv,
+                &op.frame,
+                &secret,
+                GeoAskKind::GetCurrentPosition,
+                op.id,
+                code,
+                &msg,
+            );
+        }
+        for watch in watches {
+            let _ = watch.options;
+            send_geo_error(
+                &wv,
+                &watch.frame,
+                &secret,
+                GeoAskKind::WatchPosition,
+                watch.id,
+                code,
+                &msg,
+            );
+        }
+    }
+    if let Some(mgr) = mgr_opt {
+        let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TermurionGeoDelegate"]
+    #[ivars = DelegateIvars]
+    pub struct GeoDelegate;
+
+    unsafe impl NSObjectProtocol for GeoDelegate {}
+
+    impl GeoDelegate {
+        #[unsafe(method(locationManagerDidChangeAuthorization:))]
+        unsafe fn location_manager_did_change_authorization(&self, _manager: &AnyObject) {
+            on_geo_auth_changed(&self.ivars().inner);
+        }
+
+        #[unsafe(method(locationManager:didChangeAuthorizationStatus:))]
+        unsafe fn location_manager_did_change_status(&self, _manager: &AnyObject, _status: i32) {
+            on_geo_auth_changed(&self.ivars().inner);
+        }
+
+        #[unsafe(method(locationManager:didUpdateLocations:))]
+        unsafe fn location_manager_did_update_locations(
+            &self,
+            _manager: &AnyObject,
+            locations: &NSArray<AnyObject>,
+        ) {
+            on_geo_locations(&self.ivars().inner, locations);
+        }
+
+        #[unsafe(method(locationManager:didFailWithError:))]
+        unsafe fn location_manager_did_fail(&self, _manager: &AnyObject, error: &NSError) {
+            on_geo_error(&self.ivars().inner, error);
+        }
+    }
+);
+
+impl GeoDelegate {
+    pub fn new(mtm: MainThreadMarker, inner: Weak<RefCell<Inner>>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { inner });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn pre_macos12_replaces_prompt_with_deny() {
+        let js = pre_macos12_media_deny_script(11).expect("macOS 11 gets deny script");
+        assert!(js.contains("NotAllowedError") && js.contains("getUserMedia"));
+        assert!(pre_macos12_media_deny_script(12).is_none());
+        assert!(pre_macos12_media_deny_script(15).is_none());
+    }
+
+    #[test]
+    fn media_join_answers_exactly_once() {
+        let calls: Rc<RefCell<Vec<WKPermissionDecision>>> = Rc::new(RefCell::new(Vec::new()));
+        let make = |remaining: u8| {
+            let out = calls.clone();
+            let block = RcBlock::new(move |d: WKPermissionDecision| {
+                out.borrow_mut().push(d);
+            });
+            Rc::new(RefCell::new(MediaJoinInner {
+                remaining,
+                granted: true,
+                handler: Some(block),
+            }))
+        };
+
+        let j1 = make(2);
+        j1.borrow_mut().resolve(true);
+        assert!(calls.borrow().is_empty(), "waits for second half");
+        j1.borrow_mut().resolve(true);
+        assert_eq!(*calls.borrow(), vec![WKPermissionDecision::Grant]);
+        j1.borrow_mut().resolve(false);
+        assert_eq!(calls.borrow().len(), 1, "extra resolve is a no-op");
+
+        calls.borrow_mut().clear();
+        let j2 = make(2);
+        j2.borrow_mut().resolve(false);
+        assert_eq!(*calls.borrow(), vec![WKPermissionDecision::Deny]);
+        j2.borrow_mut().resolve(true);
+        assert_eq!(calls.borrow().len(), 1, "still answered once");
+
+        calls.borrow_mut().clear();
+        {
+            let _dropped = make(1);
+        }
+        assert_eq!(*calls.borrow(), vec![WKPermissionDecision::Deny]);
+
+        assert!(secret_matches("abc123", "abc123"));
+        assert!(!secret_matches("abc123", "abc124"));
+        assert!(!secret_matches("", ""));
+    }
+
+    #[test]
+    fn notification_bridge_never_calls_user_notification_center() {
+        let src = include_str!("perms.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let calls_center = prod.contains("UNUserNotificationCenter")
+            || prod.contains("UNMutableNotificationContent")
+            || prod.contains("UNNotificationRequest");
+        assert!(!calls_center, "web notifications must go through Termurion, not Notification Center");
+    }
+
+    #[test]
+    fn held_find_mut_updates_without_removing() {
+        let mut h = Held::new();
+        let dropped = Rc::new(Cell::new(0usize));
+        let d1 = dropped.clone();
+        let t1 = h.insert(10i32, move |_| d1.set(d1.get() + 1));
+        assert_eq!(
+            h.find_mut(|v| if *v == 10 { *v = 20; true } else { false }),
+            Some(t1)
+        );
+        assert_eq!(dropped.get(), 0);
+        let mut got = 0;
+        assert!(h.answer(t1, |v| got = v));
+        assert_eq!(got, 20);
+    }
+}

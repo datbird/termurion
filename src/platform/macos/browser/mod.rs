@@ -4,6 +4,7 @@ pub mod delegate;
 pub mod geometry;
 pub mod held;
 pub mod input;
+pub mod perms;
 pub mod resources;
 pub mod schemes;
 pub mod store;
@@ -262,6 +263,7 @@ pub(crate) struct Inner {
     pub world_scripts: Vec<world::InstalledScript>,
     pub frames: world::FrameTable,
     pub page_frames: world::PageFrameTable,
+    pub perms: perms::PermsState,
 }
 
 impl Inner {
@@ -354,6 +356,8 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
     for refuse in menu_refusals {
         refuse();
     }
+    let (perm_refusals, geo_mgr) = perms::drain_shutdown(inner);
+    perms::finish_shutdown(perm_refusals, geo_mgr);
     let Some(wv) = web_view else {
         for refuse in scheme_refusals {
             refuse();
@@ -474,6 +478,7 @@ impl WebView {
             world_scripts: Vec::new(),
             frames: world::FrameTable::new(),
             page_frames: world::PageFrameTable::new(),
+            perms: perms::PermsState::new(setup.permissions),
         }));
 
         let Some(mtm) = MainThreadMarker::new() else {
@@ -503,7 +508,13 @@ impl WebView {
         }
         let msg_handler = world::ScriptMessageHandler::new(mtm, Rc::downgrade(&inner));
         let ucc = unsafe { config.userContentController() };
-        world::install_handlers(&ucc, &msg_handler, setup.web_message, mtm);
+        world::install_handlers(
+            &ucc,
+            &msg_handler,
+            setup.web_message,
+            setup.permissions,
+            mtm,
+        );
         let scheme_handler = if schemes::enabled_schemes(&setup.resource_filters).is_empty() {
             None
         } else {
@@ -566,6 +577,7 @@ impl WebView {
             parent.addSubview(&web_view);
         }
 
+        let perms_cfg = { inner.borrow().perms.script_config() };
         world::rebuild_user_scripts(
             &web_view,
             mtm,
@@ -573,6 +585,7 @@ impl WebView {
             &setup.scripts,
             false,
             &[],
+            &perms_cfg,
         );
 
         {
@@ -853,41 +866,48 @@ impl WebView {
         menu.cancelTrackingWithoutAnimation();
         Some(labels)
     }
-    pub fn answer_permission(&self, _token: u64, _answer: webhost::PermAnswer) {}
+
+    #[doc(hidden)]
+    pub fn probe_load_simulated_html(&self, url: &str, html: &str) {
+        let Some(wv) = self.web_view() else { return };
+        let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+            return;
+        };
+        let req = NSURLRequest::requestWithURL(&ns_url);
+        let body = NSString::from_str(html);
+        unsafe {
+            let _ = wv.loadSimulatedRequest_responseHTMLString(&req, &body);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn probe_web_view(&self) -> Option<Retained<WKWebView>> {
+        self.web_view().map(Retained::into_super)
+    }
+    pub fn answer_permission(&self, token: u64, answer: webhost::PermAnswer) {
+        perms::answer_permission(&self.inner, token, answer);
+    }
     pub fn answer_basic_auth(&self, _token: u64, _answer: Option<(String, crate::pwm::Secret)>) {}
     pub fn answer_download(&self, _token: u64, _id: u64, _path: Option<&Path>) {}
     pub fn cancel_download(&self, _id: u64) {}
     pub fn allow_script_dialogs(&self) {}
-    pub fn notification_report(&self, _token: u64, _r: NoteReport) {}
-    pub fn set_muted(&self, _on: bool) {}
-
-    pub fn is_muted(&self) -> bool {
-        false
+    pub fn notification_report(&self, token: u64, r: NoteReport) {
+        perms::notification_report(&self.inner, token, r);
+    }
+    pub fn set_muted(&self, on: bool) {
+        perms::set_muted(&self.inner, on);
     }
 
-    pub fn set_permission_state(&self, seq: u64, _kind: i32, _origin: &str, _state: i32) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::PermissionWritten {
-            view,
-            seq,
-            ok: false,
-        });
+    pub fn is_muted(&self) -> bool {
+        perms::is_muted(&self.inner)
+    }
+
+    pub fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) {
+        perms::set_permission_state(&self.inner, seq, kind, origin, state);
     }
 
     pub fn read_permission_states(&self) {
-        let (poster, view) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::PermissionStates {
-            view,
-            states: Vec::new(),
-            complete: false,
-            workers_cleared: true,
-        });
+        perms::read_permission_states(&self.inner);
     }
 
     pub fn workers_cleared(&self) -> bool {
@@ -1044,7 +1064,7 @@ impl webhost::WebEngine for WebView {
     }
 
     fn open_world(&self, token: u64) {
-        let (wv, poster, view_id, setup_web_message, setup_scripts) = {
+        let (wv, poster, view_id, setup_web_message, setup_scripts, perms_cfg) = {
             let mut i = self.inner.borrow_mut();
             i.world_open = false;
             i.world_opened = true;
@@ -1056,6 +1076,7 @@ impl webhost::WebEngine for WebView {
                 i.id,
                 i.setup.web_message,
                 i.setup.scripts.clone(),
+                i.perms.script_config(),
             )
         };
         if let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) {
@@ -1066,6 +1087,7 @@ impl webhost::WebEngine for WebView {
                 &setup_scripts,
                 true,
                 &[],
+                &perms_cfg,
             );
             let client = world::client_world(mtm);
             world::run_hello_now(&wv, &client);
@@ -1142,7 +1164,7 @@ impl webhost::WebEngine for WebView {
         }
     }
     fn remove_world_script(&self, id: &str) {
-        let (wv, setup_web_message, setup_scripts, world_opened, world_scripts) = {
+        let (wv, setup_web_message, setup_scripts, world_opened, world_scripts, perms_cfg) = {
             let mut i = self.inner.borrow_mut();
             i.world_scripts.retain(|s| s.id != id);
             if i.world_scripts.is_empty() && !i.world_open {
@@ -1154,6 +1176,7 @@ impl webhost::WebEngine for WebView {
                 i.setup.scripts.clone(),
                 i.world_opened,
                 i.world_scripts.clone(),
+                i.perms.script_config(),
             )
         };
         if let (Some(wv), Some(mtm)) = (wv, MainThreadMarker::new()) {
@@ -1164,6 +1187,7 @@ impl webhost::WebEngine for WebView {
                 &setup_scripts,
                 world_opened,
                 &world_scripts,
+                &perms_cfg,
             );
         }
     }
@@ -1392,7 +1416,7 @@ mod tests {
                 !before && !after
             })
         };
-        for file in ["delegate.rs", "input.rs", "world.rs", "schemes.rs", "resources.rs"] {
+        for file in ["delegate.rs", "input.rs", "world.rs", "schemes.rs", "resources.rs", "perms.rs"] {
             let path = dir.join(file);
             let src = std::fs::read_to_string(&path).unwrap();
             let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
@@ -1513,6 +1537,7 @@ mod tests {
                 world_scripts: Vec::new(),
                 frames: world::FrameTable::new(),
                 page_frames: world::PageFrameTable::new(),
+                perms: perms::PermsState::new(false),
             }
         };
 
@@ -1992,6 +2017,7 @@ mod tests {
             world_scripts: Vec::new(),
             frames: world::FrameTable::new(),
             page_frames: world::PageFrameTable::new(),
+            perms: perms::PermsState::new(false),
         }));
         let target = input::MenuActionTarget::new(mtm, Rc::downgrade(&inner), 5);
         let menu = input::build_context_menu(
@@ -2055,5 +2081,39 @@ mod tests {
             None,
             webhost::MAX_PENDING_MENUS - 1
         ));
+    }
+
+    #[test]
+    fn permission_kinds_match_webview2_numbers() {
+        use crate::browser_perms::{KindRoute, PermissionType, from_kind, route_kind};
+        use objc2_web_kit::WKMediaCaptureType;
+
+        assert_eq!(perms::COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, 1);
+        assert_eq!(perms::COREWEBVIEW2_PERMISSION_KIND_CAMERA, 2);
+        assert_eq!(perms::COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, 3);
+        assert_eq!(perms::COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, 4);
+
+        assert_eq!(
+            perms::media_capture_kinds(WKMediaCaptureType::Camera),
+            &[2]
+        );
+        assert_eq!(
+            perms::media_capture_kinds(WKMediaCaptureType::Microphone),
+            &[1]
+        );
+        assert_eq!(
+            perms::media_capture_kinds(WKMediaCaptureType::CameraAndMicrophone),
+            &[2, 1]
+        );
+        assert_eq!(perms::media_capture_kinds(WKMediaCaptureType(99)), &[] as &[i32]);
+
+        assert_eq!(from_kind(1), Some(PermissionType::Microphone));
+        assert_eq!(from_kind(2), Some(PermissionType::Camera));
+        assert_eq!(from_kind(3), Some(PermissionType::Geolocation));
+        assert_eq!(from_kind(4), Some(PermissionType::Notification));
+        assert_eq!(route_kind(1), KindRoute::Ask(PermissionType::Microphone));
+        assert_eq!(route_kind(2), KindRoute::Ask(PermissionType::Camera));
+        assert_eq!(route_kind(3), KindRoute::Ask(PermissionType::Geolocation));
+        assert_eq!(route_kind(4), KindRoute::Ask(PermissionType::Notification));
     }
 }

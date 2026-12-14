@@ -134,6 +134,12 @@ impl<T> FrameTable<T> {
     }
 }
 
+impl<T: Clone> FrameTable<T> {
+    pub fn all_infos(&self) -> Vec<T> {
+        self.frames.values().map(|e| e.info.clone()).collect()
+    }
+}
+
 impl<T: FrameMatch> FrameTable<T> {
     pub fn hello(
         &mut self,
@@ -229,6 +235,12 @@ impl<T> PageFrameTable<T> {
 
     pub fn reset(&mut self) {
         self.frames.clear();
+    }
+}
+
+impl<T: Clone> PageFrameTable<T> {
+    pub fn all_infos(&self) -> Vec<T> {
+        self.frames.values().map(|(_, info)| info.clone()).collect()
     }
 }
 
@@ -620,6 +632,7 @@ pub fn rebuild_user_scripts(
     setup_scripts: &[String],
     world_opened: bool,
     world_scripts: &[InstalledScript],
+    perms: &super::perms::PermsScriptConfig,
 ) {
     let config = unsafe { wv.configuration() };
     let ucc = unsafe { config.userContentController() };
@@ -634,6 +647,7 @@ pub fn rebuild_user_scripts(
     for s in setup_scripts {
         add_user_script(mtm, &ucc, s, true, &page);
     }
+    super::perms::install_user_scripts(&ucc, perms, mtm);
     if world_opened {
         let hello = format!("{CLIENT_SHIM}{WORLD_HELLO_JS}");
         add_user_script(mtm, &ucc, &hello, true, &client);
@@ -739,7 +753,7 @@ pub fn install_script_now(
         if !err.is_null() {
             let msg = unsafe { &*err }.localizedDescription().to_string();
             if let Some(inner_rc) = weak.upgrade() {
-                let (wv_opt, setup_wm, setup_scripts, world_opened, world_scripts) = {
+                let (wv_opt, setup_wm, setup_scripts, world_opened, world_scripts, perms_cfg) = {
                     let mut i = inner_rc.borrow_mut();
                     i.world_scripts.retain(|s| s.id != id);
                     (
@@ -748,6 +762,7 @@ pub fn install_script_now(
                         i.setup.scripts.clone(),
                         i.world_opened,
                         i.world_scripts.clone(),
+                        i.perms.script_config(),
                     )
                 };
                 if let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) {
@@ -758,6 +773,7 @@ pub fn install_script_now(
                         &setup_scripts,
                         world_opened,
                         &world_scripts,
+                        &perms_cfg,
                     );
                 }
             }
@@ -833,6 +849,7 @@ define_class!(
             enum Kind {
                 Client(Option<String>, String),
                 Page(String),
+                Perms(String),
                 Drop,
             }
 
@@ -867,6 +884,15 @@ define_class!(
                         Kind::Drop
                     }
                 }
+                name if super::perms::is_perms_handler(name) => {
+                    if !super::perms::message_world_allowed(name, msg_world_name.as_deref()) {
+                        Kind::Drop
+                    } else if let Ok(json) = object_to_json(&body_obj, webhost::MAX_MESSAGE) {
+                        Kind::Perms(json)
+                    } else {
+                        Kind::Drop
+                    }
+                }
                 _ => Kind::Drop,
             };
 
@@ -880,6 +906,15 @@ define_class!(
                 Kind::Drop => {
                     let poster = inner_rc.borrow().poster.clone();
                     poster.gate.note_dropped();
+                }
+                Kind::Perms(json) => {
+                    super::perms::handle_script_message(
+                        &inner_rc,
+                        &handler_name,
+                        &json,
+                        frame_info,
+                        origin,
+                    );
                 }
                 Kind::Client(frame_token, payload) => {
                     if is_hello_payload(&payload) {
@@ -1004,6 +1039,7 @@ pub fn install_handlers(
     ucc: &WKUserContentController,
     handler: &ScriptMessageHandler,
     web_message: bool,
+    permissions: bool,
     mtm: MainThreadMarker,
 ) {
     let proto: &ProtocolObject<dyn WKScriptMessageHandlerWithReply> =
@@ -1026,6 +1062,7 @@ pub fn install_handlers(
             );
         }
     }
+    super::perms::install_handlers(ucc, handler, permissions, mtm);
 }
 
 pub fn eval_in_world(
