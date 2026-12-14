@@ -45,9 +45,16 @@ pub(crate) fn cached_active_list() -> Option<Retained<WKContentRuleList>> {
     })
 }
 
-/// Validates `json` with `crate::adblock::compile`, compiles and caches it via
-/// `WKContentRuleListStore::defaultStore`, and applies it to all browser-pane views with ad
-/// blocking enabled. Passing `None` clears the active list and removes rule lists from live views.
+/// Cheap O(1)/bounded pre-check for a candidate content-blocker JSON list: rejects oversized or
+/// non-array inputs without parsing JSON or compiling regexes on the main thread.
+pub(crate) fn looks_like_rule_list(raw: &str) -> bool {
+    raw.len() <= crate::adblock::MAX_LIST_BYTES && raw.trim_start().starts_with('[')
+}
+
+/// Pre-checks `json` in bounded time without parsing or compiling regexes, compiles and caches
+/// it asynchronously via `WKContentRuleListStore::defaultStore`, and applies it to all
+/// browser-pane views with ad blocking enabled. Passing `None` clears the active list and
+/// removes rule lists from live views.
 pub(crate) fn set_rules(json: Option<&str>, mtm: MainThreadMarker) {
     let Some(raw) = json else {
         STATE.with(|s| {
@@ -59,7 +66,7 @@ pub(crate) fn set_rules(json: Option<&str>, mtm: MainThreadMarker) {
         return;
     };
 
-    if crate::adblock::compile(raw).is_err() {
+    if !looks_like_rule_list(raw) {
         return;
     }
 
@@ -161,5 +168,36 @@ fn apply_to_live_views(list: Option<&WKContentRuleList>) {
                 ucc.addContentRuleList(rule_list);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adblock_precheck_rejects_oversized_and_non_array_inputs() {
+        assert!(looks_like_rule_list("[]"));
+        assert!(looks_like_rule_list("  \n\t [{\"trigger\":{\"url-filter\":\".*\"}}]"));
+        assert!(!looks_like_rule_list(""));
+        assert!(!looks_like_rule_list("   \n\t "));
+        assert!(!looks_like_rule_list("{}"));
+        assert!(!looks_like_rule_list("not json"));
+        assert!(!looks_like_rule_list("\"[]\""));
+
+        let oversized = format!("[{}]", " ".repeat(crate::adblock::MAX_LIST_BYTES));
+        assert!(oversized.len() > crate::adblock::MAX_LIST_BYTES);
+        assert!(!looks_like_rule_list(&oversized));
+
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/platform/macos/browser/adblock.rs"),
+        )
+        .unwrap();
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            !prod.contains("adblock::compile"),
+            "macOS main-thread adblock::set_rules must not call adblock::compile synchronously"
+        );
     }
 }
