@@ -1193,7 +1193,7 @@ mod tests {
         let child_pid = child.id();
         let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
         let (tx, rx) = mpsc::channel::<Posted>();
-        let helper = helper::Helper::for_test(parent_fd, child_pid);
+        let helper = helper::Helper::for_test_with_external_pid(parent_fd, child_pid);
         let v1 = WebView::for_test(helper.clone(), 1, tx.clone());
         let v2 = WebView::for_test(helper.clone(), 2, tx);
         v1.eval_in_page(None, "1", webhost::PageEval::default(), 77);
@@ -1481,13 +1481,87 @@ mod tests {
     }
 
     #[test]
+    fn cross_type_unsolicited_reply_keeps_pending_watchdog() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper.clone(), 1, tx);
+        view.read_frame_resource(None, "https://example.test/app.js", 1024, 42);
+        assert!(helper.has_pending_call(1, 42), "outstanding call must be tracked");
+        let mut hello_ok = true;
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 1,
+                ev: termurion_web_ipc::EventWire::ScriptDone {
+                    token: 42,
+                    ok: true,
+                    text: "1".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 1,
+                ev: termurion_web_ipc::EventWire::ResourceTree {
+                    token: 42,
+                    ok: true,
+                    frames: Vec::new(),
+                    err: None,
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(rx.try_recv().is_err(), "cross-type unsolicited replies must be dropped");
+        assert!(
+            helper.has_pending_call(1, 42),
+            "cross-type unsolicited reply must not clear matching ResourceRead watchdog"
+        );
+    }
+
+    #[test]
     fn permission_and_notification_limiters_cap_flood() {
         let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
         let (tx, rx) = mpsc::channel::<Posted>();
         let helper = helper::Helper::for_test(parent_fd, 999_999);
-        let _view = WebView::for_test(helper.clone(), 1, tx);
+        let _view = WebView::for_test(helper.clone(), 1, tx.clone());
         let mut hello_ok = true;
-        for tok in 1..=(webhost::PERMISSIONS_PER_SECOND as u64 + 1) {
+
+        // First Permission(token=1) succeeds; duplicate token=1 is rejected immediately without
+        // consuming window quota so remaining distinct tokens up to PERMISSIONS_PER_SECOND succeed.
+        for tok in [1u64, 1u64] {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                termurion_web_ipc::FromHelper::Event {
+                    view: 1,
+                    ev: termurion_web_ipc::EventWire::Permission {
+                        token: tok,
+                        kind: 1,
+                        uri: "https://example.test/".into(),
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        let dup_got = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv dup")
+            .expect("auto-deny duplicate permission");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..dup_got.0]).expect("decode"),
+            termurion_web_ipc::ToHelper::Answer {
+                view: 1,
+                token: 1,
+                answer: termurion_web_ipc::AnswerWire::Permission { allow: false },
+            }
+        ));
+
+        for tok in 2..=(webhost::PERMISSIONS_PER_SECOND as u64 + 1) {
             assert!(helper::process_helper_packet(
                 &helper,
                 &mut hello_ok,
@@ -1509,7 +1583,6 @@ mod tests {
             }
         }
         assert_eq!(queued_perms, webhost::PERMISSIONS_PER_SECOND);
-        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
         let got = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
             .expect("recv")
             .expect("auto-deny answer");
@@ -1518,6 +1591,166 @@ mod tests {
             termurion_web_ipc::ToHelper::Answer {
                 view: 1,
                 answer: termurion_web_ipc::AnswerWire::Permission { allow: false },
+                ..
+            }
+        ));
+
+        // Second view tests Permission/BasicAuth namespace isolation, duplicate BasicAuth,
+        // BasicAuth cap flooding, and NotificationShown duplicate + MAX_HELD_NOTES flooding.
+        let _view2 = WebView::for_test(helper.clone(), 2, tx);
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 2,
+                ev: termurion_web_ipc::EventWire::Permission {
+                    token: 7,
+                    kind: 1,
+                    uri: "https://example.test/".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 2,
+                ev: termurion_web_ipc::EventWire::BasicAuth {
+                    token: 7,
+                    uri: "https://example.test/".into(),
+                    challenge: "realm".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event {
+                view: 2,
+                ev: termurion_web_ipc::EventWire::BasicAuth {
+                    token: 7,
+                    uri: "https://example.test/".into(),
+                    challenge: "realm".into(),
+                },
+            },
+            Vec::new(),
+        ));
+        let dup_auth = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv dup auth")
+            .expect("auto-deny duplicate basic auth");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..dup_auth.0]).expect("decode"),
+            termurion_web_ipc::ToHelper::Answer {
+                view: 2,
+                token: 7,
+                answer: termurion_web_ipc::AnswerWire::BasicAuth { credentials: None },
+            }
+        ));
+        for tok in 8..=(webhost::PERMISSIONS_PER_SECOND as u64 + 8) {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                termurion_web_ipc::FromHelper::Event {
+                    view: 2,
+                    ev: termurion_web_ipc::EventWire::BasicAuth {
+                        token: tok,
+                        uri: "https://example.test/".into(),
+                        challenge: "realm".into(),
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+        let mut queued_v2_perm = 0usize;
+        let mut queued_v2_auth = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            match p.event {
+                Some(Event::Permission { .. }) => queued_v2_perm += 1,
+                Some(Event::BasicAuth { .. }) => queued_v2_auth += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(queued_v2_perm, 1);
+        assert_eq!(queued_v2_auth, webhost::PERMISSIONS_PER_SECOND - 1);
+        while let Some((n, _)) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("drain") {
+            let msg = termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode");
+            assert!(matches!(
+                msg,
+                termurion_web_ipc::ToHelper::Answer {
+                    view: 2,
+                    answer: termurion_web_ipc::AnswerWire::BasicAuth { credentials: None },
+                    ..
+                }
+            ));
+        }
+
+        // NotificationShown: duplicate token=1 auto-released without taking cap, then MAX_HELD_NOTES cap.
+        for tok in [1u64, 1u64] {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                termurion_web_ipc::FromHelper::Event {
+                    view: 2,
+                    ev: termurion_web_ipc::EventWire::NotificationShown {
+                        token: tok,
+                        origin: "https://example.test/".into(),
+                        title: "hi".into(),
+                        body: "msg".into(),
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+        let dup_note = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv dup note")
+            .expect("auto-release duplicate note");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..dup_note.0]).expect("decode"),
+            termurion_web_ipc::ToHelper::Call {
+                view: 2,
+                op: termurion_web_ipc::Op::NotificationReport {
+                    report_token: 1,
+                    report: termurion_web_ipc::NoteReportWire::Release,
+                },
+                ..
+            }
+        ));
+        for tok in 2..=(webhost::MAX_HELD_NOTES as u64 + 1) {
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                termurion_web_ipc::FromHelper::Event {
+                    view: 2,
+                    ev: termurion_web_ipc::EventWire::NotificationShown {
+                        token: tok,
+                        origin: "https://example.test/".into(),
+                        title: "hi".into(),
+                        body: "msg".into(),
+                    },
+                },
+                Vec::new(),
+            ));
+        }
+        let mut queued_notes = 0usize;
+        while let Ok(p) = rx.try_recv() {
+            if matches!(p.event, Some(Event::NotificationShown { .. })) {
+                queued_notes += 1;
+            }
+        }
+        assert_eq!(queued_notes, webhost::MAX_HELD_NOTES);
+        let note_over = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
+            .expect("recv over note")
+            .expect("auto-release over-cap note");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..note_over.0]).expect("decode"),
+            termurion_web_ipc::ToHelper::Call {
+                view: 2,
+                op: termurion_web_ipc::Op::NotificationReport {
+                    report: termurion_web_ipc::NoteReportWire::Release,
+                    ..
+                },
                 ..
             }
         ));

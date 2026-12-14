@@ -46,6 +46,12 @@ struct PendingReq {
     key: PendingKey,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PermKind {
+    Permission,
+    BasicAuth,
+}
+
 pub(crate) struct ViewEntry {
     pub sink: Sink,
     pub view_gate: Arc<ViewGate>,
@@ -55,7 +61,7 @@ pub(crate) struct ViewEntry {
     pub muted: bool,
     pub frame_ids: Vec<webhost::FrameId>,
     pub perm_limiter: PermissionLimiter,
-    pub pending_perms: HashSet<u64>,
+    pub pending_perms: HashSet<(PermKind, u64)>,
     pub note_limiter: NotificationLimiter,
     pub held_notes: HashSet<u64>,
 }
@@ -321,6 +327,16 @@ impl Helper {
 
     #[cfg(test)]
     pub(crate) fn for_test(sock: OwnedFd, pid: u32) -> Arc<Self> {
+        Self::make_for_test(sock, pid, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_external_pid(sock: OwnedFd, pid: u32) -> Arc<Self> {
+        Self::make_for_test(sock, pid, true)
+    }
+
+    #[cfg(test)]
+    fn make_for_test(sock: OwnedFd, pid: u32, kill_external_pid: bool) -> Arc<Self> {
         // Keep the test socket buffer small so `SendError::Full` engages immediately rather than
         // buffering ~1,500 packets in the default 425 KiB Linux `SO_SNDBUF`.
         let small: libc::c_int = 4096;
@@ -337,7 +353,7 @@ impl Helper {
             sock,
             pid,
             child: Mutex::new(None),
-            kill_external_pid: true,
+            kill_external_pid,
             env_dropped: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             congested: AtomicBool::new(false),
@@ -387,10 +403,15 @@ impl Helper {
 
     fn remove_pending(&self, key: PendingKey) {
         if let Ok(mut st) = self.state.lock() {
-            if let Some(pos) = st.pending.iter().position(|r| r.key == key) {
-                st.pending.remove(pos);
-            }
+            remove_pending_locked(&mut st, key);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_call(&self, view: u64, token: u64) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|st| st.pending.iter().any(|r| r.key == PendingKey::Call(view, token)))
     }
 
     pub(crate) fn register_view(
@@ -496,12 +517,11 @@ impl Helper {
         w: u32,
         h: u32,
     ) {
+        self.push_pending(PendingKey::CreateView(view));
         let msg = ToHelper::CreateView { env: env_id, view, setup, w, h };
-        match self.send_raw(&msg, None) {
-            Ok(()) => self.push_pending(PendingKey::CreateView(view)),
-            Err(why) => {
-                self.post_event(view, Event::Failed(view, why.to_string()));
-            }
+        if let Err(why) = self.send_raw(&msg, None) {
+            self.remove_pending(PendingKey::CreateView(view));
+            self.post_event(view, Event::Failed(view, why.to_string()));
         }
     }
 
@@ -514,6 +534,7 @@ impl Helper {
         expects_reply: bool,
         direct: Option<(&Sink, &Arc<ViewGate>)>,
     ) {
+        #[derive(Clone, Copy)]
         enum Track {
             None,
             Script,
@@ -548,85 +569,95 @@ impl Helper {
             }
             _ => (0, if expects_reply { Track::Script } else { Track::None }),
         };
-        match &track {
-            Track::Blob(_) | Track::Tree => {
-                if let Ok(st) = self.state.lock() {
-                    let full = match &track {
-                        Track::Blob(_) => st.pending_blobs.len() >= MAX_PENDING_BLOBS,
-                        Track::Tree => st.pending_trees.len() >= MAX_PENDING_BLOBS,
-                        _ => false,
-                    };
-                    if full {
-                        drop(st);
-                        let ev = match kind_for_err {
-                            1 => Event::ResourceTree {
-                                view,
-                                token,
-                                result: Err("browser helper is busy".to_string()),
-                            },
-                            _ => Event::ResourceRead {
-                                view,
-                                token,
-                                result: Err("browser helper is busy".to_string()),
-                            },
-                        };
-                        self.post_event_direct(view, direct, ev);
-                        return;
+        if expects_reply {
+            let registered = if let Ok(mut st) = self.state.lock() {
+                let full_or_dup = match track {
+                    Track::Blob(_) => {
+                        st.pending_blobs.len() >= MAX_PENDING_BLOBS
+                            || st.pending_blobs.contains_key(&(view, token))
                     }
-                }
-            }
-            Track::Script => {
-                if let Ok(st) = self.state.lock() {
-                    if st.pending_scripts.len() >= MAX_PENDING_CALLS {
-                        drop(st);
-                        self.post_event_direct(
-                            view,
-                            direct,
-                            Event::ScriptDone {
-                                view,
-                                token,
-                                json: Err("browser helper is busy".to_string()),
-                            },
-                        );
-                        return;
+                    Track::Tree => {
+                        st.pending_trees.len() >= MAX_PENDING_BLOBS
+                            || st.pending_trees.contains(&(view, token))
                     }
+                    Track::Script => {
+                        st.pending_scripts.len() >= MAX_PENDING_CALLS
+                            || st.pending_scripts.contains(&(view, token))
+                    }
+                    Track::None => false,
+                };
+                if full_or_dup {
+                    false
+                } else {
+                    st.pending.push_back(PendingReq {
+                        at: Instant::now(),
+                        key: PendingKey::Call(view, token),
+                    });
+                    match track {
+                        Track::Blob(cap) => {
+                            st.pending_blobs.insert((view, token), cap);
+                        }
+                        Track::Tree => {
+                            st.pending_trees.insert((view, token));
+                        }
+                        Track::Script => {
+                            st.pending_scripts.insert((view, token));
+                        }
+                        Track::None => {}
+                    }
+                    true
                 }
+            } else {
+                false
+            };
+            if !registered {
+                let ev = match kind_for_err {
+                    1 => Event::ResourceTree {
+                        view,
+                        token,
+                        result: Err("browser helper is busy".to_string()),
+                    },
+                    2 => Event::ResourceRead {
+                        view,
+                        token,
+                        result: Err("browser helper is busy".to_string()),
+                    },
+                    _ => Event::ScriptDone {
+                        view,
+                        token,
+                        json: Err("browser helper is busy".to_string()),
+                    },
+                };
+                self.post_event_direct(view, direct, ev);
+                return;
             }
-            Track::None => {}
         }
         let msg = ToHelper::Call { view, token, op };
-        match self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())) {
-            Ok(()) => {
-                if expects_reply {
-                    if let Ok(mut st) = self.state.lock() {
-                        st.pending.push_back(PendingReq {
-                            at: Instant::now(),
-                            key: PendingKey::Call(view, token),
-                        });
-                        match track {
-                            Track::Blob(cap) => {
-                                st.pending_blobs.insert((view, token), cap);
-                            }
-                            Track::Tree => {
-                                st.pending_trees.insert((view, token));
-                            }
-                            Track::Script => {
-                                st.pending_scripts.insert((view, token));
-                            }
-                            Track::None => {}
+        if let Err(why) = self.send_raw(&msg, fd.as_ref().map(|f| f.as_fd())) {
+            if expects_reply {
+                if let Ok(mut st) = self.state.lock() {
+                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    match track {
+                        Track::Blob(_) => {
+                            st.pending_blobs.remove(&(view, token));
                         }
+                        Track::Tree => {
+                            st.pending_trees.remove(&(view, token));
+                        }
+                        Track::Script => {
+                            st.pending_scripts.remove(&(view, token));
+                        }
+                        Track::None => {}
                     }
                 }
             }
-            Err(why) => {
-                if token != 0 || expects_reply {
-                    let ev = match kind_for_err {
-                        1 => Event::ResourceTree { view, token, result: Err(why.to_string()) },
-                        2 => Event::ResourceRead { view, token, result: Err(why.to_string()) },
-                        _ => Event::ScriptDone { view, token, json: Err(why.to_string()) },
-                    };
-                    self.post_event_direct(view, direct, ev);
-                }
+            if token != 0 || expects_reply {
+                let ev = match kind_for_err {
+                    1 => Event::ResourceTree { view, token, result: Err(why.to_string()) },
+                    2 => Event::ResourceRead { view, token, result: Err(why.to_string()) },
+                    _ => Event::ScriptDone { view, token, json: Err(why.to_string()) },
+                };
+                self.post_event_direct(view, direct, ev);
             }
         }
     }
@@ -657,10 +688,15 @@ impl Helper {
         answer: AnswerWire,
         fd: Option<OwnedFd>,
     ) {
-        if matches!(answer, AnswerWire::Permission { .. } | AnswerWire::BasicAuth { .. }) {
+        let perm_kind = match &answer {
+            AnswerWire::Permission { .. } => Some(PermKind::Permission),
+            AnswerWire::BasicAuth { .. } => Some(PermKind::BasicAuth),
+            _ => None,
+        };
+        if let Some(kind) = perm_kind {
             if let Ok(mut st) = self.state.lock() {
                 if let Some(entry) = st.views.get_mut(&view) {
-                    entry.pending_perms.remove(&token);
+                    entry.pending_perms.remove(&(kind, token));
                 }
             }
         }
@@ -826,7 +862,7 @@ impl Drop for Helper {
         }
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
-                if !matches!(child.try_wait(), Ok(Some(_))) {
+                if matches!(child.try_wait(), Ok(None)) {
                     if self.pid > 0 && self.pid <= i32::MAX as u32 {
                         unsafe {
                             libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
@@ -836,6 +872,43 @@ impl Drop for Helper {
                 }
             }
         }
+    }
+}
+
+fn remove_pending_locked(st: &mut HelperState, key: PendingKey) {
+    if let Some(pos) = st.pending.iter().position(|r| r.key == key) {
+        st.pending.remove(pos);
+    }
+}
+
+fn check_and_record_perm(helper: &Helper, view: u64, kind: PermKind, token: u64) -> Option<bool> {
+    let mut st = helper.state.lock().ok()?;
+    let entry = st.views.get_mut(&view)?;
+    let key = (kind, token);
+    if entry.pending_perms.contains(&key) {
+        return Some(false);
+    }
+    let pending = entry.pending_perms.len();
+    if entry.perm_limiter.allow(Instant::now(), pending) {
+        entry.pending_perms.insert(key);
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+fn check_and_record_note(helper: &Helper, view: u64, token: u64) -> Option<bool> {
+    let mut st = helper.state.lock().ok()?;
+    let entry = st.views.get_mut(&view)?;
+    if entry.held_notes.contains(&token) {
+        return Some(false);
+    }
+    let held = entry.held_notes.len();
+    if entry.note_limiter.allow(Instant::now(), held) {
+        entry.held_notes.insert(token);
+        Some(true)
+    } else {
+        Some(false)
     }
 }
 
@@ -982,9 +1055,13 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         EventWire::Message { json, source } => (json.len() <= webhost::MAX_MESSAGE)
             .then(|| Event::Message { view, json, source: webhost::cap_url(&source).0 }),
         EventWire::ScriptDone { token, ok, text } => {
-            helper.remove_pending(PendingKey::Call(view, token));
             let expected = if let Ok(mut st) = helper.state.lock() {
-                st.views.contains_key(&view) && st.pending_scripts.remove(&(view, token))
+                if st.views.contains_key(&view) && st.pending_scripts.remove(&(view, token)) {
+                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1072,19 +1149,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         }
         EventWire::ContextMenuPicked { token, id } => Some(Event::ContextMenuPicked { view, token, id }),
         EventWire::Permission { token, kind, uri } => {
-            let allowed = if let Ok(mut st) = helper.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    let pending = entry.pending_perms.len();
-                    if entry.perm_limiter.allow(Instant::now(), pending) {
-                        entry.pending_perms.insert(token);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    return None;
-                }
-            } else {
+            let Some(allowed) = check_and_record_perm(helper, view, PermKind::Permission, token) else {
                 return None;
             };
             if !allowed {
@@ -1097,19 +1162,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             Some(Event::Permission { view, token, kind, uri: webhost::cap_url(&uri).0 })
         }
         EventWire::NotificationShown { token, origin, title, body } => {
-            let allowed = if let Ok(mut st) = helper.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    let held = entry.held_notes.len();
-                    if entry.note_limiter.allow(Instant::now(), held) {
-                        entry.held_notes.insert(token);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    return None;
-                }
-            } else {
+            let Some(allowed) = check_and_record_note(helper, view, token) else {
                 return None;
             };
             if !allowed {
@@ -1146,19 +1199,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         EventWire::Committed { nav } => Some(Event::Committed { view, nav }),
         EventWire::Response { nav, status } => Some(Event::Response { view, nav, status }),
         EventWire::BasicAuth { token, uri, challenge } => {
-            let allowed = if let Ok(mut st) = helper.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    let pending = entry.pending_perms.len();
-                    if entry.perm_limiter.allow(Instant::now(), pending) {
-                        entry.pending_perms.insert(token);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    return None;
-                }
-            } else {
+            let Some(allowed) = check_and_record_perm(helper, view, PermKind::BasicAuth, token) else {
                 return None;
             };
             if !allowed {
@@ -1212,9 +1253,13 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
         }),
         EventWire::WorldReset => Some(Event::WorldReset { view }),
         EventWire::ResourceTree { token, ok, frames, err } => {
-            helper.remove_pending(PendingKey::Call(view, token));
             let expected = if let Ok(mut st) = helper.state.lock() {
-                st.views.contains_key(&view) && st.pending_trees.remove(&(view, token))
+                if st.views.contains_key(&view) && st.pending_trees.remove(&(view, token)) {
+                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1237,9 +1282,13 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Option<Event> {
             Some(Event::ResourceTree { view, token, result })
         }
         EventWire::ResourceReadFailed { token, why } => {
-            helper.remove_pending(PendingKey::Call(view, token));
             let expected = if let Ok(mut st) = helper.state.lock() {
-                st.views.contains_key(&view) && st.pending_blobs.remove(&(view, token)).is_some()
+                if st.views.contains_key(&view) && st.pending_blobs.remove(&(view, token)).is_some() {
+                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -1321,12 +1370,14 @@ pub(crate) fn process_helper_packet(
                 helper.fail_all_views("helper protocol order");
                 return false;
             }
-            helper.remove_pending(PendingKey::Call(view, token));
             let cap = if let Ok(mut st) = helper.state.lock() {
                 if !st.views.contains_key(&view) {
                     None
+                } else if let Some(cap) = st.pending_blobs.remove(&(view, token)) {
+                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
+                    Some(cap)
                 } else {
-                    st.pending_blobs.remove(&(view, token))
+                    None
                 }
             } else {
                 None
