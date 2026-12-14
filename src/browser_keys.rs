@@ -290,7 +290,7 @@ impl GateState {
         if !cmd_is_a_key && mods & WIN != 0 {
             return Owner::Page;
         }
-        let copy = self.copy_mode && !modifier_vk(vk) && !system_key(vk, mods);
+        let copy = self.copy_mode && mods & WIN == 0 && !modifier_vk(vk) && !system_key(vk, mods);
         let address = address_accelerator(vk, mods);
         let Some(chord) = chord_of(vk, mods) else { return key_owner(None, address, false, copy, Owner::Page) };
         let bar = self.bar.as_ref().filter(|_| shortcut_mods(chord.alt, chord.ctrl, chord.shift, chord.cmd)).and_then(|b| match chord.key {
@@ -880,6 +880,11 @@ mod tests {
         assert_eq!(g.owner_for(0x4A, WIN, false), Owner::Page, "Windows/Linux Win shortcut stays skipped");
         let want = if crate::platform::keys::CMD_IS_A_KEY { Owner::Binding } else { Owner::Page };
         assert_eq!(g.owner(0x4A, WIN), want);
+
+        let cm = GateState { copy_mode: true, profile_map: table(&[("0x6a-0x100000", 0)]), ..GateState::default() };
+        assert_eq!(cm.owner_for(0x51, WIN, true), Owner::Page, "unbound Cmd chord falls through copy mode to AppKit NSMenu");
+        assert_eq!(cm.owner_for(0x4A, WIN, true), Owner::Binding, "bound Cmd chord still routes through Binding in copy mode");
+        assert_eq!(cm.owner_for(0x4B, 0, true), Owner::CopyMode, "non-Cmd key stays in CopyMode");
     }
 
     /// 13x3 final wave (Task 8 minor 1): the system keys are not copy mode's. Alt+F4 closes the
