@@ -573,6 +573,11 @@ impl Poster {
     }
 }
 
+struct OpenWorld {
+    token: u64,
+    queue: VecDeque<browser_world::Call>,
+}
+
 struct Inner {
     id: ViewId,
     poster: Poster,
@@ -637,6 +642,20 @@ struct Inner {
     audio_watch: Option<(ICoreWebView2_8, i64)>,
     /// What `set_muted` last asked for (the engine answers once the view exists).
     muted: bool,
+    /// Host-side isolated world state (`WebEngine`, Wave G Task 3).
+    contexts: browser_world::Contexts,
+    world_open: bool,
+    /// Temporary Task 3->4 flag: true once `WebEngine::open_world` drives the world inside the host.
+    world_semantic: bool,
+    world_epoch: u64,
+    open_world: Option<OpenWorld>,
+    /// Client scripts for child frame sessions: `(installed_id, source)`.
+    client_sources: Vec<(Option<String>, String)>,
+    installed_scripts: Vec<(crate::browser_js::World, String)>,
+    live_sessions: std::collections::HashSet<String>,
+    sessions: HashMap<String, browser_world::SessionSetup>,
+    /// CDP frame ids from the latest `Page.getResourceTree`, indexed by `FrameId(idx)`.
+    resource_frames: Vec<Option<String>>,
 }
 
 /// One WebView2 controller. Dropping it closes the controller; `close` says so.
@@ -698,6 +717,16 @@ impl WebView {
             note_watch: None,
             audio_watch: None,
             muted: false,
+            contexts: browser_world::Contexts::default(),
+            world_open: false,
+            world_semantic: false,
+            world_epoch: 0,
+            open_world: None,
+            client_sources: Vec::new(),
+            installed_scripts: Vec::new(),
+            live_sessions: std::collections::HashSet::new(),
+            sessions: HashMap::new(),
+            resource_frames: Vec::new(),
         }));
         let weak = Rc::downgrade(&inner);
         // Every view is known to the process teardown (`close_all`), whatever owns it.
@@ -756,11 +785,7 @@ impl WebView {
     /// Runs `f` now, or when the view exists. The borrow is released before `f` runs (a COM call
     /// can re-enter a handler).
     fn with(&self, f: impl FnOnce(&Core) + 'static) {
-        let core = self.inner.borrow().core.clone();
-        match core {
-            Some(c) => f(&c),
-            None => self.inner.borrow_mut().queued.push(Box::new(f)),
-        }
+        with_inner(&self.inner, f);
     }
 
     pub fn navigate(&self, url: &str) {
@@ -871,63 +896,45 @@ impl WebView {
         });
     }
 
-    /// `ICoreWebView2::CallDevToolsProtocolMethod`: `Event::ScriptDone { token, .. }` carries the
-    /// result JSON or the error text. The DevTools protocol is reached only from Rust (no debugging port).
-    pub fn devtools_call(&self, method: &str, params_json: &str, token: u64) {
-        self.devtools_call_in(None, method, params_json, token);
-    }
-
-    /// `ICoreWebView2_11::CallDevToolsProtocolMethodForSession`: the same, in a child session
-    /// (a cross-site frame attached with `Target.setAutoAttach`).
-    pub fn devtools_call_for_session(&self, session: &str, method: &str, params_json: &str, token: u64) {
-        self.devtools_call_in(Some(session.to_string()), method, params_json, token);
-    }
-
-    fn devtools_call_in(&self, session: Option<String>, method: &str, params_json: &str, token: u64) {
-        // The one DevTools sender: a closed set of methods (P22).
-        if !browser_world::method_allowed(method) {
-            let i = self.inner.borrow();
-            i.poster.post(Event::ScriptDone { view: i.id, token, json: Err("that DevTools method is not allowed".into()) });
-            return;
-        }
-        // The params can hold a password (`browser_js_call_secret`): a wiping copy, every call.
-        let (wm, wp) = (wide(method), WideSecret::new(params_json));
-        let ws = session.as_deref().map(wide);
+    fn devtools_post(&self, session: Option<String>, method: &str, params_json: &str, token: u64) {
         let (poster, id) = {
             let i = self.inner.borrow();
             (i.poster.clone(), i.id)
         };
-        self.with(move |c| {
-            let p = poster.clone();
-            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| guard(|| {
-                let json = hr.map(|_| json).map_err(|e| e.to_string());
-                p.post(Event::ScriptDone { view: id, token, json });
-                Ok(())
-            })));
-            let started = match &ws {
-                None => unsafe { c.view.CallDevToolsProtocolMethod(PCWSTR(wm.as_ptr()), PCWSTR(wp.as_ptr()), &handler) },
-                Some(ws) => match c.view.cast::<ICoreWebView2_11>() {
-                    Ok(v11) => unsafe { v11.CallDevToolsProtocolMethodForSession(PCWSTR(ws.as_ptr()), PCWSTR(wm.as_ptr()), PCWSTR(wp.as_ptr()), &handler) },
-                    Err(e) => Err(e),
-                },
-            };
-            if let Err(e) = started {
-                poster.post(Event::ScriptDone { view: id, token, json: Err(e.to_string()) });
-            }
+        devtools_call_in(&self.inner, session, method, params_json, move |json| {
+            poster.post(Event::ScriptDone { view: id, token, json });
         });
     }
 
+    // TEMPORARY Task 3->4 shim: deleted by Task 4 when src/app/ migrates to WebEngine.
+    /// `ICoreWebView2::CallDevToolsProtocolMethod`: `Event::ScriptDone { token, .. }` carries the
+    /// result JSON or the error text. The DevTools protocol is reached only from Rust (no debugging port).
+    #[deprecated(note = "temporary Task 3->4 shim; Task 4 deletes")]
+    pub(crate) fn devtools_call(&self, method: &str, params_json: &str, token: u64) {
+        self.devtools_post(None, method, params_json, token);
+    }
+
+    // TEMPORARY Task 3->4 shim: deleted by Task 4 when src/app/ migrates to WebEngine.
+    /// `ICoreWebView2_11::CallDevToolsProtocolMethodForSession`: the same, in a child session
+    /// (a cross-site frame attached with `Target.setAutoAttach`).
+    #[deprecated(note = "temporary Task 3->4 shim; Task 4 deletes")]
+    pub(crate) fn devtools_call_for_session(&self, session: &str, method: &str, params_json: &str, token: u64) {
+        self.devtools_post(Some(session.to_string()), method, params_json, token);
+    }
+
+    // TEMPORARY Task 3->4 shim: deleted by Task 4 when src/app/ migrates to WebEngine.
     /// The lifecycle events the view's filter holds, oldest first (after an `Event::DevToolsHeld`,
     /// and before a binding call is routed, so a context is known before its first call).
-    pub fn take_devtools_held(&self) -> Vec<(Option<String>, String, String)> {
+    #[deprecated(note = "temporary Task 3->4 shim; Task 4 deletes")]
+    pub(crate) fn take_devtools_held(&self) -> Vec<(Option<String>, String, String)> {
         self.inner.borrow_mut().devtools_filter.take()
     }
 
-    /// Posts `Event::DevTools` for every `event` the page's target (and its attached children)
-    /// raises that the app acts on (`browser_world::EventFilter`: a binding call as it is, the
-    /// lifecycle behind one `Event::DevToolsHeld`). One receiver per event name per view; it is
-    /// dropped with the view.
-    pub fn devtools_subscribe(&self, event: &str) {
+    // TEMPORARY Task 3->4 shim visibility (`pub(crate)` -> private `fn` in Task 4):
+    /// Subscribes to `event` on the view's target and its attached children. Through `EventFilter`
+    /// and `cdp::world_events`, semantic mode posts only `WorldFrame` / `WorldReset` / `WorldMessage`.
+    #[deprecated(note = "temporary Task 3->4 shim; Task 4 makes private")]
+    pub(crate) fn devtools_subscribe(&self, event: &str) {
         if self.inner.borrow().devtools.contains_key(event) {
             return;
         }
@@ -947,14 +954,32 @@ impl WebView {
                 }
                 // An empty session id means the view's own target.
                 let session = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>().ok().and_then(|a| pwstr_out(|p| unsafe { a.SessionId(p) })).filter(|s| !s.is_empty());
-                // Only what the app acts on reaches the queue; the lifecycle waits behind one wake.
-                let offer = inner.borrow_mut().devtools_filter.offer(session.as_deref(), &ev_name, &json);
-                let i = inner.borrow();
+                // Only what the host acts on passes the filter; lifecycle events wait or coalesce here.
+                let (offer, semantic) = {
+                    let mut i = inner.borrow_mut();
+                    (i.devtools_filter.offer(session.as_deref(), &ev_name, &json), i.world_semantic)
+                };
+                if !semantic {
+                    let (poster, id) = {
+                        let i = inner.borrow();
+                        (i.poster.clone(), i.id)
+                    };
+                    match offer {
+                        browser_world::Offer::Post => poster.post(Event::DevTools { view: id, session, name: ev_name.clone(), json }),
+                        browser_world::Offer::Wake => poster.post(Event::DevToolsHeld { view: id }),
+                        browser_world::Offer::Hold => {}
+                        browser_world::Offer::Drop => poster.gate.note_dropped(),
+                    }
+                    return Ok(());
+                }
                 match offer {
-                    browser_world::Offer::Post => i.poster.post(Event::DevTools { view: i.id, session, name: ev_name.clone(), json }),
-                    browser_world::Offer::Wake => i.poster.post(Event::DevToolsHeld { view: i.id }),
+                    browser_world::Offer::Drop => inner.borrow().poster.gate.note_dropped(),
                     browser_world::Offer::Hold => {}
-                    browser_world::Offer::Drop => i.poster.gate.note_dropped(),
+                    browser_world::Offer::Wake => drain_held_world(&inner),
+                    browser_world::Offer::Post => {
+                        drain_held_world(&inner);
+                        handle_world_event(&inner, session.as_deref(), &ev_name, &json);
+                    }
                 }
                 Ok(())
             })));
@@ -1587,10 +1612,290 @@ fn complete_auth(p: PendingAuth, answer: Option<(String, crate::pwm::Secret)>) {
     let _ = unsafe { p.deferral.Complete() };
 }
 
+fn with_inner(inner: &Rc<RefCell<Inner>>, f: impl FnOnce(&Core) + 'static) {
+    let core = inner.borrow().core.clone();
+    match core {
+        Some(c) => f(&c),
+        None => inner.borrow_mut().queued.push(Box::new(f)),
+    }
+}
+
+fn devtools_call_in(
+    inner: &Rc<RefCell<Inner>>,
+    session: Option<String>,
+    method: &str,
+    params_json: &str,
+    done: impl FnOnce(Result<String, String>) + 'static,
+) {
+    // The one DevTools sender: a closed set of methods (P22).
+    if !browser_world::method_allowed(method) {
+        done(Err("that DevTools method is not allowed".into()));
+        return;
+    }
+    // The params can hold a password (`browser_js_call_secret`): a wiping copy, every call.
+    let (wm, wp) = (wide(method), WideSecret::new(params_json));
+    let ws = session.as_deref().map(wide);
+    let done = Rc::new(RefCell::new(Some(done)));
+    with_inner(inner, move |c| {
+        let d = done.clone();
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| guard(|| {
+            let res = hr.map(|_| json).map_err(|e| e.to_string());
+            if let Some(f) = d.borrow_mut().take() {
+                f(res);
+            }
+            Ok(())
+        })));
+        let started = match &ws {
+            None => unsafe { c.view.CallDevToolsProtocolMethod(PCWSTR(wm.as_ptr()), PCWSTR(wp.as_ptr()), &handler) },
+            Some(ws) => match c.view.cast::<ICoreWebView2_11>() {
+                Ok(v11) => unsafe { v11.CallDevToolsProtocolMethodForSession(PCWSTR(ws.as_ptr()), PCWSTR(wm.as_ptr()), PCWSTR(wp.as_ptr()), &handler) },
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = started
+            && let Some(f) = done.borrow_mut().take() {
+                f(Err(e.to_string()));
+            }
+    });
+}
+
+fn world_eval_target(inner: &Rc<RefCell<Inner>>, frame: Option<webhost::FrameId>, token: u64) -> Option<(Option<String>, String)> {
+    let (poster, id, target) = {
+        let i = inner.borrow();
+        let target = if i.world_open {
+            i.contexts.unique_for(frame.map(|f| f.0))
+        } else {
+            None
+        };
+        (i.poster.clone(), i.id, target)
+    };
+    if target.is_none() {
+        poster.post(Event::ScriptDone { view: id, token, json: Err("no context".into()) });
+    }
+    target
+}
+
+fn send_eval_cdp(inner: &Rc<RefCell<Inner>>, session: Option<String>, params_json: &str, token: u64) {
+    let (poster, id) = {
+        let i = inner.borrow();
+        (i.poster.clone(), i.id)
+    };
+    devtools_call_in(inner, session, "Runtime.evaluate", params_json, move |r| {
+        let json = r.and_then(|raw| browser_world::evaluate_result(&raw).map(|v| v.to_string()));
+        poster.post(Event::ScriptDone { view: id, token, json });
+    });
+}
+
+fn attach_decision(json: &str, live: usize, world_open: bool) -> browser_world::Attach {
+    match browser_world::attached(json, live) {
+        browser_world::Attach::Frame { session } if !world_open => browser_world::Attach::Resume { session },
+        other => other,
+    }
+}
+
+fn set_event_view(ev: &mut Event, id: ViewId) {
+    match ev {
+        Event::WorldFrame { view, .. } | Event::WorldReset { view } | Event::WorldMessage { view, .. } => *view = id,
+        _ => {}
+    }
+}
+
+fn resource_frame_ids(json: &str) -> Vec<Option<String>> {
+    fn walk(node: &serde_json::Value, depth: usize, out: &mut Vec<Option<String>>) {
+        if depth > 32 || out.len() >= crate::devtools::MAX_FRAMES || !node.get("frame").is_some_and(serde_json::Value::is_object) {
+            return;
+        }
+        let id = node.pointer("/frame/id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        out.push(id);
+        for child in node.get("childFrames").and_then(serde_json::Value::as_array).into_iter().flatten() {
+            walk(child, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(tree) = serde_json::from_str::<serde_json::Value>(json)
+        && let Some(root) = tree.get("frameTree") {
+            walk(root, 0, &mut out);
+        }
+    out
+}
+
+fn drain_held_world(inner: &Rc<RefCell<Inner>>) {
+    loop {
+        let held = inner.borrow_mut().devtools_filter.take();
+        if held.is_empty() {
+            break;
+        }
+        for (session, name, json) in held {
+            handle_world_event(inner, session.as_deref(), &name, &json);
+        }
+    }
+}
+
+fn handle_world_event(inner: &Rc<RefCell<Inner>>, session: Option<&str>, name: &str, json: &str) {
+    if name == "Target.attachedToTarget" {
+        let (decision, epoch) = {
+            let i = inner.borrow();
+            (attach_decision(json, i.live_sessions.len(), i.world_open), i.world_epoch)
+        };
+        match decision {
+            browser_world::Attach::Frame { session: child } => {
+                {
+                    let mut i = inner.borrow_mut();
+                    if i.world_epoch != epoch || !i.world_open {
+                        return;
+                    }
+                    i.live_sessions.insert(child.clone());
+                    let sources: Vec<String> = i.client_sources.iter().map(|(_, s)| s.clone()).collect();
+                    i.sessions.insert(child.clone(), browser_world::SessionSetup::new(&child, &sources));
+                }
+                pump_session(inner, &child, epoch);
+            }
+            browser_world::Attach::Resume { session: child } => {
+                devtools_call_in(inner, Some(child.clone()), browser_world::RESUME, "{}", |_| {});
+                devtools_call_in(inner, session.map(str::to_string), "Target.detachFromTarget", &browser_world::detach_params(&child).to_string(), |_| {});
+            }
+            browser_world::Attach::Ignore => {}
+        }
+        return;
+    }
+    let (poster, events) = {
+        let mut i = inner.borrow_mut();
+        if name == "Target.detachedFromTarget"
+            && let Some(sid) = serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| v.get("sessionId").and_then(serde_json::Value::as_str).map(str::to_string)) {
+                i.live_sessions.remove(&sid);
+                i.sessions.remove(&sid);
+            }
+        // Fail closed when the world was closed: ignore late context creations so no context becomes usable.
+        if name == "Runtime.executionContextCreated" && !i.world_open {
+            return;
+        }
+        let mut evs = browser_world::cdp::world_events(&mut i.contexts, session, name, json);
+        let id = i.id;
+        for ev in &mut evs {
+            set_event_view(ev, id);
+        }
+        (i.poster.clone(), evs)
+    };
+    for ev in events {
+        poster.post(ev);
+    }
+}
+
+fn pump_open_world(inner: &Rc<RefCell<Inner>>, epoch: u64, completed: Option<(&'static str, Result<String, String>)>) {
+    enum Step {
+        Next(&'static str, String),
+        Done(Poster, ViewId, u64, Result<String, String>),
+    }
+    let step = {
+        let mut i = inner.borrow_mut();
+        if i.world_epoch != epoch || i.core.is_none() {
+            i.open_world = None;
+            return;
+        }
+        let Some(mut ow) = i.open_world.take() else { return };
+        let (poster, id) = (i.poster.clone(), i.id);
+        let mut last_body = None;
+        if let Some((method, res)) = completed {
+            match res {
+                Err(e) => {
+                    drop(i);
+                    poster.post(Event::ScriptDone { view: id, token: ow.token, json: Err(e) });
+                    return;
+                }
+                Ok(body) => {
+                    if method == "Page.getFrameTree" {
+                        match browser_world::frame_ids(&body) {
+                            Some((main, all)) => {
+                                i.contexts.set_main_frame(&main);
+                                for f in all {
+                                    ow.queue.push_back(browser_world::create_world_call(&f));
+                                }
+                            }
+                            None => {
+                                drop(i);
+                                poster.post(Event::ScriptDone { view: id, token: ow.token, json: Err("the frame tree did not parse".into()) });
+                                return;
+                            }
+                        }
+                    }
+                    last_body = Some(body);
+                }
+            }
+        }
+        match ow.queue.pop_front() {
+            Some((next_method, next_params)) => {
+                i.open_world = Some(ow);
+                Step::Next(next_method, next_params.to_string())
+            }
+            None => Step::Done(poster, id, ow.token, Ok(last_body.unwrap_or_else(|| "{}".into()))),
+        }
+    };
+    match step {
+        Step::Next(method, params) => {
+            let weak = Rc::downgrade(inner);
+            devtools_call_in(inner, None, method, &params, move |res| {
+                if let Some(inner) = weak.upgrade() {
+                    pump_open_world(&inner, epoch, Some((method, res)));
+                }
+            });
+        }
+        Step::Done(poster, id, token, json) => {
+            poster.post(Event::ScriptDone { view: id, token, json });
+        }
+    }
+}
+
+fn pump_session(inner: &Rc<RefCell<Inner>>, session: &str, epoch: u64) {
+    let next = {
+        let mut i = inner.borrow_mut();
+        if i.core.is_none() || i.world_epoch != epoch {
+            return;
+        }
+        let Some(s) = i.sessions.get_mut(session) else { return };
+        if let Some((method, params)) = s.next_call() {
+            Some((method, params.to_string()))
+        } else {
+            if s.done() {
+                i.sessions.remove(session);
+            }
+            None
+        }
+    };
+    let Some((method, params)) = next else { return };
+    let owned = session.to_string();
+    let weak = Rc::downgrade(inner);
+    devtools_call_in(inner, Some(owned.clone()), method, &params, move |res| {
+        let Some(inner) = weak.upgrade() else { return };
+        let detach = {
+            let mut i = inner.borrow_mut();
+            let open = i.world_open && i.world_epoch == epoch;
+            if let Some(s) = i.sessions.get_mut(&owned) {
+                s.answered(if open { res } else { Err("isolated world unavailable".into()) });
+                !open && s.done()
+            } else {
+                false
+            }
+        };
+        if detach {
+            devtools_call_in(&inner, None, "Target.detachFromTarget", &browser_world::detach_params(&owned).to_string(), |_| {});
+        }
+        pump_session(&inner, &owned, epoch);
+    });
+}
+
 /// Completes a view's pending requests with Continue and closes its controller (its browser
 /// process lets go of the user data folder). Twice is safe: the second finds nothing.
 fn shut(inner: &Rc<RefCell<Inner>>) {
     let Ok(mut i) = inner.try_borrow_mut() else { return };
+    i.world_open = false;
+    i.world_epoch = i.world_epoch.wrapping_add(1);
+    i.open_world = None;
+    i.client_sources.clear();
+    i.installed_scripts.clear();
+    i.live_sessions.clear();
+    i.sessions.clear();
+    i.contexts = browser_world::Contexts::default();
+    i.resource_frames.clear();
     let (pending, core, receivers) = (std::mem::take(&mut i.pending), i.core.take(), std::mem::take(&mut i.devtools));
     let (frames, watch) = (std::mem::take(&mut i.frames), i.frame_watch.take());
     let menus = std::mem::take(&mut i.menus);
@@ -1711,45 +2016,135 @@ impl webhost::WebEngine for WebView {
 
     fn open_world(&self, token: u64) {
         for name in browser_world::EVENTS {
+            #[allow(deprecated)]
             self.devtools_subscribe(name);
         }
-        let (poster, id) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
+        let epoch = {
+            let mut i = self.inner.borrow_mut();
+            i.world_semantic = true;
+            i.world_open = true;
+            i.world_epoch = i.world_epoch.wrapping_add(1);
+            let epoch = i.world_epoch;
+            i.contexts = browser_world::Contexts::default();
+            i.sessions.clear();
+            i.live_sessions.clear();
+            i.devtools_filter = browser_world::EventFilter::default();
+            i.open_world = Some(OpenWorld {
+                token,
+                queue: browser_world::cdp::open_world_calls().into(),
+            });
+            epoch
         };
-        self.with(move |_| {
-            poster.post(Event::ScriptDone { view: id, token, json: Ok("{}".into()) });
+        pump_open_world(&self.inner, epoch, None);
+    }
+
+    fn install_world_script(&self, world: crate::browser_js::World, source: &str, all_frames: bool, token: u64) {
+        let (poster, id, epoch, open) = {
+            let mut i = self.inner.borrow_mut();
+            let open = i.world_open;
+            if world == crate::browser_js::World::Client && !open {
+                (i.poster.clone(), i.id, i.world_epoch, false)
+            } else {
+                if world == crate::browser_js::World::Client && all_frames && i.client_sources.len() < 128 {
+                    i.client_sources.push((None, source.to_string()));
+                }
+                (i.poster.clone(), i.id, i.world_epoch, true)
+            }
+        };
+        if !open {
+            poster.post(Event::ScriptDone { view: id, token, json: Err("isolated world unavailable".into()) });
+            return;
+        }
+        let (method, params) = browser_world::cdp::install_calls(world, source);
+        let src_copy = (world == crate::browser_js::World::Client && all_frames).then(|| source.to_string());
+        let weak = Rc::downgrade(&self.inner);
+        devtools_call_in(&self.inner, None, method, &params.to_string(), move |res| {
+            let Some(inner) = weak.upgrade() else {
+                poster.post(Event::ScriptDone { view: id, token, json: res });
+                return;
+            };
+            let late_id = match &res {
+                Ok(body) => serde_json::from_str::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("identifier").and_then(serde_json::Value::as_str).map(str::to_string))
+                    .filter(|s| s.len() <= 128),
+                Err(_) => None,
+            };
+            let remove_late = {
+                let mut i = inner.borrow_mut();
+                let stale = world == crate::browser_js::World::Client && (!i.world_open || i.world_epoch != epoch);
+                if stale {
+                    late_id
+                } else {
+                    if let Some(script_id) = late_id {
+                        i.installed_scripts.push((world, script_id.clone()));
+                        if let Some(src) = src_copy.as_deref()
+                            && let Some(entry) = i.client_sources.iter_mut().find(|(sid, s)| sid.is_none() && s == src) {
+                                entry.0 = Some(script_id);
+                            }
+                    }
+                    None
+                }
+            };
+            if let Some(script_id) = remove_late {
+                devtools_call_in(&inner, None, "Page.removeScriptToEvaluateOnNewDocument", &serde_json::json!({ "identifier": script_id }).to_string(), |_| {});
+                poster.post(Event::ScriptDone { view: id, token, json: Err("isolated world unavailable".into()) });
+            } else {
+                poster.post(Event::ScriptDone { view: id, token, json: res });
+            }
         });
     }
 
-    fn install_world_script(&self, world: crate::browser_js::World, source: &str, _all_frames: bool, token: u64) {
-        let params = match world {
-            crate::browser_js::World::Client => serde_json::json!({ "source": source, "worldName": browser_world::WORLD_NAME }),
-            crate::browser_js::World::Page => serde_json::json!({ "source": source }),
-        };
-        self.devtools_call("Page.addScriptToEvaluateOnNewDocument", &params.to_string(), token);
-    }
-
     fn remove_world_script(&self, id: &str) {
-        self.devtools_call("Page.removeScriptToEvaluateOnNewDocument", &serde_json::json!({ "identifier": id }).to_string(), 0);
+        {
+            let mut i = self.inner.borrow_mut();
+            i.installed_scripts.retain(|(_, sid)| sid != id);
+            i.client_sources.retain(|(sid, _)| sid.as_deref() != Some(id));
+        }
+        devtools_call_in(&self.inner, None, "Page.removeScriptToEvaluateOnNewDocument", &serde_json::json!({ "identifier": id }).to_string(), |_| {});
     }
 
-    fn set_world_open(&self, _open: bool) {}
-
-    fn eval_in_world(&self, _frame: Option<webhost::FrameId>, _script: &str, token: u64) {
-        let (poster, id) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
+    fn set_world_open(&self, open: bool) {
+        let remove_ids = {
+            let mut i = self.inner.borrow_mut();
+            i.world_open = open;
+            if !open {
+                i.open_world = None;
+                i.client_sources.clear();
+                i.contexts = browser_world::Contexts::default();
+                for s in i.sessions.values_mut() {
+                    s.answered(Err("isolated world unavailable".into()));
+                }
+                let mut rm = Vec::new();
+                i.installed_scripts.retain(|(w, sid)| {
+                    if *w == crate::browser_js::World::Client {
+                        rm.push(sid.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                rm
+            } else {
+                Vec::new()
+            }
         };
-        poster.post(Event::ScriptDone { view: id, token, json: Err("isolated world unavailable".into()) });
+        for sid in remove_ids {
+            self.remove_world_script(&sid);
+        }
     }
 
-    fn eval_in_world_secret(&self, _frame: Option<webhost::FrameId>, _script: &crate::pwm::Secret, token: u64) {
-        let (poster, id) = {
-            let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
-        };
-        poster.post(Event::ScriptDone { view: id, token, json: Err("isolated world unavailable".into()) });
+    fn eval_in_world(&self, frame: Option<webhost::FrameId>, script: &str, token: u64) {
+        let Some((session, unique)) = world_eval_target(&self.inner, frame, token) else { return };
+        let params = browser_world::cdp::eval_world_params(&unique, script);
+        send_eval_cdp(&self.inner, session, &params.to_string(), token);
+    }
+
+    fn eval_in_world_secret(&self, frame: Option<webhost::FrameId>, script: &crate::pwm::Secret, token: u64) {
+        let Some((session, unique)) = world_eval_target(&self.inner, frame, token) else { return };
+        let params = browser_world::cdp::eval_world_params_secret(&unique, script);
+        send_eval_cdp(&self.inner, session, params.expose(), token);
+        drop(params);
     }
 
     fn eval_in_page(&self, frame: Option<webhost::PageFrameId>, script: &str, how: webhost::PageEval, token: u64) {
@@ -1757,20 +2152,14 @@ impl webhost::WebEngine for WebView {
             Some(f) => self.execute_script_in_frame(f.0, script, token),
             None if !how.await_promise && !how.allow_unsafe_eval => self.execute_script(script, token),
             None => {
-                let params = serde_json::json!({
-                    "expression": script,
-                    "awaitPromise": how.await_promise,
-                    "returnByValue": true,
-                    "userGesture": false,
-                    "allowUnsafeEvalBlockedByCSP": how.allow_unsafe_eval,
-                });
-                self.devtools_call("Runtime.evaluate", &params.to_string(), token);
+                let params = browser_world::cdp::eval_page_params(script, how);
+                send_eval_cdp(&self.inner, None, &params.to_string(), token);
             }
         }
     }
 
     fn list_frames(&self) -> Vec<webhost::FrameId> {
-        Vec::new()
+        self.inner.borrow().contexts.frames().into_iter().map(webhost::FrameId).collect()
     }
 
     fn resource_tree(&self, token: u64) {
@@ -1778,67 +2167,65 @@ impl webhost::WebEngine for WebView {
             let i = self.inner.borrow();
             (i.poster.clone(), i.id)
         };
-        poster.post(Event::ResourceTree { view: id, token, result: Err("not yet wired".into()) });
+        let params = serde_json::json!({});
+        if let Some(why) = crate::devtools::refusal("Page.getResourceTree", &params) {
+            poster.post(Event::ResourceTree { view: id, token, result: Err(why.into()) });
+            return;
+        }
+        let weak = Rc::downgrade(&self.inner);
+        devtools_call_in(&self.inner, None, "Page.getResourceTree", &params.to_string(), move |r| {
+            let result = r.and_then(|json| {
+                if json.len() > crate::devtools::MAX_TOTAL {
+                    return Err(crate::devtools::TOO_LARGE.into());
+                }
+                let frames = browser_world::cdp::resource_tree(&json)?;
+                if let Some(inner) = weak.upgrade() {
+                    inner.borrow_mut().resource_frames = resource_frame_ids(&json);
+                }
+                Ok(frames)
+            });
+            poster.post(Event::ResourceTree { view: id, token, result });
+        });
     }
 
-    fn read_frame_resource(&self, _frame: Option<webhost::FrameId>, _url: &str, _cap: usize, token: u64) {
-        let (poster, id) = {
+    fn read_frame_resource(&self, frame: Option<webhost::FrameId>, url: &str, cap: usize, token: u64) {
+        let (poster, id, frame_id) = {
             let i = self.inner.borrow();
-            (i.poster.clone(), i.id)
+            let fid = match frame {
+                None => i.resource_frames.first().and_then(|o| o.clone()),
+                Some(f) => i.resource_frames.get(f.0 as usize).and_then(|o| o.clone()),
+            };
+            (i.poster.clone(), i.id, fid)
         };
-        poster.post(Event::ResourceRead { view: id, token, result: Err("not yet wired".into()) });
+        let Some(frame_id) = frame_id else {
+            poster.post(Event::ResourceRead { view: id, token, result: Err("unknown frame".into()) });
+            return;
+        };
+        let params = crate::devtools::resource_content_params(&frame_id, url);
+        if let Some(why) = crate::devtools::refusal("Page.getResourceContent", &params) {
+            poster.post(Event::ResourceRead { view: id, token, result: Err(why.into()) });
+            return;
+        }
+        devtools_call_in(&self.inner, None, "Page.getResourceContent", &params.to_string(), move |r| {
+            let result = r.and_then(|json| browser_world::cdp::resource_body(&json, cap));
+            poster.post(Event::ResourceRead { view: id, token, result });
+        });
     }
 
     fn insert_text(&self, text: &str, token: u64) {
-        self.devtools_call("Input.insertText", &serde_json::json!({ "text": text }).to_string(), token);
+        self.devtools_post(None, "Input.insertText", &browser_world::cdp::insert_params(text).to_string(), token);
     }
 
     fn dispatch_key(&self, e: &webhost::KeyEvent, token: u64) {
-        let kind = match e.kind {
-            webhost::KeyKind::Down => "keyDown",
-            webhost::KeyKind::RawDown => "rawKeyDown",
-            webhost::KeyKind::Up => "keyUp",
-        };
-        let mut params = serde_json::json!({
-            "type": kind,
-            "key": e.key,
-            "code": e.code,
-            "windowsVirtualKeyCode": e.vk,
-            "nativeVirtualKeyCode": e.vk,
-            "modifiers": e.mods,
-        });
-        if let Some(text) = &e.text {
-            params["text"] = serde_json::json!(text);
-            params["unmodifiedText"] = serde_json::json!(text);
-        }
-        self.devtools_call("Input.dispatchKeyEvent", &params.to_string(), token);
+        self.devtools_post(None, "Input.dispatchKeyEvent", &browser_world::cdp::key_params(e).to_string(), token);
     }
 
     fn dispatch_mouse(&self, e: &webhost::MouseEvent, token: u64) {
-        let kind = match e.kind {
-            webhost::MouseKind::Pressed => "mousePressed",
-            webhost::MouseKind::Released => "mouseReleased",
-            webhost::MouseKind::Moved => "mouseMoved",
-        };
-        let button = match e.button {
-            webhost::MouseButton::None => "none",
-            webhost::MouseButton::Left => "left",
-            webhost::MouseButton::Middle => "middle",
-            webhost::MouseButton::Right => "right",
-        };
-        let params = serde_json::json!({
-            "type": kind,
-            "x": e.x,
-            "y": e.y,
-            "button": button,
-            "clickCount": e.clicks,
-            "modifiers": e.mods,
-        });
-        self.devtools_call("Input.dispatchMouseEvent", &params.to_string(), token);
+        self.devtools_post(None, "Input.dispatchMouseEvent", &browser_world::cdp::mouse_params(e).to_string(), token);
     }
 
     fn reset_navigation_history(&self) {
-        self.devtools_call(browser_world::RESET_HISTORY, "{}", 0);
+        devtools_call_in(&self.inner, None, browser_world::RESET_HISTORY, "{}", |_| {});
     }
 }
 
@@ -3117,9 +3504,10 @@ mod tests {
         w.wipe();
         assert!(w.0.iter().all(|u| *u == 0), "wiped");
         let src = include_str!("webhost_win.rs");
-        let f = &src[src.find("fn devtools_call_in(").unwrap()..src.find("pub fn take_devtools_held").unwrap()];
+        let start = src.find("\nfn devtools_call_in(").expect("devtools_call_in");
+        let f = &src[start..start + src[start..].find("\n}\n").unwrap()];
         assert!(f.contains("WideSecret::new(params_json)") && !f.contains("wide(params_json)"));
-        assert!(f.contains("self.with(move |c|"), "the closure owns the copy, so a queued call wipes it when it runs or goes with the view");
+        assert!(f.contains("with_inner(inner, move |c|"), "the closure owns the copy, so a queued call wipes it when it runs or goes with the view");
     }
     use super::*;
     use std::sync::mpsc;
@@ -3492,6 +3880,70 @@ mod tests {
         unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", "C:\\planted") };
         scrub_env();
         assert!(std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none());
+    }
+
+    #[test]
+    fn no_public_devtools_sender() {
+        let src = include_str!("webhost_win.rs");
+        let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(!live.contains("pub fn devtools_"), "no public DevTools sender or subscriber remains");
+        assert!(!live.contains("pub fn take_devtools_held"), "no public held-event drain remains");
+    }
+
+    #[test]
+    fn every_cdp_send_passes_the_allowlist() {
+        let src = include_str!("webhost_win.rs");
+        let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let sender_start = live.find("\nfn devtools_call_in(").map(|i| i + 1).or_else(|| live.find("fn devtools_call_in(")).expect("devtools_call_in");
+        let close = if live[..sender_start].ends_with('\n') || sender_start == 0 { "\n}\n" } else { "\n    }\n" };
+        let sender_end = sender_start + live[sender_start..].find(close).expect("devtools_call_in end");
+        let sender = &live[sender_start..sender_end];
+        let allow = sender.find("browser_world::method_allowed(method)").expect("allowlist check");
+        for call in ["CallDevToolsProtocolMethod(", "CallDevToolsProtocolMethodForSession("] {
+            let mut at = 0;
+            let mut count = 0;
+            while let Some(i) = live[at..].find(call) {
+                let pos = at + i;
+                assert!(pos >= sender_start && pos < sender_end, "{call} outside devtools_call_in");
+                assert!(pos - sender_start > allow, "{call} before method_allowed");
+                count += 1;
+                at = pos + call.len();
+            }
+            assert_eq!(count, 1, "expected one {call} site");
+        }
+    }
+
+    #[test]
+    fn host_reads_ask_devtools_refusal() {
+        let src = include_str!("webhost_win.rs");
+        let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let rt_start = live.find("fn resource_tree(&self").expect("resource_tree");
+        let rt = &live[rt_start..rt_start + live[rt_start..].find("\n    }\n").unwrap()];
+        assert!(rt.contains("crate::devtools::refusal(\"Page.getResourceTree\""), "resource_tree asks devtools::refusal");
+        assert!(rt.find("refusal(").unwrap() < rt.find("devtools_call_in(").unwrap(), "refusal before send");
+        assert!(rt.contains("browser_world::cdp::resource_tree(") && rt.contains("Event::ResourceTree"));
+
+        let rf_start = live.find("fn read_frame_resource(&self").expect("read_frame_resource");
+        let rf = &live[rf_start..rf_start + live[rf_start..].find("\n    }\n").unwrap()];
+        assert!(rf.contains("crate::devtools::refusal(\"Page.getResourceContent\""), "read_frame_resource asks devtools::refusal");
+        assert!(rf.find("refusal(").unwrap() < rf.find("devtools_call_in(").unwrap(), "refusal before send");
+        assert!(rf.contains("browser_world::cdp::resource_body(") && rf.contains("Event::ResourceRead"));
+    }
+
+    #[test]
+    fn late_frames_get_no_client_script_while_closed() {
+        let iframe = serde_json::json!({
+            "sessionId": "S1",
+            "targetInfo": { "targetId": "T1", "type": "iframe", "url": "https://frame.invalid/" }
+        }).to_string();
+        assert_eq!(attach_decision(&iframe, 0, true), browser_world::Attach::Frame { session: "S1".into() });
+        assert_eq!(attach_decision(&iframe, 0, false), browser_world::Attach::Resume { session: "S1".into() });
+        assert_eq!(attach_decision(&iframe, browser_world::MAX_SESSIONS, true), browser_world::Attach::Resume { session: "S1".into() });
+        let worker = serde_json::json!({
+            "sessionId": "W1",
+            "targetInfo": { "targetId": "T2", "type": "worker", "url": "https://frame.invalid/w.js" }
+        }).to_string();
+        assert_eq!(attach_decision(&worker, 0, true), browser_world::Attach::Resume { session: "W1".into() });
     }
 
     /// Preflight P3: the folder is made owner-only and protected.

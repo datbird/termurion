@@ -189,6 +189,7 @@ pub enum Attach {
 }
 
 /// The plan for one `Target.attachedToTarget` body; `live` is the child sessions the view has now.
+/// Host-side only: engines decide target attachment internally without exposing raw CDP targets.
 pub fn attached(json: &str, live: usize) -> Attach {
     let Ok(v) = serde_json::from_str::<Value>(json) else { return Attach::Ignore };
     let Some(session) = v.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256) else { return Attach::Ignore };
@@ -206,7 +207,7 @@ pub fn detach_params(session: &str) -> Value {
 }
 
 /// One child session's calls, one at a time: after a failed call only the resume still goes (the
-/// frame then has no Termurion world, but it is never left paused).
+/// frame then has no Termurion world, but it is never left paused). Host-side only.
 #[derive(Debug)]
 pub struct SessionSetup {
     session: String,
@@ -457,7 +458,7 @@ struct Held {
 /// dropped. What it keeps is held here, not queued: one wake is queued at a time and the app takes
 /// everything held when it drains it. A Created and its Destroyed that meet here cancel, a newer
 /// main-frame navigation replaces the held one, and a Cleared replaces the session's held contexts.
-/// A binding call is posted as it is (the queue's message caps apply to it).
+/// A binding call is posted as it is (the queue's message caps apply to it). Host-side only.
 #[derive(Default, Debug)]
 pub struct EventFilter {
     held: std::collections::VecDeque<Held>,
@@ -572,7 +573,7 @@ struct Ctx {
 }
 
 /// The execution contexts that are Termurion's world, keyed by session and context id (ids are per
-/// session and die with their document).
+/// session and die with their document). Host-side only.
 #[derive(Default, Debug)]
 pub struct Contexts {
     main: Option<String>,
@@ -953,14 +954,17 @@ mod tests {
     }
 
     /// Final review I4, the wiring: the host's one DevTools receiver asks the filter before it queues
-    /// anything, the app takes what is held before it routes a binding call, and the pointer table is
-    /// pushed only when the table recorded the context.
+    /// anything, and decodes held lifecycle and binding events through `cdp::world_events` inside the host.
     #[test]
     fn the_host_filters_devtools_events() {
         let host = include_str!("webhost_win.rs");
-        let sub = &host[host.find("pub fn devtools_subscribe").unwrap()..host.find("pub fn watch_frames").unwrap()];
-        assert!(sub.contains("devtools_filter.offer(") && sub.contains("Offer::Drop => i.poster.gate.note_dropped()"), "dropped before the queue");
-        assert_eq!(sub.matches("i.poster.post(").count(), 2, "a binding call or one wake, nothing else");
+        let live_host = host.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let sub = &live_host[live_host.find("fn devtools_subscribe(").unwrap()..live_host.find("pub fn watch_frames(").unwrap()];
+        assert!(sub.contains("devtools_filter.offer(") && sub.contains("gate.note_dropped()"), "dropped before the queue");
+        assert!(sub.contains("drain_held_world(") && sub.contains("handle_world_event("), "semantic host path decodes events");
+        let decode_start = live_host.find("fn handle_world_event(").expect("handle_world_event");
+        let decode = &live_host[decode_start..decode_start + live_host[decode_start..].find("\n}\n").unwrap()];
+        assert!(decode.contains("browser_world::cdp::world_events(&mut i.contexts"), "host decodes events through cdp::world_events");
         let app = include_str!("app/browser_scripts_app.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap()];
         let ev = &app[app.find("Event::DevTools { session, name, json, .. } => {").unwrap()..];
