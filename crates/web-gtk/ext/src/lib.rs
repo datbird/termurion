@@ -22,7 +22,7 @@ mod linux {
         BoundedFrameTable, ExtEvent, ExtReply, ExtResourceFrame, ExtWorld, HelperToExt,
         MAX_EVAL_SCRIPT, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_MESSAGE, MAX_RESOURCE_FRAMES,
         MAX_RESOURCES_PER_FRAME, MAX_URL, MAX_WHY, USER_MSG_NAME, WORLD_NAME, same_origin,
-        truncate_bytes,
+        truncate_bytes, wrap_eval_script,
     };
 
     const PROMISE_TIMEOUT_SECS: u32 = 8;
@@ -30,8 +30,7 @@ mod linux {
     #[derive(Clone, Copy)]
     enum FrameKind {
         Main,
-        ClientSub(u64),
-        PageSub(u64),
+        Sub(u64),
     }
 
     struct WeakFrame {
@@ -60,13 +59,48 @@ mod linux {
         }
     }
 
+    struct FrameSlot {
+        wf: WeakFrame,
+        client_seen: bool,
+        page_seen: bool,
+    }
+
+    struct FrameRef(*mut ffi::WebKitFrame);
+
+    impl FrameRef {
+        unsafe fn clone_ref(ptr: *mut ffi::WebKitFrame) -> Option<Self> {
+            if ptr.is_null() {
+                return None;
+            }
+            unsafe { ffi::g_object_ref(ptr.cast()) };
+            Some(Self(ptr))
+        }
+    }
+
+    impl Drop for FrameRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ffi::g_object_unref(self.0.cast()) };
+            }
+        }
+    }
+
+    struct StrVGuard(*mut *mut c_char);
+
+    impl Drop for StrVGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ffi::g_strfreev(self.0) };
+            }
+        }
+    }
+
     struct PageEntry {
         page: *mut ffi::WebKitWebPage,
         web_message: bool,
         main_seen: bool,
         main_frame: Option<WeakFrame>,
-        client_frames: BoundedFrameTable<WeakFrame>,
-        page_frames: BoundedFrameTable<WeakFrame>,
+        frames: BoundedFrameTable<FrameSlot>,
     }
 
     struct ExtState {
@@ -96,8 +130,9 @@ mod linux {
             if let Some(m) = entry.main_frame.take() {
                 list.push(m);
             }
-            list.extend(entry.client_frames.clear());
-            list.extend(entry.page_frames.clear());
+            for slot in entry.frames.clear() {
+                list.push(slot.wf);
+            }
             list
         });
         for wf in to_disarm {
@@ -107,9 +142,10 @@ mod linux {
 
     unsafe extern "C" fn on_frame_weak_notify(
         data: ffi::gpointer,
-        _where_the_object_was: *mut ffi::GObject,
+        where_the_object_was: *mut ffi::GObject,
     ) {
-        let (page_id, kind) = unsafe { *Box::from_raw(data as *mut (u64, FrameKind)) };
+        let token_ptr = data as *mut (u64, FrameKind);
+        let (page_id, kind) = unsafe { *Box::from_raw(token_ptr) };
         let notify_gone = STATE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let Some(st) = opt.as_mut() else {
@@ -120,24 +156,28 @@ mod linux {
             };
             match kind {
                 FrameKind::Main => {
-                    if let Some(wf) = entry.main_frame.take() {
-                        unsafe { drop(Box::from_raw(wf.token)) };
+                    if entry
+                        .main_frame
+                        .as_ref()
+                        .is_some_and(|wf| wf.token == token_ptr && wf.ptr.cast() == where_the_object_was)
+                    {
+                        let _ = entry.main_frame.take();
                     }
                     None
                 }
-                FrameKind::ClientSub(fid) => {
-                    if let Some(wf) = entry.client_frames.remove(fid) {
-                        unsafe { drop(Box::from_raw(wf.token)) };
-                        Some((entry.page, st.key, fid))
+                FrameKind::Sub(fid) => {
+                    if entry.frames.get(fid).is_some_and(|slot| {
+                        slot.wf.token == token_ptr && slot.wf.ptr.cast() == where_the_object_was
+                    }) {
+                        let slot = entry.frames.remove(fid);
+                        if slot.is_some_and(|s| s.client_seen) {
+                            Some((entry.page, st.key, fid))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
-                }
-                FrameKind::PageSub(pfid) => {
-                    if let Some(wf) = entry.page_frames.remove(pfid) {
-                        unsafe { drop(Box::from_raw(wf.token)) };
-                    }
-                    None
                 }
             }
         });
@@ -403,10 +443,8 @@ mod linux {
                 return Err("the result is too large".to_string());
             }
             let keys_ptr = unsafe { ffi::jsc_value_object_enumerate_properties(val) };
+            let _keys_guard = StrVGuard(keys_ptr);
             if let Some(e) = unsafe { take_exception_text(ctx) } {
-                if !keys_ptr.is_null() {
-                    unsafe { ffi::g_strfreev(keys_ptr) };
-                }
                 return Err(e);
             }
             let mut map = serde_json::Map::new();
@@ -420,7 +458,6 @@ mod linux {
                     idx += 1;
                     let key_str = unsafe { CStr::from_ptr(k_ptr) }.to_string_lossy().into_owned();
                     if !budget.take(key_str.len().saturating_add(3)) {
-                        unsafe { ffi::g_strfreev(keys_ptr) };
                         return Err("the result is too large".to_string());
                     }
                     let prop = unsafe { ffi::jsc_value_object_get_property(val, k_ptr) };
@@ -428,18 +465,22 @@ mod linux {
                         if !prop.is_null() {
                             unsafe { ffi::g_object_unref(prop.cast()) };
                         }
-                        unsafe { ffi::g_strfreev(keys_ptr) };
                         return Err(e);
                     }
-                    if !prop.is_null() && unsafe { ffi::jsc_value_is_undefined(prop) == 0 } {
-                        let v_res = unsafe { jsc_to_json_value(ctx, prop, depth + 1, budget) };
-                        unsafe { ffi::g_object_unref(prop.cast()) };
-                        map.insert(key_str, v_res?);
-                    } else if !prop.is_null() {
-                        unsafe { ffi::g_object_unref(prop.cast()) };
+                    if !prop.is_null() {
+                        let skip = unsafe {
+                            ffi::jsc_value_is_undefined(prop) != 0
+                                || ffi::jsc_value_is_function(prop) != 0
+                        };
+                        if skip {
+                            unsafe { ffi::g_object_unref(prop.cast()) };
+                        } else {
+                            let v_res = unsafe { jsc_to_json_value(ctx, prop, depth + 1, budget) };
+                            unsafe { ffi::g_object_unref(prop.cast()) };
+                            map.insert(key_str, v_res?);
+                        }
                     }
                 }
-                unsafe { ffi::g_strfreev(keys_ptr) };
             }
             return Ok(serde_json::Value::Object(map));
         }
@@ -458,163 +499,6 @@ mod linux {
             return Err("the result is too large".to_string());
         }
         Ok(text)
-    }
-
-    fn strip_leading_comments(script: &str) -> &str {
-        let mut rest = script;
-        loop {
-            rest = rest.trim_start();
-            if let Some(line) = rest.strip_prefix("//") {
-                match line.find(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']) {
-                    Some(end) => rest = &line[end..],
-                    None => return "",
-                }
-            } else if let Some(block) = rest.strip_prefix("/*") {
-                match block.find("*/") {
-                    Some(end) => rest = &block[end + 2..],
-                    None => return "",
-                }
-            } else {
-                return rest;
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum JsKind {
-        Empty,
-        SingleExpr,
-        AsyncBody,
-        SyncProgram,
-    }
-
-    fn starts_with_keyword(s: &str, kw: &str) -> bool {
-        let Some(rest) = s.strip_prefix(kw) else {
-            return false;
-        };
-        rest.is_empty()
-            || !rest
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-    }
-
-    fn classify_js(script: &str) -> JsKind {
-        let trimmed = strip_leading_comments(script).trim();
-        if trimmed.is_empty() {
-            return JsKind::Empty;
-        }
-        let starts_stmt = [
-            "const", "let", "var", "if", "for", "while", "do", "switch", "try", "throw", "return",
-            "function", "class",
-        ]
-        .iter()
-        .any(|kw| starts_with_keyword(trimmed, kw))
-            || trimmed.starts_with('{')
-            || (starts_with_keyword(trimmed, "async")
-                && trimmed["async".len()..]
-                    .trim_start()
-                    .starts_with("function"));
-
-        let b = trimmed.as_bytes();
-        let mut i = 0usize;
-        let mut depth = 0usize;
-        let mut has_internal_semi = false;
-        let mut has_return = false;
-        let mut has_await = false;
-        let mut quote: Option<u8> = None;
-        let mut template_stack: Vec<usize> = Vec::new();
-        while i < b.len() {
-            if let Some(q) = quote {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if q == b'`' && b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
-                    quote = None;
-                    template_stack.push(depth);
-                    depth += 1;
-                    i += 2;
-                    continue;
-                }
-                if b[i] == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if b[i] == b'/' && i + 1 < b.len() {
-                if b[i + 1] == b'/' {
-                    i += 2;
-                    while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if b[i + 1] == b'*' {
-                    i += 2;
-                    while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                        i += 1;
-                    }
-                    i = (i + 2).min(b.len());
-                    continue;
-                }
-            }
-            match b[i] {
-                b'\'' | b'"' | b'`' => {
-                    quote = Some(b[i]);
-                    i += 1;
-                }
-                b'(' | b'[' | b'{' => {
-                    depth += 1;
-                    i += 1;
-                }
-                b')' | b']' | b'}' => {
-                    if b[i] == b'}' && template_stack.last().is_some_and(|&d| d + 1 == depth) {
-                        template_stack.pop();
-                        depth -= 1;
-                        quote = Some(b'`');
-                    } else {
-                        depth = depth.saturating_sub(1);
-                    }
-                    i += 1;
-                }
-                b';' if depth == 0 => {
-                    let rest = trimmed[i + 1..].trim();
-                    if !rest.is_empty() {
-                        has_internal_semi = true;
-                    }
-                    i += 1;
-                }
-                c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
-                    let start = i;
-                    while i < b.len()
-                        && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
-                    {
-                        i += 1;
-                    }
-                    if depth == 0 {
-                        let word = &trimmed[start..i];
-                        if word == "return" {
-                            has_return = true;
-                        } else if word == "await" {
-                            has_await = true;
-                        }
-                    }
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-
-        if !starts_stmt && !has_internal_semi {
-            JsKind::SingleExpr
-        } else if has_return || has_await {
-            JsKind::AsyncBody
-        } else {
-            JsKind::SyncProgram
-        }
     }
 
     enum ReplyMode {
@@ -760,7 +644,7 @@ mod linux {
     unsafe extern "C" fn on_promise_resolve(
         args: *mut ffi::GPtrArray,
         user_data: ffi::gpointer,
-    ) -> *mut ffi::JSCValue {
+    ) {
         let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
         let val = if !args.is_null() && unsafe { (*args).len } >= 1 {
             unsafe { *(*args).pdata as *mut ffi::JSCValue }
@@ -768,19 +652,16 @@ mod linux {
             ptr::null_mut()
         };
         if let Some(pending) = cell.borrow_mut().take() {
-            let ctx = pending.ctx;
             unsafe {
                 pending.finish_with_val(val);
-                return ffi::jsc_value_new_undefined(ctx);
             }
         }
-        ptr::null_mut()
     }
 
     unsafe extern "C" fn on_promise_reject(
         args: *mut ffi::GPtrArray,
         user_data: ffi::gpointer,
-    ) -> *mut ffi::JSCValue {
+    ) {
         let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
         let val = if !args.is_null() && unsafe { (*args).len } >= 1 {
             unsafe { *(*args).pdata as *mut ffi::JSCValue }
@@ -790,19 +671,18 @@ mod linux {
         if let Some(pending) = cell.borrow_mut().take() {
             let ctx = pending.ctx;
             let why = if !val.is_null() {
-                unsafe { jsc_string_bounded(val, MAX_WHY) }
-                    .unwrap_or_else(|_| "promise rejected".to_string())
+                let res = unsafe { jsc_string_bounded(val, MAX_WHY) };
+                let _ = unsafe { take_exception_text(ctx) };
+                res.unwrap_or_else(|_| "promise rejected".to_string())
             } else {
                 "promise rejected".to_string()
             };
             pending.finish_with_err(&why);
-            let _ = ctx;
         }
-        ptr::null_mut()
     }
 
     unsafe extern "C" fn on_promise_timeout(user_data: ffi::gpointer) -> ffi::gboolean {
-        let cell = unsafe { Rc::from_raw(user_data as *const RefCell<Option<PendingReply>>) };
+        let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
         if let Some(mut pending) = cell.borrow_mut().take() {
             pending.timeout_id = 0;
             pending.finish_with_err("script timed out");
@@ -855,22 +735,7 @@ mod linux {
             }
             return false;
         }
-        let code: String = if await_promise {
-            match classify_js(script) {
-                JsKind::Empty => "null".to_string(),
-                JsKind::AsyncBody => {
-                    let stripped = strip_leading_comments(script).trim();
-                    format!("(async () => {{\n{stripped}\n}})()")
-                }
-                JsKind::SingleExpr => {
-                    let stripped = strip_leading_comments(script).trim();
-                    format!("(\n{stripped}\n)")
-                }
-                JsKind::SyncProgram => strip_leading_comments(script).trim().to_string(),
-            }
-        } else {
-            script.to_string()
-        };
+        let code = wrap_eval_script(script, await_promise);
 
         let val = unsafe {
             ffi::jsc_context_evaluate(ctx, code.as_ptr().cast(), code.len() as isize)
@@ -897,27 +762,28 @@ mod linux {
             })));
             let to_ptr = Rc::into_raw(Rc::clone(&pending));
             let timeout_id = unsafe {
-                ffi::g_timeout_add_seconds(
+                ffi::g_timeout_add_seconds_full(
+                    ffi::G_PRIORITY_DEFAULT,
                     PROMISE_TIMEOUT_SECS,
                     Some(on_promise_timeout),
                     to_ptr as ffi::gpointer,
+                    Some(drop_pending_rc),
                 )
             };
             if let Some(p) = pending.borrow_mut().as_mut() {
                 p.timeout_id = timeout_id;
             }
-            let jsc_type = unsafe { ffi::jsc_value_get_type() };
             let res_fn = unsafe {
                 ffi::jsc_value_new_function_variadic(
                     ctx,
                     ptr::null(),
                     Some(std::mem::transmute::<
-                        unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer) -> *mut ffi::JSCValue,
+                        unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer),
                         unsafe extern "C" fn(),
                     >(on_promise_resolve)),
                     Rc::into_raw(Rc::clone(&pending)) as ffi::gpointer,
                     Some(drop_pending_rc),
-                    jsc_type,
+                    ffi::G_TYPE_NONE,
                 )
             };
             let rej_fn = unsafe {
@@ -925,12 +791,12 @@ mod linux {
                     ctx,
                     ptr::null(),
                     Some(std::mem::transmute::<
-                        unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer) -> *mut ffi::JSCValue,
+                        unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer),
                         unsafe extern "C" fn(),
                     >(on_promise_reject)),
                     Rc::into_raw(Rc::clone(&pending)) as ffi::gpointer,
                     Some(drop_pending_rc),
-                    jsc_type,
+                    ffi::G_TYPE_NONE,
                 )
             };
             let mut params = [res_fn, rej_fn];
@@ -987,7 +853,7 @@ mod linux {
     unsafe extern "C" fn on_bridge_call(
         args: *mut ffi::GPtrArray,
         user_data: ffi::gpointer,
-    ) -> *mut ffi::JSCValue {
+    ) {
         let cb = unsafe { &*(user_data as *const BridgeCallbackData) };
         let first_arg = if !args.is_null() && unsafe { (*args).len } >= 1 {
             unsafe { *(*args).pdata as *mut ffi::JSCValue }
@@ -1023,11 +889,12 @@ mod linux {
                 }
                 let (frame_id, is_main, frame_ptr) = match cb.kind {
                     FrameKind::Main => (0u64, true, entry.main_frame.as_ref().map(|w| w.ptr)?),
-                    FrameKind::ClientSub(fid) => {
-                        (fid, false, entry.client_frames.get(fid).map(|w| w.ptr)?)
-                    }
-                    FrameKind::PageSub(pfid) => {
-                        (pfid, false, entry.page_frames.get(pfid).map(|w| w.ptr)?)
+                    FrameKind::Sub(fid) => {
+                        let slot = entry.frames.get(fid)?;
+                        if cb.world == ExtWorld::Client && !slot.client_seen {
+                            return None;
+                        }
+                        (fid, false, slot.wf.ptr)
                     }
                 };
                 let uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(frame_ptr)) };
@@ -1047,12 +914,6 @@ mod linux {
                 unsafe { send_event_to_view(page, &key, &ev) };
             }
         }
-
-        if !ctx.is_null() {
-            unsafe { ffi::jsc_value_new_undefined(ctx) }
-        } else {
-            ptr::null_mut()
-        }
     }
 
     unsafe fn install_client_fn(
@@ -1060,7 +921,6 @@ mod linux {
         page_id: u64,
         kind: FrameKind,
     ) {
-        let jsc_type = unsafe { ffi::jsc_value_get_type() };
         let data = Box::into_raw(Box::new(BridgeCallbackData {
             page_id,
             world: ExtWorld::Client,
@@ -1071,12 +931,12 @@ mod linux {
                 ctx,
                 c"__termurionClient".as_ptr(),
                 Some(std::mem::transmute::<
-                    unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer) -> *mut ffi::JSCValue,
+                    unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer),
                     unsafe extern "C" fn(),
                 >(on_bridge_call)),
                 data.cast(),
                 Some(drop_bridge_data),
-                jsc_type,
+                ffi::G_TYPE_NONE,
             )
         };
         unsafe {
@@ -1092,6 +952,7 @@ mod linux {
     ) {
         let global = unsafe { ffi::jsc_context_get_global_object(ctx) };
         if global.is_null() {
+            let _ = unsafe { take_exception_text(ctx) };
             return;
         }
         let webkit = unsafe {
@@ -1121,7 +982,6 @@ mod linux {
             }
         };
         let handler = unsafe { ffi::jsc_value_new_object(ctx, ptr::null_mut(), ptr::null_mut()) };
-        let jsc_type = unsafe { ffi::jsc_value_get_type() };
         let data = Box::into_raw(Box::new(BridgeCallbackData {
             page_id,
             world: ExtWorld::Page,
@@ -1132,12 +992,12 @@ mod linux {
                 ctx,
                 c"postMessage".as_ptr(),
                 Some(std::mem::transmute::<
-                    unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer) -> *mut ffi::JSCValue,
+                    unsafe extern "C" fn(*mut ffi::GPtrArray, ffi::gpointer),
                     unsafe extern "C" fn(),
                 >(on_bridge_call)),
                 data.cast(),
                 Some(drop_bridge_data),
-                jsc_type,
+                ffi::G_TYPE_NONE,
             )
         };
         unsafe {
@@ -1148,6 +1008,7 @@ mod linux {
             ffi::g_object_unref(handlers.cast());
             ffi::g_object_unref(webkit.cast());
             ffi::g_object_unref(global.cast());
+            let _ = take_exception_text(ctx);
         }
     }
 
@@ -1165,8 +1026,7 @@ mod linux {
                     web_message: false,
                     main_seen: false,
                     main_frame: None,
-                    client_frames: BoundedFrameTable::new(),
-                    page_frames: BoundedFrameTable::new(),
+                    frames: BoundedFrameTable::new(),
                 },
             );
         }
@@ -1186,13 +1046,14 @@ mod linux {
             let entry = st.pages.get_mut(&page_id)?;
 
             if is_main {
-                let had_prev = entry.main_seen || entry.client_frames.len() > 0;
+                let had_prev = entry.main_seen || entry.frames.len() > 0;
                 let mut to_disarm = Vec::new();
                 if let Some(old_main) = entry.main_frame.take() {
                     to_disarm.push(old_main);
                 }
-                to_disarm.extend(entry.client_frames.clear());
-                to_disarm.extend(entry.page_frames.clear());
+                for slot in entry.frames.clear() {
+                    to_disarm.push(slot.wf);
+                }
                 entry.main_seen = true;
                 entry.main_frame = Some(unsafe { WeakFrame::new(page_id, FrameKind::Main, frame) });
                 Some((
@@ -1200,6 +1061,7 @@ mod linux {
                     client_world,
                     key,
                     had_prev,
+                    None,
                     to_disarm,
                     FrameKind::Main,
                     0u64,
@@ -1207,27 +1069,50 @@ mod linux {
             } else {
                 let mut to_disarm = Vec::new();
                 let mut existing_id = None;
-                for (&id, wf) in entry.client_frames.iter() {
-                    if wf.ptr == frame {
+                for (&id, slot) in entry.frames.iter() {
+                    if slot.wf.ptr == frame {
                         existing_id = Some(id);
                         break;
                     }
                 }
-                if let Some(old_id) = existing_id
-                    && let Some(old_wf) = entry.client_frames.remove(old_id)
-                {
-                    to_disarm.push(old_wf);
-                }
-                let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::ClientSub(0))));
-                let Some(fid) = entry.client_frames.insert(WeakFrame {
-                    ptr: frame,
-                    token: dummy_token,
+                let replaced_id = if let Some(old_id) = existing_id {
+                    let already_client = entry.frames.get(old_id).is_some_and(|s| s.client_seen);
+                    if !already_client {
+                        if let Some(slot) = entry.frames.get_mut(old_id) {
+                            slot.client_seen = true;
+                        }
+                        return Some((
+                            page_id,
+                            client_world,
+                            key,
+                            false,
+                            None,
+                            Vec::new(),
+                            FrameKind::Sub(old_id),
+                            old_id,
+                        ));
+                    }
+                    if let Some(old_slot) = entry.frames.remove(old_id) {
+                        to_disarm.push(old_slot.wf);
+                    }
+                    Some(old_id)
+                } else {
+                    None
+                };
+                let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
+                let Some(fid) = entry.frames.insert(FrameSlot {
+                    wf: WeakFrame {
+                        ptr: frame,
+                        token: dummy_token,
+                    },
+                    client_seen: true,
+                    page_seen: false,
                 }) else {
                     unsafe { drop(Box::from_raw(dummy_token)) };
                     return None;
                 };
                 unsafe {
-                    (*dummy_token).1 = FrameKind::ClientSub(fid);
+                    (*dummy_token).1 = FrameKind::Sub(fid);
                     ffi::g_object_weak_ref(
                         frame.cast(),
                         Some(on_frame_weak_notify),
@@ -1239,14 +1124,17 @@ mod linux {
                     client_world,
                     key,
                     false,
+                    replaced_id,
                     to_disarm,
-                    FrameKind::ClientSub(fid),
+                    FrameKind::Sub(fid),
                     fid,
                 ))
             }
         });
 
-        let Some((page_id, client_world, key, had_prev, to_disarm, kind, fid)) = setup_res else {
+        let Some((page_id, client_world, key, had_prev, replaced_id, to_disarm, kind, fid)) =
+            setup_res
+        else {
             return;
         };
 
@@ -1264,6 +1152,9 @@ mod linux {
 
         if had_prev {
             unsafe { send_event_to_view(page, &key, &ExtEvent::WorldReset {}) };
+        }
+        if let Some(old_id) = replaced_id {
+            unsafe { send_event_to_view(page, &key, &ExtEvent::FrameGone { frame: old_id }) };
         }
         unsafe {
             send_event_to_view(
@@ -1303,6 +1194,7 @@ mod linux {
         let res = STATE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let st = opt.as_mut()?;
+            let key = st.key;
             let page_id = unsafe { ensure_page_entry(st, page) };
             let entry = st.pages.get_mut(&page_id)?;
             if !entry.web_message {
@@ -1312,41 +1204,86 @@ mod linux {
                 if entry.main_frame.is_none() {
                     entry.main_frame = Some(unsafe { WeakFrame::new(page_id, FrameKind::Main, frame) });
                 }
-                Some((page_id, FrameKind::Main))
+                Some((page_id, FrameKind::Main, None, None, key))
             } else {
                 let mut existing_id = None;
-                for (&id, wf) in entry.page_frames.iter() {
-                    if wf.ptr == frame {
+                for (&id, slot) in entry.frames.iter() {
+                    if slot.wf.ptr == frame {
                         existing_id = Some(id);
                         break;
                     }
                 }
-                if let Some(pfid) = existing_id {
-                    Some((page_id, FrameKind::PageSub(pfid)))
-                } else {
-                    let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::PageSub(0))));
-                    let Some(pfid) = entry.page_frames.insert(WeakFrame {
-                        ptr: frame,
-                        token: dummy_token,
+                if let Some(fid) = existing_id {
+                    let already_page = entry.frames.get(fid).is_some_and(|s| s.page_seen);
+                    if !already_page {
+                        if let Some(slot) = entry.frames.get_mut(fid) {
+                            slot.page_seen = true;
+                        }
+                        return Some((page_id, FrameKind::Sub(fid), None, None, key));
+                    }
+                    let old_slot = entry.frames.remove(fid)?;
+                    let gone_id = old_slot.client_seen.then_some(fid);
+                    let to_disarm = Some(old_slot.wf);
+                    let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
+                    let Some(new_fid) = entry.frames.insert(FrameSlot {
+                        wf: WeakFrame {
+                            ptr: frame,
+                            token: dummy_token,
+                        },
+                        client_seen: false,
+                        page_seen: true,
                     }) else {
-                        unsafe { drop(Box::from_raw(dummy_token)) };
+                        unsafe {
+                            drop(Box::from_raw(dummy_token));
+                            if let Some(wf) = to_disarm {
+                                wf.disarm_and_free();
+                            }
+                        }
                         return None;
                     };
                     unsafe {
-                        (*dummy_token).1 = FrameKind::PageSub(pfid);
+                        (*dummy_token).1 = FrameKind::Sub(new_fid);
                         ffi::g_object_weak_ref(
                             frame.cast(),
                             Some(on_frame_weak_notify),
                             dummy_token.cast(),
                         );
                     }
-                    Some((page_id, FrameKind::PageSub(pfid)))
+                    Some((page_id, FrameKind::Sub(new_fid), to_disarm, gone_id, key))
+                } else {
+                    let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
+                    let Some(fid) = entry.frames.insert(FrameSlot {
+                        wf: WeakFrame {
+                            ptr: frame,
+                            token: dummy_token,
+                        },
+                        client_seen: false,
+                        page_seen: true,
+                    }) else {
+                        unsafe { drop(Box::from_raw(dummy_token)) };
+                        return None;
+                    };
+                    unsafe {
+                        (*dummy_token).1 = FrameKind::Sub(fid);
+                        ffi::g_object_weak_ref(
+                            frame.cast(),
+                            Some(on_frame_weak_notify),
+                            dummy_token.cast(),
+                        );
+                    }
+                    Some((page_id, FrameKind::Sub(fid), None, None, key))
                 }
             }
         });
-        let Some((page_id, kind)) = res else {
+        let Some((page_id, kind, to_disarm, gone_id, key)) = res else {
             return;
         };
+        if let Some(wf) = to_disarm {
+            unsafe { wf.disarm_and_free() };
+        }
+        if let Some(old_id) = gone_id {
+            unsafe { send_event_to_view(page, &key, &ExtEvent::FrameGone { frame: old_id }) };
+        }
         let ctx = unsafe { ffi::webkit_frame_get_js_context(frame) };
         if !ctx.is_null() {
             unsafe {
@@ -1499,28 +1436,41 @@ mod linux {
 
         match req {
             HelperToExt::Config { web_message } => {
-                let main_frame_ptr = STATE.with(|cell| {
+                let frame_targets = STATE.with(|cell| {
                     let mut opt = cell.borrow_mut();
-                    let st = opt.as_mut()?;
+                    let Some(st) = opt.as_mut() else {
+                        return Vec::new();
+                    };
                     let pid = unsafe { ensure_page_entry(st, page) };
-                    let entry = st.pages.get_mut(&pid)?;
+                    let Some(entry) = st.pages.get_mut(&pid) else {
+                        return Vec::new();
+                    };
                     entry.web_message = web_message;
-                    if web_message {
-                        let mf = entry
-                            .main_frame
-                            .as_ref()
-                            .map(|w| w.ptr)
-                            .unwrap_or_else(|| unsafe { ffi::webkit_web_page_get_main_frame(page) });
-                        (!mf.is_null()).then_some(mf)
-                    } else {
-                        None
+                    if !web_message {
+                        return Vec::new();
                     }
+                    let mut list = Vec::new();
+                    let mf = entry
+                        .main_frame
+                        .as_ref()
+                        .map(|w| w.ptr)
+                        .unwrap_or_else(|| unsafe { ffi::webkit_web_page_get_main_frame(page) });
+                    if let Some(fref) = unsafe { FrameRef::clone_ref(mf) } {
+                        list.push((FrameKind::Main, fref));
+                    }
+                    for (&fid, slot) in entry.frames.iter_mut() {
+                        if let Some(fref) = unsafe { FrameRef::clone_ref(slot.wf.ptr) } {
+                            slot.page_seen = true;
+                            list.push((FrameKind::Sub(fid), fref));
+                        }
+                    }
+                    list
                 });
-                if let Some(mf) = main_frame_ptr {
-                    let ctx = unsafe { ffi::webkit_frame_get_js_context(mf) };
+                for (kind, fref) in frame_targets {
+                    let ctx = unsafe { ffi::webkit_frame_get_js_context(fref.0) };
                     if !ctx.is_null() {
                         unsafe {
-                            install_page_bridge(ctx, page_id, FrameKind::Main);
+                            install_page_bridge(ctx, page_id, kind);
                             ffi::g_object_unref(ctx.cast());
                         }
                     }
@@ -1530,8 +1480,8 @@ mod linux {
             }
             HelperToExt::OpenWorld => {
                 let main_frame = unsafe { ffi::webkit_web_page_get_main_frame(page) };
-                if !main_frame.is_null() {
-                    unsafe { setup_client_frame(page, main_frame) };
+                if let Some(fref) = unsafe { FrameRef::clone_ref(main_frame) } {
+                    unsafe { setup_client_frame(page, fref.0) };
                 }
                 unsafe { reply_json(msg, &key, &ExtReply::Ok) };
                 ffi::TRUE
@@ -1556,16 +1506,16 @@ mod linux {
                                 let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
                                 (!mf.is_null()).then_some(mf)
                             })?,
-                        (ExtWorld::Client, Some(fid)) => entry.client_frames.get(fid)?.ptr,
-                        (ExtWorld::Page, Some(pfid)) => entry
-                            .client_frames
-                            .get(pfid)
-                            .or_else(|| entry.page_frames.get(pfid))?
-                            .ptr,
+                        (ExtWorld::Client, Some(fid)) => {
+                            let slot = entry.frames.get(fid)?;
+                            slot.client_seen.then_some(slot.wf.ptr)?
+                        }
+                        (ExtWorld::Page, Some(fid)) => entry.frames.get(fid)?.wf.ptr,
                     };
-                    Some((frame_ptr, st.client_world))
+                    let fref = unsafe { FrameRef::clone_ref(frame_ptr) }?;
+                    Some((fref, st.client_world))
                 });
-                let Some((frame_ptr, client_world)) = target else {
+                let Some((fref, client_world)) = target else {
                     unsafe {
                         reply_json(
                             msg,
@@ -1579,9 +1529,9 @@ mod linux {
                 };
                 let ctx = match world {
                     ExtWorld::Client => unsafe {
-                        ffi::webkit_frame_get_js_context_for_script_world(frame_ptr, client_world)
+                        ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
                     },
-                    ExtWorld::Page => unsafe { ffi::webkit_frame_get_js_context(frame_ptr) },
+                    ExtWorld::Page => unsafe { ffi::webkit_frame_get_js_context(fref.0) },
                 };
                 if ctx.is_null() {
                     unsafe {
@@ -1610,7 +1560,7 @@ mod linux {
                 ffi::TRUE
             }
             HelperToExt::Resources => {
-                let targets: Option<(Vec<(Option<u64>, *mut ffi::WebKitFrame)>, *mut ffi::WebKitScriptWorld)> =
+                let targets: Option<(Vec<(Option<u64>, FrameRef)>, *mut ffi::WebKitScriptWorld)> =
                     STATE.with(|cell| {
                         let opt = cell.borrow();
                         let st = opt.as_ref()?;
@@ -1624,14 +1574,21 @@ mod linux {
                                 let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
                                 (!mf.is_null()).then_some(mf)
                             });
-                        if let Some(mp) = main_ptr {
-                            out.push((None, mp));
+                        if let Some(mp) = main_ptr
+                            && let Some(fref) = unsafe { FrameRef::clone_ref(mp) }
+                        {
+                            out.push((None, fref));
                         }
-                        for (&fid, wf) in entry.client_frames.iter() {
+                        for (&fid, slot) in entry.frames.iter() {
+                            if !slot.client_seen {
+                                continue;
+                            }
                             if out.len() >= MAX_RESOURCE_FRAMES {
                                 break;
                             }
-                            out.push((Some(fid), wf.ptr));
+                            if let Some(fref) = unsafe { FrameRef::clone_ref(slot.wf.ptr) } {
+                                out.push((Some(fid), fref));
+                            }
                         }
                         Some((out, st.client_world))
                     });
@@ -1648,15 +1605,15 @@ mod linux {
                     return ffi::TRUE;
                 };
                 let mut frames = Vec::new();
-                for (fid, fptr) in targets {
-                    let fallback = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fptr)) };
+                for (fid, fref) in &targets {
+                    let fallback = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fref.0)) };
                     let ctx = unsafe {
-                        ffi::webkit_frame_get_js_context_for_script_world(fptr, client_world)
+                        ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
                     };
                     if ctx.is_null() {
                         continue;
                     }
-                    let res = collect_frame_resources(ctx, fid, &fallback);
+                    let res = collect_frame_resources(ctx, *fid, &fallback);
                     unsafe { ffi::g_object_unref(ctx.cast()) };
                     match res {
                         Ok(fr) => frames.push(fr),
@@ -1696,11 +1653,15 @@ mod linux {
                                 let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
                                 (!mf.is_null()).then_some(mf)
                             })?,
-                        Some(fid) => entry.client_frames.get(fid)?.ptr,
+                        Some(fid) => {
+                            let slot = entry.frames.get(fid)?;
+                            slot.client_seen.then_some(slot.wf.ptr)?
+                        }
                     };
-                    Some((frame_ptr, st.client_world))
+                    let fref = unsafe { FrameRef::clone_ref(frame_ptr) }?;
+                    Some((fref, st.client_world))
                 });
-                let Some((frame_ptr, client_world)) = target else {
+                let Some((fref, client_world)) = target else {
                     unsafe {
                         reply_json(
                             msg,
@@ -1712,7 +1673,7 @@ mod linux {
                     }
                     return ffi::TRUE;
                 };
-                let frame_uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(frame_ptr)) };
+                let frame_uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fref.0)) };
                 if !same_origin(&frame_uri, &url) {
                     unsafe {
                         reply_json(
@@ -1726,7 +1687,7 @@ mod linux {
                     return ffi::TRUE;
                 }
                 let ctx = unsafe {
-                    ffi::webkit_frame_get_js_context_for_script_world(frame_ptr, client_world)
+                    ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
                 };
                 if ctx.is_null() {
                     unsafe {
@@ -1769,11 +1730,36 @@ mod linux {
                      if (finalUrl.origin === 'null' || finalUrl.origin !== location.origin) {{\n\
                          return {{ error: 'cross-origin redirect refused' }};\n\
                      }}\n\
-                     const buf = await resp.arrayBuffer();\n\
-                     if (buf.byteLength > {cap}) {{\n\
-                         return {{ error: 'the resource is too large' }};\n\
+                     if (!resp.body) {{\n\
+                         const buf = await resp.arrayBuffer();\n\
+                         if (buf.byteLength > {cap}) {{\n\
+                             return {{ error: 'the resource is too large' }};\n\
+                         }}\n\
+                         return new Uint8Array(buf);\n\
                      }}\n\
-                     return new Uint8Array(buf);"
+                     const reader = resp.body.getReader();\n\
+                     const chunks = [];\n\
+                     let total = 0;\n\
+                     while (true) {{\n\
+                         const step = await reader.read();\n\
+                         if (step.done) break;\n\
+                         const chunk = step.value;\n\
+                         if (chunk) {{\n\
+                             if (chunk.byteLength > {cap} - total) {{\n\
+                                 try {{ await reader.cancel(); }} catch (_e) {{}}\n\
+                                 return {{ error: 'the resource is too large' }};\n\
+                             }}\n\
+                             total += chunk.byteLength;\n\
+                             chunks.push(chunk);\n\
+                         }}\n\
+                     }}\n\
+                     const out = new Uint8Array(total);\n\
+                     let off = 0;\n\
+                     for (let i = 0; i < chunks.length; i++) {{\n\
+                         out.set(chunks[i], off);\n\
+                         off += chunks[i].byteLength;\n\
+                     }}\n\
+                     return out;"
                 );
                 unsafe {
                     evaluate_in_ctx(

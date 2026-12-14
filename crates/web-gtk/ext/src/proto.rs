@@ -287,6 +287,10 @@ impl<T> BoundedFrameTable<T> {
         self.frames.get(&id)
     }
 
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut T> {
+        self.frames.get_mut(&id)
+    }
+
     pub fn remove(&mut self, id: u64) -> Option<T> {
         self.frames.remove(&id)
     }
@@ -301,5 +305,191 @@ impl<T> BoundedFrameTable<T> {
 
     pub fn iter(&self) -> impl Iterator<Item = (&u64, &T)> {
         self.frames.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut T)> {
+        self.frames.iter_mut()
+    }
+}
+
+pub fn strip_leading_comments(script: &str) -> &str {
+    let mut rest = script;
+    loop {
+        rest = rest.trim_start();
+        if let Some(line) = rest.strip_prefix("//") {
+            match line.find(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']) {
+                Some(end) => rest = &line[end..],
+                None => return "",
+            }
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            match block.find("*/") {
+                Some(end) => rest = &block[end + 2..],
+                None => return "",
+            }
+        } else {
+            return rest;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JsKind {
+    Empty,
+    SingleExpr { has_await: bool },
+    AsyncBody,
+    SyncProgram,
+}
+
+fn starts_with_keyword(s: &str, kw: &str) -> bool {
+    let Some(rest) = s.strip_prefix(kw) else {
+        return false;
+    };
+    rest.is_empty()
+        || !rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+pub fn classify_js(script: &str) -> JsKind {
+    let trimmed = strip_leading_comments(script).trim();
+    if trimmed.is_empty() {
+        return JsKind::Empty;
+    }
+    let starts_stmt = [
+        "const", "let", "var", "if", "for", "while", "do", "switch", "try", "throw", "return",
+        "function", "class",
+    ]
+    .iter()
+    .any(|kw| starts_with_keyword(trimmed, kw))
+        || trimmed.starts_with('{')
+        || (starts_with_keyword(trimmed, "async")
+            && trimmed["async".len()..]
+                .trim_start()
+                .starts_with("function"));
+
+    let b = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut template_stack: Vec<usize> = Vec::new();
+    let mut has_return = false;
+    let mut has_await = false;
+    let mut has_internal_semi = false;
+
+    while i < b.len() {
+        if let Some(q) = quote {
+            if b[i] == b'\\' {
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            if q == b'`' && b[i] == b'$' && i + 1 < b.len() && b[i + 1] == b'{' {
+                template_stack.push(depth);
+                depth += 1;
+                quote = None;
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() {
+            if b[i + 1] == b'/' {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                continue;
+            }
+        }
+        match b[i] {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b[i]);
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if b[i] == b'}' && template_stack.last().is_some_and(|&d| d + 1 == depth) {
+                    template_stack.pop();
+                    depth -= 1;
+                    quote = Some(b'`');
+                } else {
+                    depth = depth.saturating_sub(1);
+                }
+                i += 1;
+            }
+            b';' if depth == 0 => {
+                let rest = trimmed[i + 1..].trim();
+                if !rest.is_empty() {
+                    has_internal_semi = true;
+                }
+                i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+                let start = i;
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$')
+                {
+                    i += 1;
+                }
+                if depth == 0 {
+                    let word = &trimmed[start..i];
+                    if word == "return" {
+                        has_return = true;
+                    } else if word == "await" {
+                        has_await = true;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if !starts_stmt && !has_internal_semi {
+        JsKind::SingleExpr { has_await }
+    } else if has_return || has_await {
+        JsKind::AsyncBody
+    } else {
+        JsKind::SyncProgram
+    }
+}
+
+pub fn wrap_eval_script(script: &str, await_promise: bool) -> String {
+    if !await_promise {
+        return script.to_string();
+    }
+    match classify_js(script) {
+        JsKind::Empty => "null".to_string(),
+        JsKind::AsyncBody => {
+            let stripped = strip_leading_comments(script).trim();
+            format!("(async () => {{\n{stripped}\n}})()")
+        }
+        JsKind::SingleExpr { .. } => {
+            let expr = strip_leading_comments(script)
+                .trim()
+                .trim_end_matches(|c: char| c == ';' || c.is_ascii_whitespace());
+            if expr.is_empty() {
+                "null".to_string()
+            } else {
+                format!("(async () => {{\nreturn (\n{expr}\n);\n}})()")
+            }
+        }
+        JsKind::SyncProgram => strip_leading_comments(script).trim().to_string(),
     }
 }

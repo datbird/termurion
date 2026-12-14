@@ -2587,6 +2587,360 @@ mod linux {
         res
     }
 
+    fn start_multi_http(
+        handler: impl Fn(&str) -> (u16, String, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+    ) -> Result<(String, Arc<AtomicBool>, std::thread::JoinHandle<()>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        listener.set_nonblocking(true).ok();
+        let port = listener.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let handler = Arc::new(handler);
+        let handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let (status, mime, headers, body) = handler(path);
+                        let reason = match status {
+                            200 => "OK",
+                            302 => "Found",
+                            404 => "Not Found",
+                            _ => "Status",
+                        };
+                        let mut hdr = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            body.len()
+                        );
+                        for (k, v) in headers {
+                            hdr.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        hdr.push_str("\r\n");
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&body);
+                        let _ = s.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok((format!("http://127.0.0.1:{port}/"), stop, handle))
+    }
+
+    fn test_dynamic_iframe_removal_triggers_frame_gone() -> Result<(), String> {
+        let (base_url, stop, srv) = start_multi_http(|path| match path {
+            "/" => (
+                200,
+                "text/html; charset=utf-8".into(),
+                Vec::new(),
+                b"<!doctype html><html><head><title>dyn</title></head><body><p>main</p></body></html>".to_vec(),
+            ),
+            "/sub1" => (
+                200,
+                "text/html; charset=utf-8".into(),
+                Vec::new(),
+                b"<!doctype html><html><body>sub1</body></html>".to_vec(),
+            ),
+            "/sub2" => (
+                200,
+                "text/html; charset=utf-8".into(),
+                Vec::new(),
+                b"<!doctype html><html><body>sub2</body></html>".to_vec(),
+            ),
+            _ => (404, "text/plain".into(), Vec::new(), b"not found".to_vec()),
+        })?;
+        let res = (|| {
+            let h = HelperProc::spawn()?;
+            h.handshake()?;
+            setup_env_and_view(&h, 1, ViewSetupWire { web_message: true, ..Default::default() })?;
+            let mut lh = LiveWorldHarness::new(h, 1);
+            lh.drive_setup(&["globalThis.__dynTag = location.pathname;"])?;
+            lh.main_ready = false;
+            lh.navigated_ok = false;
+            lh.world_frames.clear();
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: 0,
+                op: Op::Navigate { url: base_url.clone() },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.main_ready && s.navigated_ok)?;
+
+            // Add dynamic iframe /sub1.
+            let sub1 = format!("{base_url}sub1");
+            let sub2 = format!("{base_url}sub2");
+            let add_js = format!(
+                "(() => {{ const f = document.createElement('iframe'); f.id = 'dyn'; f.src = {sub1_lit}; document.body.appendChild(f); return 'added'; }})()",
+                sub1_lit = serde_json::to_string(&sub1).unwrap()
+            );
+            lh.eval_page(&add_js)?;
+            lh.pump_until(Duration::from_secs(5), |s| !s.world_frames.is_empty())?;
+            let fid1 = lh.world_frames[0];
+            if lh.eval_world(Some(fid1), "globalThis.__dynTag")? != "\"/sub1\"" {
+                return Err("sub1 tag mismatch".to_string());
+            }
+
+            // Navigate same iframe element to /sub2: old fid1 must become dead and new fid2 must appear.
+            let nav_js = format!(
+                "document.getElementById('dyn').src = {sub2_lit};",
+                sub2_lit = serde_json::to_string(&sub2).unwrap()
+            );
+            lh.eval_page(&nav_js)?;
+            lh.pump_until(Duration::from_secs(5), |s| {
+                !s.world_frames.contains(&fid1) && !s.world_frames.is_empty()
+            })?;
+            let fid2 = lh.world_frames[0];
+            if fid2 == fid1 {
+                return Err("expected fresh frame id after subframe navigation".to_string());
+            }
+            if lh.eval_world(Some(fid2), "globalThis.__dynTag")? != "\"/sub2\"" {
+                return Err("sub2 tag mismatch".to_string());
+            }
+
+            // Remove the iframe and pressure JS objects / navigate main frame to ensure clean finalization without double-free.
+            lh.eval_page("document.getElementById('dyn').remove();")?;
+            lh.main_ready = false;
+            lh.navigated_ok = false;
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: 0,
+                op: Op::Navigate { url: base_url },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.main_ready && s.navigated_ok && !s.world_frames.contains(&fid2))?;
+            if lh.eval_world(Some(fid1), "1").is_ok() || lh.eval_world(Some(fid2), "1").is_ok() {
+                return Err("removed iframe ids remained valid".to_string());
+            }
+
+            lh.h.send_msg(&ToHelper::Quit)?;
+            let code = lh.h.wait_exit(Duration::from_secs(3))?;
+            if code != 0 {
+                return Err(format!("expected exit 0, got {code}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_world_open_false_blocks_non_canary_install_and_messages() -> Result<(), String> {
+        let (url, stop, srv) = start_test_http(hostile_html_doc("<p>b11</p>"))?;
+        let res = (|| {
+            let h = HelperProc::spawn()?;
+            h.handshake()?;
+            setup_env_and_view(&h, 1, ViewSetupWire { web_message: true, ..Default::default() })?;
+            let mut lh = LiveWorldHarness::new(h, 1);
+
+            if lh.call_script(Op::OpenWorld)? != "{}" {
+                return Err("OpenWorld failed".to_string());
+            }
+            lh.call_script(Op::InstallWorldScript {
+                world: WorldWire::Client,
+                source: PayloadWire::Inline { text: CANARY_JS.to_string() },
+                all_frames: true,
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.main_ready)?;
+
+            // Install non-canary secret/client script while world_open is still false.
+            let pre = lh.call_script(Op::InstallWorldScript {
+                world: WorldWire::Client,
+                source: PayloadWire::Inline {
+                    text: "globalThis.__earlySecret = 'leaked'; globalThis.__termurionClient('pre-open');".to_string(),
+                },
+                all_frames: true,
+            })?;
+            let parsed: serde_json::Value = serde_json::from_str(&pre).map_err(|e| format!("pre json: {e}"))?;
+            if parsed.get("id").and_then(|v| v.as_str()).is_none() {
+                return Err(format!("expected script id in {pre}"));
+            }
+
+            // Must NOT have evaluated on current document while world_open == false.
+            if lh.eval_world(None, "typeof globalThis.__earlySecret")? != "\"undefined\"" {
+                return Err("non-canary script evaluated while world_open=false".to_string());
+            }
+
+            // Client-world messages while world_open == false must be dropped.
+            lh.eval_world(None, "globalThis.__termurionClient('blocked-while-closed')")?;
+            let _ = lh.pump_until(Duration::from_millis(200), |_| false);
+            if !lh.world_messages.is_empty() {
+                return Err(format!("client message leaked while world_open=false: {:?}", lh.world_messages));
+            }
+
+            // Open world, then navigate: UserScript runs on document start and message arrives.
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: 0,
+                op: Op::SetWorldOpen { open: true },
+            })?;
+            lh.main_ready = false;
+            lh.navigated_ok = false;
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: 0,
+                op: Op::Navigate { url },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.main_ready && s.navigated_ok)?;
+            lh.pump_until(Duration::from_secs(3), |s| {
+                s.world_messages.iter().any(|(_, _, p)| p == "pre-open")
+            })?;
+            if lh.eval_world(None, "globalThis.__earlySecret")? != "\"leaked\"" {
+                return Err("installed client script did not run after SetWorldOpen + Navigate".to_string());
+            }
+
+            lh.h.send_msg(&ToHelper::Quit)?;
+            let code = lh.h.wait_exit(Duration::from_secs(3))?;
+            if code != 0 {
+                return Err(format!("expected exit 0, got {code}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_fetch_subresource_enforces_same_origin_and_cap() -> Result<(), String> {
+        let (other_url, stop_o, srv_o) = start_multi_http(|path| match path {
+            "/secret" => (200, "text/plain".into(), Vec::new(), b"cross-origin-secret".to_vec()),
+            _ => (404, "text/plain".into(), Vec::new(), b"nope".to_vec()),
+        })?;
+        let secret_url = format!("{other_url}secret");
+        let secret_target = secret_url.clone();
+        let big_body = vec![b'B'; 32 * 1024];
+        let big_clone = big_body.clone();
+        let css_body = b"body { color: rgb(1, 2, 3); }\n";
+        let (main_url, stop_m, srv_m) = start_multi_http(move |path| match path {
+            "/" => (
+                200,
+                "text/html; charset=utf-8".into(),
+                Vec::new(),
+                b"<!doctype html><html><head><link rel=\"stylesheet\" href=\"/style.css\"></head><body><p>ok</p></body></html>".to_vec(),
+            ),
+            "/style.css" => (200, "text/css".into(), Vec::new(), css_body.to_vec()),
+            "/big.bin" => (200, "application/octet-stream".into(), Vec::new(), big_clone.clone()),
+            "/redir" => (
+                302,
+                "text/plain".into(),
+                vec![("Location".into(), secret_target.clone())],
+                Vec::new(),
+            ),
+            _ => (404, "text/plain".into(), Vec::new(), b"missing".to_vec()),
+        })?;
+
+        let res = (|| {
+            let h = HelperProc::spawn()?;
+            h.handshake()?;
+            setup_env_and_view(&h, 1, ViewSetupWire::default())?;
+            let mut lh = LiveWorldHarness::new(h, 1);
+            lh.drive_setup(&[])?;
+            lh.main_ready = false;
+            lh.navigated_ok = false;
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: 0,
+                op: Op::Navigate { url: main_url.clone() },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.main_ready && s.navigated_ok)?;
+
+            // Check trailing semicolon & top-level await expression wrapping in live JSC too.
+            if lh.eval_world(None, "1 + 1;")? != "2" {
+                return Err("trailing semicolon eval failed".to_string());
+            }
+            if lh.eval_world(None, "await Promise.resolve(42)")? != "42" {
+                return Err("top-level await eval failed".to_string());
+            }
+            if lh.eval_world(None, "__termurionGate = Object.freeze({keys: []}); typeof __termurionGate")? != "\"object\"" {
+                return Err("frozen assignment eval failed".to_string());
+            }
+
+            // 1. Same-origin subresource fetch succeeds via HelperToExt::Fetch -> sealed memfd Blob.
+            let t_css = lh.tok();
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: t_css,
+                op: Op::ReadFrameResource {
+                    frame: None,
+                    url: format!("{main_url}style.css"),
+                    cap: 64 * 1024,
+                },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.blobs.contains_key(&t_css))?;
+            let got_css = lh.blobs.remove(&t_css).unwrap()?;
+            if got_css != css_body {
+                return Err(format!("subresource mismatch: {got_css:?}"));
+            }
+
+            // 2. Oversized subresource is rejected at streaming cap without OOM.
+            let t_big = lh.tok();
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: t_big,
+                op: Op::ReadFrameResource {
+                    frame: None,
+                    url: format!("{main_url}big.bin"),
+                    cap: 1024,
+                },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.blobs.contains_key(&t_big))?;
+            if lh.blobs.remove(&t_big).unwrap().is_ok() {
+                return Err("oversized subresource fetch should fail".to_string());
+            }
+
+            // 3. Cross-origin fetch is refused.
+            let t_xorig = lh.tok();
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: t_xorig,
+                op: Op::ReadFrameResource {
+                    frame: None,
+                    url: secret_url,
+                    cap: 64 * 1024,
+                },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.blobs.contains_key(&t_xorig))?;
+            if lh.blobs.remove(&t_xorig).unwrap().is_ok() {
+                return Err("cross-origin fetch should fail".to_string());
+            }
+
+            // 4. Cross-origin redirect is refused.
+            let t_redir = lh.tok();
+            lh.h.send_msg(&ToHelper::Call {
+                view: 1,
+                token: t_redir,
+                op: Op::ReadFrameResource {
+                    frame: None,
+                    url: format!("{main_url}redir"),
+                    cap: 64 * 1024,
+                },
+            })?;
+            lh.pump_until(Duration::from_secs(5), |s| s.blobs.contains_key(&t_redir))?;
+            if lh.blobs.remove(&t_redir).unwrap().is_ok() {
+                return Err("cross-origin redirect fetch should fail".to_string());
+            }
+
+            lh.h.send_msg(&ToHelper::Quit)?;
+            let code = lh.h.wait_exit(Duration::from_secs(3))?;
+            if code != 0 {
+                return Err(format!("expected exit 0, got {code}"));
+            }
+            Ok(())
+        })();
+        stop_m.store(true, Ordering::Relaxed);
+        stop_o.store(true, Ordering::Relaxed);
+        let _ = srv_m.join();
+        let _ = srv_o.join();
+        res
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
@@ -2596,7 +2950,7 @@ mod linux {
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 26] = [
+        let tests: [(&str, fn() -> Result<(), String>); 29] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
@@ -2623,6 +2977,9 @@ mod linux {
             ("web_gtk::live::eval_reaches_a_cross_origin_frame", test_eval_reaches_a_cross_origin_frame),
             ("web_gtk::live::isolation_check_reaches_ready", test_isolation_check_reaches_ready),
             ("web_gtk::live::view_source_reads_main_document", test_view_source_reads_main_document),
+            ("web_gtk::live::dynamic_iframe_removal_triggers_frame_gone", test_dynamic_iframe_removal_triggers_frame_gone),
+            ("web_gtk::live::world_open_false_blocks_non_canary_install_and_messages", test_world_open_false_blocks_non_canary_install_and_messages),
+            ("web_gtk::live::fetch_subresource_enforces_same_origin_and_cap", test_fetch_subresource_enforces_same_origin_and_cap),
         ];
         let mut failed = 0;
         for (name, f) in tests {

@@ -38,23 +38,23 @@ use crate::schemes::{self, SchemeRegistry};
 pub const LINUX_EXTENSIONS_NOTICE: &str = "Browser extensions are not available on Linux yet";
 const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INFLIGHT_PRINTS: usize = 8;
-const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;var send=h&&h.postMessage&&h.postMessage.bind(h);window.chrome.webview={postMessage:function(m){if(send)return send(m===undefined?null:m);}};}})();\n";
+const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){window.chrome.webview={postMessage:function(m){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;var send=h&&h.postMessage;if(typeof send==='function')return send.call(h,m===undefined?null:m);}};}})();\n";
+const CANARY_JS: &str = "globalThis.__termurionCanary = 1;";
 static PRINT_SEQ: AtomicU64 = AtomicU64::new(1);
 static PRINT_DIR_OWNED: AtomicBool = AtomicBool::new(false);
 
 pub struct WorldState {
     pub world_open: bool,
     pub web_message: bool,
-    pub ext_key: [u8; 32],
+    pub ext_key: Option<[u8; 32]>,
     pub next_script_seq: u64,
     pub installed_scripts: HashMap<String, UserScript>,
     pub live_subframes: HashSet<u64>,
-    pub page_frames: HashSet<u64>,
     pub main_frame_alive: bool,
 }
 
 impl WorldState {
-    fn new(web_message: bool, ext_key: [u8; 32]) -> Self {
+    fn new(web_message: bool, ext_key: Option<[u8; 32]>) -> Self {
         Self {
             world_open: false,
             web_message,
@@ -62,7 +62,6 @@ impl WorldState {
             next_script_seq: 1,
             installed_scripts: HashMap::new(),
             live_subframes: HashSet::new(),
-            page_frames: HashSet::new(),
             main_frame_alive: false,
         }
     }
@@ -70,7 +69,6 @@ impl WorldState {
     fn reset(&mut self) {
         self.main_frame_alive = false;
         self.live_subframes.clear();
-        self.page_frames.clear();
     }
 }
 
@@ -1092,6 +1090,7 @@ fn decode_ext_reply_msg(
     reply: &UserMessage,
     ext_key: &[u8; 32],
     max_bytes: usize,
+    max_blob: usize,
 ) -> Result<(ExtReply, Option<Vec<u8>>), &'static str> {
     if reply.name().as_deref() != Some(ext_proto::USER_MSG_NAME) {
         return Err("unexpected extension reply name");
@@ -1101,9 +1100,12 @@ fn decode_ext_reply_msg(
     };
     let ty = params.type_();
     let ty_str = ty.as_str();
-    if ty_str != "(ays)" && ty_str != "(aysay)" {
-        return Err("invalid extension reply signature");
-    }
+    let is_blob = match ty_str {
+        "(ays)" => false,
+        "(aysay)" if max_blob > 0 => true,
+        "(aysay)" => return Err("unexpected extension blob"),
+        _ => return Err("invalid extension reply signature"),
+    };
     let key_var = params.child_value(0);
     let Ok(key_bytes) = key_var.fixed_array::<u8>() else {
         return Err("invalid extension reply key");
@@ -1116,11 +1118,14 @@ fn decode_ext_reply_msg(
         return Err("invalid extension reply json");
     };
     let parsed = ext_proto::decode_ext_reply(json_str.as_bytes(), max_bytes)?;
-    let blob = if ty_str == "(aysay)" {
+    let blob = if is_blob {
         let data_var = params.child_value(2);
         let Ok(slice) = data_var.fixed_array::<u8>() else {
             return Err("invalid extension reply blob");
         };
+        if slice.len() > max_blob {
+            return Err("extension blob over cap");
+        }
         Some(slice.to_vec())
     } else {
         None
@@ -1166,11 +1171,7 @@ fn handle_ext_event(
             })
         }
         ExtEvent::FrameGone { frame } => {
-            let removed = {
-                let mut ws = world.borrow_mut();
-                ws.page_frames.remove(&frame);
-                ws.live_subframes.remove(&frame)
-            };
+            let removed = world.borrow_mut().live_subframes.remove(&frame);
             removed.then_some(EventWire::WorldFrame {
                 frame: Some(frame),
                 alive: false,
@@ -1246,7 +1247,9 @@ fn connect_user_messages(
         let Ok(key_bytes) = key_var.fixed_array::<u8>() else {
             return true;
         };
-        let ext_key = world_cb.borrow().ext_key;
+        let Some(ext_key) = world_cb.borrow().ext_key else {
+            return true;
+        };
         if !ext_proto::ct_eq_32(key_bytes, &ext_key) {
             return true;
         }
@@ -1270,7 +1273,12 @@ fn open_world_op(
     conn: &Rc<RefCell<Conn>>,
     main_loop: &glib::MainLoop,
 ) {
-    let ext_key = world.borrow().ext_key;
+    let Some(ext_key) = world.borrow().ext_key else {
+        if token != 0 {
+            send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+        }
+        return;
+    };
     let conn_cb = conn.clone();
     let loop_cb = main_loop.clone();
     send_to_ext(webview, &HelperToExt::OpenWorld, move |res| {
@@ -1278,7 +1286,7 @@ fn open_world_op(
             return;
         }
         match res {
-            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE, 0) {
                 Ok((ExtReply::Ok, None)) => {
                     send_script_done(&conn_cb, &loop_cb, view, token, true, "{}");
                 }
@@ -1321,7 +1329,25 @@ fn install_world_script_op(
             return;
         }
     };
-    let (id, ext_key) = {
+    let injected = if all_frames {
+        UserContentInjectedFrames::AllFrames
+    } else {
+        UserContentInjectedFrames::TopFrame
+    };
+    let us = match target_world {
+        WorldWire::Client => UserScript::for_world(
+            &src,
+            injected,
+            UserScriptInjectionTime::Start,
+            ext_proto::WORLD_NAME,
+            &[],
+            &[],
+        ),
+        WorldWire::Page => {
+            UserScript::new(&src, injected, UserScriptInjectionTime::Start, &[], &[])
+        }
+    };
+    let (id, ext_key_opt, world_open) = {
         let mut ws = world.borrow_mut();
         if ws.installed_scripts.len() >= MAX_SCRIPTS {
             if token != 0 {
@@ -1333,29 +1359,32 @@ fn install_world_script_op(
         let seq = ws.next_script_seq;
         ws.next_script_seq = seq.saturating_add(1);
         let id = format!("ws-{seq}");
-        let injected = if all_frames {
-            UserContentInjectedFrames::AllFrames
-        } else {
-            UserContentInjectedFrames::TopFrame
-        };
-        let us = match target_world {
-            WorldWire::Client => UserScript::for_world(
-                &src,
-                injected,
-                UserScriptInjectionTime::Start,
-                ext_proto::WORLD_NAME,
-                &[],
-                &[],
-            ),
-            WorldWire::Page => {
-                UserScript::new(&src, injected, UserScriptInjectionTime::Start, &[], &[])
-            }
-        };
-        if let Some(ucm) = webview.user_content_manager() {
-            ucm.add_script(&us);
+        ws.installed_scripts.insert(id.clone(), us.clone());
+        (id, ws.ext_key, ws.world_open)
+    };
+    if let Some(ucm) = webview.user_content_manager() {
+        ucm.add_script(&us);
+    }
+
+    if !(world_open || src == CANARY_JS) {
+        if token != 0 {
+            let ok_json = serde_json::json!({ "id": id }).to_string();
+            send_script_done(conn, main_loop, view, token, true, &ok_json);
         }
-        ws.installed_scripts.insert(id.clone(), us);
-        (id, ws.ext_key)
+        return;
+    }
+
+    let Some(ext_key) = ext_key_opt else {
+        let removed = world.borrow_mut().installed_scripts.remove(&id);
+        if let Some(rm_us) = removed
+            && let Some(ucm) = webview.user_content_manager()
+        {
+            ucm.remove_script(&rm_us);
+        }
+        if token != 0 {
+            send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+        }
+        return;
     };
 
     let ext_w = match target_world {
@@ -1375,7 +1404,7 @@ fn install_world_script_op(
     let loop_cb = main_loop.clone();
     send_to_ext(webview, &req, move |res| {
         let eval_res: Result<(), String> = match res {
-            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE, 0) {
                 Ok((ExtReply::EvalOk { .. }, None)) => Ok(()),
                 Ok((ExtReply::Err { why }, _)) => Err(why),
                 Ok(_) => Err("unexpected extension reply".to_string()),
@@ -1391,12 +1420,14 @@ fn install_world_script_op(
                 }
             }
             Err(why) => {
-                if let Some(w_rc) = world_weak.upgrade()
-                    && let Some(us) = w_rc.borrow_mut().installed_scripts.remove(&id)
+                let removed = world_weak
+                    .upgrade()
+                    .and_then(|w_rc| w_rc.borrow_mut().installed_scripts.remove(&id));
+                if let Some(rm_us) = removed
                     && let Some(wv) = wv_weak.upgrade()
                     && let Some(ucm) = wv.user_content_manager()
                 {
-                    ucm.remove_script(&us);
+                    ucm.remove_script(&rm_us);
                 }
                 if token != 0 {
                     send_script_done(&conn_cb, &loop_cb, view, token, false, &why);
@@ -1438,11 +1469,10 @@ fn eval_op(
             return;
         }
     };
-    let ext_key = {
+    let ext_key_opt = {
         let ws = world.borrow();
         if let Some(fid) = frame
             && !ws.live_subframes.contains(&fid)
-            && !(ext_world == ExtWorld::Page && ws.page_frames.contains(&fid))
         {
             if token != 0 {
                 drop(ws);
@@ -1451,6 +1481,12 @@ fn eval_op(
             return;
         }
         ws.ext_key
+    };
+    let Some(ext_key) = ext_key_opt else {
+        if token != 0 {
+            send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+        }
+        return;
     };
     let req = HelperToExt::Eval {
         world: ext_world,
@@ -1466,7 +1502,7 @@ fn eval_op(
             return;
         }
         match res {
-            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE, 0) {
                 Ok((ExtReply::EvalOk { json }, None)) => {
                     send_script_done(&conn_cb, &loop_cb, view, token, true, &json);
                 }
@@ -1487,11 +1523,50 @@ fn eval_op(
     });
 }
 
+fn json_str_budget(s: &str) -> usize {
+    let mut cost = 2usize;
+    for b in s.bytes() {
+        cost += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    cost
+}
+
 fn fit_resource_tree_packet(
     view: u64,
     token: u64,
-    mut frames: Vec<FrameResourcesWire>,
+    frames: Vec<FrameResourcesWire>,
 ) -> Vec<FrameResourcesWire> {
+    let budget = MAX_PACKET.saturating_sub(512);
+    let mut used = 0usize;
+    let mut trimmed = Vec::with_capacity(frames.len());
+    for f in frames {
+        let frame_base = 48usize.saturating_add(json_str_budget(&f.url));
+        if used.saturating_add(frame_base) > budget {
+            break;
+        }
+        used += frame_base;
+        let mut kept_res = Vec::with_capacity(f.resources.len());
+        for (u, m) in f.resources {
+            let entry_cost = 6usize
+                .saturating_add(json_str_budget(&u))
+                .saturating_add(json_str_budget(&m));
+            if used.saturating_add(entry_cost) > budget {
+                break;
+            }
+            used += entry_cost;
+            kept_res.push((u, m));
+        }
+        trimmed.push(FrameResourcesWire {
+            frame: f.frame,
+            url: f.url,
+            resources: kept_res,
+        });
+    }
+
     let fits = |fs: &[FrameResourcesWire]| -> bool {
         let pkt = FromHelper::Event {
             view,
@@ -1504,16 +1579,16 @@ fn fit_resource_tree_packet(
         };
         serde_json::to_vec(&pkt).is_ok_and(|b| b.len() <= MAX_PACKET)
     };
-    while !fits(&frames) {
-        if let Some(last) = frames.iter_mut().rev().find(|f| !f.resources.is_empty()) {
+    while !fits(&trimmed) {
+        if let Some(last) = trimmed.iter_mut().rev().find(|f| !f.resources.is_empty()) {
             let cut = (last.resources.len() / 2).max(1);
             let new_len = last.resources.len().saturating_sub(cut);
             last.resources.truncate(new_len);
-        } else if frames.pop().is_none() {
+        } else if trimmed.pop().is_none() {
             break;
         }
     }
-    frames
+    trimmed
 }
 
 fn resource_tree_op(
@@ -1524,7 +1599,23 @@ fn resource_tree_op(
     conn: &Rc<RefCell<Conn>>,
     main_loop: &glib::MainLoop,
 ) {
-    let ext_key = world.borrow().ext_key;
+    let Some(ext_key) = world.borrow().ext_key else {
+        crate::send_packet(
+            conn,
+            main_loop,
+            &FromHelper::Event {
+                view,
+                ev: EventWire::ResourceTree {
+                    token,
+                    ok: false,
+                    frames: Vec::new(),
+                    err: Some("web extension unavailable".to_string()),
+                },
+            },
+            None,
+        );
+        return;
+    };
     let conn_cb = conn.clone();
     let loop_cb = main_loop.clone();
     send_to_ext(webview, &HelperToExt::Resources, move |res| {
@@ -1545,7 +1636,7 @@ fn resource_tree_op(
             );
         };
         match res {
-            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, 2 * 1024 * 1024) {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, 2 * 1024 * 1024, 0) {
                 Ok((ExtReply::ResourcesOk { frames }, None)) => {
                     let wire: Vec<FrameResourcesWire> = frames
                         .into_iter()
@@ -1606,7 +1697,7 @@ fn read_frame_resource_op(
         return;
     }
     let eff_cap = cap.min(MAX_BLOB);
-    let ext_key = {
+    let ext_key_opt = {
         let ws = world.borrow();
         if let Some(fid) = frame
             && !ws.live_subframes.contains(&fid)
@@ -1616,6 +1707,10 @@ fn read_frame_resource_op(
             return;
         }
         ws.ext_key
+    };
+    let Some(ext_key) = ext_key_opt else {
+        send_blob_err(view, token, "web extension unavailable", conn, main_loop);
+        return;
     };
 
     if frame.is_none()
@@ -1652,7 +1747,7 @@ fn read_frame_resource_op(
     let conn_cb = conn.clone();
     let loop_cb = main_loop.clone();
     send_to_ext(webview, &req, move |res| match res {
-        Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE) {
+        Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_MESSAGE, eff_cap) {
             Ok((ExtReply::FetchOk, Some(bytes))) => {
                 send_blob(
                     view,
@@ -1730,5 +1825,37 @@ mod tests {
         cleanup_print_dir_in(&base, std::process::id());
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fit_resource_tree_packet_caps_large_trees() {
+        let mut big = Vec::new();
+        for f_idx in 0..8u64 {
+            let mut res = Vec::new();
+            for r_idx in 0..500 {
+                res.push((
+                    format!("https://example.com/assets/{f_idx}/{r_idx}/item.js"),
+                    "text/javascript".to_string(),
+                ));
+            }
+            big.push(FrameResourcesWire {
+                frame: (f_idx > 0).then_some(f_idx),
+                url: format!("https://example.com/frame/{f_idx}"),
+                resources: res,
+            });
+        }
+        let fitted = fit_resource_tree_packet(1, 99, big);
+        assert!(!fitted.is_empty());
+        let pkt = FromHelper::Event {
+            view: 1,
+            ev: EventWire::ResourceTree {
+                token: 99,
+                ok: true,
+                frames: fitted,
+                err: None,
+            },
+        };
+        let encoded = serde_json::to_vec(&pkt).unwrap();
+        assert!(encoded.len() <= MAX_PACKET);
     }
 }

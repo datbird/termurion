@@ -40,7 +40,7 @@ pub fn format_proxy_uri(host: &str, port: u16) -> Option<String> {
     Some(format!("http://{host}:{port}"))
 }
 
-fn generate_ext_key() -> [u8; 32] {
+fn generate_ext_key() -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
     let mut off = 0usize;
     while off < key.len() {
@@ -62,46 +62,54 @@ fn generate_ext_key() -> [u8; 32] {
         break;
     }
     if off < key.len() {
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let _ = f.read_exact(&mut key[off..]);
-        }
+        let mut f = std::fs::File::open("/dev/urandom").ok()?;
+        f.read_exact(&mut key[off..]).ok()?;
     }
-    key
+    Some(key)
 }
 
-fn safe_owner_not_world_writable(meta: &std::fs::Metadata, euid: u32) -> bool {
-    (meta.uid() == euid || meta.uid() == 0) && (meta.mode() & 0o002) == 0
+fn safe_owner_and_perms(meta: &std::fs::Metadata, euid: u32) -> bool {
+    let owner_ok = meta.uid() == euid || meta.uid() == 0;
+    let not_world_writable = (meta.mode() & 0o002) == 0;
+    let not_group_writable_root = !(meta.uid() == 0 && euid != 0 && (meta.mode() & 0o020) != 0);
+    owner_ok && not_world_writable && not_group_writable_root
 }
 
-/// Checks via `lstat` that `dir` is a real directory owned by us or root, not world-writable,
-/// contains `libtermurion-web-gtk-ext.so` as a regular non-symlink file with the same safety
+/// Checks via `lstat` that `dir` and its parent are real directories owned by us or root,
+/// not world-writable (or group-writable if root-owned and non-root), contains
+/// `libtermurion-web-gtk-ext.so` as a regular non-symlink file with the same safety
 /// guarantees, and holds no other `.so` or extra files that `dlopen` would touch.
 pub fn judge_extension_dir(dir: &Path) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    if let Some(parent) = dir.parent() {
+        let Ok(pmeta) = std::fs::symlink_metadata(parent) else {
+            return false;
+        };
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() || !safe_owner_and_perms(&pmeta, euid) {
+            return false;
+        }
+    }
     let Ok(dmeta) = std::fs::symlink_metadata(dir) else {
         return false;
     };
-    if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
-        return false;
-    }
-    let euid = unsafe { libc::geteuid() };
-    if !safe_owner_not_world_writable(&dmeta, euid) {
+    if dmeta.file_type().is_symlink() || !dmeta.is_dir() || !safe_owner_and_perms(&dmeta, euid) {
         return false;
     }
     let so = dir.join(EXT_SO_NAME);
     let Ok(fmeta) = std::fs::symlink_metadata(&so) else {
         return false;
     };
-    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
-        return false;
-    }
-    if !safe_owner_not_world_writable(&fmeta, euid) {
+    if fmeta.file_type().is_symlink() || !fmeta.is_file() || !safe_owner_and_perms(&fmeta, euid) {
         return false;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
     let mut found = false;
-    for ent in entries.flatten() {
+    for ent_res in entries {
+        let Ok(ent) = ent_res else {
+            return false;
+        };
         let name = ent.file_name();
         if name.to_str() == Some(EXT_SO_NAME) {
             found = true;
@@ -132,7 +140,7 @@ fn find_extension_dir() -> Option<PathBuf> {
 pub struct Env {
     pub context: WebContext,
     pub data_manager: WebsiteDataManager,
-    pub ext_key: [u8; 32],
+    pub ext_key: Option<[u8; 32]>,
     pub _store: StoreWire,
     pub _scale: u32,
     pub schemes: Rc<RefCell<SchemeRegistry>>,
@@ -179,11 +187,12 @@ impl Env {
         let ext_key = generate_ext_key();
         let key_for_cb = ext_key;
         context.connect_initialize_web_extensions(move |ctx| {
-            if let Some(dir) = find_extension_dir()
+            if let Some(key) = key_for_cb
+                && let Some(dir) = find_extension_dir()
                 && let Some(dir_str) = dir.to_str()
             {
                 ctx.set_web_extensions_directory(dir_str);
-                let v = key_for_cb.as_slice().to_variant();
+                let v = key.as_slice().to_variant();
                 ctx.set_web_extensions_initialization_user_data(&v);
             }
         });
@@ -200,5 +209,39 @@ impl Env {
             downloads: Rc::new(RefCell::new(DownloadRegistry::new())),
             adblock: Rc::new(RefCell::new(AdblockState::new(adblock_dir, env_id))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn judge_extension_dir_checks_parent_extra_files_and_perms() {
+        let root = std::env::temp_dir().join(format!("termurion-extdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("parent");
+        let dir = parent.join("ext");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let so = dir.join(EXT_SO_NAME);
+        std::fs::write(&so, b"elf").unwrap();
+        std::fs::set_permissions(&so, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(judge_extension_dir(&dir));
+
+        let extra = dir.join("evil.so");
+        std::fs::write(&extra, b"evil").unwrap();
+        assert!(!judge_extension_dir(&dir));
+        let _ = std::fs::remove_file(&extra);
+        assert!(judge_extension_dir(&dir));
+
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!judge_extension_dir(&dir));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

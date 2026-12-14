@@ -9,6 +9,8 @@ pub type GType = usize;
 
 pub const FALSE: gboolean = 0;
 pub const TRUE: gboolean = 1;
+pub const G_TYPE_NONE: GType = 1 << 2;
+pub const G_PRIORITY_DEFAULT: c_int = 0;
 
 #[repr(C)]
 pub struct GObject {
@@ -121,7 +123,13 @@ unsafe extern "C" {
         destroy_data: GClosureNotify,
         connect_flags: c_int,
     ) -> c_ulong;
-    pub fn g_timeout_add_seconds(interval: c_uint, function: GSourceFunc, data: gpointer) -> c_uint;
+    pub fn g_timeout_add_seconds_full(
+        priority: c_int,
+        interval: c_uint,
+        function: GSourceFunc,
+        data: gpointer,
+        notify: GDestroyNotify,
+    ) -> c_uint;
     pub fn g_source_remove(tag: c_uint) -> gboolean;
     pub fn g_bytes_get_data(bytes: *mut GBytes, size: *mut usize) -> gconstpointer;
     pub fn g_bytes_unref(bytes: *mut GBytes);

@@ -64,3 +64,24 @@ fn frame_table_is_bounded() {
     assert_eq!(table.len(), MAX_FRAME_KEYS);
     assert!(table.insert(9999).is_none());
 }
+
+#[test]
+fn wrap_eval_script_handles_trailing_semis_and_top_level_await() {
+    assert_eq!(
+        proto::wrap_eval_script("1 + 1;", true),
+        "(async () => {\nreturn (\n1 + 1\n);\n})()"
+    );
+    assert_eq!(
+        proto::wrap_eval_script("__termurionGate = Object.freeze({keys: []});", true),
+        "(async () => {\nreturn (\n__termurionGate = Object.freeze({keys: []})\n);\n})()"
+    );
+    assert_eq!(
+        proto::wrap_eval_script("await Promise.resolve(42)", true),
+        "(async () => {\nreturn (\nawait Promise.resolve(42)\n);\n})()"
+    );
+    assert_eq!(
+        proto::wrap_eval_script("await Promise.resolve(42);", true),
+        "(async () => {\nreturn (\nawait Promise.resolve(42)\n);\n})()"
+    );
+    assert_eq!(proto::wrap_eval_script("1 + 1;", false), "1 + 1;");
+}
