@@ -9,6 +9,7 @@ use super::unix::browser as imp;
 #[cfg(windows)]
 use super::windows::browser as imp;
 
+pub use crate::webhost::WebEngine;
 pub use imp::{
     Env, Rasterizer, WebPopover, WebView, cleanup_files, close_all, default_browser_name, fixed_runtime_check, focus_window, foreground_root,
     local_appdata, prepare_folder, runtime_version,
@@ -170,4 +171,15 @@ pub fn available() -> Result<(), Unsupported> {
 /// Whether a new web view starts InPrivate (a fresh view's default setup says it does not).
 pub fn default_view_in_private() -> bool {
     imp::default_view_in_private()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_platform_view_implements_web_engine() {
+        fn ok<T: crate::webhost::WebEngine>() {}
+        ok::<WebView>();
+    }
 }

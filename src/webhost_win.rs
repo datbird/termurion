@@ -828,7 +828,6 @@ impl WebView {
     }
 
     /// Whether WebView2's own general autofill and password autosave are on (13x7 Review Focus 4).
-    #[cfg(test)]
     pub fn engine_autofill(&self) -> Option<(bool, bool)> {
         let c = self.inner.borrow().core.clone()?;
         let s4 = unsafe { c.view.Settings() }.ok()?.cast::<ICoreWebView2Settings4>().ok()?;
@@ -1483,8 +1482,7 @@ impl WebView {
         });
     }
 
-    /// Whether this view's environment cleared its profile's service workers (tests only).
-    #[cfg(test)]
+    /// Whether this view's environment cleared its profile's service workers.
     pub fn workers_cleared(&self) -> bool {
         self.inner.borrow().env.workers_cleared.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1657,6 +1655,191 @@ pub fn close_all() -> usize {
         }
     }
     closed
+}
+
+impl webhost::WebEngine for WebView {
+    fn navigate(&self, url: &str) { WebView::navigate(self, url); }
+    fn navigate_model(&self, url: &str) { WebView::navigate_model(self, url); }
+    fn navigate_termurion(&self, url: &str) { WebView::navigate_termurion(self, url); }
+    fn set_bounds(&self, b: (i32, i32, i32, i32)) { WebView::set_bounds(self, b); }
+    fn set_visible(&self, on: bool) { WebView::set_visible(self, on); }
+    fn set_parent(&self, hwnd: isize) { WebView::set_parent(self, hwnd); }
+    fn set_key_gate(&self, gate: webhost::KeyGate) { WebView::set_key_gate(self, gate); }
+    fn engine_autofill(&self) -> Option<(bool, bool)> { WebView::engine_autofill(self) }
+    fn focus(&self) { WebView::focus(self); }
+    fn post_json(&self, json: &str) { WebView::post_json(self, json); }
+    fn go_back(&self) { WebView::go_back(self); }
+    fn go_forward(&self) { WebView::go_forward(self); }
+    fn reload(&self) { WebView::reload(self); }
+    fn stop(&self) { WebView::stop(self); }
+    fn set_zoom(&self, factor: f64) { WebView::set_zoom(self, factor); }
+    fn delete_all_cookies(&self) { WebView::delete_all_cookies(self); }
+    fn clear_browsing_data(&self) { WebView::clear_browsing_data(self); }
+    fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>) { WebView::set_local_root(self, root); }
+    fn local_root(&self) -> Option<crate::browser_pages::PageRoot> { WebView::local_root(self) }
+    fn add_extension(&self, folder: &Path) { WebView::add_extension(self, folder); }
+    fn list_extensions(&self) { WebView::list_extensions(self); }
+    fn set_extension_enabled(&self, ext_id: &str, on: bool) { WebView::set_extension_enabled(self, ext_id, on); }
+    fn remove_extension(&self, ext_id: &str) { WebView::remove_extension(self, ext_id); }
+    fn capture_png(&self, token: u64) { WebView::capture_png(self, token); }
+    fn capture(&self, token: u64, jpeg: bool) { WebView::capture(self, token, jpeg); }
+    fn answer_request(&self, token: u64, answer: Answer) { WebView::answer_request(self, token, answer); }
+    fn print_ui(&self) { WebView::print_ui(self); }
+    fn answer_context_menu(&self, token: u64, entries: Vec<webhost::MenuEntry>) { WebView::answer_context_menu(self, token, entries); }
+    fn answer_permission(&self, token: u64, answer: webhost::PermAnswer) { WebView::answer_permission(self, token, answer); }
+    fn answer_basic_auth(&self, token: u64, answer: Option<(String, crate::pwm::Secret)>) { WebView::answer_basic_auth(self, token, answer); }
+    fn answer_download(&self, token: u64, id: u64, path: Option<&Path>) { WebView::answer_download(self, token, id, path); }
+    fn cancel_download(&self, id: u64) { WebView::cancel_download(self, id); }
+    fn allow_script_dialogs(&self) { WebView::allow_script_dialogs(self); }
+    fn notification_report(&self, token: u64, r: NoteReport) { WebView::notification_report(self, token, r); }
+    fn set_muted(&self, on: bool) { WebView::set_muted(self, on); }
+    fn is_muted(&self) -> bool { WebView::is_muted(self) }
+    fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) { WebView::set_permission_state(self, seq, kind, origin, state); }
+    fn read_permission_states(&self) { WebView::read_permission_states(self); }
+    fn workers_cleared(&self) -> bool { WebView::workers_cleared(self) }
+    fn watch_frames(&self) { WebView::watch_frames(self); }
+
+    fn caps(&self) -> webhost::EngineCaps {
+        webhost::EngineCaps {
+            engine: "WebView2",
+            check_reload: true,
+            native_mute: true,
+            native_permission_store: true,
+            extensions: webhost::ExtensionSupport::Supported,
+        }
+    }
+
+    fn open_world(&self, token: u64) {
+        for name in browser_world::EVENTS {
+            self.devtools_subscribe(name);
+        }
+        let (poster, id) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        self.with(move |_| {
+            poster.post(Event::ScriptDone { view: id, token, json: Ok("{}".into()) });
+        });
+    }
+
+    fn install_world_script(&self, world: crate::browser_js::World, source: &str, _all_frames: bool, token: u64) {
+        let params = match world {
+            crate::browser_js::World::Client => serde_json::json!({ "source": source, "worldName": browser_world::WORLD_NAME }),
+            crate::browser_js::World::Page => serde_json::json!({ "source": source }),
+        };
+        self.devtools_call("Page.addScriptToEvaluateOnNewDocument", &params.to_string(), token);
+    }
+
+    fn remove_world_script(&self, id: &str) {
+        self.devtools_call("Page.removeScriptToEvaluateOnNewDocument", &serde_json::json!({ "identifier": id }).to_string(), 0);
+    }
+
+    fn set_world_open(&self, _open: bool) {}
+
+    fn eval_in_world(&self, _frame: Option<webhost::FrameId>, _script: &str, token: u64) {
+        let (poster, id) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ScriptDone { view: id, token, json: Err("isolated world unavailable".into()) });
+    }
+
+    fn eval_in_world_secret(&self, _frame: Option<webhost::FrameId>, _script: &crate::pwm::Secret, token: u64) {
+        let (poster, id) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ScriptDone { view: id, token, json: Err("isolated world unavailable".into()) });
+    }
+
+    fn eval_in_page(&self, frame: Option<webhost::PageFrameId>, script: &str, how: webhost::PageEval, token: u64) {
+        match frame {
+            Some(f) => self.execute_script_in_frame(f.0, script, token),
+            None if !how.await_promise && !how.allow_unsafe_eval => self.execute_script(script, token),
+            None => {
+                let params = serde_json::json!({
+                    "expression": script,
+                    "awaitPromise": how.await_promise,
+                    "returnByValue": true,
+                    "userGesture": false,
+                    "allowUnsafeEvalBlockedByCSP": how.allow_unsafe_eval,
+                });
+                self.devtools_call("Runtime.evaluate", &params.to_string(), token);
+            }
+        }
+    }
+
+    fn list_frames(&self) -> Vec<webhost::FrameId> {
+        Vec::new()
+    }
+
+    fn resource_tree(&self, token: u64) {
+        let (poster, id) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ResourceTree { view: id, token, result: Err("not yet wired".into()) });
+    }
+
+    fn read_frame_resource(&self, _frame: Option<webhost::FrameId>, _url: &str, _cap: usize, token: u64) {
+        let (poster, id) = {
+            let i = self.inner.borrow();
+            (i.poster.clone(), i.id)
+        };
+        poster.post(Event::ResourceRead { view: id, token, result: Err("not yet wired".into()) });
+    }
+
+    fn insert_text(&self, text: &str, token: u64) {
+        self.devtools_call("Input.insertText", &serde_json::json!({ "text": text }).to_string(), token);
+    }
+
+    fn dispatch_key(&self, e: &webhost::KeyEvent, token: u64) {
+        let kind = match e.kind {
+            webhost::KeyKind::Down => "keyDown",
+            webhost::KeyKind::RawDown => "rawKeyDown",
+            webhost::KeyKind::Up => "keyUp",
+        };
+        let mut params = serde_json::json!({
+            "type": kind,
+            "key": e.key,
+            "code": e.code,
+            "windowsVirtualKeyCode": e.vk,
+            "nativeVirtualKeyCode": e.vk,
+            "modifiers": e.mods,
+        });
+        if let Some(text) = &e.text {
+            params["text"] = serde_json::json!(text);
+            params["unmodifiedText"] = serde_json::json!(text);
+        }
+        self.devtools_call("Input.dispatchKeyEvent", &params.to_string(), token);
+    }
+
+    fn dispatch_mouse(&self, e: &webhost::MouseEvent, token: u64) {
+        let kind = match e.kind {
+            webhost::MouseKind::Pressed => "mousePressed",
+            webhost::MouseKind::Released => "mouseReleased",
+            webhost::MouseKind::Moved => "mouseMoved",
+        };
+        let button = match e.button {
+            webhost::MouseButton::None => "none",
+            webhost::MouseButton::Left => "left",
+            webhost::MouseButton::Middle => "middle",
+            webhost::MouseButton::Right => "right",
+        };
+        let params = serde_json::json!({
+            "type": kind,
+            "x": e.x,
+            "y": e.y,
+            "button": button,
+            "clickCount": e.clicks,
+            "modifiers": e.mods,
+        });
+        self.devtools_call("Input.dispatchMouseEvent", &params.to_string(), token);
+    }
+
+    fn reset_navigation_history(&self) {
+        self.devtools_call(browser_world::RESET_HISTORY, "{}", 0);
+    }
 }
 
 fn poster_failed(inner: &Rc<RefCell<Inner>>, why: String) {
@@ -2147,7 +2330,7 @@ fn message_post(inner: &Rc<RefCell<Inner>>, frame: Option<u64>, args: &ICoreWebV
     let i = inner.borrow();
     match frame {
         None => i.poster.post(Event::Message { view: i.id, json, source }),
-        Some(frame) => i.poster.post(Event::FrameMessage { view: i.id, frame, json, source }),
+        Some(frame) => i.poster.post(Event::FrameMessage { view: i.id, frame: webhost::PageFrameId(frame), json, source }),
     }
 }
 
@@ -2182,7 +2365,7 @@ fn track_frame(inner: &Rc<RefCell<Inner>>, frame: ICoreWebView2Frame) {
         let existed = inner.borrow_mut().frames.remove(&id).is_some();
         if existed {
             let i = inner.borrow();
-            i.poster.post(Event::FrameGone { view: i.id, frame: id });
+            i.poster.post(Event::FrameGone { view: i.id, frame: webhost::PageFrameId(id) });
         }
         Ok(())
     })));
@@ -2200,7 +2383,7 @@ fn track_frame(inner: &Rc<RefCell<Inner>>, frame: ICoreWebView2Frame) {
         let _ = unsafe { f7.add_FrameCreated(&child, &mut token) };
     }
     let i = inner.borrow();
-    i.poster.post(Event::FrameCreated { view: i.id, frame: id, name });
+    i.poster.post(Event::FrameCreated { view: i.id, frame: webhost::PageFrameId(id), name });
 }
 
 fn register_page_events(inner: &Rc<RefCell<Inner>>, view: &ICoreWebView2, token: &mut i64) -> windows::core::Result<()> {
@@ -3823,7 +4006,7 @@ mod probe {
         failed: Vec<String>,
         created: bool,
         /// WebView2's own frame ids (`watch_frames`).
-        frames: Vec<u64>,
+        frames: Vec<webhost::PageFrameId>,
         /// The production frame graph (`browser_frames::Frames`), when a test turns it on: every
         /// message goes through the app's own rule, Client from the binding and Page from the page.
         graph: Option<crate::browser_frames::Frames>,
@@ -4223,8 +4406,8 @@ mod probe {
                 }
                 Event::PermissionWritten { seq, ok, .. } => self.writes.push((seq, ok)),
                 Event::FrameMessage { frame, json, source, .. } => {
-                    self.graph_page(&json, Some(frame), &source);
-                    self.routed.push(Routed { via: Via::Page, frame: Some(frame), from: source, body: json });
+                    self.graph_page(&json, Some(frame.0), &source);
+                    self.routed.push(Routed { via: Via::Page, frame: Some(frame.0), from: source, body: json });
                 }
                 Event::ScriptDone { token, json, .. } => {
                     if self.setup_token == Some(token) {

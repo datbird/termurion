@@ -289,6 +289,65 @@ impl WebView {
     }
 }
 
+impl webhost::WebEngine for WebView {
+    fn navigate(&self, _url: &str) { match self.never {} }
+    fn navigate_model(&self, _url: &str) { match self.never {} }
+    fn navigate_termurion(&self, _url: &str) { match self.never {} }
+    fn set_bounds(&self, _b: (i32, i32, i32, i32)) { match self.never {} }
+    fn set_visible(&self, _on: bool) { match self.never {} }
+    fn set_parent(&self, _hwnd: isize) { match self.never {} }
+    fn set_key_gate(&self, _gate: webhost::KeyGate) { match self.never {} }
+    fn engine_autofill(&self) -> Option<(bool, bool)> { match self.never {} }
+    fn focus(&self) { match self.never {} }
+    fn post_json(&self, _json: &str) { match self.never {} }
+    fn go_back(&self) { match self.never {} }
+    fn go_forward(&self) { match self.never {} }
+    fn reload(&self) { match self.never {} }
+    fn stop(&self) { match self.never {} }
+    fn set_zoom(&self, _factor: f64) { match self.never {} }
+    fn delete_all_cookies(&self) { match self.never {} }
+    fn clear_browsing_data(&self) { match self.never {} }
+    fn set_local_root(&self, _root: Option<crate::browser_pages::PageRoot>) { match self.never {} }
+    fn local_root(&self) -> Option<crate::browser_pages::PageRoot> { match self.never {} }
+    fn add_extension(&self, _folder: &Path) { match self.never {} }
+    fn list_extensions(&self) { match self.never {} }
+    fn set_extension_enabled(&self, _ext_id: &str, _on: bool) { match self.never {} }
+    fn remove_extension(&self, _ext_id: &str) { match self.never {} }
+    fn capture_png(&self, _token: u64) { match self.never {} }
+    fn capture(&self, _token: u64, _jpeg: bool) { match self.never {} }
+    fn answer_request(&self, _token: u64, _answer: Answer) { match self.never {} }
+    fn print_ui(&self) { match self.never {} }
+    fn answer_context_menu(&self, _token: u64, _entries: Vec<webhost::MenuEntry>) { match self.never {} }
+    fn answer_permission(&self, _token: u64, _answer: webhost::PermAnswer) { match self.never {} }
+    fn answer_basic_auth(&self, _token: u64, _answer: Option<(String, crate::pwm::Secret)>) { match self.never {} }
+    fn answer_download(&self, _token: u64, _id: u64, _path: Option<&Path>) { match self.never {} }
+    fn cancel_download(&self, _id: u64) { match self.never {} }
+    fn allow_script_dialogs(&self) { match self.never {} }
+    fn notification_report(&self, _token: u64, _r: NoteReport) { match self.never {} }
+    fn set_muted(&self, _on: bool) { match self.never {} }
+    fn is_muted(&self) -> bool { match self.never {} }
+    fn set_permission_state(&self, _seq: u64, _kind: i32, _origin: &str, _state: i32) { match self.never {} }
+    fn read_permission_states(&self) { match self.never {} }
+    fn workers_cleared(&self) -> bool { match self.never {} }
+    fn watch_frames(&self) { match self.never {} }
+
+    fn caps(&self) -> webhost::EngineCaps { match self.never {} }
+    fn open_world(&self, _token: u64) { match self.never {} }
+    fn install_world_script(&self, _world: crate::browser_js::World, _source: &str, _all_frames: bool, _token: u64) { match self.never {} }
+    fn remove_world_script(&self, _id: &str) { match self.never {} }
+    fn set_world_open(&self, _open: bool) { match self.never {} }
+    fn eval_in_world(&self, _frame: Option<webhost::FrameId>, _script: &str, _token: u64) { match self.never {} }
+    fn eval_in_world_secret(&self, _frame: Option<webhost::FrameId>, _script: &crate::pwm::Secret, _token: u64) { match self.never {} }
+    fn eval_in_page(&self, _frame: Option<webhost::PageFrameId>, _script: &str, _how: webhost::PageEval, _token: u64) { match self.never {} }
+    fn list_frames(&self) -> Vec<webhost::FrameId> { match self.never {} }
+    fn resource_tree(&self, _token: u64) { match self.never {} }
+    fn read_frame_resource(&self, _frame: Option<webhost::FrameId>, _url: &str, _cap: usize, _token: u64) { match self.never {} }
+    fn insert_text(&self, _text: &str, _token: u64) { match self.never {} }
+    fn dispatch_key(&self, _e: &webhost::KeyEvent, _token: u64) { match self.never {} }
+    fn dispatch_mouse(&self, _e: &webhost::MouseEvent, _token: u64) { match self.never {} }
+    fn reset_navigation_history(&self) { match self.never {} }
+}
+
 /// A popover window. Nothing makes one on Unix.
 pub struct WebPopover {
     never: Infallible,

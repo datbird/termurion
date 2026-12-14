@@ -14,6 +14,149 @@ use crate::layout::Rect;
 
 pub type ViewId = u64;
 
+/// A frame that holds a Termurion world (`None` always means the main frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FrameId(pub u64);
+
+/// A page-world frame reported by `watch_frames`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PageFrameId(pub u64);
+
+/// Options for `WebEngine::eval_in_page`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageEval {
+    pub await_promise: bool,
+    pub allow_unsafe_eval: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    Down,
+    RawDown,
+    Up,
+}
+
+/// Keyboard input for `WebEngine::dispatch_key` (`mods` uses `browser_keys` bits: Alt 1, Ctrl 2, Meta 4, Shift 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub kind: KeyKind,
+    pub key: String,
+    pub code: String,
+    pub vk: u32,
+    pub text: Option<String>,
+    pub mods: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseKind {
+    Pressed,
+    Released,
+    Moved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    None,
+    Left,
+    Middle,
+    Right,
+}
+
+/// Mouse input for `WebEngine::dispatch_mouse` in CSS pixels of the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub x: f64,
+    pub y: f64,
+    pub button: MouseButton,
+    pub clicks: u32,
+    pub mods: u8,
+}
+
+/// One frame and its resources in `Event::ResourceTree` (main frame first; at most `devtools::MAX_FRAMES` frames).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameResources {
+    pub frame: Option<FrameId>,
+    pub url: String,
+    pub resources: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionSupport {
+    Supported,
+    Unsupported(&'static str),
+}
+
+/// Static capabilities of one web view engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineCaps {
+    pub engine: &'static str,
+    pub check_reload: bool,
+    pub native_mute: bool,
+    pub native_permission_store: bool,
+    pub extensions: ExtensionSupport,
+}
+
+/// Engine-neutral interface implemented by every platform's `WebView`.
+pub trait WebEngine {
+    fn navigate(&self, url: &str);
+    fn navigate_model(&self, url: &str);
+    fn navigate_termurion(&self, url: &str);
+    fn set_bounds(&self, b: (i32, i32, i32, i32));
+    fn set_visible(&self, on: bool);
+    fn set_parent(&self, hwnd: isize);
+    fn set_key_gate(&self, gate: KeyGate);
+    fn engine_autofill(&self) -> Option<(bool, bool)>;
+    fn focus(&self);
+    fn post_json(&self, json: &str);
+    fn go_back(&self);
+    fn go_forward(&self);
+    fn reload(&self);
+    fn stop(&self);
+    fn set_zoom(&self, factor: f64);
+    fn delete_all_cookies(&self);
+    fn clear_browsing_data(&self);
+    fn set_local_root(&self, root: Option<crate::browser_pages::PageRoot>);
+    fn local_root(&self) -> Option<crate::browser_pages::PageRoot>;
+    fn add_extension(&self, folder: &Path);
+    fn list_extensions(&self);
+    fn set_extension_enabled(&self, ext_id: &str, on: bool);
+    fn remove_extension(&self, ext_id: &str);
+    fn capture_png(&self, token: u64);
+    fn capture(&self, token: u64, jpeg: bool);
+    fn answer_request(&self, token: u64, answer: Answer);
+    fn print_ui(&self);
+    fn answer_context_menu(&self, token: u64, entries: Vec<MenuEntry>);
+    fn answer_permission(&self, token: u64, answer: PermAnswer);
+    fn answer_basic_auth(&self, token: u64, answer: Option<(String, crate::pwm::Secret)>);
+    fn answer_download(&self, token: u64, id: u64, path: Option<&Path>);
+    fn cancel_download(&self, id: u64);
+    fn allow_script_dialogs(&self);
+    fn notification_report(&self, token: u64, r: crate::platform::browser::NoteReport);
+    fn set_muted(&self, on: bool);
+    fn is_muted(&self) -> bool;
+    fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32);
+    fn read_permission_states(&self);
+    fn workers_cleared(&self) -> bool;
+    fn watch_frames(&self);
+
+    fn caps(&self) -> EngineCaps;
+    fn open_world(&self, token: u64);
+    fn install_world_script(&self, world: crate::browser_js::World, source: &str, all_frames: bool, token: u64);
+    fn remove_world_script(&self, id: &str);
+    fn set_world_open(&self, open: bool);
+    fn eval_in_world(&self, frame: Option<FrameId>, script: &str, token: u64);
+    fn eval_in_world_secret(&self, frame: Option<FrameId>, script: &crate::pwm::Secret, token: u64);
+    fn eval_in_page(&self, frame: Option<PageFrameId>, script: &str, how: PageEval, token: u64);
+    fn list_frames(&self) -> Vec<FrameId>;
+    fn resource_tree(&self, token: u64);
+    fn read_frame_resource(&self, frame: Option<FrameId>, url: &str, cap: usize, token: u64);
+    fn insert_text(&self, text: &str, token: u64);
+    fn dispatch_key(&self, e: &KeyEvent, token: u64);
+    fn dispatch_mouse(&self, e: &MouseEvent, token: u64);
+    fn reset_navigation_history(&self);
+}
+
 /// The key gate's table (13x2 Task 6): `take(vk, mods)` says whether Termurion takes a key the page
 /// raised. Read synchronously on the UI thread inside the COM handler, so it holds no App borrow; the
 /// app replaces `take` whenever the maps, the editing state or the bar change.
@@ -334,10 +477,10 @@ pub enum Event {
     DevToolsHeld { view: ViewId },
     /// An iframe of the page appeared (the page world's view of it: WebView2's frame id, the
     /// `name` attribute, bounded). Posted only for a view that asked (`WebView::watch_frames`).
-    FrameCreated { view: ViewId, frame: u64, name: String },
-    FrameGone { view: ViewId, frame: u64 },
+    FrameCreated { view: ViewId, frame: PageFrameId, name: String },
+    FrameGone { view: ViewId, frame: PageFrameId },
     /// A Page-world `postMessage` from an iframe; `source` is the posting document's URL.
-    FrameMessage { view: ViewId, frame: u64, json: String, source: String },
+    FrameMessage { view: ViewId, frame: PageFrameId, json: String, source: String },
     /// A main-frame navigation began (and the one verdict let it go): the single page-load-start
     /// event. `kind` is `COREWEBVIEW2_NAVIGATION_KIND`; a consumer that wants iTerm2's
     /// `didStartProvisionalNavigation` ignores `redirect == true`, which fires once per navigation.
@@ -403,6 +546,16 @@ pub enum Event {
     /// `WebView::add_extension` finished for `folder`: the id and name WebView2 gave it, or a short
     /// reason (never a path). Never dropped: the order of completions matters to the sync.
     ExtensionAdded { view: ViewId, folder: std::path::PathBuf, result: Result<(String, String), String> },
+    /// A message posted from Termurion's isolated world; payload is capped at `MAX_MESSAGE`.
+    WorldMessage { view: ViewId, frame: Option<FrameId>, origin: String, payload: String },
+    /// A Termurion world appeared in or left a frame (`None` with `alive: true` is a new main-frame world).
+    WorldFrame { view: ViewId, frame: Option<FrameId>, alive: bool },
+    /// Every Termurion world context in the view is gone.
+    WorldReset { view: ViewId },
+    /// The view's frame resource tree (`WebEngine::resource_tree`).
+    ResourceTree { view: ViewId, token: u64, result: Result<Vec<FrameResources>, String> },
+    /// One resource's bytes (`WebEngine::read_frame_resource`), capped by the call's `cap`.
+    ResourceRead { view: ViewId, token: u64, result: Result<Vec<u8>, String> },
 }
 
 /// Extensions one `Event::Extensions` carries, and the longest name or id kept.
@@ -490,7 +643,12 @@ impl Event {
             | Event::DownloadDone { view, .. }
             | Event::DownloadRefused { view }
             | Event::Extensions { view, .. }
-            | Event::ExtensionAdded { view, .. } => *view,
+            | Event::ExtensionAdded { view, .. }
+            | Event::WorldMessage { view, .. }
+            | Event::WorldFrame { view, .. }
+            | Event::WorldReset { view }
+            | Event::ResourceTree { view, .. }
+            | Event::ResourceRead { view, .. } => *view,
         }
     }
 
@@ -551,6 +709,15 @@ impl Event {
             Event::ExtensionAdded { folder, result, .. } => folder.as_os_str().len() + result.as_ref().map_or_else(|e| e.len(), |(i, n)| i.len() + n.len()),
             Event::NotificationShown { origin, title, body, .. } => origin.len() + title.len() + body.len(),
             Event::PermissionStates { states, .. } => states.iter().map(|(_, o, _)| o.len()).sum(),
+            Event::WorldMessage { origin, payload, .. } => payload.len() + origin.len(),
+            Event::ResourceTree { result, .. } => match result {
+                Ok(frames) => frames.iter().map(|f| f.url.len() + f.resources.iter().map(|(u, m)| u.len() + m.len()).sum::<usize>()).sum(),
+                Err(why) => why.len(),
+            },
+            Event::ResourceRead { result, .. } => match result {
+                Ok(bytes) => bytes.len(),
+                Err(why) => why.len(),
+            },
             _ => 0,
         }
     }
@@ -2564,7 +2731,7 @@ mod tests {
     /// navigation start is never dropped.
     #[test]
     fn frame_and_starting_events_follow_the_caps() {
-        let msg = |json: &str| Event::FrameMessage { view: 4, frame: 9, json: json.into(), source: "https://a/".into() };
+        let msg = |json: &str| Event::FrameMessage { view: 4, frame: PageFrameId(9), json: json.into(), source: "https://a/".into() };
         assert_eq!(msg("{}").view(), 4);
         assert!(msg("{}").droppable());
         assert_eq!(msg("ab").weight(), 2 + "https://a/".len());
@@ -2572,8 +2739,8 @@ mod tests {
         assert_eq!(starting.view(), 5);
         assert!(!starting.droppable());
         assert_eq!(starting.weight(), 10);
-        assert_eq!(Event::FrameCreated { view: 6, frame: 1, name: "n".into() }.view(), 6);
-        assert_eq!(Event::FrameGone { view: 6, frame: 1 }.view(), 6);
+        assert_eq!(Event::FrameCreated { view: 6, frame: PageFrameId(1), name: "n".into() }.view(), 6);
+        assert_eq!(Event::FrameGone { view: 6, frame: PageFrameId(1) }.view(), 6);
         let gate = ViewGate::new();
         let mut held = Vec::new();
         for _ in 0..MAX_QUEUED_MESSAGES {
@@ -3027,5 +3194,52 @@ mod tests {
         // Last-gate LG-1: a worker an older build let install still runs from its cache until the
         // profile's registrations are cleared; until that clear succeeded, kind 4 is not offered.
         assert!(!notifications_offered(true, true, false), "registrations not cleared: an old worker could still toast");
+    }
+
+    #[test]
+    fn semantic_events_name_their_view() {
+        let events = [
+            Event::WorldMessage { view: 11, frame: Some(FrameId(2)), origin: "https://a.test".into(), payload: "{}".into() },
+            Event::WorldFrame { view: 12, frame: None, alive: true },
+            Event::WorldReset { view: 13 },
+            Event::ResourceTree {
+                view: 14,
+                token: 1,
+                result: Ok(vec![FrameResources { frame: None, url: "https://a.test/".into(), resources: vec![("https://a.test/a.js".into(), "text/javascript".into())] }]),
+            },
+            Event::ResourceRead { view: 15, token: 2, result: Ok(vec![1, 2, 3]) },
+        ];
+        assert_eq!(events.iter().map(Event::view).collect::<Vec<_>>(), vec![11, 12, 13, 14, 15]);
+    }
+
+    #[test]
+    fn world_message_is_never_dropped_and_weighs_its_text() {
+        let m = Event::WorldMessage { view: 1, frame: Some(FrameId(3)), origin: "https://a.test".into(), payload: "hello".into() };
+        assert!(!m.droppable());
+        assert_eq!(m.weight(), "hello".len() + "https://a.test".len());
+        let gate = ViewGate::new();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_QUEUED_EVENTS + 2) {
+            held.push(gate.admit(&m).expect("WorldMessage is never dropped"));
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn resource_read_weighs_its_bytes() {
+        let ok = Event::ResourceRead { view: 1, token: 7, result: Ok(vec![0u8; 42]) };
+        assert!(!ok.droppable());
+        assert_eq!(ok.weight(), 42);
+        let err = Event::ResourceRead { view: 1, token: 8, result: Err("missing".into()) };
+        assert!(!err.droppable());
+        assert_eq!(err.weight(), "missing".len());
+    }
+
+    #[test]
+    fn scheme_answer_headers_cannot_inject() {
+        assert_eq!(
+            response_headers("text/html", &[("X\r\nSet-Cookie".into(), "a".into()), ("A".into(), "b\nc".into())]),
+            "Content-Type: text/html"
+        );
     }
 }

@@ -68,7 +68,7 @@ pub(super) struct BrowserView {
     /// The frame keys that have a Termurion world, main frame excluded (`Contexts::frames`).
     pub(super) frames: Vec<u64>,
     /// WebView2's own frames, for page-world messages only.
-    pub(super) page_frames: Vec<u64>,
+    pub(super) page_frames: Vec<crate::webhost::PageFrameId>,
     /// Tokens of page-world `execute_script` calls whose answer is the result itself.
     pub(super) eval_waiting: std::collections::HashSet<u64>,
     pub(super) client_world: crate::browser_world::ClientWorld,

@@ -903,6 +903,7 @@ impl App {
                 true
             }
             Event::FrameMessage { frame, json, source, .. } => {
+                let frame = &frame.0;
                 if let Some(r) = browser_js::route(json, World::Page, Some(*frame), source) {
                     self.browser_message(pane, r);
                 }
