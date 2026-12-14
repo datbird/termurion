@@ -439,6 +439,32 @@ mod linux {
         }
 
         #[test]
+        fn invalidate_slot_forces_fd_reattach_after_resize_back() {
+            let mut q = crate::frames::FrameQueue::new(100, 100);
+            let f0 = q.push_damage([0, 0, 100, 100]).expect("slot 0 frame");
+            assert_eq!(f0.buf, 0);
+            assert!(f0.attach_fd);
+            assert!(q.slot_fd_sent(0));
+            let f1 = q.push_damage([0, 0, 100, 100]).expect("slot 1 frame");
+            assert_eq!(f1.buf, 1);
+            q.mark_acked(0);
+
+            q.resize(200, 200);
+            q.record_damage([0, 0, 200, 200]);
+            let resize_plan = q.peek_emit().expect("resize plan on slot 0");
+            assert_eq!(resize_plan.buf, 0);
+            assert!(resize_plan.attach_fd);
+            q.invalidate_slot(0);
+            assert!(!q.slot_fd_sent(0));
+
+            q.resize(100, 100);
+            let p0 = q.peek_emit().expect("slot 0 after resize back to 100x100");
+            assert_eq!(p0.buf, 0);
+            assert!(p0.attach_fd);
+            assert_eq!(p0.damage, [0, 0, 100, 100]);
+        }
+
+        #[test]
         fn truncation_respects_utf8_and_ipc_bounds() {
             let long_title: String = "é".repeat(MAX_TITLE + 50);
             let t = super::view::truncate_chars(&long_title, MAX_TITLE);

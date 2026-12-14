@@ -74,7 +74,8 @@ pub fn close_fds_above_3() {
         if ent.is_null() {
             break;
         }
-        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_ptr = unsafe { std::ptr::addr_of!((*ent).d_name).cast::<libc::c_char>() };
+        let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
         if let Ok(s) = name.to_str()
             && let Ok(fd) = s.parse::<RawFd>()
             && fd > 3

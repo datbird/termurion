@@ -86,6 +86,15 @@ impl FrameQueue {
         }
     }
 
+    pub fn invalidate_slot(&mut self, buf: u8) {
+        let idx = usize::from(buf);
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.fd_sent = false;
+            slot.w = 0;
+            slot.h = 0;
+        }
+    }
+
     pub fn peek_emit(&self) -> Option<EmitPlan> {
         let raw_damage = self.pending_damage?;
         let mut damage = clamp_rect(raw_damage, self.w, self.h);
@@ -297,6 +306,7 @@ impl FrameBuffers {
             .is_none_or(|s| s.w != plan.w || s.h != plan.h);
         if need_new {
             self.slots[idx] = None;
+            self.queue.invalidate_slot(plan.buf);
             match MemSlot::create(plan.w, plan.h) {
                 Ok(slot) => self.slots[idx] = Some(slot),
                 Err(_) => return,
