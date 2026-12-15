@@ -352,7 +352,24 @@ mod linux {
                     let env_ref = st.envs.get(&env).unwrap();
                     View::create(env_ref, view, &setup, w, h, conn.clone(), main_loop.clone())
                 };
-                state.borrow_mut().views.insert(view, created);
+                match created {
+                    Ok(v) => {
+                        state.borrow_mut().views.insert(view, v);
+                    }
+                    Err(why) => {
+                        crate::send_packet(
+                            conn,
+                            main_loop,
+                            &FromHelper::Event {
+                                view,
+                                ev: EventWire::Failed {
+                                    why: view::truncate_bytes(why, MAX_WHY),
+                                },
+                            },
+                            None,
+                        );
+                    }
+                }
                 true
             }
             ToHelper::Call { view, token, op } => {

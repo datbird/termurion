@@ -60,6 +60,10 @@ impl Manager {
         Ok(())
     }
 
+    pub fn is_pinned_all_spaces(&self, handle: isize) -> bool {
+        window_of(handle).is_some_and(|w| w.collectionBehavior().contains(NSWindowCollectionBehavior::CanJoinAllSpaces))
+    }
+
     pub fn list(&self) -> Vec<DesktopId> {
         Vec::new()
     }

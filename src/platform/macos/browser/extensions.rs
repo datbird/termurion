@@ -250,6 +250,64 @@ fn build_context(ext: &AnyObject, ext_id: &str) -> Option<Retained<AnyObject>> {
     Some(ctx)
 }
 
+trait ExtSlot {
+    fn id(&self) -> &str;
+    fn folder_key(&self) -> &str;
+}
+
+impl ExtSlot for ManagedExtension {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn folder_key(&self) -> &str {
+        &self.folder_key
+    }
+}
+
+impl<T> ExtSlot for (String, String, bool, T) {
+    fn id(&self) -> &str {
+        &self.0
+    }
+
+    fn folder_key(&self) -> &str {
+        &self.1
+    }
+}
+
+fn plan_add<E: ExtSlot>(
+    extensions: &[E],
+    ext_id: &str,
+    folder_key: &str,
+    cap: usize,
+) -> Result<(), String> {
+    let replacing = extensions
+        .iter()
+        .any(|e| e.id() == ext_id || e.folder_key() == folder_key);
+    if !replacing && extensions.len() >= cap {
+        return Err("too many browser extensions loaded".to_string());
+    }
+    Ok(())
+}
+
+fn commit_add<E: ExtSlot>(
+    extensions: &mut Vec<E>,
+    ext_id: &str,
+    folder_key: &str,
+    entry: E,
+    cap: usize,
+) -> Result<Option<E>, String> {
+    let prev_idx = extensions
+        .iter()
+        .position(|e| e.id() == ext_id || e.folder_key() == folder_key);
+    if prev_idx.is_none() && extensions.len() >= cap {
+        return Err("too many browser extensions loaded".to_string());
+    }
+    let prev = prev_idx.map(|idx| extensions.remove(idx));
+    extensions.push(entry);
+    Ok(prev)
+}
+
 pub fn add_extension(inner: &Rc<RefCell<Inner>>, folder: &Path) {
     let (poster, view_id, ext_store) = {
         let i = inner.borrow();
@@ -349,22 +407,21 @@ pub fn add_extension(inner: &Rc<RefCell<Inner>>, folder: &Path) {
         };
 
         let prep = CONTROLLERS.with(|c| {
-            let mut map = c.borrow_mut();
-            let Some(sc) = map.get_mut(&key) else {
+            let map = c.borrow();
+            let Some(sc) = map.get(&key) else {
                 return Err("extension controller is not available".to_string());
             };
-            let prev = sc
+            plan_add(&sc.extensions, &ext_id, &folder_key, webhost::MAX_EXTENSIONS)?;
+            let prev_ctx = sc
                 .extensions
                 .iter()
-                .position(|e| e.id == ext_id || e.folder_key == folder_key)
-                .map(|idx| sc.extensions.remove(idx));
-            if sc.extensions.len() >= webhost::MAX_EXTENSIONS {
-                return Err("too many browser extensions loaded".to_string());
-            }
-            Ok((sc.ctrl.clone(), prev))
+                .find(|e| e.id == ext_id || e.folder_key == folder_key)
+                .filter(|e| e.enabled)
+                .map(|e| e.context.clone());
+            Ok((sc.ctrl.clone(), prev_ctx))
         });
 
-        let (ctrl, prev) = match prep {
+        let (ctrl, prev_ctx) = match prep {
             Ok(v) => v,
             Err(why) => {
                 poster_cb.post(Event::ExtensionAdded {
@@ -376,36 +433,83 @@ pub fn add_extension(inner: &Rc<RefCell<Inner>>, folder: &Path) {
             }
         };
 
-        if let Some(old) = prev
-            && old.enabled
-        {
-            let _ = unload_context(&ctrl, &old.context);
-        }
-
+        let mut unloaded_prev = false;
         if let Err(why) = load_context(&ctrl, &ctx) {
-            poster_cb.post(Event::ExtensionAdded {
-                view: view_id,
-                folder: folder_cb.clone(),
-                result: Err(why),
-            });
-            return;
+            if let Some(ref old_ctx) = prev_ctx {
+                if unload_context(&ctrl, old_ctx).is_ok() {
+                    if let Err(retry_why) = load_context(&ctrl, &ctx) {
+                        let _ = load_context(&ctrl, old_ctx);
+                        poster_cb.post(Event::ExtensionAdded {
+                            view: view_id,
+                            folder: folder_cb.clone(),
+                            result: Err(retry_why),
+                        });
+                        return;
+                    }
+                    unloaded_prev = true;
+                } else {
+                    poster_cb.post(Event::ExtensionAdded {
+                        view: view_id,
+                        folder: folder_cb.clone(),
+                        result: Err(why),
+                    });
+                    return;
+                }
+            } else {
+                poster_cb.post(Event::ExtensionAdded {
+                    view: view_id,
+                    folder: folder_cb.clone(),
+                    result: Err(why),
+                });
+                return;
+            }
         }
 
         let name = extension_name(&ext);
-        CONTROLLERS.with(|c| {
+        let entry = ManagedExtension {
+            id: ext_id.clone(),
+            folder_key: folder_key.clone(),
+            name: name.clone(),
+            enabled: true,
+            context: ctx.clone(),
+        };
+        let commit = CONTROLLERS.with(|c| {
             let mut map = c.borrow_mut();
-            if let Some(sc) = map.get_mut(&key)
-                && sc.extensions.len() < webhost::MAX_EXTENSIONS
-            {
-                sc.extensions.push(ManagedExtension {
-                    id: ext_id.clone(),
-                    folder_key: folder_key.clone(),
-                    name: name.clone(),
-                    enabled: true,
-                    context: ctx,
-                });
-            }
+            let Some(sc) = map.get_mut(&key) else {
+                return Err("extension controller is not available".to_string());
+            };
+            commit_add(
+                &mut sc.extensions,
+                &ext_id,
+                &folder_key,
+                entry,
+                webhost::MAX_EXTENSIONS,
+            )
         });
+        match commit {
+            Ok(prev) => {
+                if !unloaded_prev
+                    && let Some(old) = prev
+                    && old.enabled
+                {
+                    let _ = unload_context(&ctrl, &old.context);
+                }
+            }
+            Err(why) => {
+                let _ = unload_context(&ctrl, &ctx);
+                if unloaded_prev
+                    && let Some(ref old_ctx) = prev_ctx
+                {
+                    let _ = load_context(&ctrl, old_ctx);
+                }
+                poster_cb.post(Event::ExtensionAdded {
+                    view: view_id,
+                    folder: folder_cb.clone(),
+                    result: Err(why),
+                });
+                return;
+            }
+        }
 
         poster_cb.post(Event::ExtensionAdded {
             view: view_id,
@@ -531,4 +635,48 @@ pub fn remove_extension(inner: &Rc<RefCell<Inner>>, ext_id: &str) {
         view: view_id,
         list: extension_list_for(key),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_extension_capacity_and_prev_preservation() {
+        let mut exts = vec![
+            ("id1".to_string(), "fk1".to_string(), true, 1u32),
+            ("id2".to_string(), "fk2".to_string(), true, 2u32),
+        ];
+        // At cap=2, adding a new extension is refused before load_context.
+        assert!(plan_add(&exts, "id3", "fk3", 2).is_err());
+        // Replacing an existing extension at cap=2 is allowed and does NOT remove prev yet.
+        assert!(plan_add(&exts, "id1", "fk1", 2).is_ok());
+        assert_eq!(exts.len(), 2);
+
+        // Concurrent overflow after load_context: commit refuses without pushing so caller unloads new ctx.
+        assert!(
+            commit_add(
+                &mut exts,
+                "id3",
+                "fk3",
+                ("id3".to_string(), "fk3".to_string(), true, 3u32),
+                2
+            )
+            .is_err()
+        );
+        assert_eq!(exts.len(), 2);
+
+        // Replacement commit swaps out prev and returns it for post-load unload.
+        let prev = commit_add(
+            &mut exts,
+            "id1",
+            "fk1",
+            ("id1".to_string(), "fk1".to_string(), true, 10u32),
+            2,
+        )
+        .expect("replacement succeeds");
+        assert_eq!(prev.map(|p| p.3), Some(1u32));
+        assert_eq!(exts.len(), 2);
+        assert!(exts.iter().any(|e| e.0 == "id1" && e.3 == 10u32));
+    }
 }

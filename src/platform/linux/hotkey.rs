@@ -263,6 +263,9 @@ pub fn join_active_space(h: isize) {
     });
 }
 
+/// FullScreenAuxiliary is a macOS Space flag; nothing to set on X11.
+pub fn allow_fullscreen_auxiliary(_h: isize) {}
+
 /// No per-window state is kept here: the server holds it all.
 pub fn forget(_h: isize) {}
 

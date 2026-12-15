@@ -548,6 +548,9 @@ impl App {
         ) {
             self.tabs[tab_idx].set_focused(id);
         }
+        if tab_idx == self.active {
+            self.sync_checks();
+        }
         self.check_alpha_surfaces();
         if let Some(g) = self.gpu.as_mut() {
             g.scene.invalidate();
@@ -807,5 +810,16 @@ impl App {
             self.refresh_route();
             self.redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn new_floating_pane_in_syncs_checks() {
+        let src = include_str!("floating_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let fn_body = &src[src.find("fn new_floating_pane_in(").unwrap()..];
+        let fn_body = &fn_body[..fn_body.find("\n    }\n").unwrap()];
+        assert!(fn_body.contains("self.sync_checks()"), "new_floating_pane_in must call sync_checks()");
     }
 }

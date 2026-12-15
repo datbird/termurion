@@ -125,6 +125,13 @@ pub fn join_active_space(view: isize) {
     w.setCollectionBehavior(kept | NSWindowCollectionBehavior::MoveToActiveSpace | NSWindowCollectionBehavior::FullScreenAuxiliary);
 }
 
+/// Allows an All-Spaces hotkey window over full screen apps without setting `MoveToActiveSpace`.
+pub fn allow_fullscreen_auxiliary(view: isize) {
+    let Some(w) = window_of(view) else { return };
+    let kept = w.collectionBehavior();
+    w.setCollectionBehavior(kept | NSWindowCollectionBehavior::FullScreenAuxiliary);
+}
+
 /// The screen the window is on, as (work area, whole area) in pixels with the origin at the top left
 /// of the main screen (AppKit counts from the bottom left, in points).
 pub fn monitor_rects(view: isize) -> Option<(Rect, Rect)> {

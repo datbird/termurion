@@ -10,7 +10,7 @@ use super::linux::hotkey as imp;
 #[cfg(windows)]
 use super::windows::hotkey as imp;
 
-pub use imp::{available, cloak, foreground, is_window, forget, join_active_space, order_front, ours, set_alpha, take_focus};
+pub use imp::{allow_fullscreen_auxiliary, available, cloak, foreground, is_window, forget, join_active_space, order_front, ours, set_alpha, take_focus};
 
 /// The HotKey Window Preferences sheet's Dock or notification area click action label.
 pub const DOCK_CLICK_LABEL: &str = if cfg!(target_os = "macos") { "On Dock icon click:" } else { "On notification area icon click:" };

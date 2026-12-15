@@ -538,10 +538,19 @@ pub struct WindowKeys {
 impl WindowKeys {
     /// Feed every window event; a key press that is a shortcut-key chord comes back.
     pub fn chord(&mut self, e: &winit::event::WindowEvent) -> Option<Chord> {
+        self.chord_with_held(e, crate::platform::keys::held_mods)
+    }
+
+    pub(crate) fn chord_with_held(&mut self, e: &winit::event::WindowEvent, held: impl FnOnce() -> winit::keyboard::ModifiersState) -> Option<Chord> {
         use winit::event::{ElementState, WindowEvent};
         match e {
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
+                self.mods = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+                None
+            }
+            WindowEvent::Focused(true) => {
+                let s = held();
                 self.mods = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
                 None
             }
@@ -1253,5 +1262,19 @@ mod tests {
         assert_eq!(ShortcutKey::Command.show("Alt+drag"), "\u{2325}drag");
         assert_eq!(ShortcutKey::Command.show("Ctrl+Shift+click"), "\u{2303}\u{21e7}click");
         assert_eq!(ShortcutKey::CtrlShift.show("Ctrl+Shift+G"), "Ctrl+Shift+G");
+    }
+
+    #[test]
+    fn window_keys_seeds_held_mods_on_focus_gain() {
+        use winit::event::WindowEvent;
+        use winit::keyboard::ModifiersState;
+
+        let mut wk = WindowKeys::default();
+        assert_eq!(wk.chord_with_held(&WindowEvent::Focused(true), || ModifiersState::CONTROL | ModifiersState::SHIFT), None);
+        assert_eq!(wk.mods, Mods { ctrl: true, shift: true, alt: false, cmd: false });
+        assert_eq!(wk.chord_with_held(&WindowEvent::Focused(false), || ModifiersState::SUPER), None);
+        assert_eq!(wk.mods, Mods::default());
+        assert_eq!(wk.chord_with_held(&WindowEvent::Focused(true), || ModifiersState::SUPER), None);
+        assert_eq!(wk.mods, Mods { ctrl: false, shift: false, alt: false, cmd: true });
     }
 }

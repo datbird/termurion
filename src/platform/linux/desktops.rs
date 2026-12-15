@@ -56,21 +56,35 @@ pub fn parse_desktop_names(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn decode_wm_desktop(raw: u32, current: Option<DesktopId>) -> Option<DesktopId> {
+pub(crate) fn decode_wm_desktop_with(
+    raw: u32,
+    current: impl FnOnce() -> Option<DesktopId>,
+) -> Option<DesktopId> {
     if raw == ALL_DESKTOPS {
-        current
+        current()
     } else {
         Some(from_x11_index(raw))
     }
 }
 
-pub(crate) fn is_on_current_desktop(raw: Option<u32>, current: Option<DesktopId>) -> Option<bool> {
+pub(crate) fn decode_wm_desktop(raw: u32, current: Option<DesktopId>) -> Option<DesktopId> {
+    decode_wm_desktop_with(raw, || current)
+}
+
+pub(crate) fn is_on_current_desktop_with(
+    raw: Option<u32>,
+    current: impl FnOnce() -> Option<DesktopId>,
+) -> Option<bool> {
     let val = raw?;
     if val == ALL_DESKTOPS {
         return Some(true);
     }
-    let cur = current?;
+    let cur = current()?;
     Some(from_x11_index(val) == cur)
+}
+
+pub(crate) fn is_on_current_desktop(raw: Option<u32>, current: Option<DesktopId>) -> Option<bool> {
+    is_on_current_desktop_with(raw, || current)
 }
 
 impl X11 {
@@ -146,7 +160,7 @@ impl Manager {
             Manager::X11(x) => {
                 let xid = xid_from_handle(handle)?;
                 let raw = x.read_cardinal(xid, x.wm_desktop)?;
-                decode_wm_desktop(raw, self.current())
+                decode_wm_desktop_with(raw, || self.current())
             }
         }
     }
@@ -157,7 +171,16 @@ impl Manager {
             Manager::X11(x) => {
                 let xid = xid_from_handle(handle)?;
                 let raw = x.read_cardinal(xid, x.wm_desktop);
-                is_on_current_desktop(raw, self.current())
+                is_on_current_desktop_with(raw, || self.current())
+            }
+        }
+    }
+
+    pub fn is_pinned_all_spaces(&self, handle: isize) -> bool {
+        match self {
+            Manager::Wayland => false,
+            Manager::X11(x) => {
+                xid_from_handle(handle).and_then(|xid| x.read_cardinal(xid, x.wm_desktop)) == Some(ALL_DESKTOPS)
             }
         }
     }
@@ -253,6 +276,25 @@ mod tests {
         assert_eq!(is_on_current_desktop(Some(1), cur), Some(false));
         assert_eq!(is_on_current_desktop(Some(1), None), None);
         assert_eq!(is_on_current_desktop(None, cur), None);
+    }
+
+    #[test]
+    fn decode_wm_desktop_with_skips_current_when_not_all_desktops() {
+        let mut queried = false;
+        let out = decode_wm_desktop_with(2, || {
+            queried = true;
+            Some(from_x11_index(9))
+        });
+        assert!(!queried, "must not query current desktop when raw != ALL_DESKTOPS");
+        assert_eq!(out, Some(from_x11_index(2)));
+
+        let mut queried_all = false;
+        let out_all = decode_wm_desktop_with(ALL_DESKTOPS, || {
+            queried_all = true;
+            Some(from_x11_index(5))
+        });
+        assert!(queried_all);
+        assert_eq!(out_all, Some(from_x11_index(5)));
     }
 
     #[test]

@@ -208,6 +208,7 @@ pub(crate) fn forward_key(
             view.note_taken_vk(vk, true);
             return true;
         }
+        view.note_taken_vk(vk, false);
     } else if !pressed && vk != 0 && view.note_taken_vk(vk, false) {
         return true;
     }
@@ -235,6 +236,9 @@ pub(crate) fn forward_text(view: &WebView, text: &str) {
 }
 
 pub(crate) fn forward_focus(view: &WebView, gained: bool) {
+    if !gained {
+        view.clear_taken_vks();
+    }
     view.send_input(InputWire::Focus { gained });
 }
 

@@ -2278,11 +2278,10 @@ pub(crate) fn process_helper_packet(
                 crate::dlog!("web blob dropped: view {} unexpected", view);
                 return true;
             };
-            if len > kind.cap() || len > MAX_BLOB {
+            let result = if len > kind.cap() || len > MAX_BLOB {
                 crate::dlog!("web blob dropped: view {} over cap", view);
-                return true;
-            }
-            let result = if let Some(fd) = fds.first() {
+                Err("response too large".to_string())
+            } else if let Some(fd) = fds.first() {
                 match termurion_web_ipc::map_ro(fd.as_fd(), len) {
                     Ok(mapping) => Ok(mapping.as_slice()[..len].to_vec()),
                     Err(_) => {

@@ -3184,6 +3184,54 @@ mod linux {
         Ok(())
     }
 
+    fn test_private_view_rejected_on_non_ephemeral_env() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        let data_dir = std::env::temp_dir().join(format!("termurion-live-noneph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        h.send_msg(&ToHelper::CreateEnv {
+            env: 1,
+            store: StoreWire::Browser,
+            data_dir: data_dir.to_str().map(str::to_string),
+            ephemeral: false,
+            proxy: None,
+            scale: 1,
+        })?;
+        let mut setup = ViewSetupWire::default();
+        setup.in_private = true;
+        h.send_msg(&ToHelper::CreateView {
+            env: 1,
+            view: 77,
+            setup,
+            w: 320,
+            h: 240,
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_failed = false;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let (msg, _) = h.recv_msg(rem)?;
+            match msg {
+                FromHelper::Event { view: 77, ev: EventWire::Failed { .. } } => {
+                    saw_failed = true;
+                    break;
+                }
+                FromHelper::Event { view: 77, ev: EventWire::Created } => {
+                    let _ = std::fs::remove_dir_all(&data_dir);
+                    return Err("private view succeeded on non-ephemeral env".to_string());
+                }
+                _ => {}
+            }
+        }
+        h.send_msg(&ToHelper::Quit)?;
+        let _ = h.wait_exit(Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        if !saw_failed {
+            return Err("did not receive EventWire::Failed for private view on non-ephemeral env".to_string());
+        }
+        Ok(())
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
@@ -3193,7 +3241,7 @@ mod linux {
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 30] = [
+        let tests: [(&str, fn() -> Result<(), String>); 31] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
@@ -3224,6 +3272,7 @@ mod linux {
             ("web_gtk::live::world_open_false_blocks_non_canary_install_and_messages", test_world_open_false_blocks_non_canary_install_and_messages),
             ("web_gtk::live::fetch_subresource_enforces_same_origin_and_cap", test_fetch_subresource_enforces_same_origin_and_cap),
             ("web_gtk::live::iframe_scheme_and_history_policy", test_iframe_scheme_and_history_policy),
+            ("web_gtk::live::private_view_rejected_on_non_ephemeral_env", test_private_view_rejected_on_non_ephemeral_env),
         ];
         let mut failed = 0;
         for (name, f) in tests {

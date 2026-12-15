@@ -101,6 +101,10 @@ impl Manager {
         Ok(())
     }
 
+    pub fn is_pinned_all_spaces(&self, _handle: isize) -> bool {
+        false
+    }
+
     pub fn supports_per_space_restore(&self) -> bool {
         true
     }

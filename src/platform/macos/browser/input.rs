@@ -750,12 +750,19 @@ pub fn will_open_menu(
     }
 }
 
+pub fn cancel_active_menu(menu: Option<Retained<NSMenu>>) {
+    if let Some(m) = menu {
+        m.cancelTrackingWithoutAnimation();
+    }
+}
+
 pub fn drop_pending_menus(inner: &Rc<RefCell<Inner>>) {
-    let refusals = {
+    let (refusals, active_menu) = {
         let mut i = inner.borrow_mut();
         i.menu_probe = None;
-        i.held_menus.drain_refusals()
+        (i.held_menus.drain_refusals(), i.active_menu.take())
     };
+    cancel_active_menu(active_menu);
     for refuse in refusals {
         refuse();
     }

@@ -1555,7 +1555,33 @@ fn on_geo_auth_changed(weak: &Weak<RefCell<Inner>>) {
     }
 }
 
-fn extract_cl_location(loc: &AnyObject) -> GeoCoords {
+#[allow(clippy::too_many_arguments)]
+fn coords_from_cl_values(
+    latitude: f64,
+    longitude: f64,
+    altitude: f64,
+    horizontal: f64,
+    vertical: f64,
+    course: f64,
+    speed: f64,
+    ts_ms: i64,
+) -> Option<GeoCoords> {
+    if !horizontal.is_finite() || horizontal < 0.0 {
+        return None;
+    }
+    Some(GeoCoords {
+        latitude,
+        longitude,
+        altitude: (vertical >= 0.0).then_some(altitude),
+        accuracy: horizontal,
+        altitude_accuracy: (vertical >= 0.0).then_some(vertical),
+        heading: (course >= 0.0).then_some(course),
+        speed: (speed >= 0.0).then_some(speed),
+        timestamp_ms: ts_ms,
+    })
+}
+
+fn extract_cl_location(loc: &AnyObject) -> Option<GeoCoords> {
     let coord: CLLocationCoordinate2D = unsafe { msg_send![loc, coordinate] };
     let altitude: f64 = unsafe { msg_send![loc, altitude] };
     let horizontal: f64 = unsafe { msg_send![loc, horizontalAccuracy] };
@@ -1571,16 +1597,16 @@ fn extract_cl_location(loc: &AnyObject) -> GeoCoords {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0)
         });
-    GeoCoords {
-        latitude: coord.latitude,
-        longitude: coord.longitude,
-        altitude: (altitude >= 0.0).then_some(altitude),
-        accuracy: horizontal,
-        altitude_accuracy: (vertical >= 0.0).then_some(vertical),
-        heading: (course >= 0.0).then_some(course),
-        speed: (speed >= 0.0).then_some(speed),
-        timestamp_ms: ts_ms,
-    }
+    coords_from_cl_values(
+        coord.latitude,
+        coord.longitude,
+        altitude,
+        horizontal,
+        vertical,
+        course,
+        speed,
+        ts_ms,
+    )
 }
 
 fn on_geo_locations(weak: &Weak<RefCell<Inner>>, locations: &NSArray<AnyObject>) {
@@ -1591,8 +1617,12 @@ fn on_geo_locations(weak: &Weak<RefCell<Inner>>, locations: &NSArray<AnyObject>)
     if count == 0 {
         return;
     }
-    let last = locations.objectAtIndex(count - 1);
-    let coords = extract_cl_location(&last);
+    let Some(coords) = (0..count)
+        .rev()
+        .find_map(|idx| extract_cl_location(&locations.objectAtIndex(idx)))
+    else {
+        return;
+    };
 
     let (wv_opt, secret, ops, watches, stop_mgr) = {
         let mut i = inner.borrow_mut();
@@ -1886,5 +1916,20 @@ mod tests {
             AUDIO_HANDLER_NAME,
             Some(crate::browser_world::WORLD_NAME)
         ));
+    }
+
+    #[test]
+    fn extract_cl_coords_preserves_negative_altitude_and_ignores_invalid_accuracy() {
+        let valid = coords_from_cl_values(36.0, -121.0, -42.5, 10.0, 5.0, 90.0, 1.5, 1000)
+            .expect("valid horizontal accuracy");
+        assert_eq!(valid.altitude, Some(-42.5));
+        assert_eq!(valid.altitude_accuracy, Some(5.0));
+
+        let no_vert = coords_from_cl_values(36.0, -121.0, -42.5, 10.0, -1.0, 90.0, 1.5, 1000)
+            .expect("valid horizontal accuracy without vertical accuracy");
+        assert_eq!(no_vert.altitude, None);
+        assert_eq!(no_vert.altitude_accuracy, None);
+
+        assert!(coords_from_cl_values(36.0, -121.0, 10.0, -1.0, 5.0, 90.0, 1.5, 1000).is_none());
     }
 }

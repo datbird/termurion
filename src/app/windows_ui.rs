@@ -1640,6 +1640,45 @@ impl App {
         self.redraw();
     }
 
+    /// Detaches `pane` from the active tab's floats or tiled layout, promoting a float if `pane`
+    /// was the sole tiled pane. Returns `None` if `pane` is the tab's only pane (no floats), or
+    /// `Some(touched_float)` when detached.
+    fn detach_pane_for_move(&mut self, pane: PaneId, end_replay: bool) -> Option<bool> {
+        let t = self.tabs.get(self.active)?;
+        let is_float = t.floats.contains(pane);
+        let sole_tiled = !is_float && t.layout.panes().len() < 2;
+        if sole_tiled && t.floats.is_empty() {
+            return None;
+        }
+        if !is_float && !sole_tiled && !t.layout.any_pane(&|p| p == pane) {
+            return None;
+        }
+        if end_replay {
+            self.end_replays(&[pane]);
+        }
+        let t = self.tabs.get_mut(self.active)?;
+        if is_float {
+            t.floats.remove(pane);
+            let next = t.floats.list.last().map(|f| f.pane).unwrap_or_else(|| t.layout.panes()[0]);
+            t.set_focused(next);
+            return Some(true);
+        }
+        if sole_tiled {
+            let promoted = t.floats.list.pop().expect("non-empty floats");
+            t.layout = Layout::new(promoted.pane);
+            t.zoomed = None;
+            t.set_focused(promoted.pane);
+            return Some(true);
+        }
+        if t.layout.remove(pane) {
+            t.set_focused(t.layout.panes()[0]);
+            t.zoomed = None;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Session > Move Session > Move Session to Window: the focused pane leaves its tab
     /// for a new window (a one-pane tab moves whole).
     pub(super) fn move_session_to_window(&mut self) {
@@ -1652,54 +1691,21 @@ impl App {
         if self.panes.get(&pane).is_some_and(|p| p.dvr.read_only) || self.tmux_break(pane, false, None, None) {
             return;
         }
-        let Some(t) = self.tabs.get_mut(self.active) else { return };
-        if t.floats.contains(pane) {
-            self.end_replays(&[pane]);
-            let Some(t) = self.tabs.get_mut(self.active) else { return };
-            t.floats.remove(pane);
-            let next = t.floats.list.last().map(|f| f.pane).unwrap_or_else(|| t.layout.panes()[0]);
-            t.set_focused(next);
-            let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
-            self.next_tab_id += 1;
-            self.pending_windows.push(NewWindow::Tab(tab));
-            if let Some(g) = self.gpu.as_mut() {
-                g.scene.invalidate();
+        let Some(touched_float) = self.detach_pane_for_move(pane, true) else {
+            if self.tabs.get(self.active).is_some_and(|t| t.layout.panes().len() < 2 && t.floats.is_empty()) {
+                self.move_tab_to_new_window();
             }
-            self.refresh_route();
-            self.relayout();
-            self.redraw();
             return;
-        }
-        if t.layout.panes().len() < 2 {
-            if t.floats.is_empty() {
-                return self.move_tab_to_new_window();
-            }
-            self.end_replays(&[pane]);
-            let Some(t) = self.tabs.get_mut(self.active) else { return };
-            let promoted = t.floats.list.pop().expect("non-empty floats");
-            t.layout = Layout::new(promoted.pane);
-            t.zoomed = None;
-            t.set_focused(promoted.pane);
-            let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
-            self.next_tab_id += 1;
-            self.pending_windows.push(NewWindow::Tab(tab));
-            if let Some(g) = self.gpu.as_mut() {
-                g.scene.invalidate();
-            }
-            self.refresh_route();
-            self.relayout();
-            self.redraw();
-            return;
-        }
-        self.end_replays(&[pane]);
-        let Some(t) = self.tabs.get_mut(self.active) else { return };
-        if t.layout.remove(pane) {
-            t.set_focused(t.layout.panes()[0]);
-            t.zoomed = None;
-        }
+        };
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
         self.next_tab_id += 1;
         self.pending_windows.push(NewWindow::Tab(tab));
+        if touched_float {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+        }
         self.relayout();
         self.redraw();
     }
@@ -1714,43 +1720,20 @@ impl App {
         if self.tmux_break(pane, true, None, None) {
             return;
         }
-        let Some(t) = self.tabs.get_mut(self.active) else { return };
-        if t.floats.contains(pane) {
-            t.floats.remove(pane);
-            let next = t.floats.list.last().map(|f| f.pane).unwrap_or_else(|| t.layout.panes()[0]);
-            t.set_focused(next);
-            let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
-            self.next_tab_id += 1;
-            self.tabs.push(tab);
-            self.active = self.tabs.len() - 1;
-            self.clear_multi_selection();
-            if let Some(g) = self.gpu.as_mut() {
-                g.scene.invalidate();
-            }
-            self.refresh_route();
-            self.relayout();
-            self.redraw();
+        let Some(touched_float) = self.detach_pane_for_move(pane, false) else {
             return;
-        }
-        if t.layout.panes().len() < 2 {
-            if t.floats.is_empty() {
-                return;
-            }
-            let promoted = t.floats.list.pop().expect("non-empty floats");
-            t.layout = Layout::new(promoted.pane);
-            t.zoomed = None;
-            t.set_focused(promoted.pane);
-        } else if t.layout.remove(pane) {
-            t.set_focused(t.layout.panes()[0]);
-            t.zoomed = None;
-        } else {
-            return;
-        }
+        };
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
         self.next_tab_id += 1;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         self.clear_multi_selection();
+        if touched_float {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+        }
         self.relayout();
         self.redraw();
     }
@@ -2762,6 +2745,18 @@ mod tests {
         assert_eq!(active, None, "the active tab moved");
         let (_, kept, active) = split_for_merge(vec![tab(1, 10), tab(2, 20), tab(3, 30)], 2, stays);
         assert_eq!((kept.len(), active), (2, Some(1)), "tab 3 stays active, now at index 1");
+    }
+
+    #[test]
+    fn move_session_to_tab_and_window_share_detach_helper_and_invalidate_scene() {
+        let src = include_str!("windows_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let to_win = &src[src.find("fn move_session_to_window(").unwrap()..];
+        let to_win = &to_win[..to_win.find("\n    }\n").unwrap()];
+        let to_tab = &src[src.find("fn move_session_to_tab(").unwrap()..];
+        let to_tab = &to_tab[..to_tab.find("\n    }\n").unwrap()];
+        assert!(to_win.contains("self.detach_pane_for_move("));
+        assert!(to_tab.contains("self.detach_pane_for_move("));
+        assert!(to_tab.contains("g.scene.invalidate()"));
     }
 
     #[test]

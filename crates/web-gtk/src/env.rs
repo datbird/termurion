@@ -8,8 +8,8 @@ use std::rc::Rc;
 use glib::prelude::*;
 use termurion_web_ipc::StoreWire;
 use webkit2gtk::{
-    CacheModel, NetworkProxyMode, NetworkProxySettings, WebContext, WebContextExt,
-    WebsiteDataManager, WebsiteDataManagerExt,
+    CacheModel, NetworkProxyMode, NetworkProxySettings, TLSErrorsPolicy, WebContext,
+    WebContextExt, WebsiteDataManager, WebsiteDataManagerExt,
 };
 
 use crate::adblock::AdblockState;
@@ -140,12 +140,19 @@ fn find_extension_dir() -> Option<PathBuf> {
 pub struct Env {
     pub context: WebContext,
     pub data_manager: WebsiteDataManager,
+    pub ephemeral: bool,
     pub ext_key: Option<[u8; 32]>,
     pub _store: StoreWire,
     pub _scale: u32,
     pub schemes: Rc<RefCell<SchemeRegistry>>,
     pub downloads: Rc<RefCell<DownloadRegistry>>,
     pub adblock: Rc<RefCell<AdblockState>>,
+}
+
+pub fn is_persistent_browser(ephemeral: bool, store: StoreWire, data_dir: Option<&str>) -> bool {
+    !ephemeral
+        && matches!(store, StoreWire::Browser)
+        && data_dir.is_some_and(|d| !d.is_empty() && !d.contains('\0'))
 }
 
 impl Env {
@@ -158,7 +165,7 @@ impl Env {
         scale: u32,
     ) -> Self {
         let valid_dir = data_dir.filter(|d| !d.is_empty() && !d.contains('\0'));
-        let is_persistent_browser = !ephemeral && matches!(store, StoreWire::Browser) && valid_dir.is_some();
+        let is_persistent_browser = is_persistent_browser(ephemeral, store, data_dir);
         let data_manager = if !is_persistent_browser {
             WebsiteDataManager::new_ephemeral()
         } else {
@@ -171,6 +178,7 @@ impl Env {
                 .base_cache_directory(cache_dir.to_string_lossy().as_ref())
                 .build()
         };
+        data_manager.set_tls_errors_policy(TLSErrorsPolicy::Fail);
 
         if let Some((host, port)) = proxy
             && let Some(uri) = format_proxy_uri(host, port)
@@ -202,6 +210,7 @@ impl Env {
         Self {
             context,
             data_manager,
+            ephemeral: !is_persistent_browser,
             ext_key,
             _store: store,
             _scale: scale,
@@ -243,5 +252,14 @@ mod tests {
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_browser_requires_non_ephemeral_browser_store_and_dir() {
+        assert!(!is_persistent_browser(true, StoreWire::Browser, Some("/tmp/b")));
+        assert!(!is_persistent_browser(false, StoreWire::Default, Some("/tmp/b")));
+        assert!(!is_persistent_browser(false, StoreWire::Browser, None));
+        assert!(!is_persistent_browser(false, StoreWire::Browser, Some("")));
+        assert!(is_persistent_browser(false, StoreWire::Browser, Some("/tmp/b")));
     }
 }

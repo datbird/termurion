@@ -334,7 +334,7 @@ impl KillJob {
         let pg = self.inner.pgid;
         {
             let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
-            if self.group_active_locked(&guard, true) == 0 {
+            if self.group_active_locked(&guard, false) == 0 {
                 return;
             }
             // SAFETY: `guard` holds the unreaped leader `Child`, so `pg` cannot be reused.

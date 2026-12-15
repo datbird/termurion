@@ -340,7 +340,9 @@ impl App {
             {
                 eprintln!("could not update hotkey window space pinning: {e}");
             }
-            if !follows_space {
+            if follows_space {
+                crate::platform::hotkey::allow_fullscreen_auxiliary(hwnd);
+            } else {
                 crate::platform::hotkey::join_active_space(hwnd);
             }
             self.win_follow_desktop = false;
@@ -832,5 +834,17 @@ impl App {
             }
             hotkey::AppAct::OpenWindow => self.pending_windows.push(NewWindow::Profile(None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn roll_in_all_spaces_sets_fullscreen_auxiliary_without_move_to_active_space() {
+        let src = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let body = &src[src.find("fn roll_in(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("allow_fullscreen_auxiliary(hwnd)"));
+        assert!(body.contains("if follows_space") && body.contains("join_active_space(hwnd)"));
     }
 }

@@ -682,6 +682,12 @@ impl WebView {
         }
     }
 
+    pub(crate) fn clear_taken_vks(&self) {
+        if let Ok(mut set) = self.taken_vks.lock() {
+            set.clear();
+        }
+    }
+
     pub(crate) fn post_local_event(&self, ev: Event) {
         if let Ok(c) = self.view_gate.admit(&ev) {
             let _ = self.sink.send(Posted::event(ev, Some(c)));
@@ -1467,7 +1473,14 @@ mod tests {
             termurion_web_ipc::FromHelper::Blob { view: 1, token: 42, len: 100 },
             vec![fd_over],
         ));
-        assert!(rx.try_recv().is_err(), "over-cap Blob must not post Event::ResourceRead");
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ResourceRead {
+                view: 1,
+                token: 42,
+                result: Err("response too large".to_string()),
+            })
+        );
 
         // 3. Valid solicited Blob within cap succeeds.
         view.read_frame_resource(None, "https://example.test/b", 16, 43);
@@ -3077,5 +3090,62 @@ mod tests {
                 ToHelper::Answer { view: 26, token: t, answer: AnswerWire::Policy { act: PolicyActWire::Use } } if t == tok
             ));
         }
+    }
+
+    #[test]
+    fn overcap_capture_blob_posts_error_script_done() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper.clone(), 1, tx);
+        let mut hello_ok = true;
+
+        view.capture_png(77);
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        let _ = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv");
+
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Blob {
+                view: 1,
+                token: 77,
+                len: termurion_web_ipc::MAX_BLOB + 1,
+            },
+            Vec::new(),
+        ));
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::ScriptDone {
+                view: 1,
+                token: 77,
+                json: Err("response too large".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn taken_vks_cleared_on_untaken_press_and_focus_loss() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, _rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let gate = KeyGate::default();
+        gate.0.replace(KeyTable { take: Box::new(|vk, _| vk == u32::from(b'A')) });
+        let view = WebView::for_test_with_gate(helper, 1, tx, gate.clone());
+
+        let phys = winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyA);
+        let logical = winit::keyboard::Key::Character("a".into());
+        assert!(input::forward_key(&view, phys, logical.clone(), Some("a"), true, Mods::default()));
+        // Gate stops taking 'A' before the next press; a subsequent untaken press must clear taken_vks
+        // so its release is NOT swallowed.
+        gate.0.replace(KeyTable { take: Box::new(|_, _| false) });
+        assert!(!input::forward_key(&view, phys, logical.clone(), Some("a"), true, Mods::default()));
+        assert!(!input::forward_key(&view, phys, logical.clone(), None, false, Mods::default()));
+
+        // Re-take 'A', then lose focus: release after focus loss must NOT be swallowed.
+        gate.0.replace(KeyTable { take: Box::new(|vk, _| vk == u32::from(b'A')) });
+        assert!(input::forward_key(&view, phys, logical.clone(), Some("a"), true, Mods::default()));
+        input::forward_focus(&view, false);
+        assert!(!input::forward_key(&view, phys, logical, None, false, Mods::default()));
     }
 }

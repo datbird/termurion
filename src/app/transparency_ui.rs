@@ -306,8 +306,14 @@ impl App {
         let size: PhysicalSize<u32> = if restore_frame { PhysicalSize::new((pr - pl).max(1) as u32, (pb - pt).max(1) as u32) } else { old.inner_size() };
         // The old window's desktop (None for a cloaked hotkey window or a session without a shell): the
         // new window is created on the current desktop and moved there before it shows.
-        let old_desktop = Self::window_desktop_handle(&old)
-            .and_then(|h| self.desktops().filter(|m| m.supports_per_space_restore()).and_then(|m| m.window_desktop(h)));
+        let old_handle = Self::window_desktop_handle(&old);
+        let was_pinned_all = old_handle
+            .is_some_and(|h| self.desktops().is_some_and(|m| m.uses_native_all_spaces() && m.is_pinned_all_spaces(h)));
+        let old_desktop = if was_pinned_all {
+            None
+        } else {
+            old_handle.and_then(|h| self.desktops().filter(|m| m.supports_per_space_restore()).and_then(|m| m.window_desktop(h)))
+        };
         let hotkey_shown = self.hotkey.as_ref().map(|h| h.shown);
         let look = crate::presence::with_accessory(crate::presence::window_look(self.ui_element_now, hotkey_shown, self.globals.bool(crate::presence::EXCLUDED_FROM_CYCLING_KEY)), self.win_style == crate::frames::ACCESSORY);
         let mut attrs = crate::platform::window::attributes()
@@ -380,12 +386,23 @@ impl App {
             window.set_maximized(true);
         }
         // Before the window shows, so it never appears on the wrong desktop (P18b: our own window).
-        if let (Some(id), Some(h)) = (old_desktop, Self::window_desktop_handle(&window))
+        if let Some(h) = Self::window_desktop_handle(&window)
             && let Some(m) = self.desktops()
-                && m.supports_per_space_restore()
-                && let Err(e) = m.move_window(h, id) {
-                    eprintln!("transparency: could not move the new window to its desktop: {e}");
+        {
+            if was_pinned_all && m.uses_native_all_spaces() {
+                if let Err(e) = m.pin_all_spaces(h, true) {
+                    eprintln!("transparency: could not pin the new window to all spaces: {e}");
                 }
+                if self.hotkey.is_some() {
+                    crate::platform::hotkey::allow_fullscreen_auxiliary(h);
+                }
+            } else if let Some(id) = old_desktop
+                && m.supports_per_space_restore()
+                && let Err(e) = m.move_window(h, id)
+            {
+                eprintln!("transparency: could not move the new window to its desktop: {e}");
+            }
+        }
         if carried.show {
             match menu::hwnd_of(&window) {
                 // Minimized shows without activation, over the frame set above.
@@ -510,5 +527,17 @@ mod watch_tests {
         let body = src.split("fn recreate_window_for_alpha").nth(1).expect("recreate_window_for_alpha");
         let body = body.split("\n    }\n").next().unwrap();
         assert!(body.contains("display::watch"), "the new HWND must be watched");
+    }
+
+    #[test]
+    fn recreate_preserves_native_all_spaces_pinning() {
+        let src = include_str!("transparency_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let body = &src[src.find("fn recreate_window_for_alpha(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let check = body.find("is_pinned_all_spaces(").expect("checks native all-spaces pinning");
+        let made = body.find("create_window(").expect("creates window");
+        let pin = body.find("pin_all_spaces(").expect("restores native all-spaces pinning");
+        let shown = body.find("set_visible(true)").expect("shows window");
+        assert!(check < made && made < pin && pin < shown);
     }
 }

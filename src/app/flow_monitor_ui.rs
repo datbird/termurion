@@ -153,6 +153,9 @@ impl App {
                     self.key_aux = None;
                 }
                 self.globals_changed(false);
+                if let Some(s) = self.settings.as_ref() {
+                    s.request_redraw();
+                }
                 return true;
             }
             FlowMonitorEvent::BecameVisible => {
@@ -575,5 +578,13 @@ mod tests {
         assert!(is_close_chord(&Chord { key: ChordKey::Char('w'), cmd: true, alt: false, shift: false, ctrl: false }));
         assert!(!is_close_chord(&Chord { key: ChordKey::Char('w'), cmd: true, alt: true, shift: false, ctrl: false }));
         assert!(!is_close_chord(&Chord { key: ChordKey::Char('q'), cmd: true, alt: false, shift: false, ctrl: false }));
+    }
+
+    #[test]
+    fn close_event_requests_settings_redraw() {
+        let src = include_str!("flow_monitor_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let body = &src[src.find("fn flow_monitor_event(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("self.settings.as_ref()") && body.contains("request_redraw()"));
     }
 }

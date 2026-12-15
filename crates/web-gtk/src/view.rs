@@ -191,6 +191,13 @@ pub struct View {
     closed: bool,
 }
 
+pub fn validate_setup(ephemeral_env: bool, setup: &ViewSetupWire) -> Result<(), &'static str> {
+    if setup.in_private && !ephemeral_env {
+        return Err("private view requires an ephemeral env");
+    }
+    Ok(())
+}
+
 impl View {
     pub fn create(
         env: &Env,
@@ -200,7 +207,8 @@ impl View {
         h: u32,
         conn: Rc<RefCell<Conn>>,
         main_loop: glib::MainLoop,
-    ) -> Self {
+    ) -> Result<Self, &'static str> {
+        validate_setup(env.ephemeral, setup)?;
         let settings = Settings::new();
         settings.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
         settings.set_javascript_can_open_windows_automatically(false);
@@ -451,7 +459,7 @@ impl View {
             None,
         );
 
-        Self {
+        Ok(Self {
             id,
             host,
             webview,
@@ -465,7 +473,7 @@ impl View {
             prints,
             world,
             closed: false,
-        }
+        })
     }
 
     pub fn call(
@@ -1922,5 +1930,15 @@ mod tests {
             },
         );
         assert!(ev_disabled.is_none());
+    }
+
+    #[test]
+    fn private_view_rejected_on_non_ephemeral_env() {
+        let mut setup = ViewSetupWire::default();
+        setup.in_private = true;
+        assert!(validate_setup(false, &setup).is_err());
+        assert!(validate_setup(true, &setup).is_ok());
+        setup.in_private = false;
+        assert!(validate_setup(false, &setup).is_ok());
     }
 }

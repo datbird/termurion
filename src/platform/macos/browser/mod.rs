@@ -454,7 +454,7 @@ pub struct WebView {
 }
 
 fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
-    let (web_view, kvo, refusals, scheme_refusals, menu_refusals) = {
+    let (web_view, kvo, refusals, scheme_refusals, menu_refusals, active_menu) = {
         let mut i = inner.borrow_mut();
         let wv = i.web_view.take();
         let kvo = i.kvo.take();
@@ -466,13 +466,14 @@ fn shut(inner: &Rc<RefCell<Inner>>) -> bool {
         i.page_frames.reset();
         i.world_scripts.clear();
         i.menu_probe = None;
-        i.active_menu = None;
+        let active_menu = i.active_menu.take();
         i.pending_local_docs.clear();
         let refusals = i.held_policy.drain_refusals();
         let scheme_refusals = i.held_schemes.drain_refusals();
         let menu_refusals = i.held_menus.drain_refusals();
-        (wv, kvo, refusals, scheme_refusals, menu_refusals)
+        (wv, kvo, refusals, scheme_refusals, menu_refusals, active_menu)
     };
+    input::cancel_active_menu(active_menu);
     for refuse in refusals {
         refuse();
     }
@@ -814,7 +815,7 @@ impl WebView {
     }
 
     pub fn set_bounds(&self, b: (i32, i32, i32, i32)) {
-        let (wv, scale_override, flipped, menu_refusals) = {
+        let (wv, scale_override, flipped, menu_refusals, active_menu) = {
             let mut i = self.inner.borrow_mut();
             if i.last_bounds == Some(b) {
                 return;
@@ -826,8 +827,10 @@ impl WebView {
                 i.setup.scale,
                 i.parent_flipped,
                 i.held_menus.drain_refusals(),
+                i.active_menu.take(),
             )
         };
+        input::cancel_active_menu(active_menu);
         for refuse in menu_refusals {
             refuse();
         }
@@ -839,20 +842,21 @@ impl WebView {
     }
 
     pub fn set_visible(&self, on: bool) {
-        let (wv, menu_refusals) = {
+        let (wv, menu_refusals, active_menu) = {
             let mut i = self.inner.borrow_mut();
             if i.visible == Some(on) {
                 return;
             }
             i.visible = Some(on);
-            let refusals = if !on {
+            let (refusals, active_menu) = if !on {
                 i.menu_probe = None;
-                i.held_menus.drain_refusals()
+                (i.held_menus.drain_refusals(), i.active_menu.take())
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
-            (i.web_view.clone(), refusals)
+            (i.web_view.clone(), refusals, active_menu)
         };
+        input::cancel_active_menu(active_menu);
         for refuse in menu_refusals {
             refuse();
         }
@@ -2563,5 +2567,19 @@ mod tests {
                 "{method} must prompt when basic_auth=true"
             );
         }
+    }
+
+    #[test]
+    fn active_menu_cancelled_on_close_hide_move_and_reparent() {
+        let mod_src = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        for name in ["fn shut(", "fn set_bounds(", "fn set_visible("] {
+            let body = &mod_src[mod_src.find(name).unwrap()..];
+            let body = &body[..body.find("\n    }\n").or_else(|| body.find("\n}\n")).unwrap()];
+            assert!(body.contains("cancel_active_menu("), "{name} must cancel active_menu");
+        }
+        let input_src = include_str!("input.rs");
+        let drop_body = &input_src[input_src.find("pub fn drop_pending_menus(").unwrap()..];
+        let drop_body = &drop_body[..drop_body.find("\n}\n").unwrap()];
+        assert!(drop_body.contains("cancel_active_menu("), "drop_pending_menus must cancel active_menu");
     }
 }
