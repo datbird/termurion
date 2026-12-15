@@ -328,6 +328,15 @@ impl Default for Prefs {
     }
 }
 
+/// tmux before 3.7 crashes when a detaching client checks every-pane or every-window
+/// subscriptions with no session (iTerm2 `df2fd8a6c`).
+pub const ALL_TARGETS_MIN_VERSION: f64 = 3.7;
+
+/// Whether `%*` / `@*` subscriptions are safe on this server.
+pub fn allows_all_targets_subscription(version: Option<f64>) -> bool {
+    version.is_some_and(|v| v >= ALL_TARGETS_MIN_VERSION)
+}
+
 pub struct Controller {
     pub session: Option<(u32, String)>,
     pub sessions: Vec<(u32, String)>,
@@ -635,7 +644,9 @@ impl Controller {
         if !self.supports_subscriptions() {
             return;
         }
-        if !self.wg_subscribed {
+        // Before tmux 3.7 a %* subscription crashes the server when a client detaches
+        // (iTerm2 df2fd8a6c): read the workgroups once and follow no changes.
+        if !self.wg_subscribed && allows_all_targets_subscription(self.version) {
             self.wg_subscribed = true;
             let id = crate::tmux_monitor::next_subscription_id();
             self.subscriptions.insert(id.clone(), Key::WorkgroupTag);
@@ -1773,7 +1784,7 @@ impl Controller {
     }
 
     fn subscribe_pane_border_lines(&mut self, gw: &mut Gateway) {
-        if self.pane_border_lines_subscribed || self.v() < 3.2 {
+        if self.pane_border_lines_subscribed || self.v() < 3.2 || !allows_all_targets_subscription(self.version) {
             return;
         }
         self.pane_border_lines_subscribed = true;
@@ -3379,7 +3390,8 @@ mod tests {
             r.answer(Some(""));
         }
         if v >= 3.2 {
-            for _ in 0..4 {
+            // The %* workgroup subscription is one command fewer before tmux 3.7.
+            for _ in 0..if allows_all_targets_subscription(Some(v)) { 4 } else { 3 } {
                 r.answer(Some(""));
             }
         }
@@ -4841,6 +4853,61 @@ mod tests {
                 assert_eq!(run_bash(&[("TERM", "screen"), ("ITERM_ENABLE_SHELL_INTEGRATION_WITH_TMUX", "1")]), Some(true), "forced in screen");
                 assert_eq!(run_bash(&[("TERM", "linux"), ("TMUX", "/tmp/tmux-501/default,123,0")]), Some(false), "linux skipped");
                 assert_eq!(run_bash(&[("TERM", "dumb"), ("TMUX", "/tmp/tmux-501/default,123,0")]), Some(false), "dumb skipped");
+            }
+        }
+    }
+
+    /// A rig at `v` with a session, the attacher started, every command it sent.
+    fn attacher_sent(v: f64) -> String {
+        let mut r = Rig::with_version(v);
+        r.lines(&["%session-changed $0 main"]);
+        let mut all = r.sent();
+        r.ctl.start_workgroup_attacher(&mut r.gw);
+        all.push_str(&r.sent());
+        all
+    }
+
+    #[test]
+    fn workgroup_attacher_makes_no_all_pane_subscription_before_3_7() {
+        let sent = attacher_sent(3.4);
+        assert!(!sent.contains(":%*:") && !sent.contains(":@*:"), "{sent}");
+        assert!(sent.contains("@iterm2_wg"), "workgroups are still read once: {sent}");
+    }
+
+    #[test]
+    fn workgroup_attacher_subscribes_on_3_7() {
+        let sent = attacher_sent(3.7);
+        assert!(sent.contains(":%*:"), "{sent}");
+    }
+
+    #[test]
+    fn all_targets_gate_is_3_7() {
+        assert!(!allows_all_targets_subscription(None));
+        assert!(!allows_all_targets_subscription(Some(3.6)));
+        assert!(allows_all_targets_subscription(Some(3.7)));
+        assert!(allows_all_targets_subscription(Some(3.8)));
+    }
+
+    #[test]
+    fn no_all_target_subscription_anywhere_before_3_7() {
+        for v in [3.2, 3.4, 3.6] {
+            let sent = attacher_sent(v);
+            assert!(!sent.contains(":%*:") && !sent.contains(":@*:"), "{v}: {sent}");
+            let mut r = Rig::with_version(v);
+            r.ctl.supports_floating_panes = false;
+            r.ctl.note_layout_format(0, "{\"x\":1}", &mut r.gw);
+            r.ctl.subscribe_pane_border_lines(&mut r.gw);
+            let sent = r.sent();
+            assert!(!sent.contains(":%*:") && !sent.contains(":@*:"), "{v}: {sent}");
+        }
+        // Every subscribe_command call site outside tests: all-target ones must be gated.
+        let src = include_str!("tmux_controller.rs");
+        let body = src.split("\nmod tests {").next().unwrap();
+        for (i, l) in body.lines().enumerate() {
+            if l.contains("subscribe_command(") && (l.contains("\"%*\"") || l.contains("\"@*\"")) {
+                let before: String = body.lines().take(i).collect::<Vec<_>>().join("\n");
+                let tail = &before[before.len().saturating_sub(700)..];
+                assert!(tail.contains("allows_all_targets_subscription"), "ungated all-target subscription at line {}", i + 1);
             }
         }
     }
