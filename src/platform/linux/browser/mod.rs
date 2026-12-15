@@ -1001,17 +1001,29 @@ impl WebEngine for WebView {
         self.muted.load(Ordering::Relaxed)
     }
 
-    fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) {
-        self.send_call_op(
-            0,
-            Op::SetPermissionState { seq, kind, origin: origin.to_string(), state },
+    fn set_permission_state(&self, seq: u64, _kind: i32, _origin: &str, _state: i32) {
+        // Linux has `native_permission_store: false`: Termurion's own SQLite store is the
+        // authority, so mirror macOS (`perms::set_permission_state`) and complete the write
+        // immediately so `perm_queue` advances.
+        let _ = self.sink.send(Posted::event(
+            Event::PermissionWritten { view: self.id, seq, ok: true },
             None,
-            false,
-        );
+        ));
     }
 
     fn read_permission_states(&self) {
-        self.send_call_op(0, Op::ReadPermissionStates, None, false);
+        // Linux has `native_permission_store: false`: complete the initial permission sync
+        // immediately (matching macOS `perms::read_permission_states`) so `page_may_load`
+        // releases waiting navigations.
+        let _ = self.sink.send(Posted::event(
+            Event::PermissionStates {
+                view: self.id,
+                states: Vec::new(),
+                complete: true,
+                workers_cleared: true,
+            },
+            None,
+        ));
     }
 
     fn workers_cleared(&self) -> bool {
@@ -3147,5 +3159,30 @@ mod tests {
         assert!(input::forward_key(&view, phys, logical.clone(), Some("a"), true, Mods::default()));
         input::forward_focus(&view, false);
         assert!(!input::forward_key(&view, phys, logical, None, false, Mods::default()));
+    }
+
+    #[test]
+    fn permission_sync_and_write_complete_without_native_store() {
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper, 42, tx);
+
+        view.read_permission_states();
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::PermissionStates {
+                view: 42,
+                states: Vec::new(),
+                complete: true,
+                workers_cleared: true,
+            })
+        );
+
+        view.set_permission_state(7, 1, "https://example.com", 2);
+        assert_eq!(
+            rx.try_recv().ok().and_then(|p| p.event),
+            Some(Event::PermissionWritten { view: 42, seq: 7, ok: true })
+        );
     }
 }

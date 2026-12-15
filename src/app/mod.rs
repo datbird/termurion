@@ -10927,14 +10927,6 @@ impl App {
         self.redraw();
     }
 
-    /// A window's Win32 handle, the current one or a parked one.
-    fn window_hwnd(&self, id: WindowId) -> Option<isize> {
-        if self.current_window() == Some(id) {
-            return self.hwnd();
-        }
-        self.windows.parked().find_map(|(_, s)| s.gpu.as_ref().filter(|g| g.window.id() == id).and_then(|g| menu::hwnd_of(&g.window)))
-    }
-
     /// A window's cross-OS native view handle (`HWND` on Windows, `NSView*` on macOS, X11 window
     /// id or Wayland window token on Linux), the current one or a parked one.
     fn window_view(&self, id: WindowId) -> Option<isize> {
