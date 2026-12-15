@@ -10,12 +10,15 @@
 pub enum Bridge {
     Notification,
     Geolocation,
+    /// The audio muting script (`mute-audio.js`), which also leaves challenge frames alone.
+    Audio,
 }
 
 #[derive(Debug, Default)]
 pub struct BridgeState {
     notification: bool,
     geolocation: bool,
+    audio: bool,
 }
 
 impl BridgeState {
@@ -23,6 +26,7 @@ impl BridgeState {
         match bridge {
             Bridge::Notification => self.notification = installed,
             Bridge::Geolocation => self.geolocation = installed,
+            Bridge::Audio => self.audio = installed,
         }
     }
 
@@ -30,12 +34,14 @@ impl BridgeState {
     pub fn on_main_frame_commit(&mut self) {
         self.notification = false;
         self.geolocation = false;
+        self.audio = false;
     }
 
     pub fn may_call(&self, bridge: Bridge) -> bool {
         match bridge {
             Bridge::Notification => self.notification,
             Bridge::Geolocation => self.geolocation,
+            Bridge::Audio => self.audio,
         }
     }
 }
@@ -49,6 +55,7 @@ mod tests {
         let s = BridgeState::default();
         assert!(!s.may_call(Bridge::Notification));
         assert!(!s.may_call(Bridge::Geolocation));
+        assert!(!s.may_call(Bridge::Audio));
     }
 
     #[test]
@@ -74,8 +81,20 @@ mod tests {
         let mut s = BridgeState::default();
         s.on_report(Bridge::Notification, true);
         s.on_report(Bridge::Geolocation, true);
+        s.on_report(Bridge::Audio, true);
         s.on_main_frame_commit();
         assert!(!s.may_call(Bridge::Notification));
         assert!(!s.may_call(Bridge::Geolocation));
+        assert!(!s.may_call(Bridge::Audio));
+    }
+
+    #[test]
+    fn audio_report_is_its_own() {
+        let mut s = BridgeState::default();
+        s.on_report(Bridge::Audio, true);
+        assert!(s.may_call(Bridge::Audio));
+        assert!(!s.may_call(Bridge::Notification));
+        s.on_report(Bridge::Audio, false);
+        assert!(!s.may_call(Bridge::Audio));
     }
 }

@@ -179,12 +179,14 @@ pub enum PendingPerm {
     Notification {
         request_id: i64,
         frame: Retained<WKFrameInfo>,
+        commit_seq: u64,
     },
     Geolocation {
         kind: GeoAskKind,
         id: i64,
         options: GeoOptions,
         frame: Retained<WKFrameInfo>,
+        commit_seq: u64,
     },
 }
 
@@ -518,7 +520,7 @@ pub fn handle_script_message(
             handle_geolocation_message(inner, obj, provided_secret, frame_info, origin);
         }
         AUDIO_HANDLER_NAME => {
-            handle_audio_message(inner, obj, provided_secret);
+            handle_audio_message(inner, obj, provided_secret, &frame_info);
         }
         _ => {}
     }
@@ -544,6 +546,7 @@ fn on_script_loaded(
         let secret = match bridge {
             Bridge::Notification => &i.perms.note_secret,
             Bridge::Geolocation => &i.perms.geo_secret,
+            Bridge::Audio => &i.perms.audio_secret,
         };
         if !i.perms.enabled || !secret_matches(secret, provided_secret) {
             return;
@@ -552,6 +555,7 @@ fn on_script_loaded(
         let kind = match bridge {
             Bridge::Notification => COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
             Bridge::Geolocation => COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+            Bridge::Audio => -1,
         };
         (kind, installed.then(|| (i.web_view.clone(), i.perms.note_secret.clone(), i.perms.geo_secret.clone())))
     };
@@ -562,6 +566,23 @@ fn on_script_loaded(
         return;
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
+    if bridge == Bridge::Audio {
+        // A muted tab mutes the new document now that its script is known to be there.
+        let (muted, audio_secret) = {
+            let i = inner.borrow();
+            (i.perms.muted, i.perms.audio_secret.clone())
+        };
+        if muted {
+            call_page_js(
+                wk,
+                mtm,
+                None,
+                "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);",
+                json!({ "s": audio_secret }),
+            );
+        }
+        return;
+    }
     let origin = unsafe { wk.URL() }
         .and_then(|u| u.absoluteString())
         .map(|s| s.to_string())
@@ -576,7 +597,12 @@ fn handle_audio_message(
     inner: &Rc<RefCell<Inner>>,
     obj: &serde_json::Map<String, Value>,
     provided_secret: &str,
+    frame_info: &WKFrameInfo,
 ) {
+    if obj.get("event").and_then(Value::as_str) == Some("scriptLoaded") {
+        on_script_loaded(inner, Bridge::Audio, obj, provided_secret, frame_info);
+        return;
+    }
     let to_post = {
         let i = inner.borrow();
         if !i.perms.enabled || !secret_matches(&i.perms.audio_secret, provided_secret) {
@@ -635,10 +661,12 @@ fn handle_notification_message(
                         None => Action::Ignore,
                     }
                 } else {
+                    let commit_seq = i.perms.commit_seq;
                     let tok = i.perms.held_perms.insert(
                         PendingPerm::Notification {
                             request_id,
                             frame: frame_clone,
+                            commit_seq,
                         },
                         |_| {},
                     );
@@ -880,12 +908,14 @@ fn handle_geolocation_message(
                         None => GeoAskAction::Ignore,
                     }
                 } else {
+                    let commit_seq = i.perms.commit_seq;
                     let tok = i.perms.held_perms.insert(
                         PendingPerm::Geolocation {
                             kind,
                             id: req_id,
                             options,
                             frame: frame_clone,
+                            commit_seq,
                         },
                         |_| {},
                     );
@@ -991,7 +1021,7 @@ pub fn answer_permission(inner: &Rc<RefCell<Inner>>, token: u64, answer: PermAns
         PermAnswer::State { state, .. } if state == browser_perms::STATE_ALLOW
     );
 
-    let (pending, wv_opt, note_secret, geo_secret) = {
+    let (pending, wv_opt, note_secret, geo_secret, now_seq) = {
         let mut i = inner.borrow_mut();
         let mut removed = None;
         i.perms.held_perms.answer(token, |p| removed = Some(p));
@@ -1000,17 +1030,25 @@ pub fn answer_permission(inner: &Rc<RefCell<Inner>>, token: u64, answer: PermAns
             i.web_view.clone(),
             i.perms.note_secret.clone(),
             i.perms.geo_secret.clone(),
+            i.perms.commit_seq,
         )
     };
     let Some(pending) = pending else {
         return;
     };
+    // An answer that comes after the main frame committed another document is for a page that is
+    // gone; the stored frame may now be a document that left our scripts alone, so say nothing.
+    if let PendingPerm::Notification { commit_seq, .. } | PendingPerm::Geolocation { commit_seq, .. } = &pending
+        && *commit_seq != now_seq
+    {
+        return;
+    }
 
     match pending {
         PendingPerm::Media(join) => {
             join.borrow_mut().resolve(allow);
         }
-        PendingPerm::Notification { request_id, frame } => {
+        PendingPerm::Notification { request_id, frame, .. } => {
             if let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) {
                 let wk: &objc2_web_kit::WKWebView = &wv;
                 let perm = if allow { "granted" } else { "denied" };
@@ -1028,6 +1066,7 @@ pub fn answer_permission(inner: &Rc<RefCell<Inner>>, token: u64, answer: PermAns
             id,
             options,
             frame,
+            ..
         } => {
             if let Some(ref wv) = wv_opt
                 && let Some(mtm) = MainThreadMarker::new()
@@ -1057,16 +1096,24 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
     if r == NoteReport::Shown {
         return;
     }
-    let (held, wv_opt, secret) = {
+    let (held, wv_opt, secret, may_call) = {
         let mut i = inner.borrow_mut();
         let mut removed = None;
         i.perms.held_notes.answer(token, |h| removed = Some(h));
-        (removed, i.web_view.clone(), i.perms.note_secret.clone())
+        // Only a note of the document that is still in the main frame, and for a main-frame note
+        // only while its script is known to be installed: the same frame can hold a later document
+        // that left our scripts alone, and it would be handed the secret.
+        let may_call = removed.as_ref().is_some_and(|h| {
+            h.commit_seq == i.perms.commit_seq
+                && (!h.frame_key.is_main || i.perms.bridges.may_call(Bridge::Notification))
+        });
+        (removed, i.web_view.clone(), i.perms.note_secret.clone(), may_call)
     };
     let Some(held) = held else {
         return;
     };
     if r == NoteReport::Closed
+        && may_call
         && !held.closed_posted
         && let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new())
     {
@@ -1091,6 +1138,7 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         world_scripts,
         perms_cfg,
         subframes,
+        may_call_audio,
     ) = {
         let mut i = inner.borrow_mut();
         i.perms.muted = on;
@@ -1109,6 +1157,7 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
             i.world_scripts.clone(),
             i.perms.script_config(),
             subframes,
+            i.perms.bridges.may_call(Bridge::Audio),
         )
     };
     let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) else {
@@ -1129,7 +1178,10 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.unmute(s);"
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
-    call_page_js(wk, mtm, None, body, json!({ "s": audio_secret }));
+    // The main frame is called only where mute-audio.js reported that it installed.
+    if may_call_audio {
+        call_page_js(wk, mtm, None, body, json!({ "s": audio_secret }));
+    }
     for frame in subframes {
         call_page_js(wk, mtm, Some(&frame), body, json!({ "s": audio_secret }));
     }
@@ -1248,39 +1300,21 @@ fn push_mirrored_state(
 }
 
 pub fn on_commit(inner: &Rc<RefCell<Inner>>, _current_url: Option<&str>) {
-    let (wv_opt, mgr_to_stop, audio_secret, muted) = {
+    let mgr_to_stop = {
         let mut i = inner.borrow_mut();
         i.perms.commit_seq = i.perms.commit_seq.wrapping_add(1);
-        // The new document's scripts report after this, and the mirrored permission is passed on
-        // then (on_script_loaded). Until a script reports that it installed, nothing is called
-        // unasked: a page that left our scripts alone, or one shown again from the back-forward
-        // cache, could define the handler object itself and be handed the secret.
+        // The new document's scripts report after this, and the mirrored permission and the mute
+        // are passed on then (on_script_loaded). Until a script reports that it installed, nothing
+        // is called unasked: a page that left our scripts alone, or one shown again from the
+        // back-forward cache, could define the handler object itself and be handed the secret.
         i.perms.bridges.on_main_frame_commit();
         i.perms.geo.pending_auth.clear();
         i.perms.geo.pending_ops.clear();
         i.perms.geo.active_watches.clear();
-        (
-            i.web_view.clone(),
-            i.perms.geo.manager.clone(),
-            i.perms.audio_secret.clone(),
-            i.perms.muted,
-        )
+        i.perms.geo.manager.clone()
     };
     if let Some(mgr) = mgr_to_stop {
         let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
-    }
-    let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) else {
-        return;
-    };
-    let wk: &objc2_web_kit::WKWebView = &wv;
-    if muted {
-        call_page_js(
-            wk,
-            mtm,
-            None,
-            "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);",
-            json!({ "s": audio_secret }),
-        );
     }
 }
 

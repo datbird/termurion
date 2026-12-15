@@ -1,15 +1,31 @@
 ;(function() {
     'use strict';
+    const secret = '{{SECRET}}';
+    // The handler's postMessage is bound now, before any page script runs, and called directly, so
+    // a page that replaces it later learns nothing. Each message has no prototype.
+    const audioHandler = (window.webkit && window.webkit.messageHandlers &&
+                          window.webkit.messageHandlers.iTerm2AudioHandler) || null;
+    const post = audioHandler ?
+        Function.prototype.bind.call(audioHandler.postMessage, audioHandler) : null;
     // Skip the AudioContext / Audio / createElement wraps in challenge
     // frames so the probe does not see them as non-native and so the
     // audio fingerprint runs against unmodified WebAudio. We recompute
     // the challenge-frame test here rather than reading a window flag,
     // because any such flag would itself be a detectable fingerprint.
-    if ({{INCLUDE:challenge-frame-detection.js}}) {
+    const installs = !({{INCLUDE:challenge-frame-detection.js}});
+    // Tell the app whether this script installed itself: a page this script leaves alone can define
+    // window.iTerm2AudioMuting itself, so the app calls the main frame unasked only after an
+    // installed report.
+    if (post) {
+        try {
+            post({ __proto__: null, event: 'scriptLoaded', installed: installs, sessionSecret: secret });
+        } catch (error) {
+        }
+    }
+    if (!installs) {
         return;
     }
     try {
-        const secret = '{{SECRET}}';
         console.debug('[iTerm2-AudioMute] mute-audio.js loading in frame:', window.location.href);
 
         // internal state

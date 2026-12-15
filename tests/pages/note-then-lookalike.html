@@ -1,0 +1,38 @@
+<!doctype html>
+<html>
+<head>
+<title>note-then-lookalike</title>
+<script>
+// One page for two documents. Loaded plainly it is an ordinary page that can ask for notification
+// permission and post a notification. Loaded with a __cf_chl_ query key the bridge scripts leave it
+// alone, and it defines the handler objects itself and records every call made into them.
+const receivedCalls = [];
+
+function recorder(name) {
+    return function(...args) {
+        receivedCalls.push(name + '(' + args.map(String).join(', ') + ')');
+    };
+}
+
+if (/__cf_chl_/.test(location.search)) {
+    window.iTermNotificationHandler = {
+        setPermission: recorder('iTermNotificationHandler.setPermission'),
+        handlePermissionResponse: recorder('iTermNotificationHandler.handlePermissionResponse'),
+        handleNotificationClick: recorder('iTermNotificationHandler.handleNotificationClick'),
+        handleNotificationClose: recorder('iTermNotificationHandler.handleNotificationClose')
+    };
+}
+
+function calls() {
+    return receivedCalls.join('\n');
+}
+
+window.__perm = 'none';
+window.__ask = function() {
+    Notification.requestPermission().then(function(r) { window.__perm = r; });
+    return 'ok';
+};
+</script>
+</head>
+<body>note then lookalike</body>
+</html>

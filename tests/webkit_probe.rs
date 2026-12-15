@@ -3611,6 +3611,10 @@ srv.serve_forever()
             }) {
                 return Err("page did not load".to_string());
             }
+            // The page also defines the audio muting object, which mute-audio.js leaves alone too.
+            let _ = h.eval_page("window.iTerm2AudioMuting = { mute: recorder('iTerm2AudioMuting.mute'), unmute: recorder('iTerm2AudioMuting.unmute') }; 'ok'")?;
+            view.set_muted(true);
+            view.set_muted(false);
             // And again after the load.
             view.set_permission_state(82, 4, &origin, browser_perms::STATE_DENY);
             view.set_permission_state(83, 3, &origin, browser_perms::STATE_DENY);
@@ -3631,6 +3635,123 @@ srv.serve_forever()
         res
     }
 
+    const NOTE_THEN_LOOKALIKE: &str = include_str!("pages/note-then-lookalike.html");
+
+    fn plain_view_setup() -> ViewSetup {
+        ViewSetup {
+            guard_local_schemes: true,
+            main_responses: true,
+            permissions: true,
+            ..Default::default()
+        }
+    }
+
+    /// iTerm2 90fa1579c: a notification posted by an ordinary page is closed by the app after the page's
+    /// main frame moved to a same-host `__cf_chl_` lookalike. The close report must not hand that document
+    /// the secret.
+    fn test_close_report_does_not_reach_a_lookalike_after_navigation(mtm: MainThreadMarker) -> Result<(), String> {
+        let (url, stop, srv) = start_http_server(NOTE_THEN_LOOKALIKE);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let view = WebView::create(&env, parent, 39, (0, 0, 800, 600), plain_view_setup(), tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let _ = h.eval_page("window.__ask()")?;
+            if !h.wait(Duration::from_secs(5), |h| h.events.iter().any(|e| matches!(e, Event::Permission { kind: 4, .. }))) {
+                return Err(format!("expected Event::Permission kind=4: {:?}", h.events));
+            }
+            let perm_tok = h.events.iter().find_map(|e| match e {
+                Event::Permission { token, kind: 4, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.answer_permission(perm_tok, PermAnswer::State { state: browser_perms::STATE_ALLOW, saves: false });
+            let mut perm = json!("none");
+            for _ in 0..40 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                perm = h.eval_page("window.__perm")?;
+                if perm == json!("granted") {
+                    break;
+                }
+            }
+            if perm != json!("granted") {
+                return Err(format!("notification permission not granted: {perm}"));
+            }
+            let _ = h.eval_page("window.__n = new Notification('Held', { body: 'b' }); 'ok'")?;
+            if !h.wait(Duration::from_secs(5), |h| h.events.iter().any(|e| matches!(e, Event::NotificationShown { .. }))) {
+                return Err(format!("expected Event::NotificationShown: {:?}", h.events));
+            }
+            let note_tok = h.events.iter().find_map(|e| match e {
+                Event::NotificationShown { token, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.notification_report(note_tok, NoteReport::Shown);
+            // The main frame moves to a lookalike of the same host; the notification is still held.
+            h.main_ready = false;
+            h.events.clear();
+            view.navigate(&format!("{url}?__cf_chl_x=1"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("lookalike did not load".to_string());
+            }
+            view.notification_report(note_tok, NoteReport::Closed);
+            let _ = h.wait(Duration::from_millis(800), |_| false);
+            let calls = h.eval_page("calls()")?;
+            if calls != json!("") {
+                return Err(format!("the close report reached the lookalike: {calls}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    /// The gate must not stick off: on an ordinary page a permission written after the load still reaches it.
+    fn test_post_load_permission_reaches_a_normal_page(mtm: MainThreadMarker) -> Result<(), String> {
+        let (url, stop, srv) = start_http_server(NOTE_THEN_LOOKALIKE);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let view = WebView::create(&env, parent, 40, (0, 0, 800, 600), plain_view_setup(), tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            view.set_permission_state(90, 4, &origin_of_url(&url), browser_perms::STATE_ALLOW);
+            let mut now = json!("default");
+            for _ in 0..40 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                now = h.eval_page("Notification.permission")?;
+                if now == json!("granted") {
+                    break;
+                }
+            }
+            if now != json!("granted") {
+                return Err(format!("a permission written after the load did not reach a normal page: {now}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -3640,7 +3761,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 43] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 45] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3673,6 +3794,8 @@ srv.serve_forever()
             ("webkit_probe::hostile_page_cannot_learn_the_notification_secret", test_hostile_page_cannot_learn_the_notification_secret),
             ("webkit_probe::hostile_page_cannot_learn_the_geolocation_secret", test_hostile_page_cannot_learn_the_geolocation_secret),
             ("webkit_probe::secrets_do_not_reach_a_page_the_scripts_left_alone", test_secrets_do_not_reach_a_page_the_scripts_left_alone),
+            ("webkit_probe::close_report_does_not_reach_a_lookalike_after_navigation", test_close_report_does_not_reach_a_lookalike_after_navigation),
+            ("webkit_probe::post_load_permission_reaches_a_normal_page", test_post_load_permission_reaches_a_normal_page),
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
             ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),
