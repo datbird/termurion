@@ -56,7 +56,7 @@ rows until they read `have`. Where iTerm2 has a quirk, Termurion keeps it and wr
 
 ### Terminal
 - Native sessions: ConPTY on Windows, with the current OpenConsole shipped beside the exe, and a pseudo terminal on macOS and Linux
-- GPU renderer: native Metal on macOS, wgpu on Windows (DirectX 12) and Linux (Vulkan, then OpenGL), with ligatures, box drawing, bidi, and true color
+- GPU renderer: native Metal on macOS, wgpu on Windows (DirectX 12) and Linux (Vulkan, then OpenGL), with ligatures, box drawing, bidi, true color, HDR cursor/text, and Display P3 support
 - 13 animated cursor effects, cheap enough to leave on: about 3.5% of a core at 60 frames a second on macOS
 - Inline images: OSC 1337 File, sixel, the kitty graphics protocol, animated GIFs
 - Every keyboard protocol: CSI u, modifyOtherKeys, and kitty flags with key releases
@@ -91,7 +91,7 @@ rows until they read `have`. Where iTerm2 has a quirk, Termurion keeps it and wr
 
 ### Triggers and automation
 - Triggers in iTerm2's stored form, with every action iTerm2 lists
-- Coprocesses (Windows only), badges, system notifications, and idle and output alerts
+- Coprocesses, badges, system notifications, and idle and output alerts
 - Broadcast input across panes, tabs, and windows
 - Smart Selection and Semantic History, with all of their actions
 
@@ -101,10 +101,10 @@ rows until they read `have`. Where iTerm2 has a quirk, Termurion keeps it and wr
 <td valign="top">
 
 ### Windows and sessions
-- Hotkey windows, including the drop-down style
-- Window arrangements in iTerm2's plist form, plus restoration
+- Hotkey windows, including the drop-down style, and floating panes
+- Window arrangements in iTerm2's plist form, plus restoration and `-suite` isolated instances
 - Every window style, Lock Size, Lock Layout, and Undo Close
-- Tab groups, tab themes, pane title bars, transparency, and virtual desktops
+- Nested tab groups, rich multi-line tabs, timed tab snooze, pane title bars, transparency, and Spaces/virtual desktops
 
 </td>
 <td valign="top">
@@ -121,21 +121,21 @@ rows until they read `have`. Where iTerm2 has a quirk, Termurion keeps it and wr
 <td valign="top">
 
 ### Scripting
-- iTerm2's Python API server, protocol 1.19, on the loopback only
+- iTerm2's Python API server, protocol 1.25, on loopback TCP and Unix domain sockets, with `uv` script runtime provisioning
 - Script functions, the expression language, and the Scripts menu
 - The Script Console and the Scripting Inspector
-- `imgcat`, `it2dl`, `it2copy`, and the other utilities, built for Windows
+- `imgcat`, `it2dl`, `it2copy`, `it2ssh`, and the other utilities, built for Windows, macOS, and Linux
 
 </td>
 <td valign="top">
 
 ### AI, SSH, and the browser
-- AI chat, inline help, and the Cockpit, with Anthropic, Gemini, DeepSeek, and Ollama
-- Claude Code integration through a `cc-status` hook
+- AI chat, inline help, the Cockpit, and online AI model catalog updates, with Anthropic, Gemini, DeepSeek, and Ollama
+- Claude Code integration through the `cc-status` hook on Windows, macOS, and Linux
 - Cursor effects that find the input box of Claude Code, Codex, opencode, Hermes, agy, and shells, set by [FX profiles](docs/help/fx-profiles.md) you can edit, add, import, and export
-- iTerm2's SSH integration: the conductor, file transfers, and `ssh:` URLs
-- A WebView2 browser pane (Windows only) with find, Copy Mode, marks, triggers, and reader mode
-- A password manager on Windows Credential Manager, the macOS Keychain, or the Linux Secret Service, plus 1Password and LastPass on Windows
+- iTerm2's SSH Integration v2: conductor, pipelined file transfers, remote git/jobs/workgroups, and `ssh:` URLs
+- Cross-OS browser panes (WebView2 on Windows, `WKWebView` on macOS, isolated `WebKitGTK` helper on Linux) with find, Copy Mode, marks, triggers, reader mode, and custom schemes
+- A password manager on Windows Credential Manager, the macOS Keychain, or the Linux Secret Service, plus 1Password, LastPass, KeePassXC, Bitwarden, and Keeper on all three systems
 
 </td>
 </tr>
@@ -230,7 +230,7 @@ flowchart LR
         UI["iTerm2 UI<br/>menus, toolbelt, status bar"] --> R
         TMUX["tmux gateway"] --> EMU
         API["Python API server<br/>:1912 loopback"] --> UI
-        WV["WebView2<br/>browser pane"] --> UI
+        WV["Browser pane<br/>WebView2 / WKWebView / WebKitGTK"] --> UI
     end
     Host <--> PTY
     PL["iTerm2 plist"] --> UI
@@ -295,12 +295,12 @@ On macOS and Linux, `cargo build --release` builds the same programs. `scripts/l
 
 | Path | What it holds |
 |---|---|
-| `src/` | The app, about 560 top-level modules |
-| `src/bin/` | `termurion`, `termurion-host`, `termurion-utils`, `termurion-git`, `cc-status`, and the probes |
-| `crates/` | Patched copies of `alacritty_terminal`, `vte`, and `glyphon` |
+| `src/` | The app, about 610 top-level modules |
+| `src/bin/` | `termurion`, `termurion-host`, `termurion-utils`, `termurion-git`, `cc-status`, `it2`, and the probes |
+| `crates/` | Patched `alacritty_terminal`, `vte`, `glyphon`, `cosmic-text`, `wgpu-hal`, `winit`, plus `web-ipc` and `web-gtk` (Linux browser helper) |
 | `resources/` | Shell integration, color presets, tab icons, terminfo, and AI prompts |
 | `proto/`, `schema/` | iTerm2's API protocol and the settings schema |
-| `docs/parity/` | The parity inventory: 1,797 rows across profile, global, and feature settings |
+| `docs/parity/` | The parity inventory: 1,942 rows across profile, global, and feature settings |
 | `docs/acceptance/` | One hands-on checklist per milestone |
 | `docs/superpowers/` | Specs, plans, and rulings for each milestone |
 | `tests/` | Integration tests and fixtures |

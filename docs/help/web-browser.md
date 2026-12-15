@@ -1,12 +1,12 @@
 # Web Browser
 
-Termurion has a built-in web browser. A browser pane is a pane, tab, or window that shows a web page instead of a shell. You can split it, move it, search it, and use copy mode in it, like any terminal pane. Pages are drawn by the Microsoft WebView2 Runtime, so that runtime must be installed.
-
-The browser pane is available on Windows only. On macOS and Linux, Termurion says "Browser is not available on <OS> yet".
+Termurion has a built-in web browser on Windows, macOS, and Linux. A browser pane is a pane, tab, or window that shows a web page instead of a shell. You can split it, move it, search it, and use copy mode in it, like any terminal pane.
 
 ## Requirements
 
-The WebView2 Runtime ships with current Windows 10 and 11 and with Microsoft Edge. If it is missing, Termurion asks before it opens a page. The question is "WebView2 Runtime Required", with buttons to download the runtime or use your system browser. If the runtime is in a folder that cannot be detected (a fixed-version runtime), set "Location of the WebView2 Runtime folder" in Settings > Advanced.
+- **Windows:** Uses the Microsoft WebView2 Runtime, which ships with current Windows 10 and 11 and with Microsoft Edge. If it is missing, Termurion asks "WebView2 Runtime Required", with buttons to download the runtime or use your system browser. For a fixed-version runtime, set "Location of the WebView2 Runtime folder" in Settings > Advanced.
+- **macOS:** Uses the system `WKWebView` built into macOS. Browser HTTP proxy settings require macOS 14 or newer, named `-suite` sessions before macOS 14 use a non-persistent store, and browser extensions require macOS 15.4 or newer.
+- **Linux:** Uses `WebKitGTK` 2.40+ inside the isolated `termurion-web-gtk` helper bundled in the AppImage (the main `termurion` binary does not link GTK or WebKit). If `termurion-web-gtk` is missing beside the binary, Termurion says "Browser is not available on Linux yet". In-page IME preedit and browser extensions are not supported on Linux.
 
 ## Open a browser
 
@@ -72,7 +72,7 @@ The toolbar menu's Settings item opens the browser's own settings page.
 
 ## Extensions
 
-Termurion loads an extension only from a folder you chose, and only after you approve its manifest in a Termurion window. The default extensions folder is `%APPDATA%\Termurion\BrowserExtensions`.
+Termurion loads an extension only from a folder you chose, and only after you approve its manifest in a Termurion window. Extensions are supported on Windows (WebView2) and macOS 15.4+ (`WKWebExtension`); Linux reports "Browser extensions are not available on Linux yet". The default extensions folder is `%APPDATA%\Termurion\BrowserExtensions` on Windows and `~/Library/Application Support/Termurion/BrowserExtensions` on macOS.
 
 ## Passwords and autofill
 

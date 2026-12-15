@@ -11,11 +11,9 @@ Termurion then listens on `127.0.0.1` and `[::1]`, port 1912. It accepts connect
 
 Read [Python API Security](python-api-security.md) before you turn it on. A script that connects can read and change anything in Termurion. [Python API Authentication](python-api-auth.md) explains how Termurion decides which programs may connect.
 
-Launching scripts from the Scripts menu is not available on macOS and Linux yet. Termurion says "Python API scripts are not available on <OS> yet".
-
 ## Run a script
 
-Scripts live in `%APPDATA%\Termurion\Scripts`. To use another folder, turn on Custom Python API Scripts Folder in the same settings section and choose a folder that exists and has no spaces in its path.
+Scripts live in `%APPDATA%\Termurion\Scripts` on Windows, `~/Library/Application Support/Termurion/Scripts` on macOS, and `~/.config/termurion/Scripts` on Linux. To use another folder, turn on Custom Python API Scripts Folder in the same settings section and choose a folder that exists and has no spaces in its path.
 
 Termurion watches the folder. Scripts you add appear in the Scripts menu. Choose one to run it. Everything below is in the Scripts > Manage submenu:
 
@@ -37,7 +35,7 @@ Termurion does not ship Python. When you first run a script, it asks before it d
 - a Python interpreter from github.com/astral-sh/python-build-standalone
 - the `iterm2` and `certifi` packages, plus any packages your script needs, from pypi.org
 
-Nothing is downloaded without your OK. The files go under `%APPDATA%\Termurion\uv`. Basic scripts and the REPL share one environment per Python version. A Full Environment script gets its own `.venv` folder next to a `setup.cfg` that lists its dependencies. The default Python version is 3.12.
+Nothing is downloaded without your OK. The files go under `%APPDATA%\Termurion\uv` on Windows, `~/Library/Application Support/Termurion/uv` on macOS, and `~/.local/state/termurion/uv` on Linux. Basic scripts and the REPL share one environment per Python version. A Full Environment script gets its own `.venv` folder next to a `setup.cfg` that lists its dependencies. The default Python version is 3.12.
 
 You can also run a script yourself with any Python that has the `iterm2` package. See [Python API Authentication](python-api-auth.md) for how it connects.
 

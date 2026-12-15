@@ -112,10 +112,14 @@ Other local data is in `~/.local/state/termurion` (or `$XDG_STATE_HOME/termurion
 AppImage and the launcher entry, `~/.local/share/applications/dev.termurion.Termurion.desktop`.
 Delete the two folders too for a clean removal.
 
-## What is not on macOS and Linux yet
+## Platform limits on macOS and Linux
 
-Some features have no macOS or Linux backend yet. Where you use one, Termurion says "<feature> is
-not available on <OS> yet". These include coprocesses, the browser pane, Dynamic Profiles,
-printing, virtual desktops, launching Python API scripts, the Claude Code status hook
-(`cc-status`), the terminal utilities, and 1Password and LastPass in the password manager. The full list and its status are in
-[unix-test-gaps.md](../port/unix-test-gaps.md).
+Core features (including browser panes, coprocesses, Dynamic Profiles, printing, Spaces/virtual desktops, Bonjour discovery, Python API scripts, `cc-status`, terminal utilities, and all password manager sources) work on Windows, macOS, and Linux. Where an OS-specific limit applies, Termurion states the reason in place:
+
+- **Wayland (Linux):** System-wide hotkeys, virtual desktop placement, and Lock Location require X11 (`Wayland` does not let a client grab global keys or place windows).
+- **Browser extensions:** Supported on Windows (WebView2) and macOS 15.4+ (`WKWebExtension`). Older macOS versions and Linux report that browser extensions are not available there yet.
+- **Linux browser IME:** In-page IME preedit is not shown on Linux.
+- **macOS Spaces:** Public AppKit APIs support All Spaces pinning and active-space checks, but not moving a window to a specific Space by number.
+- **Windows-only paths:** The `Run Command...` trigger action (`cmd.exe`), Copy with Styles as RTF, UI Automation screen reader support, and double-tap modifier hotkeys remain Windows-only.
+
+The full status record is in [unix-test-gaps.md](../port/unix-test-gaps.md).

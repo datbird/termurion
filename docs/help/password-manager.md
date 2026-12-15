@@ -1,6 +1,6 @@
 # Password Manager
 
-The password manager stores account names, user names, and passwords, and types them into a terminal session for you. Passwords stay out of your shell history, because Termurion sends them straight to the program that asked, with echo off. The window can keep passwords in the system store (Windows Credential Manager, the macOS Keychain, or the Linux Secret Service), or it can read them from LastPass, 1Password, KeePassXC, Bitwarden, or Keeper. On macOS and Linux only the system store works yet.
+The password manager stores account names, user names, and passwords, and types them into a terminal session for you. Passwords stay out of your shell history, because Termurion sends them straight to the program that asked, with echo off. The window can keep passwords in the system store (Windows Credential Manager, the macOS Keychain, or the Linux Secret Service), or it can read them from LastPass, 1Password, KeePassXC, Bitwarden, or Keeper on Windows, macOS, and Linux.
 
 ## Open it
 
@@ -40,7 +40,7 @@ The gear menu at the bottom of the window holds:
 | Source | What you need | Notes |
 |---|---|---|
 | System store | Nothing. | The default. It is Windows Credential Manager on Windows, the macOS Keychain on macOS, and the Secret Service (GNOME Keyring, KeePassXC, or KWallet) on Linux. On Windows, Termurion stores each account as a generic credential whose name starts with `Termurion/`. Only your Windows account can read them. |
-| LastPass Integration | The LastPass command line client, `lpass.exe`. | See "LastPass" below. |
+| LastPass Integration | The LastPass command line client, `lpass` (`lpass.exe` on Windows). | See "LastPass" below. |
 | 1Password Integration | The 1Password command line client, `op`, version 2.23 or later. | Termurion looks on PATH and in WinGet's link folder. If it is elsewhere, press Locate. The Advanced setting "1Password account name" chooses the account. |
 | KeePassXC Integration | `keepassxc-cli` and a database file. | Termurion asks for the path to the database and for your master password. |
 | Bitwarden Integration | The Bitwarden CLI, `bw`. | Termurion unlocks the vault with your master password and keeps the session key in memory only. |

@@ -1,33 +1,33 @@
 # Unix parity status and test gaps
 
-## Status after 1.1.16 (Wave 0 + Wave 1)
+## Status after 1.1.19 (Waves A to H)
 
-Termurion 1.1.16 closes the Tier 2A Unix backends and four Tier 2B desktop integrations across macOS and Linux in `src/platform/unix/` and `src/bin/`:
+Termurion 1.1.16 through 1.1.19 closed the Tier 2A and Tier 2B Unix backends and cross-OS Browser panes across macOS and Linux in `src/platform/unix/`, `src/platform/macos/`, `src/platform/linux/`, `src/bin/`, and `crates/web-*`:
 
 - **Python API IPC, `cc-status`, and `it2` (`platform::unix::ipc`, `src/bin/cc-status.rs`, `src/bin/it2.rs`):** Unix domain socket listener (`0700` dir, `0600` socket) plus loopback TCP peer UID/PID lookup via `SO_PEERCRED` on Linux and `LOCAL_PEERPID` + `getpeereid` on macOS. `cc-status` and standalone `it2` ship on Windows, macOS, and Linux.
 - **Local `git` runner (`platform::unix::gitrun::SystemGitRun`):** `localfs`-judged repository directory, safe binary resolution, detached process group, timeout kill, and output cap.
 - **CLI utilities and SSH origin secret (`src/bin/termurion-utils.rs`, `platform::unix::utilities`, `platform::unix::ssh_secret`):** `/dev/tty` raw-mode guard, symlink creation for `imgcat`, `it2ssh`, `it2dl`, `it2ul`, `it2check`, `it2copy`, `it2getvar`, `it2git`, `it2attention`, `it2profile`, `it2setcolor`, `it2tip`, and related tools, `ssh-secret.sock` (`0600`) peer-checked IPC, and bundle packaging in `scripts/mac-bundle` and `scripts/linux-appimage`.
-- **Password manager CLI runner and live folder watchers (`platform::unix::proc::ProcessRunner`, `platform::unix::watch`, `src/dynamic_profiles_trust.rs`):** `DynamicScanner` and `ScriptsScanner` enable live Dynamic Profiles and Scripts scanning on macOS and Linux (closing all 8 Dynamic Profiles test gaps).
-- **Coprocesses (`platform::unix::coproc`):** Pipe-backed child processes in their own process group with bounded buffers (closing both Coprocesses test gaps).
+- **Password manager CLI runner, bundled adapters, and live folder watchers (`platform::unix::proc::ProcessRunner`, `platform::unix::watch`, `src/dynamic_profiles_trust.rs`):** `DynamicScanner` and `ScriptsScanner` enable live Dynamic Profiles and Scripts scanning on macOS and Linux, and KeePassXC, Bitwarden, and Keeper adapters are bundled on all three OSes.
+- **Coprocesses (`platform::unix::coproc`):** Pipe-backed child processes in their own process group with bounded buffers.
 - **Trash and Open for Edit (`platform::unix::shellfs`, `platform::unix::files`):** macOS `NSFileManager` / `NSWorkspace` and Linux XDG Trash / `xdg-open`.
 - **macOS `DisableAppNap` and HotKey Dock Click Action (`platform::unix::shell_extras`):** macOS uses `NSProcessInfo::beginActivityWithOptions` (`UserInitiatedAllowingIdleSystemSleep`) and enables `HotKey Window Dock Click Action` in Settings.
-- **Lock Location display observer (`platform::unix::display`, `platform::macos::display_watch`, `platform::linux::display_watch`):** Listens for screen parameter changes on macOS and RandR events on X11; Wayland reports `"Wayland sends no monitor change events to a client"`.
+- **Python `uv` script runtime provisioning and `.its` OS trust verification (1.1.18 Wave D):** Full `uv` + standalone Python provisioning on macOS and Linux, Unix `KillJob` / `ScriptProcess`, macOS `Security.framework` + DER EKU validator, and Linux `rustls-webpki` + `rustls-native-certs`.
+- **Printing (1.1.18 Wave D):** macOS `NSPrintOperation` / `NSPageLayout` and Linux pure-Rust PDF 1.4 + XDG Print Portal with `/usr/bin/lp` fallback (zero GTK).
+- **Spaces / Virtual Desktops (1.1.18 Wave D):** macOS public AppKit `isOnActiveSpace` / `CanJoinAllSpaces` (All Spaces pinning, zero private CGS/SLS symbols), Linux X11 EWMH virtual desktops, and explicit Wayland refusal (`"Virtual desktop placement is not available on Wayland"`).
+- **Bonjour discovery (1.1.18 Wave D):** macOS `dns_sd.h` and Linux Avahi D-Bus discovery.
+- **Lock Location display observer (`platform::unix::display`, `platform::macos::display_watch`, `platform::linux::display_watch`):** Listens for screen parameter changes on macOS and RandR events on X11; Wayland reports `"Lock Location is not available on Linux under Wayland yet: Wayland does not let a program place its windows."`.
 - **Bell sound player fallback (`platform::unix::clock`):** Linux resolves `pw-play`, `paplay`, or `aplay` on `PATH` and reports `"Bell sound is not available on Linux yet: no pw-play, paplay or aplay was found."` when none exists.
 - **Shell `PATH` fetch (`platform::shell_path`):** Spawns login-shell `PATH` probes in a new session (`setsid()`) so process-group cleanup works reliably under PTYs.
 - **Cross-OS Browser engine (1.1.19 Wave G):** macOS (`WKWebView` in `platform::macos::browser`) and Linux (`WebKitGTK` 2.40+ in the isolated `termurion-web-gtk` helper via `platform::linux::browser` and `crates/web-gtk`) implement browser panes, tool views, popovers, Quick Look, and the SVG rasterizer (`platform::browser::available()`). Linux reports `"Browser is not available on Linux yet"` when `termurion-web-gtk` is not beside the binary. Engine deltas: Linux extensions report `"Browser extensions are not available on Linux yet"`, Linux IME preedit is not shown in the page, macOS extensions require macOS 15.4+, macOS proxy requires macOS 14+, and named `-suite` browser sessions before macOS 14 use a non-persistent store.
-- **Remaining Unix platform exclusions:** Python `uv` script runtime provisioning, Printing, Spaces/Virtual Desktops, and Bonjour remain deferred.
+- **Remaining OS-specific limits on macOS and Linux:** `Run Command...` trigger action (`cmd.exe`), Copy with Styles as RTF, UI Automation screen reader bridge, double-tap modifier hotkeys, Wayland global hotkeys / virtual desktops / Lock Location, Linux browser extensions and in-page IME preedit, and macOS per-Space window placement (All Spaces pinning works).
 
-## Refreshed test gap summary (1.1.16)
+## Current 3-OS test baseline (1.1.19)
 
-- **Windows (`scripts/xt test --lib`):** 0 failures.
-- **Linux refreshed baseline (103 expected failures, down from 155 at P3):**
-  - Windows path forms and launch rules in assertions (`C:\`, `\` separators, `cmd.exe`, `conhost`, drive-letter/UNC checks): **50** (28 path + launch-rule checks, 22 plain-name path checks).
-  - Windows-only tools (`scripts`, Python `uv` provisioning, `tar.exe`, NTFS streams, zip): **33** (28 Windows-path fixtures, 5 archive/stream/zip fixtures).
-  - Windows text encoding and Unicode normalization APIs: **10** (6 normalization tests, 4 Windows code-page tests).
-  - Windows registry stub refusals (`default_term`, `url_schemes`): **5**.
-  - Conductor / Files to Copy Windows-style path checks (`conductor`, `ssh_inject` `/tmp` fixtures refused on Unix): **4**.
-  - Loaded debug timing bound (`synthetic::tests::filtering_a_large_buffer_is_quick`, passes alone): **1**.
-- **macOS:** Matches the Linux baseline plus the 2 `pwsh` shell-integration tests (`pane::tests::the_pwsh_script_*`) when `pwsh` is absent on the build host.
+All three operating systems run at **0 failures** (since Wave F Hotfix H3 cleaned up the historical Windows-only test assumptions):
+
+- **Windows (`scripts/xt test --lib -- --test-threads=1`):** 8,665 passed, 0 failed; `scripts/win-check` 0 errors.
+- **macOS (`scripts/check-unix --mac-only --test`):** 8,625 passed, 0 failed; `--probe webkit` 40/40 PASS; `scripts/check-unix --mac-only` 0 errors (`macos_build_has_no_wgpu` clean).
+- **Linux (`cargo test --lib -- --test-threads=1`):** 8,767 passed, 0 failed; `termurion-web-ipc` 18/18, `termurion-web-gtk` 17/17, `termurion-web-gtk-ext` 3/3; `--probe webkitgtk` 31/31 PASS; `scripts/check-unix --linux-only` 0 errors.
 
 ---
 

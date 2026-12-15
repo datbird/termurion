@@ -2,8 +2,6 @@
 
 A coprocess is a program that runs beside a terminal session and is wired to it. Everything the session prints goes to the coprocess's input. Everything the coprocess prints goes to the session as if you had typed it. This lets a small program watch a session and answer it, for example to log in, answer prompts, or react to output.
 
-Coprocesses are available on Windows only. On macOS and Linux, Termurion says "Coprocesses are not available on <OS> yet".
-
 ## Start and stop
 
 - Start: Session > Run Coprocess...
@@ -17,7 +15,7 @@ You can also bind a key to the action Run Coprocess in Settings > Keys.
 
 ## How the command runs
 
-Termurion runs the command with `cmd.exe /d /s /c <command>`, hidden, in the pane's current folder (your home folder if the pane's folder is not a local one). Each coprocess runs inside a Windows Job Object. Stopping it ends every program it started.
+Termurion runs the command with `cmd.exe /d /s /c <command>` (hidden) on Windows, or `/bin/sh -c <command>` on macOS and Linux, in the pane's current folder (your home folder if the pane's folder is not a local one). Each coprocess runs inside a Windows Job Object on Windows or its own process group on Unix, so stopping it ends every program it started.
 
 A coprocess has three pipes: standard input (the session's output), standard output (sent to the session as keyboard input), and standard error (kept for you to read).
 

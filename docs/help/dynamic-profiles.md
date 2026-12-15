@@ -2,15 +2,13 @@
 
 Dynamic Profiles let you define profiles in files instead of in Settings. You put a JSON or property list file in a watched folder. Termurion reads it, builds the profiles, and shows them in the Profiles menu and the profile list. When the file changes, the profiles change. When the file goes away, the profiles go away. Use this to generate profiles from a script, share them from a repository, or keep them under version control.
 
-Dynamic Profiles are read on Windows only. On macOS and Linux, Termurion logs that once and skips the folder.
-
 ## The folder
 
 By default the folder is:
 
-```
-%APPDATA%\Termurion\DynamicProfiles
-```
+- Windows: `%APPDATA%\Termurion\DynamicProfiles`
+- macOS: `~/Library/Application Support/Termurion/DynamicProfiles`
+- Linux: `~/.config/termurion/DynamicProfiles` (or `$XDG_CONFIG_HOME/termurion/DynamicProfiles`)
 
 To use another folder, set "Path to folder with dynamic profiles" in Settings (Ctrl+Shift+,), under Advanced. A `~` in the path means your home folder. Restart Termurion after you change it.
 

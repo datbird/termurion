@@ -20,8 +20,8 @@ Known 1.1.16 gaps and deviations:
 - **Web menu visibility:** the Web menu follows the focused session since 1.1.18 (Wave A).
 - **FFM Including Subviews:** Upstream freeze/rebaseline after a layout change under a resting pointer is not ported; subview targets here are find bar and composer only (session note, chat, Clippings, and status-bar search are not pane subviews).
 - **Browser engine on macOS and Linux:** Implemented in 1.1.19 Wave G on macOS (`WKWebView`) and Linux (`WebKitGTK` 2.40+ in the isolated `termurion-web-gtk` helper); Linux reports `"Browser is not available on Linux yet"` when `termurion-web-gtk` is absent beside the binary. Engine deltas: Linux extensions notice (`"Browser extensions are not available on Linux yet"`), Linux IME preedit is not shown in the page, macOS extensions require macOS 15.4+, macOS browser proxy requires macOS 14+, and named `-suite` browser sessions before macOS 14 use a non-persistent store.
-- **Lock Location on Wayland:** Reports not available on Wayland (`"Wayland sends no monitor change events to a client"`).
-- **tmux and Wave 2 deferrals:** tmux 3.9 by-name keys / `pane_key_mode`, `modifyOtherKeys` restore after detach, split-window attach pinning on tmux 3.8 (waits for Wave 2 floating panes), and Wave 2 Class B / 3.7.10beta2 tab features are queued for 1.1.17.
+- **Lock Location on Wayland:** Reports not available on Wayland (`"Lock Location is not available on Linux under Wayland yet: Wayland does not let a program place its windows."`).
+- **tmux and Wave 2 follow-ups:** `modifyOtherKeys` restore after detach, Wave 2 Class B features, Floating Panes, and 3.7.10beta2 tab features all shipped in 1.1.18; tmux 3.9 by-name keys / `pane_key_mode` and split-window attach pinning on tmux 3.8 remain future tmux items.
 
 Done: milestone 0 (ConPTY and mouse probe), milestone 1 (terminal basics: tabs, splits,
 renderer, keys, selection, copy and paste), and milestone 2 (profiles: every profile setting is
