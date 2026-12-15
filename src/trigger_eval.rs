@@ -2340,6 +2340,20 @@ mod tests {
         assert!(s.shell().vars.is_empty(), "a dotted name is refused");
     }
 
+    /// iTerm2 c9f1ca0f0: text the trigger matched is put in the title as it is. A call in it is
+    /// not run, and not evaluated.
+    #[test]
+    fn set_title_trigger_value_cannot_call() {
+        for (param, want) in [("\\1", "\\(f())"), ("x \\1", "x \\(f())")] {
+            let mut s = one("go (.*)", "iTermSetTitleTrigger", param, b"go \\(f())\r\n");
+            let got: Vec<TriggerRequest> = s.take_requests().into_iter().filter_map(|r| match r {
+                Request::Trigger(t) => Some(t),
+                _ => None,
+            }).collect();
+            assert_eq!(got, vec![TriggerRequest::SetTitle(want.into())], "{param}");
+        }
+    }
+
     #[test]
     fn window_requests() {
         let cases: Vec<(&str, &str, TriggerRequest)> = vec![

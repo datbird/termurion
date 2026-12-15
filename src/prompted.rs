@@ -702,4 +702,34 @@ mod tests {
         }
         assert!(valid("Columns", &serde_json::json!(80)).is_some(), "an ordinary key still works");
     }
+
+    /// iTerm2 c9f1ca0f0: a program can never set a dictionary key (Status Bar Layout and the
+    /// other dict keys hold status bar strings and actions that run functions).
+    #[test]
+    fn program_cannot_set_dict_profile_keys() {
+        let attempts = [
+            serde_json::json!({"components": [{"class": "iTermStatusBarSwiftyStringComponent", "configuration": {"value": "\\(f())"}}]}),
+            serde_json::json!({}),
+            serde_json::json!("\\(f())"),
+            serde_json::json!([1]),
+        ];
+        let mut seen = 0;
+        for s in schema::profile().iter().filter(|s| s.kind == Kind::Dict) {
+            seen += 1;
+            for a in &attempts {
+                assert_eq!(valid(&s.key, a), None, "{} accepted {a}", s.key);
+            }
+        }
+        assert!(seen > 0 && schema::find("Status Bar Layout").is_some_and(|s| s.kind == Kind::Dict));
+    }
+
+    /// The typed-back keys stay refused for every value shape.
+    #[test]
+    fn program_cannot_set_typed_back_keys() {
+        for key in ["Initial Text", "Answerback String"] {
+            for v in [serde_json::json!("\\(f())"), serde_json::json!(""), serde_json::json!(1), serde_json::json!(null)] {
+                assert_eq!(valid(key, &v), None, "{key} {v}");
+            }
+        }
+    }
 }

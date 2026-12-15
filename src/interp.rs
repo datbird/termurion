@@ -331,4 +331,35 @@ mod tests {
         assert_eq!(evaluate(r#"\(user.x)\"q\" \(1 / 2)"#, &vars, &[]).unwrap(), "42\"q\" 0.5");
         assert!(check(r"\(f())").is_err() && check(r"\(1 +)").is_err() && check(r"\(user.x + 1)").is_ok());
     }
+
+    /// iTerm2 c9f1ca0f0: a badge from a program (OSC 1337 SetBadgeFormat) never calls. The
+    /// evaluator refuses a call even when its arguments name undefined variables.
+    #[test]
+    fn badge_from_a_program_cannot_call() {
+        use base64::Engine;
+        let b = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let none = |_: &str| None;
+        for t in ["\\(f())", "\\(iterm2.f())", "\\(f(user.undefined))", "x \\(g(1, session.nope)) y", "\\(user.a ?? f())"] {
+            assert!(has_calls(t), "{t}");
+            assert_eq!(evaluate(t, &none, &[]), Err(expr::CALLS_NOT_ALLOWED.to_string()), "{t}");
+            let mut s = crate::screen::Screen::new(20, 4);
+            s.feed(format!("\x1b]1337;SetBadgeFormat={}\x07", b(t)).as_bytes());
+            assert_eq!(s.take_requests(), vec![crate::screen::Request::BadgeRefused], "{t}");
+            assert!(crate::badge::text(t, &none).starts_with("Error: "), "{t}");
+        }
+    }
+
+    /// iTerm2 c9f1ca0f0: a value bound by SetUserVar is text. Reading it back through an
+    /// interpolated string gives the text as it is; nothing evaluates it.
+    #[test]
+    fn set_user_var_cannot_bind_a_function() {
+        use base64::Engine;
+        let value = "\\(f())";
+        let mut s = crate::screen::Screen::new(20, 4);
+        s.feed(format!("\x1b]1337;SetUserVar=evil={}\x07", base64::engine::general_purpose::STANDARD.encode(value)).as_bytes());
+        assert_eq!(s.shell().vars.get("evil").map(String::as_str), Some(value));
+        let lookup = |n: &str| (n == "user.evil").then(|| value.to_string());
+        assert_eq!(evaluate("\\(user.evil)", &lookup, &[]), Ok(value.to_string()));
+        assert_eq!(crate::tab_content::evaluate_template("\\(user.evil)", false, &lookup), value);
+    }
 }

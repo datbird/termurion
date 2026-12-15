@@ -666,4 +666,24 @@ mod tests {
         g.set("PathToTelnet", s("putty"));
         assert_eq!(Settings::from_globals(&g), Settings { integration: true, scheme_path: "plink".into(), valid_user_chars: "_".into(), support_path: false, ftp_path: "ncftp".into(), telnet_path: "putty".into() });
     }
+
+    /// iTerm2 c9f1ca0f0: an ssh: URL that holds a call never changes the profile's name, and
+    /// nothing in the changed profile evaluates with calls.
+    #[test]
+    fn ssh_url_profile_name_cannot_call() {
+        let mut base = Profile::default();
+        base.set("Name", s("Work"));
+        for u in ["ssh://\\(f())@host", "ssh://host/\\(f())", "ssh://\\(f())", "ssh://u@\\(f())/x", "ssh://u@host:22/%5C(f())"] {
+            match profile_for_url(&base, u, &settings(true)) {
+                Err(_) | Ok(None) => {}
+                Ok(Some(p)) => {
+                    assert_eq!(p.string("Name"), "Work", "{u}");
+                    assert!(!crate::interp::has_calls(&p.string("Name")), "{u}");
+                    let cmd = p.string("Command");
+                    let r = crate::interp::evaluate_cmd(&cmd, &|_| None, &[], true);
+                    assert!(r.is_ok() || r == Err(crate::expr::CALLS_NOT_ALLOWED.to_string()), "{u}: {r:?}");
+                }
+            }
+        }
+    }
 }

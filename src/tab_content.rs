@@ -1490,4 +1490,19 @@ mod tests {
         assert_eq!(cfg.subtitle_format, "\\(hostname)");
         assert_eq!(cfg.followed_guid.as_deref(), Some("GUID-WORK"));
     }
+
+    /// iTerm2 c9f1ca0f0: a tab title read from the tmux server (set-titles string or window
+    /// name) holding a call is shown with calls failing: `PureCalls` answers only the pure
+    /// built-ins, and a title used as a variable is never evaluated again.
+    #[test]
+    fn tmux_server_title_cannot_call() {
+        let title = "\\(iterm2.f())";
+        let lookup = |n: &str| (n == "tab.title").then(|| title.to_string());
+        let shown = evaluate_template(title, false, &lookup);
+        assert_eq!(shown, format!("Error: {}", expr::CALLS_NOT_ALLOWED));
+        assert_eq!(evaluate_template("\\(tab.title)", false, &lookup), title);
+        for t in ["\\(f())", "\\(other.f())", "\\(iterm2.unknown_function())"] {
+            assert_eq!(evaluate_template(t, false, &lookup), format!("Error: {}", expr::CALLS_NOT_ALLOWED), "{t}");
+        }
+    }
 }
