@@ -3578,6 +3578,59 @@ srv.serve_forever()
         hostile_bridge_run(mtm, true)
     }
 
+    const CHALLENGE_LOOKALIKE: &str = include_str!("pages/challenge-lookalike.html");
+
+    /// iTerm2 90fa1579c: a page with a `__cf_chl_` query key is left alone by both bridge scripts, so it can
+    /// define the handler objects itself. The app must pass it no secret: not the permission it mirrors
+    /// when the page commits, and not a permission written after the page loaded. The notification close
+    /// report is the one other call the app makes into a page on its own; it goes to the frame that posted
+    /// the notification, and this page cannot post one without the secret, so there is nothing to close.
+    fn test_secrets_do_not_reach_a_page_the_scripts_left_alone(mtm: MainThreadMarker) -> Result<(), String> {
+        let (url, stop, srv) = start_http_server(CHALLENGE_LOOKALIKE);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 38, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            let origin = origin_of_url(&url);
+            // Both permissions are granted before the page loads, so the commit has something to pass on.
+            view.set_permission_state(80, 4, &origin, browser_perms::STATE_ALLOW);
+            view.set_permission_state(81, 3, &origin, browser_perms::STATE_ALLOW);
+            h.main_ready = false;
+            view.navigate(&format!("{url}?__cf_chl_x=1"));
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            // And again after the load.
+            view.set_permission_state(82, 4, &origin, browser_perms::STATE_DENY);
+            view.set_permission_state(83, 3, &origin, browser_perms::STATE_DENY);
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::PermissionWritten { seq: 83, ok: true, .. }))
+            }) {
+                return Err(format!("expected PermissionWritten seq=83: {:?}", h.events));
+            }
+            let _ = h.wait(Duration::from_millis(800), |_| false);
+            let calls = h.eval_page("calls()")?;
+            if calls != json!("") {
+                return Err(format!("the app called into a page the scripts left alone: {calls}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -3587,7 +3640,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 42] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 43] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3619,6 +3672,7 @@ srv.serve_forever()
             ("webkit_probe::page_cannot_forge_a_notification_report", test_page_cannot_forge_a_notification_report),
             ("webkit_probe::hostile_page_cannot_learn_the_notification_secret", test_hostile_page_cannot_learn_the_notification_secret),
             ("webkit_probe::hostile_page_cannot_learn_the_geolocation_secret", test_hostile_page_cannot_learn_the_geolocation_secret),
+            ("webkit_probe::secrets_do_not_reach_a_page_the_scripts_left_alone", test_secrets_do_not_reach_a_page_the_scripts_left_alone),
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
             ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),

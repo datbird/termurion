@@ -115,6 +115,7 @@ mod browser_gates;
 pub mod webhost_win;
 pub mod svg_icon;
 pub mod browser;
+pub mod browser_bridge_state;
 pub mod browser_world;
 pub mod browser_js;
 pub mod browser_ctx;

@@ -24,6 +24,7 @@ use super::delegate::DelegateIvars;
 use super::held::Held;
 use super::world::{self, ScriptMessageHandler};
 use super::{Inner, Poster};
+use crate::browser_bridge_state::{Bridge, BridgeState};
 use crate::browser_js;
 use crate::browser_perms;
 use crate::platform::browser::NoteReport;
@@ -295,6 +296,8 @@ pub struct PermsState {
     pub held_perms: Held<PendingPerm>,
     pub held_notes: Held<HeldNote>,
     pub commit_seq: u64,
+    /// Which bridge scripts reported that they installed in the main frame's current document.
+    pub bridges: BridgeState,
     pub muted: bool,
     pub mirrored_states: HashMap<(i32, String), i32>,
     geo: GeoState,
@@ -312,6 +315,7 @@ impl PermsState {
             held_perms: Held::new(),
             held_notes: Held::new(),
             commit_seq: 0,
+            bridges: BridgeState::default(),
             muted: false,
             mirrored_states: HashMap::new(),
             geo: GeoState::default(),
@@ -520,6 +524,54 @@ pub fn handle_script_message(
     }
 }
 
+/// A bridge script says whether it installed itself in its document. Only the main frame's report
+/// counts, and only with the session secret, which the script holds in its own scope. When the
+/// script installed, the permission the app already mirrors for this page is passed on now: the
+/// commit that came first could not, because nothing had reported yet.
+fn on_script_loaded(
+    inner: &Rc<RefCell<Inner>>,
+    bridge: Bridge,
+    obj: &serde_json::Map<String, Value>,
+    provided_secret: &str,
+    frame_info: &WKFrameInfo,
+) {
+    if !unsafe { frame_info.isMainFrame() } {
+        return;
+    }
+    let installed = obj.get("installed").and_then(Value::as_bool) == Some(true);
+    let (kind, push) = {
+        let mut i = inner.borrow_mut();
+        let secret = match bridge {
+            Bridge::Notification => &i.perms.note_secret,
+            Bridge::Geolocation => &i.perms.geo_secret,
+        };
+        if !i.perms.enabled || !secret_matches(secret, provided_secret) {
+            return;
+        }
+        i.perms.bridges.on_report(bridge, installed);
+        let kind = match bridge {
+            Bridge::Notification => COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+            Bridge::Geolocation => COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+        };
+        (kind, installed.then(|| (i.web_view.clone(), i.perms.note_secret.clone(), i.perms.geo_secret.clone())))
+    };
+    let Some((Some(wv), note_secret, geo_secret)) = push else {
+        return;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let wk: &objc2_web_kit::WKWebView = &wv;
+    let origin = unsafe { wk.URL() }
+        .and_then(|u| u.absoluteString())
+        .map(|s| s.to_string())
+        .and_then(|u| browser_perms::normalize_origin(&u));
+    let state = origin.and_then(|o| inner.borrow().perms.mirrored_states.get(&(kind, o)).copied());
+    if let Some(state) = state {
+        push_mirrored_state(wk, mtm, kind, state, &note_secret, &geo_secret);
+    }
+}
+
 fn handle_audio_message(
     inner: &Rc<RefCell<Inner>>,
     obj: &serde_json::Map<String, Value>,
@@ -559,6 +611,7 @@ fn handle_notification_message(
         return;
     };
     match msg_type {
+        "scriptLoaded" => on_script_loaded(inner, Bridge::Notification, obj, provided_secret, &frame_info),
         "requestPermission" => {
             let Some(request_id) = obj.get("requestId").and_then(Value::as_i64) else {
                 return;
@@ -736,6 +789,7 @@ fn handle_geolocation_message(
         return;
     };
     match msg_type {
+        "scriptLoaded" => on_script_loaded(inner, Bridge::Geolocation, obj, provided_secret, &frame_info),
         "clearWatch" => {
             let Some(watch_id) = obj.get("watchId").and_then(Value::as_i64) else {
                 return;
@@ -1093,7 +1147,7 @@ pub fn set_permission_state(
     state: i32,
 ) {
     let norm = browser_perms::normalize_origin(origin);
-    let (poster, view, wv_opt, note_secret, geo_secret, enabled) = {
+    let (poster, view, wv_opt, note_secret, geo_secret, enabled, may_push) = {
         let mut i = inner.borrow_mut();
         if let Some(ref o) = norm {
             if state == browser_perms::STATE_DEFAULT {
@@ -1109,10 +1163,17 @@ pub fn set_permission_state(
             i.perms.note_secret.clone(),
             i.perms.geo_secret.clone(),
             i.perms.enabled,
+            // Unasked: only into a main frame whose script reported that it installed.
+            match kind {
+                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => i.perms.bridges.may_call(Bridge::Notification),
+                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => i.perms.bridges.may_call(Bridge::Geolocation),
+                _ => false,
+            },
         )
     };
 
     if enabled
+        && may_push
         && let (Some(wv), Some(o), Some(mtm)) = (wv_opt, norm, MainThreadMarker::new())
     {
         let current = unsafe { wv.URL() }
@@ -1186,38 +1247,23 @@ fn push_mirrored_state(
     }
 }
 
-pub fn on_commit(inner: &Rc<RefCell<Inner>>, current_url: Option<&str>) {
-    let origin = current_url.and_then(browser_perms::normalize_origin);
-    let (wv_opt, mgr_to_stop, enabled, note_secret, geo_secret, audio_secret, muted, states) = {
+pub fn on_commit(inner: &Rc<RefCell<Inner>>, _current_url: Option<&str>) {
+    let (wv_opt, mgr_to_stop, audio_secret, muted) = {
         let mut i = inner.borrow_mut();
         i.perms.commit_seq = i.perms.commit_seq.wrapping_add(1);
+        // The new document's scripts report after this, and the mirrored permission is passed on
+        // then (on_script_loaded). Until a script reports that it installed, nothing is called
+        // unasked: a page that left our scripts alone, or one shown again from the back-forward
+        // cache, could define the handler object itself and be handed the secret.
+        i.perms.bridges.on_main_frame_commit();
         i.perms.geo.pending_auth.clear();
         i.perms.geo.pending_ops.clear();
         i.perms.geo.active_watches.clear();
-        let mgr = i.perms.geo.manager.clone();
-        let states = if let Some(ref o) = origin {
-            let mut v = Vec::new();
-            for kind in [
-                COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-                COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
-            ] {
-                if let Some(&st) = i.perms.mirrored_states.get(&(kind, o.clone())) {
-                    v.push((kind, st));
-                }
-            }
-            v
-        } else {
-            Vec::new()
-        };
         (
             i.web_view.clone(),
-            mgr,
-            i.perms.enabled,
-            i.perms.note_secret.clone(),
-            i.perms.geo_secret.clone(),
+            i.perms.geo.manager.clone(),
             i.perms.audio_secret.clone(),
             i.perms.muted,
-            states,
         )
     };
     if let Some(mgr) = mgr_to_stop {
@@ -1227,11 +1273,6 @@ pub fn on_commit(inner: &Rc<RefCell<Inner>>, current_url: Option<&str>) {
         return;
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
-    if enabled {
-        for (kind, state) in states {
-            push_mirrored_state(wk, mtm, kind, state, &note_secret, &geo_secret);
-        }
-    }
     if muted {
         call_page_js(
             wk,
