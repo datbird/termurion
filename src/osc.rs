@@ -204,6 +204,10 @@ fn dcs_event(hook: &Hook, body: Vec<u8>) -> Option<Osc> {
 /// A DCS string kept up to this size (a large sixel image).
 const DCS_LIMIT: usize = 64 << 20;
 
+/// The most bytes of an APC string that are kept (kitty's own limit). A longer one is dropped:
+/// the byte that would take it past the limit, and everything after, is read as output.
+const APC_LIMIT: usize = 1 << 20;
+
 /// A DECRQSS (`DCS $ q`) or XTGETTCAP (`DCS + q`) request is a few names: past this it is
 /// dropped, not buffered (13o pre-flight P9).
 const QUERY_LIMIT: usize = 4096;
@@ -305,7 +309,17 @@ enum Str {
     /// `ESC P`: a DCS string (sixel images are kept).
     Dcs { buf: Vec<u8>, hook: Hook, over: bool },
     /// `ESC _`: an APC string (kitty graphics commands are kept).
-    Apc { buf: Vec<u8> },
+    Apc { buf: Vec<u8>, esc: ApcEsc },
+}
+
+/// Whether the byte before the next one in an APC string was an ESC that waits for its partner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApcEsc {
+    No,
+    /// At this offset in the current read.
+    Here(usize),
+    /// In an earlier read.
+    Before,
 }
 
 /// An event that waits for the `\` of its string terminator.
@@ -475,6 +489,10 @@ impl Scanner {
                     out.push((d.began, i + 1, d.ev));
                 }
             let mut before = self.parser.state();
+            if before == VState::SosPmApcString && matches!(self.string, Str::Apc { .. }) {
+                i += self.apc_step(bytes, i, &mut began, &mut out);
+                continue;
+            }
             // Runs the parser would only buffer or print are taken at once; the parser sees the
             // byte that ends them, so it never holds a string's text.
             let stop: &[u8] = match before {
@@ -541,6 +559,10 @@ impl Scanner {
         }
         self.pending = (self.parser.state() != VState::Ground).then_some(began);
         self.sbegan = 0;
+        if let Str::Apc { esc, .. } = &mut self.string
+            && matches!(esc, ApcEsc::Here(_)) {
+                *esc = ApcEsc::Before;
+            }
         if let Some(d) = &mut self.deferred {
             d.began = 0;
         }
@@ -575,7 +597,7 @@ impl Scanner {
             self.sbegan = began;
         }
         if after == VState::SosPmApcString && before != VState::SosPmApcString {
-            self.string = if b == b'_' { Str::Apc { buf: Vec::new() } } else { Str::Sos };
+            self.string = if b == b'_' { Str::Apc { buf: Vec::new(), esc: ApcEsc::No } } else { Str::Sos };
             self.sbegan = began;
         }
     }
@@ -632,16 +654,88 @@ impl Scanner {
         }
     }
 
-    /// The parser ended an SOS, PM or APC string at the byte `b`.
-    fn end_apc(&mut self, b: u8) {
-        let Str::Apc { buf } = std::mem::take(&mut self.string) else {
-            self.string = Str::None;
-            return;
-        };
-        if b == 0x1b
-            && let Some(body) = buf.strip_prefix(b"G") {
-                self.deferred = Some(Deferred { ev: Osc::Kitty(body.to_vec()), began: self.sbegan });
+    /// One step inside an APC string, which ends only at ESC `\` or BEL (as kitty reads it): ESC `]`
+    /// and every byte of 0x80 or more are data. Returns how many bytes it took; 0 means the
+    /// string is over and the byte at `i` is read again from the ground (or escape) state.
+    /// Leaves the parser out of the string whenever the string ends.
+    fn apc_step(&mut self, bytes: &[u8], i: usize, began: &mut usize, out: &mut Vec<(usize, usize, Osc)>) -> usize {
+        let b = bytes[i];
+        let Str::Apc { buf, esc } = &mut self.string else { return 0 };
+        if *esc != ApcEsc::No {
+            let at = if let ApcEsc::Here(p) = *esc { Some(p) } else { None };
+            match b {
+                b'\\' => {
+                    let body = buf.strip_prefix(b"G").map(<[u8]>::to_vec);
+                    self.leave_apc(&[0x1b, b'\\']);
+                    if let Some(body) = body {
+                        out.push((self.sbegan, i + 1, Osc::Kitty(body)));
+                    }
+                    return 1;
+                }
+                b']' if buf.len() + 2 <= APC_LIMIT => {
+                    buf.extend_from_slice(b"\x1b]");
+                    *esc = ApcEsc::No;
+                    return 1;
+                }
+                _ => {
+                    // ESC ] that would pass the limit (given back as a pair), or an ESC that
+                    // begins something else: the string is dropped and the ESC starts afresh.
+                    if let Some(p) = at {
+                        out.push((p, p, Osc::Held(crate::emu::Held::CancelString)));
+                    }
+                    self.leave_apc(&[0x1b]);
+                    *began = at.unwrap_or(0);
+                    return 0;
+                }
             }
+        }
+        match b {
+            0x1b => {
+                *esc = ApcEsc::Here(i);
+                1
+            }
+            0x07 => {
+                let body = buf.strip_prefix(b"G").map(<[u8]>::to_vec);
+                self.leave_apc(&[0x18]);
+                if let Some(body) = body {
+                    out.push((self.sbegan, i + 1, Osc::Kitty(body)));
+                }
+                // The terminal behind us does not end an APC at BEL: cancel it there.
+                out.push((i + 1, i + 1, Osc::Held(crate::emu::Held::CancelString)));
+                1
+            }
+            0x18 | 0x1a => {
+                self.leave_apc(&[b]);
+                1
+            }
+            _ => {
+                let run = bytes[i..].iter().position(|c| matches!(c, 0x07 | 0x18 | 0x1a | 0x1b)).unwrap_or(bytes.len() - i);
+                let room = APC_LIMIT - buf.len();
+                if run <= room {
+                    buf.extend_from_slice(&bytes[i..i + run]);
+                    return run;
+                }
+                // The byte that would pass the limit and the rest are output.
+                self.leave_apc(&[0x18]);
+                out.push((i + room, i + room, Osc::Held(crate::emu::Held::CancelString)));
+                room
+            }
+        }
+    }
+
+    /// Drops the APC string and takes the parser out of it with `feed`.
+    fn leave_apc(&mut self, feed: &[u8]) {
+        self.string = Str::None;
+        self.parser.advance(&mut self.tap, &[0x18]);
+        if feed != [0x18] {
+            self.parser.advance(&mut self.tap, feed);
+        }
+        self.tap = Tap::default();
+    }
+
+    /// The parser ended an SOS or PM string.
+    fn end_apc(&mut self, _b: u8) {
+        self.string = Str::None;
     }
 
     /// Bytes inside the string the parser is in, up to (not including) its terminator.
@@ -732,15 +826,7 @@ impl Scanner {
                     *over = true;
                 }
             }
-            Str::Apc { buf } => {
-                if buf.len() + run.len() <= DCS_LIMIT {
-                    buf.extend_from_slice(run);
-                } else {
-                    buf.clear();
-                    buf.push(b'x');
-                }
-            }
-            Str::Sos | Str::None => {}
+            Str::Apc { .. } | Str::Sos | Str::None => {}
         }
     }
 }
@@ -850,6 +936,10 @@ mod tests {
                         out.push((d.began, i + 1, d.ev));
                     }
                 let mut before = self.parser.state();
+                if before == VState::SosPmApcString && matches!(self.string, Str::Apc { .. }) {
+                    i += self.apc_step(bytes, i, &mut began, &mut out);
+                    continue;
+                }
                 // Runs the parser would only buffer or print are taken at once; the parser sees the
                 // byte that ends them, so it never holds a string's text.
                 let stop: &[u8] = match before {
@@ -888,6 +978,10 @@ mod tests {
             }
             self.pending = (self.parser.state() != VState::Ground).then_some(began);
             self.sbegan = 0;
+            if let Str::Apc { esc, .. } = &mut self.string
+                && matches!(esc, ApcEsc::Here(_)) {
+                    *esc = ApcEsc::Before;
+                }
             if let Some(d) = &mut self.deferred {
                 d.began = 0;
             }
@@ -1130,6 +1224,131 @@ mod tests {
         // The next sequence is untouched.
         let ev = spans(&mut s, b"\x1b]52;c;QQ==\x07");
         assert!(ev.iter().any(|e| matches!(&e.2, Osc::Clipboard(t) if t == b"c;QQ==")));
+    }
+
+    /// An APC string of `len` bytes (the `G` counts), padded with `=` after a small image.
+    fn apc_of(len: usize, id: u32, tail: &[u8]) -> Vec<u8> {
+        let head = format!("Ga=t,i={id},f=24,s=1,v=1;AAAA");
+        let mut v = b"\x1b_".to_vec();
+        v.extend_from_slice(head.as_bytes());
+        v.resize(2 + len, b'=');
+        v.extend_from_slice(tail);
+        v
+    }
+
+    fn first_line(s: &crate::screen::Screen) -> String {
+        s.line_text(0)
+    }
+
+    /// iTerm2 testAPCOfExactlyTheLimitIsExecuted.
+    #[test]
+    fn apc_of_exactly_1_mib_is_executed() {
+        let mut s = crate::screen::Screen::new(20, 4);
+        let reply = s.feed(&apc_of(APC_LIMIT, 7, b"\x1b\\"));
+        assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=7;OK\x1b\\");
+    }
+
+    /// iTerm2 testByteCrossingTheLimitIsPrinted: the APC is dropped, the byte past the limit
+    /// and everything after it is output.
+    #[test]
+    fn apc_over_1_mib_is_dropped_and_the_crossing_byte_is_printed() {
+        let mut s = crate::screen::Screen::new(20, 4);
+        let mut apc = apc_of(APC_LIMIT, 7, b"");
+        apc.extend_from_slice(b"Q\x1b\\XYZ");
+        let reply = s.feed(&apc);
+        assert!(reply.is_empty(), "{reply:?}");
+        assert!(!s.kitty.images.contains_key(&7));
+        assert!(first_line(&s).starts_with("QXYZ"), "{:?}", first_line(&s));
+    }
+
+    /// 7ae95b41a: only ESC `\` and BEL end an APC, so ESC `]` is data.
+    #[test]
+    fn esc_bracket_inside_apc_is_data() {
+        let mut sc = Scanner::default();
+        let ev = sc.scan(b"\x1b_Ga=q;\x1b]x\x1b\\after");
+        assert_eq!(ev, [(12, Osc::Kitty(b"a=q;\x1b]x".to_vec()))]);
+        // Split anywhere, the same body arrives.
+        let all = b"\x1b_Ga=q;\x1b]x\x1b\\";
+        for cut in 1..all.len() {
+            let mut sc = Scanner::default();
+            let mut ev = sc.scan(&all[..cut]);
+            ev.extend(sc.scan(&all[cut..]).into_iter().map(|(e, o)| (e + cut, o)));
+            assert_eq!(ev.len(), 1, "cut {cut}: {ev:?}");
+            assert_eq!(ev[0].1, Osc::Kitty(b"a=q;\x1b]x".to_vec()), "cut {cut}");
+        }
+        // The C1 OSC byte is data too.
+        let ev = Scanner::default().scan(b"\x1b_Ga=q;\x9dx\x1b\\");
+        assert_eq!(ev[0].1, Osc::Kitty(b"a=q;\x9dx".to_vec()));
+    }
+
+    /// 7ae95b41a: ESC `]` is kept or given back as a pair.
+    #[test]
+    fn esc_bracket_crossing_the_limit_is_given_back_as_a_pair() {
+        // Both bytes past the limit, and with one byte of room (the ESC alone would fit): the APC
+        // is dropped and the pair starts an OSC (a title), so only the text after it prints.
+        for len in [APC_LIMIT, APC_LIMIT - 1] {
+            let mut s = crate::screen::Screen::new(20, 4);
+            let reply = s.feed(&apc_of(len, 8, b"\x1b]0;T\x07XYZ"));
+            assert!(reply.is_empty(), "{len}: {reply:?}");
+            assert!(!s.kitty.images.contains_key(&8), "{len}");
+            assert!(first_line(&s).starts_with("XYZ"), "{len}: {:?}", first_line(&s));
+        }
+        // Guard: an APC that reaches exactly the limit with ESC `]` as its last two bytes runs.
+        let mut s = crate::screen::Screen::new(20, 4);
+        let reply = s.feed(&apc_of(APC_LIMIT - 2, 7, b"\x1b]\x1b\\"));
+        assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=7;OK\x1b\\");
+        // The pair split across two reads is given back the same way.
+        let mut s = crate::screen::Screen::new(20, 4);
+        let mut first = apc_of(APC_LIMIT, 8, b"");
+        first.push(0x1b);
+        assert!(s.feed(&first).is_empty());
+        assert!(s.feed(b"]0;T\x07XYZ").is_empty());
+        assert!(first_line(&s).starts_with("XYZ"), "{:?}", first_line(&s));
+    }
+
+    #[test]
+    fn apc_ends_at_bel() {
+        let mut sc = Scanner::default();
+        let ev = sc.scan(b"\x1b_Ga=q,i=1;x\x07rest");
+        // The BEL ends the string; the terminal behind is cancelled out of it there.
+        assert_eq!(ev, [(13, Osc::Kitty(b"a=q,i=1;x".to_vec())), (13, Osc::Held(crate::emu::Held::CancelString))]);
+        // The screen runs it and the text after the BEL is output, not swallowed by the APC.
+        let mut s = crate::screen::Screen::new(20, 4);
+        let reply = s.feed(b"\x1b_Ga=t,i=3,f=24,s=1,v=1;AAAA\x07XYZ");
+        assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=3;OK\x1b\\");
+        assert!(first_line(&s).starts_with("XYZ"), "{:?}", first_line(&s));
+    }
+
+    /// 7ae95b41a: the payload decodes up to the first bad byte; the command is not dropped.
+    #[test]
+    fn invalid_utf8_in_apc_decodes_up_to_the_first_bad_byte() {
+        for bad in [&b"\xff"[..], b"\xc0\xaf", b"\xe2\x82"] {
+            let mut s = crate::screen::Screen::new(20, 4);
+            let mut apc = b"\x1b_Ga=t,i=4,f=24,s=1,v=1;AAAA".to_vec();
+            apc.extend_from_slice(bad);
+            apc.extend_from_slice(b"AAAA\x1b\\");
+            let reply = s.feed(&apc);
+            assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=4;OK\x1b\\", "{bad:?}");
+            assert!(s.kitty.images.contains_key(&4), "{bad:?}");
+        }
+    }
+
+    /// The cap is per APC string: 300 chunks of 4 KiB are over 1 MiB together and load.
+    #[test]
+    fn chunked_upload_over_1_mib_total_loads() {
+        let mut s = crate::screen::Screen::new(20, 4);
+        let chunk = "A".repeat(4096);
+        let mut reply = Vec::new();
+        for n in 0..300 {
+            let keys = match n {
+                0 => "a=t,i=9,f=24,s=640,v=480,m=1",
+                299 => "m=0",
+                _ => "m=1",
+            };
+            reply.extend(s.feed(format!("\x1b_G{keys};{chunk}\x1b\\").as_bytes()));
+        }
+        assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=9;OK\x1b\\");
+        assert!(s.kitty.images.contains_key(&9));
     }
 
     /// 13o Task 2 fix (B1): the scanner reads the stream as vte does, so every spelling vte takes
