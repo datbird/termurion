@@ -391,17 +391,17 @@ pub fn install_handlers(
     permissions: bool,
     mtm: MainThreadMarker,
 ) {
-    if !permissions {
-        return;
-    }
     let proto: &ProtocolObject<dyn WKScriptMessageHandlerWithReply> =
         ProtocolObject::from_ref(handler);
     let page = unsafe { WKContentWorld::pageWorld(mtm) };
-    for name in [
-        NOTIFICATION_HANDLER_NAME,
-        GEOLOCATION_HANDLER_NAME,
-        AUDIO_HANDLER_NAME,
-    ] {
+    // The audio handler is registered even with permissions off: mute-audio.js can be installed
+    // then (a muted tab), and it reports through this handler, which the mute gate waits for.
+    let names: &[&str] = if permissions {
+        &[NOTIFICATION_HANDLER_NAME, GEOLOCATION_HANDLER_NAME, AUDIO_HANDLER_NAME]
+    } else {
+        &[AUDIO_HANDLER_NAME]
+    };
+    for &name in names {
         unsafe {
             ucc.addScriptMessageHandlerWithReply_contentWorld_name(
                 proto,
@@ -548,7 +548,8 @@ fn on_script_loaded(
             Bridge::Geolocation => &i.perms.geo_secret,
             Bridge::Audio => &i.perms.audio_secret,
         };
-        if !i.perms.enabled || !secret_matches(secret, provided_secret) {
+        // The audio report counts with permissions off too: the mute script is installed then.
+        if (!i.perms.enabled && bridge != Bridge::Audio) || !secret_matches(secret, provided_secret) {
             return;
         }
         i.perms.bridges.on_report(bridge, installed);

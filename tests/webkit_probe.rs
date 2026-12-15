@@ -3752,6 +3752,71 @@ srv.serve_forever()
         res
     }
 
+    /// A tab muted with browser permissions off still mutes and unmutes the page that is already showing.
+    /// The app calls the page only after mute-audio.js reported that it installed, so that report has to
+    /// arrive when permissions are off.
+    fn test_mute_works_with_permissions_off(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\" loop></audio></body></html>".to_string();
+        let (url, stop, srv) = start_audio_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: false,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, 41, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            // Muted before the load, so the script is installed in the page.
+            view.set_muted(true);
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            let _ = h.wait(Duration::from_millis(500), |_| false);
+            let t_play = h.tok();
+            view.eval_in_page(
+                None,
+                "const a = document.getElementById('a'); try { await a.play(); } catch (e) {} return a.muted;",
+                PageEval { await_promise: true, allow_unsafe_eval: false },
+                t_play,
+            );
+            if !h.wait(Duration::from_secs(5), |h| h.script_done.contains_key(&t_play)) {
+                return Err("play eval timed out".to_string());
+            }
+            let _ = h.script_done.remove(&t_play).unwrap()?;
+            let mut state = |h: &mut ProbeHarness, want: bool| -> Result<bool, String> {
+                for _ in 0..40 {
+                    let _ = h.wait(Duration::from_millis(50), |_| false);
+                    if h.eval_world(None, "document.getElementById('a').muted")? == json!(want) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            // The page is showing now. Unmute and mute it again after the load.
+            view.set_muted(false);
+            if !state(&mut h, false)? {
+                return Err("set_muted(false) did not reach the page that was already showing".to_string());
+            }
+            view.set_muted(true);
+            if !state(&mut h, true)? {
+                return Err("set_muted(true) did not reach the page that was already showing".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -3761,7 +3826,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 45] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 46] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3796,6 +3861,7 @@ srv.serve_forever()
             ("webkit_probe::secrets_do_not_reach_a_page_the_scripts_left_alone", test_secrets_do_not_reach_a_page_the_scripts_left_alone),
             ("webkit_probe::close_report_does_not_reach_a_lookalike_after_navigation", test_close_report_does_not_reach_a_lookalike_after_navigation),
             ("webkit_probe::post_load_permission_reaches_a_normal_page", test_post_load_permission_reaches_a_normal_page),
+            ("webkit_probe::mute_works_with_permissions_off", test_mute_works_with_permissions_off),
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
             ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),
