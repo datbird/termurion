@@ -14,6 +14,10 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 
 ## Done
 
+53. **WebKitGTK 2.52 stalled camera and microphone requests inside `GtkOffscreenWindow`.** Found during Wave G Task 18 (`58e0f310`, `3b2106cc`): `WebKitWebViewBase` clears `ActivityState::IsInWindow` when its toplevel is a `GtkOffscreenWindow`, stalling `navigator.mediaDevices.getUserMedia` before `permission-request` fires. Done in 1.1.19: on X11, `termurion-web-gtk` hosts each view in an off-screen override-redirect `GtkWindow` at `(-10000, -10000)` painted via `connect_draw` into a `cairo::ImageSurface` (keeping `IsInWindow` true while invisible); on Wayland, it uses `GtkOffscreenWindow` so no helper window maps on the desktop.
+
+52. **The browser world-hello script was not registered in the bundled script table.** Found during Wave G Task 11 (`47918b03`): `resources/browser/world-hello.js` existed on disk but was missing from `src/browser_js.rs`, so `browser_js::tests::every_resource_file_is_listed` caught it once macOS wired the script table. Done in 1.1.19: registered `world-hello.js` in `src/browser_js.rs`.
+
 51. **A refused command line skipped Termurion's one teardown.** Found by the exit-path scan test (`every_exit_path_runs_the_one_teardown`) in the 1.1.18 release run: the new `usage_error` ended the process with exit code 2 without calling `teardown_process`. Done in 1.1.18: it calls the teardown first (nothing has started, so it undoes nothing), and the scan test passes on macOS.
 
 50. **Windows UI-thread freeze (`AppHangXProcB1`) that 1.1.17 did not fully close, and a tray wake that reopened the wrong host.** Seen on Windows with 1.1.17 and Lightning windows on DX12: the window still froze on a path that waits for the swap chain. Done in 1.1.18: the vendored `wgpu-hal` DX12 backend bounds its idle wait to 2000 ms, presents with `DXGI_PRESENT_DO_NOT_WAIT` and reconfigures on an `Outdated` surface; the Jump List is built on its own STA worker thread instead of the UI thread; a wake from the tray reopens a window on a clean host instead of reusing a stale one; and a 4 s UI watchdog (`src/ui_watchdog.rs`) records a stalled UI thread.
