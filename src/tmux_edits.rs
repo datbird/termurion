@@ -22,16 +22,16 @@ pub enum Dir {
     Custom(String),
 }
 
-/// iTerm2 escapes a custom directory's single quotes twice (once when it evaluates it,
-/// once when it adds `-c`); kept as it is.
+/// `-c` and the folder as one single-quoted argument. A custom folder arrives already
+/// evaluated and format-escaped (`tmux_quote::custom_dir`); a recycled one is our own format.
 fn dir_arg(dir: &Dir, recycling: bool) -> Option<String> {
     let d = match dir {
         Dir::Home => return None,
-        Dir::Recycle if recycling => "#{pane_current_path}".to_string(),
+        Dir::Recycle if recycling => "#{pane_current_path}",
         Dir::Recycle => return None,
-        Dir::Custom(d) => d.replace('\'', "\\'"),
+        Dir::Custom(d) => d,
     };
-    Some(format!("-c '{}'", d.replace('\'', "\\'")))
+    Some(format!("-c {}", crate::tmux_quote::single_quoted(d)))
 }
 
 fn with_dir(mut args: Vec<String>, dir: &Dir, recycling: bool) -> String {
@@ -78,22 +78,19 @@ pub fn kill_window(window: u32) -> String {
     format!("kill-window -t @{window}")
 }
 
-/// Newlines become spaces and backslashes double; quotes are left alone (iTerm2's
-/// stringByEscapingBackslashesAndRemovingNewlines).
-pub fn escape_name(name: &str) -> String {
-    name.replace('\n', " ").replace('\\', "\\\\")
-}
-
-pub fn rename_window(window: u32, session: Option<u32>, name: &str) -> String {
+/// `version` is the server's tmux version (None when unknown), which decides whether the
+/// name's `#` are escaped.
+pub fn rename_window(window: u32, session: Option<u32>, name: &str, version: Option<f64>) -> String {
+    let q = crate::tmux_quote::quoted_name(name, version);
     match session {
-        Some(s) => format!("rename-window -t \"${s}:@{window}\" \"{}\"", escape_name(name)),
-        None => format!("rename-window -t @{window} \"{}\"", escape_name(name)),
+        Some(s) => format!("rename-window -t \"${s}:@{window}\" {q}"),
+        None => format!("rename-window -t @{window} {q}"),
     }
 }
 
 /// Pane titles need tmux 2.6.
 pub fn rename_pane(pane: u32, title: &str, version: Option<f64>) -> Option<String> {
-    version.is_some_and(|v| v >= 2.6).then(|| format!("select-pane -t %{pane} -T \"{}\"", escape_name(title)))
+    version.is_some_and(|v| v >= 2.6).then(|| format!("select-pane -t %{pane} -T {}", crate::tmux_quote::quoted_name(title, version)))
 }
 
 pub fn zoom(pane: u32) -> String {
@@ -167,7 +164,7 @@ mod tests {
         assert_eq!(move_pane(1, 2, true, true), "move-pane -s \"%1\" -t \"%2\" -h -b");
         assert_eq!(move_pane(1, 2, false, false), "move-pane -s \"%1\" -t \"%2\" -v");
         assert_eq!(rename_pane(4, "t", Some(2.5)), None, "tmux 2.6 and later");
-        assert_eq!(rename_pane(4, "t", Some(3.4)).as_deref(), Some("select-pane -t %4 -T \"t\""));
+        assert_eq!(rename_pane(4, "t", Some(3.4)).as_deref(), Some("select-pane -t %4 -T 't'"));
         assert_eq!(reorder("@0\n@1\n@2\n@9", &[2, 0, 1]), ["swap-window -s @0 -t @2", "swap-window -s @1 -t @0"]);
         assert!(reorder("@0\n@1", &[0, 1]).is_empty());
     }
@@ -186,8 +183,20 @@ mod tests {
 
     #[test]
     fn names_escape_like_iterm2() {
-        assert_eq!(rename_window(3, None, "a\"b\\c\nd$e"), "rename-window -t @3 \"a\"b\\\\c d$e\"");
-        assert_eq!(rename_window(3, Some(1), "x"), "rename-window -t \"$1:@3\" \"x\"");
+        assert_eq!(rename_window(3, None, "a\"b\\c\nd$e", Some(3.4)), "rename-window -t @3 'a\"b\\c d$e'");
+        assert_eq!(rename_window(3, Some(1), "x", Some(3.4)), "rename-window -t \"$1:@3\" 'x'");
+    }
+
+    #[test]
+    fn rename_window_cannot_add_a_command() {
+        let cmds = crate::tmux_quote::tmux_split_for_test(&rename_window(3, None, "x\"; kill-server; \"", Some(3.4)));
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        assert_eq!(cmds[0], ["rename-window", "-t", "@3", "x\"; kill-server; \""]);
+        let cmds = crate::tmux_quote::tmux_split_for_test(&rename_window(3, Some(1), "x'; kill-server; '#(id)", None));
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        assert_eq!(cmds[0][3], "x'; kill-server; '##(id)");
+        let cmds = crate::tmux_quote::tmux_split_for_test(&rename_pane(4, "x'; kill-server; '", Some(3.4)).unwrap());
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
     }
 
     #[test]
@@ -200,6 +209,7 @@ mod tests {
     #[test]
     fn directories_follow_iterm2() {
         assert_eq!(split_window(1, true, &Dir::Recycle, false), "split-window -h -t \"%1\"", "tmux 1.8 cannot reuse");
-        assert_eq!(split_window(1, true, &Dir::Custom("/home/bob's".into()), true), "split-window -h -t \"%1\" -c '/home/bob\\\\'s'", "escaped twice, as iTerm2");
+        assert_eq!(split_window(1, true, &Dir::Custom("/home/bob's".into()), true), "split-window -h -t \"%1\" -c '/home/bob'\"'\"'s'", "one argument");
+        assert_eq!(split_window(1, true, &Dir::Recycle, true), "split-window -h -t \"%1\" -c '#{pane_current_path}'");
     }
 }

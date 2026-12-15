@@ -11,13 +11,13 @@ pub fn next_subscription_id() -> String {
     format!("it2_{}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-/// A format inside single quotes: `\` doubles, then `'` gets a backslash.
+/// A format as one single-quoted argument. The formats are ours, so `#` is not escaped.
 pub fn escape_format(format: &str) -> String {
-    format.replace('\\', "\\\\").replace('\'', "\\'")
+    crate::tmux_quote::single_quoted(format)
 }
 
 pub fn subscribe_command(id: &str, target: &str, format: &str) -> String {
-    format!("refresh-client -B '{id}:{target}:{}'", escape_format(format))
+    format!("refresh-client -B {}", crate::tmux_quote::single_quoted(&format!("{id}:{target}:{format}")))
 }
 
 pub fn unsubscribe_command(id: &str) -> String {
@@ -25,7 +25,7 @@ pub fn unsubscribe_command(id: &str) -> String {
 }
 
 pub fn poll_command(target: &str, format: &str) -> String {
-    format!("display-message -t '{target}' -p '{}'", escape_format(format))
+    format!("display-message -t '{target}' -p {}", escape_format(format))
 }
 
 /// A command a new monitor sends.
@@ -193,10 +193,12 @@ mod tests {
 
     #[test]
     fn commands_follow_iterm2() {
-        assert_eq!(escape_format("a'b\\c"), "a\\'b\\\\c");
+        assert_eq!(escape_format("a'b\\c"), "'a'\"'\"'b\\c'");
         assert_eq!(subscribe_command("it2_3", "%1", "#{pane_title}"), "refresh-client -B 'it2_3:%1:#{pane_title}'");
+        assert_eq!(subscribe_command("it2_3", "%1", "a'; kill-server; 'b"), "refresh-client -B 'it2_3:%1:a'\"'\"'; kill-server; '\"'\"'b'");
         assert_eq!(unsubscribe_command("it2_3"), "refresh-client -B 'it2_3'");
         assert_eq!(poll_command("%1", "#{pane_title}"), "display-message -t '%1' -p '#{pane_title}'");
+        assert_eq!(poll_command("%1", "a'; kill-server; 'b"), "display-message -t '%1' -p 'a'\"'\"'; kill-server; '\"'\"'b'");
         let (a, b) = (next_subscription_id(), next_subscription_id());
         assert!(a.starts_with("it2_") && b.starts_with("it2_") && a != b);
     }

@@ -622,8 +622,8 @@ mod tests {
         l.settle(Duration::from_secs(2));
         let wins: Vec<u32> = l.ctl.windows.keys().copied().collect();
         l.say(&format!("windows now {wins:?}"));
-        l.audit(&tmux_edits::rename_window(w, Some(s), "renamed"));
-        l.audit(&tmux_edits::rename_window(w, None, "renamed2"));
+        l.audit(&tmux_edits::rename_window(w, Some(s), "renamed", l.hs.min));
+        l.audit(&tmux_edits::rename_window(w, None, "renamed2", l.hs.min));
         l.audit(&tmux_edits::rename_pane(pane, "title", l.hs.min).unwrap_or_else(|| "select-pane -T x".into()));
         l.audit(&format!("select-pane -t \"%{pane}\""));
         l.audit("select-layout -t @1 even-horizontal");
@@ -651,7 +651,7 @@ mod tests {
         l.settle(Duration::from_secs(2));
         l.audit(&crate::tmux_dashboard::list_windows(s, &crate::tmux_windows::detailed_format(l.hs.min.unwrap_or(3.4))));
         l.audit(crate::tmux_dashboard::list_sessions());
-        l.audit(&crate::tmux_dashboard::rename_session(s, "renamed-session"));
+        l.audit(&crate::tmux_dashboard::rename_session(s, "renamed-session", l.hs.min));
         l.audit(&crate::tmux_dashboard::attach_session(s));
         l.audit("list-clients -F \"#{client_name}\"");
         l.audit("display-message -p '#{client_name}'");
@@ -673,7 +673,7 @@ mod tests {
         let from = l.done.len();
         l.say(&format!("aborts={:?}", l.aborts));
         // A new session attaches the control client to it; the Dashboard lists after it.
-        l.ctl.command_then_list(&crate::tmux_dashboard::new_session("extra"), false, &mut l.gw);
+        l.ctl.command_then_list(&crate::tmux_dashboard::new_session("extra", l.hs.min), false, &mut l.gw);
         l.settle(Duration::from_secs(2));
         print_done(&l, from);
         l.audit("kill-session -t extra");
@@ -764,7 +764,7 @@ mod tests {
         let after = layout_of(&mut l);
         result(&l, "resize to a new tab size", after.contains("90x26"), &after);
         // Rename.
-        l.audit(&tmux_edits::rename_window(w, Some(s), "renamed"));
+        l.audit(&tmux_edits::rename_window(w, Some(s), "renamed", l.hs.min));
         let ok = l.pump_until(Duration::from_secs(5), |l| l.actions.iter().any(|a| matches!(a, Action::Rename(x, n) if *x == w && n == "renamed")));
         result(&l, "rename-window", ok, "Rename action");
         // Keys round trip.
@@ -1194,7 +1194,7 @@ mod tests {
         }
         l.settle(Duration::from_secs(1));
         l.say(&format!("R2 windows end {:?}", l.ctl.windows));
-        l.audit(&crate::tmux_dashboard::rename_session(s, "renamed-session"));
+        l.audit(&crate::tmux_dashboard::rename_session(s, "renamed-session", l.hs.min));
         l.settle(Duration::from_secs(1));
         l.say(&format!("R2 session after rename {:?}", l.ctl.session));
         l.finish();

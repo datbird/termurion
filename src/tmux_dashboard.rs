@@ -102,16 +102,16 @@ pub fn window_buttons(session_selected: bool, attached_selected: bool, shown: us
     }
 }
 
-pub fn rename_session(session: u32, name: &str) -> String {
-    format!("rename-session -t \"${session}\" \"{}\"", crate::tmux_persist::escape_quotes(name))
+pub fn rename_session(session: u32, name: &str, version: Option<f64>) -> String {
+    format!("rename-session -t \"${session}\" {}", crate::tmux_quote::quoted_name(name, version))
 }
 
 pub fn kill_session(session: u32) -> String {
     format!("kill-session -t \"${session}\"")
 }
 
-pub fn new_session(name: &str) -> String {
-    format!("new-session -s \"{}\"", crate::tmux_persist::escape_quotes(name))
+pub fn new_session(name: &str, version: Option<f64>) -> String {
+    format!("new-session -s {}", crate::tmux_quote::quoted_name(name, version))
 }
 
 pub fn attach_session(session: u32) -> String {
@@ -150,9 +150,9 @@ mod tests {
 
     #[test]
     fn commands_follow_iterm2() {
-        assert_eq!(rename_session(3, "a\"b"), "rename-session -t \"$3\" \"a\\\"b\"");
+        assert_eq!(rename_session(3, "a\"b", Some(3.4)), "rename-session -t \"$3\" 'a\"b'");
         assert_eq!(kill_session(3), "kill-session -t \"$3\"");
-        assert_eq!(new_session("New Session"), "new-session -s \"New Session\"");
+        assert_eq!(new_session("New Session", Some(3.4)), "new-session -s 'New Session'");
         assert_eq!(attach_session(2), "attach-session -t \"$2\"");
         assert_eq!(unlink_window(7), "unlink-window -k -t @7");
         assert_eq!(session_buttons_for(false, true), (true, true));

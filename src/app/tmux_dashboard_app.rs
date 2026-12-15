@@ -170,10 +170,10 @@ impl App {
                 DashEvent::Session(s) => c.dashboard_windows(s, clock - 1.5),
                 DashEvent::Attach(_) | DashEvent::AddSession(_) if c.psmux => {}
                 DashEvent::Attach(s) => c.command(&model::attach_session(s), g),
-                DashEvent::AddSession(name) => c.command_then_list(&model::new_session(&name), false, g),
+                DashEvent::AddSession(name) => c.command_then_list(&model::new_session(&name, t.hs.min), false, g),
                 DashEvent::RemoveSession(s) => c.command_then_list(&model::kill_session(s), true, g),
                 DashEvent::RenameSession(s, name) => {
-                    c.command(&model::rename_session(s, &name), g);
+                    c.command(&model::rename_session(s, &name, t.hs.min), g);
                     c.list_sessions(g);
                 }
                 DashEvent::AddWindow(s) => {
@@ -198,7 +198,7 @@ impl App {
                         actions.extend(c.hide(w, g));
                     }
                 }
-                DashEvent::RenameWindow(s, w, name) => c.command(&crate::tmux_edits::rename_window(w, Some(s), &name), g),
+                DashEvent::RenameWindow(s, w, name) => c.command(&crate::tmux_edits::rename_window(w, Some(s), &name, t.hs.min), g),
                 DashEvent::Reveal(w, true) => reveal = Some(w),
                 DashEvent::Reveal(w, false) => c.open_windows(&[w], false, g),
                 _ => {}

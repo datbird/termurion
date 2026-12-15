@@ -1572,7 +1572,8 @@ impl App {
         } else {
             t.tab_overrides.insert(window, name.to_string());
         }
-        t.gw.send(&crate::tmux_edits::rename_window(window, None, name), None, Default::default());
+        let version = t.hs.min;
+        t.gw.send(&crate::tmux_edits::rename_window(window, None, name, version), None, Default::default());
         self.tmux_flush(gw);
         true
     }
@@ -2015,7 +2016,9 @@ pub(super) fn tmux_dir_of(p: Option<&Profile>) -> crate::tmux_edits::Dir {
     use crate::tmux_edits::Dir;
     let Some(p) = p else { return Dir::Home };
     match p.string("Custom Directory").as_str() {
-        "Yes" => Dir::Custom(p.string("Working Directory")),
+        // The profile's template is evaluated with no variables: a tmux pane's own are remote
+        // text, never an expansion scope. Values are format-escaped (`tmux_quote::custom_dir`).
+        "Yes" => Dir::Custom(crate::tmux_quote::custom_dir(&p.string("Working Directory"), &|e| crate::interp::evaluate_lax(e, &|_| None, &[], true))),
         "Recycle" => Dir::Recycle,
         _ => Dir::Home,
     }

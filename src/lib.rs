@@ -528,6 +528,7 @@ pub mod ssh_fixtures;
 #[cfg(test)]
 mod parity_audit;
 pub mod tmux_proto;
+pub mod tmux_quote;
 pub mod tmux_gateway;
 pub mod tmux_handshake;
 pub mod tmux_layout;
