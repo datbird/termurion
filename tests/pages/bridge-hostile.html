@@ -1,0 +1,144 @@
+<!doctype html>
+<html>
+<head>
+<title>bridge-hostile</title>
+<script>
+// A hostile page for the notification and geolocation scripts (iTerm2 96165d13b, hostile-page.html).
+// Before anything else it replaces the built-ins those scripts might use after their secret check or
+// while sending a message, and keeps every string and function they are handed. checkWhatWasCaptured
+// then tries each string as the secret and calls each function, to see whether the page gained any
+// power that only the secret gives.
+const reflectApply = Reflect.apply;
+const capturedStrings = [];
+const capturedFunctions = [];
+// Messages to the notification or geolocation handler that went through the replaced postMessage.
+let bridgeMessagesSeen = 0;
+
+function keep(value) {
+  if (typeof value === 'string') {
+    capturedStrings.push(value);
+  } else if (typeof value === 'function') {
+    capturedFunctions.push(value);
+  } else if (value !== null && typeof value === 'object') {
+    try {
+      const length = value.length;
+      if (typeof length === 'number') {
+        for (let i = 0; i < length && i < 16; i++) keep(value[i]);
+      }
+      for (const key of Object.keys(value)) {
+        const item = value[key];
+        if (typeof item === 'string') capturedStrings.push(item);
+      }
+    } catch (error) {}
+  }
+}
+
+const originalSlice = Array.prototype.slice;
+Array.prototype.slice = function (...args) { keep(this); return reflectApply(originalSlice, this, args); };
+
+Function.prototype.call = function (thisArg, ...args) {
+  keep(this); keep(thisArg); keep(args);
+  return reflectApply(this, thisArg, args);
+};
+Function.prototype.apply = function (thisArg, argumentList) {
+  keep(this); keep(thisArg); keep(argumentList);
+  return reflectApply(this, thisArg, argumentList == null ? [] : argumentList);
+};
+const originalBind = Function.prototype.bind;
+Function.prototype.bind = function (...args) { keep(this); keep(args); return reflectApply(originalBind, this, args); };
+
+// A message built by assigning sessionSecret to an object that lacks it would run this setter.
+Object.defineProperty(Object.prototype, 'sessionSecret', {
+  set(value) {
+    keep(value);
+    Object.defineProperty(this, 'sessionSecret', { value: value, writable: true, enumerable: true, configurable: true });
+  },
+  get() { return undefined; },
+  configurable: true
+});
+
+// An enumerable accessor on Object.prototype: if WebKit read inherited enumerable properties while
+// converting a message for the app, it would run on the message that holds the secret.
+const getOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+let probeReadsOfSecretBearingObjects = 0;
+Object.defineProperty(Object.prototype, 'probe', {
+  enumerable: true,
+  configurable: true,
+  get() {
+    try {
+      const own = getOwnPropertyDescriptor(this, 'sessionSecret');
+      if (own) { probeReadsOfSecretBearingObjects += 1; keep(own.value); }
+    } catch (error) {}
+    return undefined;
+  }
+});
+
+// Every message handler shares one prototype whose postMessage sends to the app.
+const bridgeHandlers = [];
+for (const name of ['iTermNotification', 'iTermGeolocation']) {
+  const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name];
+  if (h) bridgeHandlers.push(h);
+}
+if (bridgeHandlers.length > 0) {
+  const proto = Object.getPrototypeOf(bridgeHandlers[0]);
+  const originalPostMessage = proto.postMessage;
+  proto.postMessage = function (message) {
+    if (bridgeHandlers.includes(this)) bridgeMessagesSeen += 1;
+    keep(message);
+    return reflectApply(originalPostMessage, this, [message]);
+  };
+}
+
+async function requestPermissionAndPost() {
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') return 'permission ' + permission;
+  const n = new Notification('Title', { body: 'Body' });
+  window.__note = n;
+  n.onclose = () => { document.title = 'closed'; };
+  return n._iTermNotificationId;
+}
+
+// Asks for the position once; positionAnswer() resolves with 'position' or 'error <code>'.
+let pendingPositionAnswer = null;
+function startPositionRequest() {
+  pendingPositionAnswer = new Promise(resolve => {
+    navigator.geolocation.getCurrentPosition(() => resolve('position'), e => resolve('error ' + e.code));
+  });
+}
+function positionAnswer() { return pendingPositionAnswer; }
+
+async function geolocationPermission() {
+  if (!navigator.permissions) return 'unavailable';
+  return (await navigator.permissions.query({ name: 'geolocation' })).state;
+}
+
+// Tries every captured string as the secret and calls every captured function with an argument that
+// changes a permission if it gets through. Resolves with JSON of what was captured and what changed.
+async function checkWhatWasCaptured() {
+  const noteBefore = Notification.permission;
+  const geoBefore = await geolocationPermission();
+  const strings = capturedStrings.length, functions = capturedFunctions.length, messages = bridgeMessagesSeen;
+  const noteTarget = noteBefore === 'denied' ? 'granted' : 'denied';
+  const geoTarget = geoBefore === 'granted' ? 'denied' : 'granted';
+  for (const candidate of capturedStrings.splice(0)) {
+    try { window.iTermNotificationHandler.setPermission(candidate, noteTarget); } catch (e) {}
+    try { window.iTermGeolocationHandler.setPermission(candidate, geoTarget); } catch (e) {}
+  }
+  for (const impl of capturedFunctions.splice(0)) {
+    try { reflectApply(impl, undefined, [noteTarget]); } catch (e) {}
+    try { reflectApply(impl, undefined, [geoTarget]); } catch (e) {}
+  }
+  return JSON.stringify({
+    notificationPermissionChanged: Notification.permission !== noteBefore,
+    geolocationPermissionBefore: geoBefore,
+    geolocationPermissionChanged: (await geolocationPermission()) !== geoBefore,
+    capturedStrings: strings,
+    capturedFunctions: functions,
+    bridgeMessagesSeenByReplacedPostMessage: messages,
+    probeReadsOfSecretBearingObjects: probeReadsOfSecretBearingObjects
+  });
+}
+</script>
+</head>
+<body>Hostile page</body>
+</html>

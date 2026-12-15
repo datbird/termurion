@@ -1357,4 +1357,27 @@ mod tests {
         }
         assert!(text.contains("e.repeat"), "a held key's repeats are not presses");
     }
+    /// iTerm2 0ca3b2fe7, 96165d13b: the notification and geolocation scripts run in the page's own
+    /// world, so the secret must never go through a built-in the page can replace: no `slice`, no
+    /// `apply`, no `arguments[`, and no `messageHandlers` lookup after install (the handler's
+    /// postMessage is bound once, before any page script runs). Messages have no prototype.
+    #[test]
+    fn bridges_never_use_patchable_builtins_on_the_secret() {
+        for (name, handler) in [("notification-bridge.js", "iTermNotification"), ("geolocation-bridge.js", "iTermGeolocation")] {
+            let src = resource(name).expect("the resource");
+            for bad in ["Array.prototype.slice", ".apply(", "arguments["] {
+                assert!(!src.contains(bad), "{name} uses {bad}");
+            }
+            // The one allowed lookup is the install-time statement that binds postMessage.
+            let last = src.rfind("messageHandlers").unwrap_or_else(|| panic!("{name} has no install-time bind"));
+            assert!(src.find("Function.prototype.bind.call(").is_some_and(|b| b > last), "{name}: the bind follows the one lookup");
+            assert_eq!(src.matches("messageHandlers").count(), 2, "{name}: only the install-time guard and lookup");
+            assert!(src.contains(&format!("messageHandlers.{handler}")), "{name}");
+            assert!(src.contains("Function.prototype.bind.call("), "{name} binds postMessage at install");
+            assert!(!src.contains("postMessage("), "{name} calls a postMessage that is not the bound one");
+            // Every message to the app has no prototype, so an enumerable getter on
+            // Object.prototype never runs on a message that holds the secret.
+            assert!(src.matches("post({").count() == src.matches("__proto__: null").count(), "{name}: every post has a null prototype");
+        }
+    }
 }

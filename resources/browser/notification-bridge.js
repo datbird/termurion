@@ -19,6 +19,16 @@
         // Store original Notification if it exists
         const originalNotification = window.Notification;
 
+        // Sends a message to the app, or is null if the app's message handler is missing. Every
+        // message carries the session secret, and this script runs before the page's scripts, but the
+        // page can later replace postMessage on the handler's prototype or window.webkit itself and so
+        // receive every message. The handler's postMessage is bound to it now, and the bound function
+        // is called directly, which looks nothing up on any object the page can change.
+        const bridgeHandler = (window.webkit && window.webkit.messageHandlers &&
+                               window.webkit.messageHandlers.iTermNotification) || null;
+        const post = bridgeHandler ?
+            Function.prototype.bind.call(bridgeHandler.postMessage, bridgeHandler) : null;
+
         // Permission state - will be updated by native code
         let permissionState = 'default';
 
@@ -128,12 +138,13 @@
             this._iTermNotificationId = notificationId;
 
             // Send notification request to native code
-            if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.iTermNotification) {
+            if (!post) {
                 throw new DOMException("Failed to show notification: native bridge not available.", 'AbortError');
             }
 
             try {
-                window.webkit.messageHandlers.iTermNotification.postMessage({
+                post({
+                    __proto__: null,
                     type: 'show',
                     id: notificationId,
                     title: this.title,
@@ -193,7 +204,7 @@
                 }
 
                 // Check for native bridge availability
-                if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.iTermNotification) {
+                if (!post) {
                     // Keep permission state as 'default' since we can't actually request
                     // This allows pages to retry or handle the case gracefully
                     const result = 'default';
@@ -214,7 +225,8 @@
 
                 try {
                     // Send permission request to native code
-                    window.webkit.messageHandlers.iTermNotification.postMessage({
+                    post({
+                    __proto__: null,
                         type: 'requestPermission',
                         requestId: currentRequestId,
                         sessionSecret: sessionSecret
@@ -244,9 +256,10 @@
             }
 
             // Send close request to native code
-            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.iTermNotification) {
+            if (post) {
                 try {
-                    window.webkit.messageHandlers.iTermNotification.postMessage({
+                    post({
+                    __proto__: null,
                         type: 'close',
                         id: notificationId,
                         sessionSecret: sessionSecret
@@ -304,19 +317,18 @@
             enumerable: true
         });
 
-        // Create handler methods that validate the session secret
+        // Creates a handler method that the app calls with the session secret first and at most two
+        // more arguments, and that runs `implementation` with them only if the secret is right. The
+        // arguments are named, not read from `arguments`, and the implementation is called directly, so
+        // neither the secret nor the implementation is ever handed to a built-in method:
+        // a built-in slice or apply method, which the page can replace.
         function createSecureHandler(methodName, implementation) {
-            return function() {
-                // First argument must always be the session secret
-                const providedSecret = arguments[0];
+            return function(providedSecret, first, second) {
                 if (providedSecret !== sessionSecret) {
                     console.error('iTermNotificationHandler: Invalid session secret for', methodName);
                     return;
                 }
-
-                // Call the actual implementation with remaining arguments
-                const args = Array.prototype.slice.call(arguments, 1);
-                return implementation.apply(this, args);
+                return implementation(first, second);
             };
         }
 

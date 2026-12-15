@@ -19,6 +19,16 @@
         // Store original geolocation if it exists
         const originalGeolocation = navigator.geolocation;
 
+        // Sends a message to the app, or is null if the app's message handler is missing. Every
+        // message carries the session secret, and this script runs before the page's scripts, but the
+        // page can later replace postMessage on the handler's prototype or window.webkit itself and so
+        // receive every message. The handler's postMessage is bound to it now, and the bound function
+        // is called directly, which looks nothing up on any object the page can change.
+        const bridgeHandler = (window.webkit && window.webkit.messageHandlers &&
+                               window.webkit.messageHandlers.iTermGeolocation) || null;
+        const post = bridgeHandler ?
+            Function.prototype.bind.call(bridgeHandler.postMessage, bridgeHandler) : null;
+
         // Store original permissions API if it exists
         const originalPermissions = navigator.permissions;
 
@@ -155,13 +165,16 @@
 
         // Send message to native code with error handling
         function sendMessage(message) {
-            if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.iTermGeolocation) {
+            if (!post) {
                 throw createPositionError(2, 'Geolocation service unavailable');
             }
             
             try {
-                message.sessionSecret = sessionSecret;
-                window.webkit.messageHandlers.iTermGeolocation.postMessage(message);
+                // The secret is added in an object literal, which defines it on the new object;
+                // assigning it to `message` would run a setter the page put on Object.prototype.
+                // The object has no prototype, so WebKit's conversion of the message runs no
+                // enumerable getter the page put on Object.prototype.
+                post({ __proto__: null, ...message, sessionSecret: sessionSecret });
             } catch (error) {
                 throw createPositionError(2, 'Failed to communicate with geolocation service: ' + error.message);
             }
@@ -438,19 +451,18 @@
             });
         }
 
-        // Create handler methods that validate the session secret
+        // Creates a handler method that the app calls with the session secret first and at most three
+        // more arguments, and that runs `implementation` with them only if the secret is right. The
+        // arguments are named, not read from `arguments`, and the implementation is called directly, so
+        // neither the secret nor the implementation is ever handed to a built-in method:
+        // a built-in slice or apply method, which the page can replace.
         function createSecureHandler(methodName, implementation) {
-            return function() {
-                // First argument must always be the session secret
-                const providedSecret = arguments[0];
+            return function(providedSecret, first, second, third) {
                 if (providedSecret !== sessionSecret) {
                     console.error('iTermGeolocationHandler: Invalid session secret for', methodName);
                     return;
                 }
-
-                // Call the actual implementation with remaining arguments
-                const args = Array.prototype.slice.call(arguments, 1);
-                return implementation.apply(this, args);
+                return implementation(first, second, third);
             };
         }
 

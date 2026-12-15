@@ -3447,6 +3447,137 @@ srv.serve_forever()
         res
     }
 
+    const BRIDGE_HOSTILE: &str = include_str!("pages/bridge-hostile.html");
+
+    /// iTerm2 0ca3b2fe7, 96165d13b: a page that replaced slice, apply, call, bind, postMessage and put an
+    /// enumerable getter and a setter on Object.prototype before the bridges ran learns no secret. The page
+    /// tries every string it captured as the secret and fails if any permission changes or any message
+    /// reached its replaced postMessage or its getter. `geo` picks the geolocation flow over the notification one.
+    fn hostile_bridge_run(mtm: MainThreadMarker, geo: bool) -> Result<(), String> {
+        let (url, stop, srv) = start_http_server(BRIDGE_HOSTILE);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup {
+                guard_local_schemes: true,
+                main_responses: true,
+                permissions: true,
+                ..Default::default()
+            };
+            let view = WebView::create(&env, parent, if geo { 37 } else { 36 }, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            view.read_permission_states();
+            if !h.wait(Duration::from_secs(5), |h| {
+                h.events.iter().any(|e| matches!(e, Event::PermissionStates { complete: true, .. }))
+            }) {
+                return Err(format!("expected PermissionStates: {:?}", h.events));
+            }
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            fn ev(h: &mut ProbeHarness, script: &str) -> Result<Value, String> {
+                h.eval_page(script).map_err(|e| format!("{script}: {e}"))
+            }
+            let kind = if geo { 3 } else { 4 };
+            let _ = ev(&mut h, if geo {
+                "startPositionRequest(); 'ok'"
+            } else {
+                "window.__id = null; requestPermissionAndPost().then(function(r) { window.__id = r; }); 'ok'"
+            })?;
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.events.iter().any(|e| matches!(e, Event::Permission { kind: k, .. } if *k == kind))
+            }) {
+                return Err(format!("the permission ask never reached the app: {:?}", h.events));
+            }
+            let tok = h.events.iter().find_map(|e| match e {
+                Event::Permission { token, kind: k, .. } if *k == kind => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.answer_permission(tok, PermAnswer::State { state: browser_perms::STATE_ALLOW, saves: false });
+            if geo {
+                // Granted or refused by the system, the request ends with a position or an error code.
+                let mut answer = json!(null);
+                for _ in 0..100 {
+                    let _ = h.wait(Duration::from_millis(100), |_| false);
+                    answer = ev(&mut h, "window.__ans = window.__ans || null; positionAnswer().then(function(a) { window.__ans = a; }); window.__ans")?;
+                    if !answer.is_null() {
+                        break;
+                    }
+                }
+                if answer.is_null() {
+                    return Err("the position request never ended".to_string());
+                }
+            } else {
+                let mut id = json!(null);
+                for _ in 0..60 {
+                    let _ = h.wait(Duration::from_millis(50), |_| false);
+                    id = ev(&mut h, "window.__id")?;
+                    if !id.is_null() {
+                        break;
+                    }
+                }
+                if id.is_null() || id.as_str().is_none_or(|s| s.starts_with("permission ")) {
+                    return Err(format!("notification permission not granted: {id}"));
+                }
+                if !h.wait(Duration::from_secs(5), |h| {
+                    h.events.iter().any(|e| matches!(e, Event::NotificationShown { .. }))
+                }) {
+                    return Err(format!("expected Event::NotificationShown: {:?}", h.events));
+                }
+                let note_tok = h.events.iter().find_map(|e| match e {
+                    Event::NotificationShown { token, .. } => Some(*token),
+                    _ => None,
+                }).unwrap();
+                view.notification_report(note_tok, NoteReport::Shown);
+                // The app's close report is a call into the page with the secret.
+                let _ = ev(&mut h, "window.__note.close(); 'ok'")?;
+                if !h.wait(Duration::from_secs(5), |h| {
+                    h.events.iter().any(|e| matches!(e, Event::NotificationClosed { token, .. } if *token == note_tok))
+                }) {
+                    return Err(format!("expected Event::NotificationClosed: {:?}", h.events));
+                }
+                view.notification_report(note_tok, NoteReport::Closed);
+            }
+            let _ = h.wait(Duration::from_millis(300), |_| false);
+            let _ = ev(&mut h, "window.__found = null; checkWhatWasCaptured().then(function(r) { window.__found = r; }); 'ok'")?;
+            let mut raw = json!(null);
+            for _ in 0..60 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                raw = ev(&mut h, "window.__found")?;
+                if !raw.is_null() {
+                    break;
+                }
+            }
+            let found: Value = serde_json::from_str(raw.as_str().ok_or("checkWhatWasCaptured returned no string")?)
+                .map_err(|e| format!("bad findings: {e}"))?;
+            if found["notificationPermissionChanged"] != json!(false)
+                || found["geolocationPermissionChanged"] != json!(false)
+                || found["bridgeMessagesSeenByReplacedPostMessage"] != json!(0)
+                || found["probeReadsOfSecretBearingObjects"] != json!(0)
+            {
+                return Err(format!("the hostile page learned a secret: {found}"));
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    fn test_hostile_page_cannot_learn_the_notification_secret(mtm: MainThreadMarker) -> Result<(), String> {
+        hostile_bridge_run(mtm, false)
+    }
+
+    fn test_hostile_page_cannot_learn_the_geolocation_secret(mtm: MainThreadMarker) -> Result<(), String> {
+        hostile_bridge_run(mtm, true)
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -3456,7 +3587,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 40] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 42] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3486,6 +3617,8 @@ srv.serve_forever()
             ("webkit_probe::camera_request_waits_for_the_app", test_camera_request_waits_for_the_app),
             ("webkit_probe::notification_goes_through_termurion", test_notification_goes_through_termurion),
             ("webkit_probe::page_cannot_forge_a_notification_report", test_page_cannot_forge_a_notification_report),
+            ("webkit_probe::hostile_page_cannot_learn_the_notification_secret", test_hostile_page_cannot_learn_the_notification_secret),
+            ("webkit_probe::hostile_page_cannot_learn_the_geolocation_secret", test_hostile_page_cannot_learn_the_geolocation_secret),
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
             ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),
