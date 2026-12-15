@@ -131,7 +131,7 @@ impl App {
             bv.bar.suggestions.clear();
             bv.bar.call = None;
         }
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(hwnd) = self.view() else { return };
         if crate::platform::browser::foreground_root() != Some(hwnd)
             && let Some(g) = self.gpu.as_ref() {
                 g.window.focus_window();

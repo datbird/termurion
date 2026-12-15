@@ -345,7 +345,7 @@ impl App {
         self.ime.system_reset();
         self.rekey_window(old_id, new_id);
         // Hosted web views (tool views, popovers) follow the new handle before the old window is destroyed.
-        if let Some(h) = menu::hwnd_of(&window) {
+        if let Some(h) = crate::platform::window::view_of(&window) {
             self.window_remade(h);
         }
         menu::window_gone(&old);

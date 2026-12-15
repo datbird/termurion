@@ -9250,7 +9250,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.last_window = Some(gpu.window.id());
                 self.gpu = Some(gpu);
                 crate::platform::browser::note_monitor_scale(self.scale() as f64);
-                crate::platform::browser::note_foreground_window(self.hwnd());
+                crate::platform::browser::note_foreground_window(self.view());
                 self.load_cursors(event_loop);
                 self.windows.start(k);
                 // A resident start has no window in the list until a tab makes it one.
@@ -10796,18 +10796,18 @@ impl App {
     fn window_focus(&mut self, id: WindowId, f: bool) {
         crate::platform::notify::set_active(f);
         crate::platform::browser::note_monitor_scale(self.scale() as f64);
-        let win_hwnd = self.hwnd();
+        let win_view = self.view();
         if f {
-            crate::platform::browser::note_foreground_window(win_hwnd);
-        } else if win_hwnd.is_some() && win_hwnd == crate::platform::browser::foreground_root() {
+            crate::platform::browser::note_foreground_window(win_view);
+        } else if win_view.is_some() && win_view == crate::platform::browser::foreground_root() {
             crate::platform::browser::note_foreground_window(None);
         }
         if !f {
             self.menu_peek.clear();
         }
         let held = self.web_focus_held == Some(id);
-        let step = match self.hwnd() {
-            Some(hwnd) => crate::webhost::focus_step(f, hwnd, crate::platform::browser::foreground_root(), held),
+        let step = match win_view {
+            Some(view) => crate::webhost::focus_step(f, view, crate::platform::browser::foreground_root(), held),
             None => crate::webhost::FocusStep::Normal,
         };
         match step {
@@ -10933,6 +10933,15 @@ impl App {
             return self.hwnd();
         }
         self.windows.parked().find_map(|(_, s)| s.gpu.as_ref().filter(|g| g.window.id() == id).and_then(|g| menu::hwnd_of(&g.window)))
+    }
+
+    /// A window's cross-OS native view handle (`HWND` on Windows, `NSView*` on macOS, X11 window
+    /// id or Wayland window token on Linux), the current one or a parked one.
+    fn window_view(&self, id: WindowId) -> Option<isize> {
+        if self.current_window() == Some(id) {
+            return self.view();
+        }
+        self.windows.parked().find_map(|(_, s)| s.gpu.as_ref().filter(|g| g.window.id() == id).and_then(|g| crate::platform::window::view_of(&g.window)))
     }
 }
 

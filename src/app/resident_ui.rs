@@ -159,7 +159,7 @@ impl App {
         }
         self.save_window_frame();
         // The window's hosted web views close with its state, not left in the slot that is dropped.
-        if let Some(hwnd) = self.hwnd() {
+        if let Some(hwnd) = self.view() {
             self.close_hosted_views(hwnd);
         }
         if self.win_style != crate::frames::NORMAL {

@@ -4,7 +4,6 @@
 
 use super::*;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Fullscreen;
 
 /// What belongs to one window.
@@ -1037,7 +1036,7 @@ impl App {
         self.save_window_frame();
         // Its hosted web views move to the window that shows their pane, or close, while their
         // parent window still exists.
-        if let Some(hwnd) = self.hwnd() {
+        if let Some(hwnd) = self.view() {
             self.close_hosted_views(hwnd);
         }
         self.forget_window(k);
@@ -1892,10 +1891,7 @@ impl App {
             self.forget_window(other);
             // Its slot is out of the window table already, so forget_window could not find its id.
             self.hdr_window_gone(slot.gpu.as_ref().map(|g| g.window.id()));
-            let hwnd = slot.gpu.as_ref().and_then(|g| match g.window.window_handle().map(|h| h.as_raw()) {
-                Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
-                _ => None,
-            });
+            let hwnd = slot.gpu.as_ref().and_then(|g| crate::platform::window::view_of(&g.window));
             if let Some(h) = hwnd {
                 // Its browser views follow their panes into this window (final review I4) and its
                 // tool views close, before the window is destroyed with the slot.

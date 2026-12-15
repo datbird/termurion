@@ -342,7 +342,7 @@ impl App {
     /// that held it (13x Task 1a). The parent gets no event for that deactivation.
     pub(super) fn web_focus_recheck(&mut self) {
         let Some(held) = self.web_focus_held else { return };
-        let Some(hwnd) = self.window_hwnd(held) else {
+        let Some(hwnd) = self.window_view(held) else {
             // The window is gone.
             self.web_focus_held = None;
             self.sync_web_keyboard();
@@ -369,7 +369,7 @@ impl App {
     pub(super) fn web_view_dropped(&mut self, view: ViewId, parent: isize) {
         // A profile write or read in flight on it is sent again on another view (13x6).
         self.perm_view_gone(view);
-        let held = self.web_focus_held.and_then(|w| self.window_hwnd(w));
+        let held = self.web_focus_held.and_then(|w| self.window_view(w));
         if !webhost::drop_returns_focus(held, parent, self.web_focus_view, view) {
             return;
         }
@@ -383,7 +383,7 @@ impl App {
     /// instead of running Termurion's Win-chord commands on the terminal (security: Win+V must paste
     /// into the page, not the shell).
     pub(super) fn sync_web_keyboard(&self) {
-        crate::platform::keys::set_web_focus(self.web_focus_held.and_then(|w| self.window_hwnd(w)).unwrap_or(0));
+        crate::platform::keys::set_web_focus(self.web_focus_held.and_then(|w| self.window_view(w)).unwrap_or(0));
     }
 
     /// The active session of the key window changed from `prev` to `next` (`PTYTab.m:951-960`):
@@ -415,7 +415,7 @@ impl App {
     /// front (and its keyboard is not in its own web view), the panes that lost and gained it hear
     /// it. The per-pane ledger keeps this and the window's own gain or loss from reporting twice.
     pub(super) fn pane_focus_tick(&mut self) {
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(hwnd) = self.view() else { return };
         let in_front = browser_host::foreground_root() == Some(hwnd) && self.web_focus_held != self.current_window();
         let Some(window) = self.current_window() else { return };
         let focused = self.focused_pane_id();
@@ -740,5 +740,37 @@ mod tests {
         let body = &r[r.find("fn go_resident(").unwrap()..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         assert!(body.find("self.close_hosted_views(").unwrap() < body.find("self.swap_live(").unwrap(), "before the slot is swapped out");
+    }
+
+    /// Hosted web views run on Windows, macOS, and Linux, so they must take the cross-OS
+    /// `self.view()` / `self.window_view()` / `window::view_of()` handle, never `self.hwnd()`
+    /// (which is `None` on macOS and Linux).
+    #[test]
+    fn hosted_views_use_cross_os_window_view_handles() {
+        fn prod(src: &str) -> &str {
+            src.split("\n#[cfg(test)]").next().unwrap_or(src)
+        }
+        fn body_of<'a>(src: &'a str, sig: &str) -> &'a str {
+            let rest = &src[src.find(sig).unwrap()..];
+            &rest[..rest.find("\n    }\n").unwrap()]
+        }
+        for (name, src) in [
+            ("browser_app.rs", include_str!("browser_app.rs")),
+            ("browser_find_app.rs", include_str!("browser_find_app.rs")),
+            ("tool_web_ui.rs", include_str!("tool_web_ui.rs")),
+            ("webhost_app.rs", include_str!("webhost_app.rs")),
+        ] {
+            let p = prod(src);
+            assert!(!p.contains("self.hwnd()"), "{name} must use self.view(), not self.hwnd()");
+            assert!(!p.contains("self.window_hwnd("), "{name} must use self.window_view(), not self.window_hwnd()");
+        }
+        let t = body_of(prod(include_str!("transparency_ui.rs")), "fn recreate_window_for_alpha");
+        assert!(t.contains("crate::platform::window::view_of(&window)"), "window_remade needs cross-OS view_of");
+        let w_drop = body_of(prod(include_str!("windows_ui.rs")), "fn drop_current_window");
+        assert!(w_drop.contains("if let Some(hwnd) = self.view()"), "drop_current_window needs self.view()");
+        let w_merge = body_of(prod(include_str!("windows_ui.rs")), "pub(super) fn merge_all_windows");
+        assert!(w_merge.contains("crate::platform::window::view_of(&g.window)"), "merge_all_windows needs view_of");
+        let r_go = body_of(prod(include_str!("resident_ui.rs")), "fn go_resident(");
+        assert!(r_go.contains("if let Some(hwnd) = self.view()"), "go_resident needs self.view()");
     }
 }

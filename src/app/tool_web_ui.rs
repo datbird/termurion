@@ -169,7 +169,7 @@ impl App {
         }
         let have: HashMap<String, String> = self.tool_loaded.iter().map(|(n, l)| (n.clone(), l.url.clone())).collect();
         let runtime_ok = !wanted.is_empty() && self.web_runtime() != Runtime::Missing;
-        let hwnd = self.hwnd();
+        let hwnd = self.view();
         for op in plan(&wanted, &have, runtime_ok) {
             match op {
                 Op::Close(name) => {

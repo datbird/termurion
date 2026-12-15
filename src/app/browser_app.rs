@@ -323,7 +323,7 @@ impl App {
         if self.browser_views.is_empty() {
             return;
         }
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(hwnd) = self.view() else { return };
         let shown: Vec<(PaneId, Rect)> = match self.tabs.get(self.active) {
             Some(tab) => self.visible(tab).into_iter().map(|(id, r)| (id, self.browser_web_rect(id, r))).collect(),
             None => Vec::new(),
@@ -455,7 +455,7 @@ impl App {
     /// that is never remade.
     pub(super) fn browser_window_closing(&mut self, closing: isize) {
         let views: Vec<(PaneId, isize)> = self.browser_views.iter().filter(|(_, b)| b.view.is_some()).map(|(p, b)| (*p, b.parent)).collect();
-        let fates = webhost::closing_parent(&views, closing, |p| self.pane_window_id(p).and_then(|w| self.window_hwnd(w)));
+        let fates = webhost::closing_parent(&views, closing, |p| self.pane_window_id(p).and_then(|w| self.window_view(w)));
         for (pane, fate) in fates {
             match fate {
                 ParentFate::Move(h) => self.browser_view_to(pane, h),
@@ -468,9 +468,9 @@ impl App {
     /// pane split into another window's tab): their views follow now, before the window they leave
     /// can close; hidden until that window places them.
     pub(super) fn browser_views_follow(&mut self, panes: &[PaneId], to: WindowId) {
-        let Some(h) = self.window_hwnd(to) else { return };
+        let Some(h) = self.window_view(to) else { return };
         // A moved view that holds the keyboard takes the hold to its new window (N3).
-        let held = self.web_focus_held.and_then(|w| self.window_hwnd(w));
+        let held = self.web_focus_held.and_then(|w| self.window_view(w));
         for pane in panes {
             let keyboard = self.browser_views.get(pane).is_some_and(|bv| bv.view.is_some() && Some(bv.id) == self.web_focus_view && held == Some(bv.parent));
             self.browser_view_to(*pane, h);
@@ -1466,7 +1466,7 @@ impl App {
             bv.bar.selected = None;
         }
         // The keyboard comes back from the page to the window.
-        if let Some(hwnd) = self.hwnd() {
+        if let Some(hwnd) = self.view() {
             crate::platform::browser::focus_window(hwnd);
         }
         self.redraw();
