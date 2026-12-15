@@ -7,7 +7,20 @@ Each item says what is wrong, what it should do, and where it was seen.
 
 ## Open
 
-(none)
+11. **The "Open in Termurion?" question has no way to just copy the link.** It offers Use Default
+    Browser, Open in Termurion and Cancel. Add a "Copy URL" button that copies the link to the
+    clipboard and closes the question without opening anything. Copy URL is never remembered by
+    "Remember my choice". Applies to the web and the file-link forms (`browser::open_link_spec`),
+    on all 3 OSes. Seen 2026-12-15 on macOS with 1.1.19. Queued for the next release.
+    Why (owner, 2026-12-15): embedded links (OSC 8 / href) do not show their URL, so clicking is the
+    only way to reach it. Sometimes he does not want the default browser: he wants to paste it
+    somewhere, or open it in a different browser. Also show the link itself (shortened if long) in
+    the question's text, so he can see what he is about to open or copy.
+    Also add an "Open With..." button (owner approved 2026-12-15): it lists the browsers installed
+    on this machine (macOS: apps that handle https via Launch Services; Windows: registered
+    StartMenuInternet clients; Linux: .desktop files with x-scheme-handler/https) and opens the link
+    in the one he picks. Like Copy URL, it is never remembered by "Remember my choice". The link still
+    goes through the same `web_link` / `guard_open` checks before any browser gets it.
 
 ## In progress
 
