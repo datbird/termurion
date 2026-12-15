@@ -759,4 +759,17 @@ mod tests {
         assert_eq!(capped_selection("\u{e9}\u{e9}\u{e9}", 2), ("\u{e9}\u{e9}".to_string(), 3));
         assert_eq!(capped_selection("", 100), (String::new(), 0));
     }
+
+    /// A tmux tab's title (the server's window name or set-titles string) is returned before
+    /// any evaluation, so it never reaches the interpolated-string evaluator (iTerm2 c9f1ca0f0).
+    #[test]
+    fn a_tmux_tab_title_is_returned_before_evaluation() {
+        let src = include_str!("prompted_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let from = src.find("fn tab_title_text(").unwrap();
+        let body = &src[from..from + src[from..].find("\n    }\n").unwrap()];
+        let tmux = body.find("tmux_window_of(").unwrap();
+        let early = body[tmux..].find("return Some(format.to_string())").unwrap() + tmux;
+        let eval = body.find("wintitle::evaluate").unwrap();
+        assert!(tmux < early && early < eval, "{body}");
+    }
 }

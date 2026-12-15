@@ -667,23 +667,26 @@ mod tests {
         assert_eq!(Settings::from_globals(&g), Settings { integration: true, scheme_path: "plink".into(), valid_user_chars: "_".into(), support_path: false, ftp_path: "ncftp".into(), telnet_path: "putty".into() });
     }
 
-    /// iTerm2 c9f1ca0f0: an ssh: URL that holds a call never changes the profile's name, and
-    /// nothing in the changed profile evaluates with calls.
+    /// iTerm2 c9f1ca0f0: an ssh: URL that holds a call does not make a profile that calls.
+    /// `profile_for_url` writes only Custom Command, Command and the login-shell flag (never
+    /// the Name), so the changed profile's command is what is checked: evaluated as an
+    /// interpolated string, it never runs a call.
     #[test]
     fn ssh_url_profile_name_cannot_call() {
         let mut base = Profile::default();
         base.set("Name", s("Work"));
-        for u in ["ssh://\\(f())@host", "ssh://host/\\(f())", "ssh://\\(f())", "ssh://u@\\(f())/x", "ssh://u@host:22/%5C(f())"] {
+        let mut changed = 0;
+        for u in ["ssh://\\(f())@host", "ssh://host/\\(f())", "ssh://\\(f())", "ssh://u@\\(f())/x", "ssh://u@host:22/%5C(f())", "ssh://u@host/%5C(f())"] {
             match profile_for_url(&base, u, &settings(true)) {
                 Err(_) | Ok(None) => {}
                 Ok(Some(p)) => {
+                    changed += 1;
                     assert_eq!(p.string("Name"), "Work", "{u}");
-                    assert!(!crate::interp::has_calls(&p.string("Name")), "{u}");
-                    let cmd = p.string("Command");
-                    let r = crate::interp::evaluate_cmd(&cmd, &|_| None, &[], true);
+                    let r = crate::interp::evaluate_cmd(&p.string("Command"), &|_| None, &[], true);
                     assert!(r.is_ok() || r == Err(crate::expr::CALLS_NOT_ALLOWED.to_string()), "{u}: {r:?}");
                 }
             }
         }
+        assert!(changed >= 1, "no URL reached a changed profile, so nothing was checked");
     }
 }

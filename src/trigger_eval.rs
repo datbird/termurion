@@ -2344,13 +2344,15 @@ mod tests {
     /// not run, and not evaluated.
     #[test]
     fn set_title_trigger_value_cannot_call() {
-        for (param, want) in [("\\1", "\\(f())"), ("x \\1", "x \\(f())")] {
-            let mut s = one("go (.*)", "iTermSetTitleTrigger", param, b"go \\(f())\r\n");
+        for (param, want, interpolated) in [("\\1", "\\(f())", false), ("x \\1", "x \\(f())", false), ("\\(matches[1])", "\\(f())", true), ("t \\(matches[1])!", "t \\(f())!", true)] {
+            let mut s = Screen::with_scrollback(40, 6, 100);
+            s.set_triggers(vec![trig("go (.*)", "iTermSetTitleTrigger", param, false)], TriggerPrefs { interpolated, ..TriggerPrefs::default() });
+            s.feed(b"go \\(f())\r\n");
             let got: Vec<TriggerRequest> = s.take_requests().into_iter().filter_map(|r| match r {
                 Request::Trigger(t) => Some(t),
                 _ => None,
             }).collect();
-            assert_eq!(got, vec![TriggerRequest::SetTitle(want.into())], "{param}");
+            assert_eq!(got, vec![TriggerRequest::SetTitle(want.into())], "{param} interpolated={interpolated}");
         }
     }
 

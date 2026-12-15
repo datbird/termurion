@@ -338,4 +338,20 @@ mod tests {
         assert_eq!(scoped_value("currentSession.path", &own, &session, TAB_SESSION).as_deref(), Some("C:\\src"));
         assert_eq!(scoped_value("path", &own, &session, TAB_SESSION), None);
     }
+
+    /// iTerm2 c9f1ca0f0: a tab title from the tmux server is shown as the text it is. A tab
+    /// title that does reach `evaluate` shows a call as written and never runs it: the lookup
+    /// is asked for nothing a call would need.
+    #[test]
+    fn tmux_server_title_cannot_call() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let lookup = |n: &str| {
+            asked.borrow_mut().push(n.to_string());
+            None
+        };
+        for t in ["\\(iterm2.f())", "a \\(f(user.undefined)) b", "\\(iterm2.f()) \\(tab.title)"] {
+            assert_eq!(evaluate(t, &lookup, true), t);
+        }
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    }
 }

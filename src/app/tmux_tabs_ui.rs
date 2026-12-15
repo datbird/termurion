@@ -2238,14 +2238,4 @@ mod tests {
         assert_eq!(crate::workgroup_peers::filter_to_restore_on_adopt(Some("err".into()), is_active_tab_focused(&tabs, 0, 20)), None);
         assert_eq!(crate::workgroup_peers::filter_to_restore_on_adopt(Some("err".into()), is_active_tab_focused(&tabs, 0, 10)).as_deref(), Some("err"));
     }
-
-    /// iTerm2 c9f1ca0f0: the tmux server's window names and set-titles strings are stored as text
-    /// on the tab; the code that takes them never starts a script evaluation.
-    #[test]
-    fn tmux_server_title_cannot_call() {
-        let src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
-        for word in ["for_template", "Invocation::", "self.invoke(", "start_run(", "script_eval::", "evaluate_template"] {
-            assert!(!src.contains(word), "{word} in the tmux tab code");
-        }
-    }
 }
