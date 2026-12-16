@@ -297,6 +297,10 @@ pub struct PermsState {
     pub geo_secret: String,
     pub audio_secret: String,
     pub audio_call_secret: String,
+    /// The one-shot report secret of a mute script run late in the showing main frame: good for
+    /// one `scriptLoaded` there, never for audio events. A late script may run after page code
+    /// that replaced what it posts with, so it never holds `audio_secret`.
+    pub late_audio_secret: Option<String>,
     pub perm_limit: webhost::PermissionLimiter,
     pub note_limit: webhost::NotificationLimiter,
     pub held_perms: Held<PendingPerm>,
@@ -317,6 +321,7 @@ impl PermsState {
             geo_secret: browser_js::new_secret(),
             audio_secret: browser_js::new_secret(),
             audio_call_secret: browser_js::new_secret(),
+            late_audio_secret: None,
             perm_limit: webhost::PermissionLimiter::default(),
             note_limit: webhost::NotificationLimiter::default(),
             held_perms: Held::new(),
@@ -614,7 +619,18 @@ fn handle_audio_message(
     frame_info: &WKFrameInfo,
 ) {
     if obj.get("event").and_then(Value::as_str) == Some("scriptLoaded") {
-        on_script_loaded(inner, Bridge::Audio, obj, provided_secret, frame_info);
+        // A late copy's one-shot secret counts once, for the main frame's report only.
+        let late = {
+            let mut i = inner.borrow_mut();
+            let ok = unsafe { frame_info.isMainFrame() } && i.perms.late_audio_secret.as_deref().is_some_and(|s| secret_matches(s, provided_secret));
+            if ok {
+                i.perms.late_audio_secret = None;
+                Some(i.perms.audio_secret.clone())
+            } else {
+                None
+            }
+        };
+        on_script_loaded(inner, Bridge::Audio, obj, late.as_deref().unwrap_or(provided_secret), frame_info);
         return;
     }
     let to_post = {
@@ -1147,6 +1163,7 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         wv_opt,
         call_secret,
         inject,
+        late_subframe,
         setup_web_message,
         setup_scripts,
         world_opened,
@@ -1165,11 +1182,21 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
             .collect();
         // A showing document that loaded with no mute script (permissions off, never muted)
         // gets it now, so the mute reaches it at once and not at the next load.
-        let inject = if on && i.perms.bridges.take_audio_injection() { Some(mute_script(&i.perms.audio_secret, &i.perms.audio_call_secret)) } else { None };
+        let inject = if on && i.perms.bridges.take_audio_injection() {
+            let late = browser_js::new_secret();
+            i.perms.late_audio_secret = Some(late.clone());
+            Some(mute_script(&late, &i.perms.audio_call_secret))
+        } else {
+            None
+        };
+        // Subframes are muted unasked too, so one with no script gets a late copy first. Its report
+        // secret is thrown away: a subframe's report never counts.
+        let late_subframe = on.then(|| mute_script(&browser_js::new_secret(), &i.perms.audio_call_secret));
         (
             i.web_view.clone(),
             i.perms.audio_call_secret.clone(),
             inject,
+            late_subframe,
             i.setup.web_message,
             i.setup.scripts.clone(),
             i.world_opened,
@@ -1207,8 +1234,9 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
     if may_call_audio {
         call_page_js(wk, mtm, None, body, json!({ "s": call_secret }));
     }
+    let sub_body = late_subframe.map(|script| format!("if(!window.iTerm2AudioMuting){{\n{script}\n}}\n{body}"));
     for frame in subframes {
-        call_page_js(wk, mtm, Some(&frame), body, json!({ "s": call_secret }));
+        call_page_js(wk, mtm, Some(&frame), sub_body.as_deref().unwrap_or(body), json!({ "s": call_secret }));
     }
 }
 
@@ -1333,6 +1361,7 @@ pub fn on_commit(inner: &Rc<RefCell<Inner>>, _current_url: Option<&str>) {
         // is called unasked: a page that left our scripts alone, or one shown again from the
         // back-forward cache, could define the handler object itself and be handed the secret.
         i.perms.bridges.on_main_frame_commit();
+        i.perms.late_audio_secret = None;
         i.perms.geo.pending_auth.clear();
         i.perms.geo.pending_ops.clear();
         i.perms.geo.active_watches.clear();

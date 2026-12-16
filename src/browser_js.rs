@@ -1411,6 +1411,21 @@ mod tests {
         assert_eq!(src.matches("report(false)").count(), 1, "only a challenge frame says not installed");
     }
 
+    /// A mute script run late (into a showing page, after its own code) never holds the long-lived
+    /// audio report secret: only the install-time user script does.
+    #[test]
+    fn a_late_mute_script_never_gets_the_audio_secret() {
+        let perms = include_str!("platform/macos/browser/perms.rs");
+        let calls: Vec<&str> = perms.match_indices("mute_script(").map(|(at, _)| &perms[at + "mute_script(".len()..]).map(|r| &r[..r.find(',').unwrap()]).collect();
+        let install: Vec<&&str> = calls.iter().filter(|a| a.contains("audio_secret")).collect();
+        assert_eq!(install, vec![&"&cfg.audio_secret"], "only install_user_scripts fills it: {calls:?}");
+        let from = perms.find("pub fn set_muted(").unwrap();
+        let body = &perms[from..from + perms[from..].find("\n}\n").unwrap()];
+        assert!(body.matches("mute_script(").count() >= 2, "set_muted runs late copies");
+        assert!(!body.contains("perms.audio_secret"), "set_muted never reads the audio secret");
+        assert!(perms.contains("late_audio_secret = None"), "the one-shot secret is taken and forgotten");
+    }
+
     /// iTerm2 0ca3b2fe7, 96165d13b: the bridge and audio scripts run in the page's own world, so the
     /// secret must never go through a built-in the page can replace: no `slice`, no `apply`, no
     /// `arguments[`, and no `messageHandlers` lookup after install (the handler's postMessage is

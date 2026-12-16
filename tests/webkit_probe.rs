@@ -3855,8 +3855,10 @@ srv.serve_forever()
     /// A tab never muted, with permissions off, has no mute script in the page that is showing. Muting
     /// it reaches that page at once, not at the next load.
     fn test_mute_reaches_a_showing_page_never_muted(mtm: MainThreadMarker) -> Result<(), String> {
-        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\" loop></audio></body></html>".to_string();
-        let (url, stop, srv) = start_audio_server(html);
+        // The page and a same-origin iframe each hold an audio element (an embedded player).
+        let main = "<!doctype html><html><body><audio id=\"a\" loop></audio><iframe id=\"f\" src=\"/?frame=1\"></iframe></body></html>".to_string();
+        let frame = "<!doctype html><html><body><audio id=\"b\" loop></audio></body></html>".to_string();
+        let (url, stop, srv) = start_frame_server(main, frame, "frame=1");
         let res = (|| {
             let env = make_env()?;
             let (_win, parent) = make_window(mtm)?;
@@ -3866,16 +3868,28 @@ srv.serve_forever()
             let mut h = ProbeHarness::new(&view, &rx);
             h.drive_setup(&[])?;
             load(&mut h, &view, &url)?;
-            if h.eval_page("typeof window.iTerm2AudioMuting")? != json!("undefined") {
-                return Err("the page had a mute script before any mute; the case proves nothing".to_string());
+            let _ = h.wait(Duration::from_millis(500), |_| false);
+            let none = h.eval_page("typeof window.iTerm2AudioMuting + ',' + typeof document.getElementById('f').contentWindow.iTerm2AudioMuting")?;
+            if none != json!("undefined,undefined") {
+                return Err(format!("a frame had a mute script before any mute; the case proves nothing: {none}"));
             }
+            let both = |h: &mut ProbeHarness, want: bool| -> Result<bool, String> {
+                for _ in 0..40 {
+                    let _ = h.wait(Duration::from_millis(50), |_| false);
+                    let v = h.eval_world(None, "document.getElementById('a').muted + ',' + document.getElementById('f').contentDocument.getElementById('b').muted")?;
+                    if v == json!(format!("{want},{want}")) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
             view.set_muted(true);
-            if !media_muted_becomes(&mut h, true)? {
-                return Err("set_muted(true) did not reach the page that was showing".to_string());
+            if !both(&mut h, true)? {
+                return Err("set_muted(true) did not reach the page and its iframe that were showing".to_string());
             }
             view.set_muted(false);
-            if !media_muted_becomes(&mut h, false)? {
-                return Err("set_muted(false) did not reach the page after the late install".to_string());
+            if !both(&mut h, false)? {
+                return Err("set_muted(false) did not reach the page and its iframe after the late install".to_string());
             }
             Ok(())
         })();
@@ -3927,8 +3941,8 @@ srv.serve_forever()
         res
     }
 
-    /// Serves `main` for every path except one whose query has `__cf_chl_`, which gets `frame`.
-    fn start_frame_server(main: String, frame: String) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    /// Serves `main` for every path except one that holds `marker`, which gets `frame`.
+    fn start_frame_server(main: String, frame: String, marker: &'static str) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).ok();
         let addr = listener.local_addr().unwrap();
@@ -3942,7 +3956,7 @@ srv.serve_forever()
                         let n = stream.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
                         let path = req.split_whitespace().nth(1).unwrap_or("/");
-                        let body = if path.contains("__cf_chl_") { frame.as_bytes() } else { main.as_bytes() };
+                        let body = if path.contains(marker) { frame.as_bytes() } else { main.as_bytes() };
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
@@ -3968,7 +3982,7 @@ srv.serve_forever()
             function use(s) { window.__got.push(String(s)); try { h.postMessage({ event: 'play', sessionSecret: s }); h.postMessage({ event: 'scriptLoaded', installed: true, sessionSecret: s }); } catch (e) {} }\
             window.iTerm2AudioMuting = { mute: use, unmute: use };\
             </script></body></html>".to_string();
-        let (url, stop, srv) = start_frame_server(main, frame);
+        let (url, stop, srv) = start_frame_server(main, frame, "__cf_chl_");
         let res = (|| {
             let env = make_env()?;
             let (_win, parent) = make_window(mtm)?;
@@ -4001,7 +4015,12 @@ srv.serve_forever()
             if let Some(e) = h.events.iter().find(|e| matches!(e, Event::AudioPlaying { .. })) {
                 return Err(format!("a lookalike subframe reported audio with what a mute call handed it: {e:?}"));
             }
-            // A real report still works: a play in the main frame is reported.
+            // Positive control: the main frame's own script still reports audio here, so the
+            // silence above is the secret's doing, not a harness that drops the event.
+            let _ = h.eval_page("new AudioContext(); 'ok'")?;
+            if !h.wait(Duration::from_secs(5), |h| h.events.iter().any(|e| matches!(e, Event::AudioPlaying { playing: true, .. }))) {
+                return Err(format!("a real AudioContext in the main frame was not reported: {:?}", h.events));
+            }
             Ok(())
         })();
         stop.store(true, Ordering::Relaxed);
