@@ -371,9 +371,20 @@ mod live {
         }
         let names = tmux(&sock, &["list-windows", "-t", "$0", "-F", "#{window_name}"]);
         let paths = tmux(&sock, &["list-panes", "-s", "-t", "$0", "-F", "#{pane_current_path}"]);
+        // Positive control: tmux runs `#()` jobs later, on its own. One left unescaped on purpose,
+        // sent after the names, must run; by then a wrongly expanded name's job would have run too.
+        let ctl = tmp.file("ctl");
+        c.stdin.as_mut().unwrap().write_all(format!("display-message -p '#(touch {})'\n", ctl.display()).as_bytes()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ctl.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let ran = ctl.exists();
+        std::thread::sleep(std::time::Duration::from_millis(300));
         drop(c.stdin.take());
         let _ = c.kill();
         tmux(&sock, &["kill-server"]);
+        assert!(ran, "tmux ran no #() job at all, so the check below would prove nothing");
         assert!(!pwn.exists(), "a window name ran a command");
         assert!(names.as_deref().is_some_and(|n| n.lines().any(|l| l == name)), "window names {names:?}");
         assert!(paths.as_deref().is_some_and(|p| p.lines().any(|l| l == folder.to_string_lossy())), "paths {paths:?}");
