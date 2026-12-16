@@ -146,7 +146,7 @@ impl App {
     pub(super) fn browser_autofill_request(&mut self, pane: PaneId, fields: Vec<Field>) {
         let Some((url, epoch)) = self.page_bound_now(pane) else { return };
         let host = crate::dlog::origin(&url);
-        crate::rlog!("Autofill requested for host: {} with {} fields", host, fields.len());
+        crate::rlog!("Autofill requested for host: {} with {} fields", crate::dlog::private(&host.to_string()), fields.len());
         if let Some(why) = browser_autofill::refusal(&url) {
             self.show_toast(why);
             return;

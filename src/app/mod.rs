@@ -5467,7 +5467,7 @@ impl App {
                 // A session copy whose shared profile is gone logs a fixed word, never its own Name (it may hold an answer).
                 let shared_name = session_params_app::shared_name(base.get(crate::session_profile::ORIGINAL_GUID).and_then(|v| v.as_str().map(str::to_string)), |g| self.store.get(g).map(|p| p.name()), || base.name());
                 let unanswered = self.param_profile.is_some().then(|| profile::command_line(base, &self.shell, None));
-                crate::rlog!("session started: profile {} program {}", crate::dlog::name(&shared_name), crate::dlog::program(session_params_app::start_log_command(&cmd, unanswered.as_deref())));
+                crate::rlog!("session started: profile {} program {}", crate::dlog::private(&shared_name), crate::dlog::private_program(session_params_app::start_log_command(&cmd, unanswered.as_deref())));
                 pane.cookie = cookie;
                 pane.command = cmd;
                 pane.start_dir = Some(cwd);

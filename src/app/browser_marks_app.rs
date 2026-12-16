@@ -361,7 +361,7 @@ impl App {
             let pending = self.browser_views.get(&pane).and_then(|b| b.marks_page.pending.as_ref().map(|p| p.mark.guid.clone()));
             if let Some(guid) = pending {
                 let host = self.panes.get(&pane).and_then(|p| p.browser_io()).and_then(|io| crate::ai_policy::host_of(&io.url)).unwrap_or_default();
-                crate::rlog!("Navigation failed for {} with pending mark {}", crate::dlog::name(&host), crate::dlog::name(&guid));
+                crate::rlog!("Navigation failed for {} with pending mark {}", crate::dlog::private(&host), crate::dlog::name(&guid));
             }
             // A navigation that never completed leaves the old document: its monitor goes on again.
             return self.marks_reenable(pane);

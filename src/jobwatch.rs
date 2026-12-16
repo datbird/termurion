@@ -172,7 +172,8 @@ pub fn ancestry_shrank(old: &[String], new: &[String]) -> Vec<String> {
 }
 
 /// Logs a shrunken ancestry through `rlog!`: the line, then per vanished name whether a process
-/// of that name is still in the process list. Names are program names, never command lines.
+/// of that name is still in the process list. The ring gets counts and the vanished name as a
+/// private value (a job name is private); the debug log keeps the names.
 fn log_ancestry_shrink(procs: &[Proc], root: u32, old: &[String], now: &ShellJob) {
     let removed = ancestry_shrank(old, &now.ancestors);
     if removed.is_empty() {
@@ -182,14 +183,14 @@ fn log_ancestry_shrink(procs: &[Proc], root: u32, old: &[String], now: &ShellJob
     crate::rlog!(
         "[ANCESTRYDIAG] tracked pid {}: ancestry shrank {} -> {} (removed {}); deepest fg job pid={}",
         root,
-        crate::dlog::names(old),
-        crate::dlog::names(&now.ancestors),
-        crate::dlog::names(&removed),
+        old.len(),
+        now.ancestors.len(),
+        removed.len(),
         crate::dlog::name(&deepest)
     );
     for gone in &removed {
         let alive = procs.iter().any(|p| proctree::strip_exe(&p.name).eq_ignore_ascii_case(gone));
-        crate::rlog!("[ANCESTRYDIAG] vanished {}: still in the process list: {}", crate::dlog::name(gone), alive);
+        crate::rlog!("[ANCESTRYDIAG] vanished {}: still in the process list: {}", crate::dlog::private(gone), alive);
     }
 }
 
@@ -523,7 +524,7 @@ mod tests {
         assert!(ancestry_shrank(&names(&["node"]), &names(&["claude", "node"])).is_empty(), "growth is not a shrink");
         assert!(ancestry_shrank(&names(&["node"]), &names(&["node"])).is_empty());
         assert_eq!(ancestry_shrank(&names(&["claude", "pwsh"]), &names(&["node", "pwsh"])), names(&["claude"]), "a swap of equal length loses a name too: iTerm2 has no length guard");
-        // The line itself is made by `rlog!` from log-safe parts (`dlog::names`).
+        // `dlog::names` is the opt-in log's list spelling; the ring line carries counts instead.
         assert_eq!(crate::dlog::names(&names(&["claude", "node"])).to_string(), "[\"claude\", \"node\"]");
         assert_eq!(crate::dlog::names(&[]).to_string(), "[]");
     }

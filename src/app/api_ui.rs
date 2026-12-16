@@ -647,7 +647,7 @@ impl App {
         let name = api_auth::display_name(p.upgrade.advisory_name.as_deref());
         let (stamp, now) = (self.history_stamp(), unix_secs());
         let key = &p.upgrade.key;
-        crate::rlog!("Python API connection {} for script {}", if allow { "accepted" } else { "rejected" }, crate::dlog::name(&name));
+        crate::rlog!("Python API connection {} for script {}", if allow { "accepted" } else { "rejected" }, crate::dlog::private(&name));
         if allow {
             self.api_keys.insert(p.conn, (key.clone(), name.clone()));
             if p.upgrade.library_version == crate::api_client::LIBRARY_VERSION {

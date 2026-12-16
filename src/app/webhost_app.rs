@@ -545,7 +545,7 @@ mod tests {
         for fact in ["crate::rlog!(\"webhost: WebView2 Runtime {}\"", "crate::rlog!(\"webhost: no WebView2 Runtime", "crate::rlog!(\"webhost: the {} store is ready\"", "crate::rlog!(\"webhost: the {} store failed to start\"", "crate::rlog!(\"webhost: view {} failed\""] {
             assert!(me.contains(fact), "{fact}");
         }
-        assert!(include_str!("browser_app.rs").contains("crate::rlog!(\"browser pane {} started: profile {} dev null {}\", id, crate::dlog::name(&name), dev_null);"));
+        assert!(include_str!("browser_app.rs").contains("crate::rlog!(\"browser pane {} started: profile {} dev null {}\", id, crate::dlog::private(&name), dev_null);"));
     }
 
     /// Final review I5: a browser process exit drops its store's environment (made again on the
