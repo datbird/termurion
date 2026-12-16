@@ -1980,9 +1980,13 @@ impl Screen {
                 self.capture_bytes(&held);
             }
         }
+        // Where other sequences begin: a given-back ESC at one of them is part of that sequence.
+        let starts: Vec<usize> = events.iter().filter(|e| e.2 != crate::osc::Osc::Held(crate::emu::Held::Esc)).map(|e| e.0).collect();
+        let mut esc_before_pending = false;
         for (start, end, osc) in events {
             self.capture_bytes(&bytes[at..start.max(at)]);
             if let crate::osc::Osc::Held(held) = &osc {
+                let from = start.max(at);
                 // A sequence a setting may drop or rewrite: what came before it is fed, then
                 // whatever `pass` lets through (never the original bytes).
                 reply.extend(self.feed_raw(&bytes[at..start.max(at)]));
@@ -1996,10 +2000,24 @@ impl Screen {
                 let fed = match held {
                     crate::emu::Held::Drop => Vec::new(),
                     crate::emu::Held::CancelString => vec![0x18],
-                    crate::emu::Held::CancelApc => vec![0x1b, b'_', 0x18],
+                    crate::emu::Held::CancelApc => {
+                        // The span is ESC, any C0 controls the escape state ran, and `_`: the
+                        // controls are output, so they reach the emulator and the capture.
+                        let span = &bytes[from..end];
+                        let controls: Vec<u8> = span.iter().copied().filter(|b| *b < 0x20 && *b != 0x1b).collect();
+                        self.capture_bytes(&controls);
+                        let mut fed = span.to_vec();
+                        fed.push(0x18);
+                        fed
+                    }
                     crate::emu::Held::Esc => {
-                        // A held ESC given back is output: the copy capture takes it too.
-                        self.capture_bytes(&[0x1b]);
+                        // A held ESC given back is output: the copy capture takes it, unless it
+                        // begins a sequence (an event here, or one still pending at the end).
+                        if pending == Some(start) {
+                            esc_before_pending = true;
+                        } else if !starts.contains(&start) {
+                            self.capture_bytes(&[0x1b]);
+                        }
                         vec![0x1b]
                     }
                     _ => {
@@ -2054,6 +2072,9 @@ impl Screen {
                 Some(p) if self.capture.is_some() => {
                     self.capture_bytes(&bytes[at..p]);
                     self.capture_hold = bytes[p..].to_vec();
+                    if esc_before_pending {
+                        self.capture_hold.insert(0, 0x1b);
+                    }
                 }
                 _ => self.capture_bytes(&bytes[at..stop]),
             }

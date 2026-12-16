@@ -198,8 +198,9 @@ pub enum Held {
     /// An OSC that passed the length cap: the parser is sent CAN (vte ends the string there, as
     /// iTerm2 cuts it), and the rest of the string is dropped as `Drop` runs.
     CancelString,
-    /// ESC `_`, the start of an APC string, which the emulator never reads: fed as ESC `_` CAN.
-    /// The span covers the ESC `_`, so nothing (a copy capture) takes it as text.
+    /// ESC `_`, the start of an APC string, which the emulator never reads: its span (ESC, any C0
+    /// controls run in the escape state, `_`) is fed and then CAN. The copy capture takes only
+    /// the controls.
     CancelApc,
     /// Bytes of a cancelled string: fed to nothing.
     Drop,

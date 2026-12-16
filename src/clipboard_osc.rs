@@ -294,6 +294,24 @@ mod tests {
         s.feed(b"\x1b]1337;CopyToClipboard=\x07a\x1b_Ga=q,i=5;x\x1b");
         s.feed(b"|[1mb\x1b]1337;EndCopy\x07");
         assert_eq!(s.take_requests(), vec![Request::ClipboardWrite("a\x1b|[1mb".into())]);
+        // A CR between ESC and `_` is run by the escape state: it is output, kept in the copy.
+        let mut s = Screen::new(40, 4);
+        s.clipboard_allowed = true;
+        s.feed(b"\x1b]1337;CopyToClipboard=\x07a\x1b\r_Gq\x1b\\b\x1b]1337;EndCopy\x07");
+        assert_eq!(s.take_requests(), vec![Request::ClipboardWrite("a\rb".into())]);
+        // A given-back ESC that begins a sequence Termurion acts on (CSI 3 J) is that sequence, not text,
+        // whether it ends in the same read or is still pending at its end.
+        for tail in [&b"[3Jb\x1b]1337;EndCopy\x07"[..], &b"[3"[..]] {
+            let mut s = Screen::new(40, 4);
+            s.clipboard_allowed = true;
+            s.feed(b"\x1b]1337;CopyToClipboard=\x07a\x1b_Gx\x1b");
+            s.feed(tail);
+            if tail == b"[3" {
+                s.feed(b"Jb\x1b]1337;EndCopy\x07");
+            }
+            let copies: Vec<Request> = s.take_requests().into_iter().filter(|r| matches!(r, Request::ClipboardWrite(_))).collect();
+            assert_eq!(copies, vec![Request::ClipboardWrite("ab".into())], "{:?}", String::from_utf8_lossy(tail));
+        }
     }
 
     #[test]

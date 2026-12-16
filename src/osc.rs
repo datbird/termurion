@@ -1651,6 +1651,10 @@ mod tests {
         assert!(s.scan_spans(b"x\x1b").is_empty());
         let ev = s.scan_spans(b"_Gq\x1b\\");
         assert_eq!(ev.iter().find(|e| e.2 == Osc::Held(crate::emu::Held::CancelApc)).map(|e| (e.0, e.1)), Some((0, 1)));
+        // A C0 control in the escape state does not leave it: the span holds it too.
+        let mut s = Scanner::default();
+        let ev = s.scan_spans(b"x\x1b\r_Gq\x1b\\");
+        assert_eq!(ev.iter().find(|e| e.2 == Osc::Held(crate::emu::Held::CancelApc)).map(|e| (e.0, e.1)), Some((1, 4)));
     }
 
     #[test]
