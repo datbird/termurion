@@ -738,12 +738,9 @@ macro_rules! rlog {
 
 pub use crate::platform::log_store::{log_dirs, log_dirs_with, save, save_private};
 
-/// The process-wide log and ring are shared: a test that reads or starts them holds this.
+/// The process-wide log and ring are shared: a test that reads or starts them holds this lock.
 #[cfg(test)]
-pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static G: Mutex<()> = Mutex::new(());
-    G.lock().unwrap_or_else(|e| e.into_inner())
-}
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -757,7 +754,7 @@ mod tests {
 
     /// The process-wide log is shared by tests that start it.
     pub(crate) fn global_guard() -> std::sync::MutexGuard<'static, ()> {
-        super::test_guard()
+        super::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A fake disk: records each call, and fails on request.

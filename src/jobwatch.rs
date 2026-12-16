@@ -479,7 +479,7 @@ mod tests {
     /// Task 9 parked: the ring line keeps how many jobs vanished as plain numbers, the names private.
     #[test]
     fn ancestry_ring_line_counts_in_the_clear() {
-        let _g = crate::dlog::test_guard();
+        let _g = crate::dlog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::dlog::clear_ring();
         let old: Vec<String> = vec!["zsh".into(), "secretjob".into(), "vim".into()];
         let now = ShellJob { job: None, ancestors: vec!["zsh".into()], root: None };
