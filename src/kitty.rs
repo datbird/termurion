@@ -26,6 +26,10 @@ impl Command {
     }
 }
 
+/// The longest chain of relative placements kitty accepts: a placement with this many ancestors
+/// is refused.
+pub const MAX_PARENT_DEPTH: usize = 9;
+
 /// Kitty image data kept at most (iTerm2's cache budget); the least recently displayed goes first.
 pub const BUDGET: usize = 320 << 20;
 
@@ -64,8 +68,9 @@ pub struct Kitty {
     pub numbers: HashMap<u32, u32>,
     /// Placements: kitty image id, placement id, and the image store id showing it.
     pub placements: Vec<(u32, u32, u32)>,
-    /// Relative placement parent `(parent_image_id, parent_placement_id)` keyed by child `store_id`.
-    placement_parents: HashMap<u32, (u32, u32)>,
+    /// Relative placement parent, as the parent's `store_id`, keyed by the child's `store_id`. A child
+    /// keeps the placement it was made against, however ids are reused later.
+    placement_parents: HashMap<u32, u32>,
     /// Virtual placements (`U=1`) drawn at `U+10EEEE` placeholder cells.
     pub virtual_placements: Vec<VirtualPlacement>,
     /// The first chunk's command and accumulated data while `m=1` chunks arrive.
@@ -662,6 +667,7 @@ impl Screen {
                         self.kitty_reply(&cmd, Err("EINVAL:Image ID mismatch in chunked transmission".into()), None);
                         return;
                     }
+                    self.kitty_start_transmit(&cmd);
                     (cmd, None)
                 } else if pend.first.char('a', 't') == 'q' {
                     // Second chunk of a chunked query drops pending state with no reply.
@@ -689,6 +695,7 @@ impl Screen {
                     self.kitty_reply(&cmd, Err("EINVAL:Unknown action".into()), None);
                     return;
                 }
+                self.kitty_start_transmit(&cmd);
                 if cmd.payload.len() > self.limits.transfer || chunk_bytes.len() > self.kitty.budget {
                     self.kitty_reply(&cmd, Err(CHUNK_DATA_TOO_LARGE.into()), None);
                     return;
@@ -699,13 +706,24 @@ impl Screen {
                 self.kitty.pending = Some(Pending { first, decoded: chunk_bytes, raw_len });
                 return;
             }
-            None => (cmd, Some(chunk_bytes)),
+            None => {
+                self.kitty_start_transmit(&cmd);
+                (cmd, Some(chunk_bytes))
+            }
         };
         let mut resolved_id = None;
         let result = match cmd.char('a', 't') {
             'q' => decode_data(&cmd, predecoded, self.kitty.budget).map(|_| ()),
             a @ ('t' | 'T') => match decode_data(&cmd, predecoded, self.kitty.budget) {
-                Err(e) => Err(e),
+                Err(e) => {
+                    // The transmission replaced the old image when it started, even though it failed.
+                    if let Some(id) = nonzero_id(&cmd) {
+                        self.kitty.images.remove(&id);
+                        self.kitty.meta.remove(&id);
+                        sync_numbers(&mut self.kitty);
+                    }
+                    Err(e)
+                }
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
                     resolved_id = Some(id);
@@ -718,6 +736,20 @@ impl Screen {
             _ => Err("EINVAL:Unknown action".into()),
         };
         self.kitty_reply(&cmd, result, resolved_id);
+    }
+
+    /// kitty frees an image's placements as a transmission under its id starts, whether or not
+    /// the new data then loads, so the old and the new bitmap are never held together. A query
+    /// changes nothing.
+    fn kitty_start_transmit(&mut self, cmd: &Command) {
+        if !matches!(cmd.char('a', 't'), 't' | 'T') {
+            return;
+        }
+        if let Some(id) = nonzero_id(cmd)
+            && self.kitty.images.contains_key(&id)
+        {
+            self.kitty_drop_images(&[id]);
+        }
     }
 
     fn kitty_execute_put(&mut self, cmd: &Command) {
@@ -808,37 +840,114 @@ impl Screen {
         k.arrivals += 1;
         k.images.insert(id, (w, h, std::sync::Arc::new(px), k.arrivals));
         k.meta.insert(id, ImageMeta { number: kept_num, seq, uid: crate::images::next_uid() });
-        let mut evicted = false;
-        while k.images.values().map(|i| i.2.len()).sum::<usize>() > k.budget {
+        let mut gone_images = Vec::new();
+        let mut held: usize = k.images.values().map(|i| i.2.len()).sum();
+        while held > k.budget {
             let Some(oldest) = k.images.iter().min_by_key(|(_, i)| i.3).map(|(id, _)| *id) else { break };
-            k.images.remove(&oldest);
+            if let Some(img) = k.images.remove(&oldest) {
+                held -= img.2.len();
+            }
             k.meta.remove(&oldest);
-            evicted = true;
+            gone_images.push(oldest);
         }
-        if evicted || kept_num.is_some() {
+        if !gone_images.is_empty() || kept_num.is_some() {
             sync_numbers(k);
+        }
+        if !gone_images.is_empty() {
+            // An evicted image takes its placements, and theirs, with it.
+            self.kitty_drop_images(&gone_images);
         }
         // Refresh any placeholders already on screen waiting for this image.
         let _ = self.term_mut();
         id
     }
 
-    fn kitty_forms_cycle(&self, target: (u32, u32), start_parent: (u32, u32)) -> bool {
+    /// Whether a placement `(image, placement id)` made against the placement `start_parent`
+    /// would end up among its own ancestors.
+    fn kitty_forms_cycle(&self, target: (u32, u32), start_parent: u32) -> bool {
         let mut cur = start_parent;
-        let max_steps = self.kitty.placements.len() + 1;
-        for _ in 0..max_steps {
-            if cur == target {
+        // Chains are bounded when they are made; the cap only guards against a damaged table.
+        for _ in 0..=MAX_PARENT_DEPTH + 1 {
+            if self.kitty.placements.iter().any(|pl| pl.2 == cur && (pl.0, pl.1) == target) {
                 return true;
             }
-            let Some(pl) = self.kitty.placements.iter().rev().find(|pl| pl.0 == cur.0 && pl.1 == cur.1) else {
-                break;
-            };
-            let Some(&next) = self.kitty.placement_parents.get(&pl.2) else {
-                break;
-            };
+            let Some(&next) = self.kitty.placement_parents.get(&cur) else { break };
             cur = next;
         }
         false
+    }
+
+    /// How many placements stand above a new child of `parent`: the parent and its ancestors.
+    fn kitty_ancestors_of_child(&self, parent: u32) -> usize {
+        let mut n = 0;
+        let mut cur = parent;
+        loop {
+            n += 1;
+            match self.kitty.placement_parents.get(&cur) {
+                Some(&next) if n <= MAX_PARENT_DEPTH => cur = next,
+                _ => return n,
+            }
+        }
+    }
+
+    /// Removes the placements with these store ids and every placement relative to them, on
+    /// an explicit stack so a long chain or a wide fan cannot run the stack out. Returns
+    /// whether any went. Leaves the unused bitmaps to `prune_images`.
+    fn kitty_drop_stores(&mut self, first: impl IntoIterator<Item = u32>) -> bool {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        let mut gone: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut stack: Vec<u32> = first.into_iter().collect();
+        if stack.is_empty() {
+            return false;
+        }
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&child, &parent) in &self.kitty.placement_parents {
+            children.entry(parent).or_default().push(child);
+        }
+        while let Some(sid) = stack.pop() {
+            if gone.insert(sid)
+                && let Some(kids) = children.get(&sid)
+            {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        let had = self.kitty.placements.iter().any(|p| gone.contains(&p.2));
+        let grid = self.term_mut().grid_mut();
+        let top = -(grid.history_size() as i32);
+        for l in top..grid.screen_lines() as i32 {
+            for c in 0..grid.columns() {
+                let cell = &mut grid[Line(l)][Column(c)];
+                if cell.image().is_some_and(|t| gone.contains(&t.image)) {
+                    cell.set_image(None);
+                }
+            }
+        }
+        self.kitty.placements.retain(|p| !gone.contains(&p.2));
+        self.kitty.placement_parents.retain(|sid, parent| !gone.contains(sid) && !gone.contains(parent));
+        had
+    }
+
+    /// Removes every placement of these kitty images (direct and virtual), and what hangs off them.
+    fn kitty_drop_images(&mut self, ids: &[u32]) {
+        self.kitty.virtual_placements.retain(|vp| !ids.contains(&vp.image_id));
+        let stores: Vec<u32> = self.kitty.placements.iter().filter(|p| ids.contains(&p.0)).map(|p| p.2).collect();
+        if self.kitty_drop_stores(stores) {
+            self.prune_images();
+        }
+    }
+
+    /// Forgets placements whose bitmaps are gone because their rows left the scrollback. A
+    /// placement covered by a newer one is gone the same way and goes too; relatives that still
+    /// show stay, and go by themselves when their own rows leave.
+    pub(crate) fn kitty_forget_gone_placements(&mut self) {
+        if self.kitty.placements.is_empty() {
+            return;
+        }
+        let by_id = &self.images.by_id;
+        self.kitty.placements.retain(|p| by_id.contains_key(&p.2));
+        let live: std::collections::HashSet<u32> = self.kitty.placements.iter().map(|p| p.2).collect();
+        self.kitty.placement_parents.retain(|child, _| live.contains(child));
     }
 
     fn kitty_placement_origin(&self, store_id: u32) -> Option<(i32, usize)> {
@@ -912,8 +1021,11 @@ impl Screen {
             if p_img == id && pid != 0 && parent_pl.1 == pid {
                 return Err("EINVAL:Put command refers to itself as its own parent".into());
             }
-            if pid != 0 && self.kitty_forms_cycle((id, pid), (p_img, parent_pl.1)) {
+            if pid != 0 && self.kitty_forms_cycle((id, pid), parent_pl.2) {
                 return Err("ECYCLE:This parent reference creates a cycle".into());
+            }
+            if self.kitty_ancestors_of_child(parent_pl.2) >= MAX_PARENT_DEPTH {
+                return Err("ETOODEEP:Too many levels of parent references".into());
             }
             Some(parent_pl)
         } else {
@@ -953,7 +1065,7 @@ impl Screen {
         }
         self.kitty.placements.push((id, pid, store_id));
         if let Some(p_pl) = parent {
-            self.kitty.placement_parents.insert(store_id, (p_pl.0, p_pl.1));
+            self.kitty.placement_parents.insert(store_id, p_pl.2);
         }
         Ok(())
     }
@@ -1025,45 +1137,7 @@ impl Screen {
             _ => {}
         }
         if !gone.is_empty() {
-            let mut gone_set: std::collections::HashSet<u32> = gone.iter().copied().collect();
-            loop {
-                let deleted_pairs: std::collections::HashSet<(u32, u32)> = self
-                    .kitty
-                    .placements
-                    .iter()
-                    .filter(|p| gone_set.contains(&p.2))
-                    .map(|p| (p.0, p.1))
-                    .filter(|&(img_id, pl_id)| {
-                        !self.kitty.placements.iter().any(|rem| !gone_set.contains(&rem.2) && rem.0 == img_id && rem.1 == pl_id)
-                    })
-                    .collect();
-                let mut added = false;
-                for p in &self.kitty.placements {
-                    if !gone_set.contains(&p.2)
-                        && let Some(parent) = self.kitty.placement_parents.get(&p.2)
-                        && deleted_pairs.contains(parent)
-                    {
-                        gone_set.insert(p.2);
-                        gone.push(p.2);
-                        added = true;
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-            let grid = self.term_mut().grid_mut();
-            let top = -(grid.history_size() as i32);
-            for l in top..grid.screen_lines() as i32 {
-                for c in 0..grid.columns() {
-                    let cell = &mut grid[Line(l)][Column(c)];
-                    if cell.image().is_some_and(|t| gone.contains(&t.image)) {
-                        cell.set_image(None);
-                    }
-                }
-            }
-            self.kitty.placements.retain(|p| !gone.contains(&p.2));
-            self.kitty.placement_parents.retain(|sid, _| !gone.contains(sid));
+            self.kitty_drop_stores(gone);
             self.prune_images();
         }
         if free_images {
@@ -1965,6 +2039,198 @@ mod tests {
         send(&mut s, "a=d,d=i,i=9,p=2,q=2", b"");
         let child_count_after = s.kitty.placements.iter().filter(|p| p.0 == 5 && p.1 == 0).count();
         assert!(child_count_after < child_count_before, "deleting parent must delete relative child");
+    }
+
+    // ---- Image lifetimes (iTerm2 40a45b3ec) ----
+
+    /// A screen holding one stored 1x1 image with id 101.
+    fn chain_screen() -> Screen {
+        let mut s = Screen::new(30, 6);
+        s.set_cell_px(10, 20);
+        let px = [0xffu8; 4];
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=101,q=2", &px), "");
+        s
+    }
+
+    /// Places `p=1`, then `p=k` relative to `p=k-1` up to `last`; the replies, one per placement.
+    fn chain(s: &mut Screen, last: u32) -> Vec<String> {
+        let mut replies = vec![send(s, "a=p,i=101,p=1,c=1,r=1", b"")];
+        for k in 2..=last {
+            replies.push(send(s, &format!("a=p,i=101,p={k},P=101,Q={},c=1,r=1,H=1", k - 1), b""));
+        }
+        replies
+    }
+
+    #[test]
+    fn parent_chain_of_ten_gets_etoodeep() {
+        let mut s = chain_screen();
+        let r = chain(&mut s, 11);
+        for k in 1..=9 {
+            assert_eq!(r[k - 1], format!("\x1b_Gi=101,p={k};OK\x1b\\"));
+        }
+        assert_eq!(r[9], "\x1b_Gi=101,p=10;ETOODEEP:Too many levels of parent references\x1b\\");
+        assert_eq!(
+            r[10],
+            "\x1b_Gi=101,p=11;ENOPARENT:Put command refers to a parent image placement with id: 101 and placement id: 10 that does not exist\x1b\\"
+        );
+        assert!(!s.kitty.placements.iter().any(|p| p.1 >= 10), "the refused placements are not made");
+        assert_eq!(s.kitty.placements.len(), 9);
+    }
+
+    #[test]
+    fn parent_chain_of_nine_is_placed() {
+        let mut s = chain_screen();
+        let r = chain(&mut s, 9);
+        assert!(r.iter().all(|x| x.ends_with(";OK\x1b\\")), "{r:?}");
+        assert_eq!(s.kitty.placements.len(), 9);
+        assert_eq!(s.kitty.placement_parents.len(), 8);
+    }
+
+    #[test]
+    fn cycle_check_stays_ahead_of_the_depth_check() {
+        let mut s = chain_screen();
+        chain(&mut s, 3);
+        // p=1 made relative to its own grandchild is a cycle, whatever the depth.
+        assert_eq!(
+            send(&mut s, "a=p,i=101,p=1,P=101,Q=3", b""),
+            "\x1b_Gi=101,p=1;ECYCLE:This parent reference creates a cycle\x1b\\"
+        );
+    }
+
+    /// Runs `f` on a thread with a 64 KiB stack and gives the screen back; a stack overflow
+    /// aborts the whole process, so this test only passes by joining.
+    fn on_small_stack(s: Screen, f: impl FnOnce(&mut Screen) + Send + 'static) -> Box<Screen> {
+        // Boxed: a Screen is large and a debug build would copy it onto the small stack.
+        let mut s = Box::new(s);
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                f(&mut s);
+                s
+            })
+            .unwrap()
+            .join()
+            .expect("the thread joins: no stack overflow")
+    }
+
+    #[test]
+    fn eviction_of_a_parent_takes_its_children_without_recursion() {
+        let mut s = Screen::new(30, 6);
+        s.set_cell_px(10, 20);
+        s.kitty.budget = 150;
+        let px = vec![7u8; 100];
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=101,q=2", &px), "");
+        let r = chain(&mut s, 9);
+        assert!(r.iter().all(|x| x.ends_with(";OK\x1b\\")), "{r:?}");
+        let root = s.kitty.placements[0].2;
+        // 10,000 more placements hang off the root of the chain.
+        for k in 0..10_000u32 {
+            let store = 1_000_000 + k;
+            s.kitty.placements.push((101, 100 + k, store));
+            s.kitty.placement_parents.insert(store, root);
+        }
+        let s = on_small_stack(s, |s| {
+            // 100 more bytes go over the budget and evict image 101, the older one.
+            let px = vec![9u8; 100];
+            use base64::Engine;
+            let body = format!("a=t,f=32,s=5,v=5,i=102,q=2;{}", base64::engine::general_purpose::STANDARD.encode(&px));
+            s.kitty(body.as_bytes());
+        });
+        assert!(!s.kitty.images.contains_key(&101), "the older image is evicted");
+        assert!(s.kitty.images.contains_key(&102));
+        assert!(s.kitty.placements.is_empty(), "its placements and their children go with it");
+        assert!(s.kitty.placement_parents.is_empty());
+        assert!(s.images.by_id.is_empty(), "the bitmaps go too");
+    }
+
+    #[test]
+    fn deleting_a_parent_takes_a_wide_fan_without_recursion() {
+        let mut s = chain_screen();
+        chain(&mut s, 9);
+        let root = s.kitty.placements[0].2;
+        for k in 0..10_000u32 {
+            s.kitty.placements.push((101, 100 + k, 1_000_000 + k));
+            s.kitty.placement_parents.insert(1_000_000 + k, root);
+        }
+        let s = on_small_stack(s, |s| s.kitty(b"a=d,d=i,i=101,p=1,q=2"));
+        assert!(s.kitty.placements.is_empty());
+        assert!(s.kitty.placement_parents.is_empty());
+    }
+
+    /// Bytes of pixels held by the kitty store and by the placed copies.
+    fn held(s: &Screen) -> usize {
+        s.kitty.images.values().map(|i| i.2.len()).sum::<usize>()
+            + s.images.by_id.values().flat_map(|i| &i.frames).map(|f| f.rgba.len()).sum::<usize>()
+    }
+
+    #[test]
+    fn retransmit_frees_the_old_image_at_the_start() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let px = vec![1u8; 100];
+        assert_eq!(send(&mut s, "a=T,f=32,s=5,v=5,i=7,c=1,r=1", &px), "\x1b_Gi=7;OK\x1b\\");
+        assert_eq!(s.kitty.virtual_placements.len() + s.kitty.placements.len(), 1);
+        let before = held(&s);
+        // The first chunk starts the retransmission: the old placement and bitmap are gone at once.
+        let half = vec![2u8; 40];
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=7,m=1,q=2", &half), "");
+        assert!(s.kitty.placements.is_empty());
+        assert!(s.images.by_id.is_empty());
+        assert_eq!(send(&mut s, "m=0,q=2", &vec![2u8; 60]), "");
+        assert_eq!(send(&mut s, "a=p,i=7,c=1,r=1", b""), "\x1b_Gi=7;OK\x1b\\");
+        assert_eq!(held(&s), before, "one image in memory, not two");
+        // A whole retransmit with a display leaves one placement and one bitmap.
+        assert_eq!(send(&mut s, "a=T,f=32,s=5,v=5,i=7,c=1,r=1,q=1", &px), "");
+        assert_eq!(s.kitty.placements.len(), 1);
+        assert_eq!(held(&s), before);
+    }
+
+    #[test]
+    fn a_failed_retransmit_still_frees_the_old_image() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=T,f=32,s=5,v=5,i=7,c=1,r=1,q=1", &vec![1u8; 100]), "");
+        assert_eq!(send(&mut s, "a=t,f=100,i=7,q=2", b"not an image"), "");
+        assert!(s.kitty.placements.is_empty());
+        assert!(!s.kitty.images.contains_key(&7));
+        // A query never touches a stored image.
+        assert_eq!(send(&mut s, "a=T,f=32,s=5,v=5,i=8,c=1,r=1,q=1", &vec![1u8; 100]), "");
+        assert_eq!(send(&mut s, "a=q,f=100,i=8,q=2", b"not an image"), "");
+        assert!(s.kitty.images.contains_key(&8));
+        assert_eq!(s.kitty.placements.len(), 1);
+    }
+
+    #[test]
+    fn id_less_images_count_against_the_quota() {
+        let mut s = Screen::with_scrollback(20, 6, 1000);
+        s.set_cell_px(10, 20);
+        s.kitty.budget = 83 * 256 + 100;
+        let px = vec![3u8; 256];
+        for _ in 0..200 {
+            assert_eq!(send(&mut s, "a=T,f=32,s=8,v=8,c=1,r=1,q=2", &px), "");
+            s.feed(b"\r\n");
+        }
+        assert_eq!(s.kitty.images.len(), 83);
+        assert_eq!(s.kitty.placements.len(), 83, "an evicted image takes its placements");
+        assert_eq!(s.images.by_id.len(), 83);
+    }
+
+    #[test]
+    fn placements_go_when_their_rows_leave_scrollback() {
+        let mut s = Screen::with_scrollback(20, 4, 6);
+        s.set_cell_px(10, 20);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,i=1,c=1,r=1,q=2", &[9u8; 4]), "");
+        // A relative placement on the same row, and one that stays on screen.
+        assert_eq!(send(&mut s, "a=p,i=1,p=2,P=1,H=1,c=1,r=1,q=2", b""), "");
+        assert_eq!(s.kitty.placements.len(), 2);
+        for _ in 0..30 {
+            s.feed(b"more\r\n");
+        }
+        s.prune_tags();
+        assert!(s.kitty.placements.is_empty(), "{:?}", s.kitty.placements);
+        assert!(s.kitty.placement_parents.is_empty());
+        assert!(s.images.by_id.is_empty());
     }
 
     // ---- Files, temporary files and shared memory (iTerm2 bf47a10db) ----

@@ -2946,6 +2946,7 @@ impl Screen {
         self.notes.by_id.retain(|_, n| notes.contains(&n.row_key));
         self.prune_portholes();
         self.prune_images();
+        self.kitty_forget_gone_placements();
     }
 
     /// Whether the cursor blinks now: the profile's blink, or a program's where it may change it.
