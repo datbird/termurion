@@ -322,17 +322,17 @@ impl Screen {
             }
         }
         if let Some(gone) = gone {
+            // edit_grid marks the rows, so freed tiles leave the screen on the next draw.
             let alt = self.alt_screen();
-            let t = self.term_mut();
             {
-                let grid = t.grid_mut();
+                let grid = self.edit_grid();
                 let top = -(grid.history_size() as i32);
                 for l in top..grid.screen_lines() as i32 {
                     sweep(&mut grid[Line(l)], gone, &mut used);
                 }
             }
             if alt {
-                let grid = t.primary_grid_mut();
+                let grid = self.edit_primary_grid();
                 let top = -(grid.history_size() as i32);
                 for l in top..grid.screen_lines() as i32 {
                     sweep(&mut grid[Line(l)], gone, &mut used);
