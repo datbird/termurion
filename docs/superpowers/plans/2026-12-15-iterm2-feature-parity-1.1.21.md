@@ -548,7 +548,8 @@ Ports 89ed9c888, 4059f0fa9, 00d501628, 33ea85c75, 6d7dafcb5, 2ac0efa2e, 944ac95c
 - [ ] **Step 3:** Copy capture keeps a given-back ESC that is followed by `ESC _` (`ESC` held in an APC, then `ESC _...`): test in the copy-capture tests.
 - [ ] **Step 4:** Tests that the one-shot secret is refused a second time and refused for `play`.
 - [ ] **Step 5:** Fix the flaky 50 ms timing test `send_never_blocks_when_helper_stalls` (failed in 2 of 4 full Linux runs under load during 1.1.20, passes alone): wait on a signal, not a fixed time.
-- [ ] **Step 6: Commit** `fix: 1.1.20 review leftovers (mute after cache restore, copy capture ESC, one-shot tests, flaky stall test)`.
+- [ ] **Step 6:** On macOS a plain quit of Termurion was undone: the host relaunched the app (seen 2026-12-16 while installing 1.1.20 on the work Mac). Find why the host restarts an app that quit on purpose, fix it, and add a test.
+- [ ] **Step 7: Commit** `fix: 1.1.20 review leftovers (mute after cache restore, copy capture ESC, one-shot tests, flaky stall test)`.
 
 # Wave G: docs, triage, release
 
