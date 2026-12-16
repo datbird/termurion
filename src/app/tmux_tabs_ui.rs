@@ -1512,8 +1512,10 @@ impl App {
     }
 
     /// The profile's Initial Directory for tmux (Home, Reuse, or Custom).
+    /// The template is evaluated in the pane's session scope; values are format-escaped, so a
+    /// remote variable can never begin a tmux format (`tmux_quote::custom_dir`).
     fn tmux_dir(&self, pane: PaneId) -> crate::tmux_edits::Dir {
-        tmux_dir_of(self.profile_of(pane))
+        tmux_dir_of(self.profile_of(pane), &|e| self.evaluate_for(pane, e))
     }
 
     /// Split Pane in a tmux tab: tmux splits, and its layout change shows the new pane.
@@ -2012,16 +2014,10 @@ fn window_geometry(w: &winit::window::Window) -> Option<((i32, i32), Option<crat
 }
 
 /// A profile's Initial Directory for tmux (Home, Reuse, or Custom); Home without a profile.
-pub(super) fn tmux_dir_of(p: Option<&Profile>) -> crate::tmux_edits::Dir {
-    use crate::tmux_edits::Dir;
-    let Some(p) = p else { return Dir::Home };
-    match p.string("Custom Directory").as_str() {
-        // The profile's template is evaluated with no variables: a tmux pane's own are remote
-        // text, never an expansion scope. Values are format-escaped (`tmux_quote::custom_dir`).
-        "Yes" => Dir::Custom(crate::tmux_quote::custom_dir(&p.string("Working Directory"), &|e| crate::interp::evaluate_lax(e, &|_| None, &[], true))),
-        "Recycle" => Dir::Recycle,
-        _ => Dir::Home,
-    }
+/// `eval` evaluates the custom template's expressions (no function calls) in a scope.
+pub(super) fn tmux_dir_of(p: Option<&Profile>, eval: &dyn Fn(&str) -> Result<String, String>) -> crate::tmux_edits::Dir {
+    let Some(p) = p else { return crate::tmux_edits::Dir::Home };
+    crate::tmux_edits::profile_dir(&p.string("Custom Directory"), &p.string("Working Directory"), eval)
 }
 
 /// A tmux tab's rows: its area less the top and bottom margins (`pad` each) and `stack` title bars (0 with titles off),

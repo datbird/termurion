@@ -22,6 +22,16 @@ pub enum Dir {
     Custom(String),
 }
 
+/// The tmux folder of a profile's "Custom Directory" mode and "Working Directory" template.
+/// A custom template whose expression fails sends no folder, as upstream completes nil.
+pub fn profile_dir(mode: &str, template: &str, eval: &dyn Fn(&str) -> Result<String, String>) -> Dir {
+    match mode {
+        "Yes" => crate::tmux_quote::custom_dir(template, eval).map_or(Dir::Home, Dir::Custom),
+        "Recycle" => Dir::Recycle,
+        _ => Dir::Home,
+    }
+}
+
 /// `-c` and the folder as one single-quoted argument. A custom folder arrives already
 /// evaluated and format-escaped (`tmux_quote::custom_dir`); a recycled one is our own format.
 fn dir_arg(dir: &Dir, recycling: bool) -> Option<String> {
@@ -145,6 +155,27 @@ pub fn new_kind_key(window: bool, legacy_set: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_folder_is_evaluated_in_the_session_scope_and_escaped() {
+        let scope = |n: &str| match n.strip_prefix("session.").unwrap_or(n) {
+            "name" => Some("w #(id)".to_string()),
+            _ => None,
+        };
+        let eval = |e: &str| crate::interp::evaluate_lax(e, &scope, &[], true);
+        assert_eq!(profile_dir("Yes", r"~/#S/\(session.name)", &eval), Dir::Custom("~/#S/w ##(id)".into()));
+        assert_eq!(split_window(1, true, &profile_dir("Yes", r"~/\(session.name)", &eval), true), "split-window -h -t \"%1\" -c '~/w ##(id)'");
+    }
+
+    #[test]
+    fn a_failed_folder_expression_sends_no_folder() {
+        let eval = |_: &str| -> Result<String, String> { Err("undefined".into()) };
+        let dir = profile_dir("Yes", r"~/\(nope)", &eval);
+        assert_eq!(dir, Dir::Home);
+        assert_eq!(split_window(1, false, &dir, true), "split-window -v -t \"%1\"");
+        assert_eq!(profile_dir("Recycle", "", &eval), Dir::Recycle);
+        assert_eq!(profile_dir("No", "/x", &eval), Dir::Home);
+    }
 
     #[test]
     fn commands_follow_iterm2() {

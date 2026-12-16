@@ -2,7 +2,7 @@
 //! title or a folder stays one argument of one command, and where tmux expands formats in
 //! it, `#(cmd)` never runs.
 
-/// Newlines (`\n`, `\r`, U+2028, U+2029) become one space each, every `'` closes the quote
+/// Newlines (NSCharacterSet's newline set: U+000A to U+000D, U+0085, U+2028, U+2029) become one space each, every `'` closes the quote
 /// and reopens it around `"'"`, and the result is wrapped in `'...'`. Backslash and `"`
 /// are literal inside single quotes.
 pub fn single_quoted(s: &str) -> String {
@@ -10,7 +10,7 @@ pub fn single_quoted(s: &str) -> String {
     out.push('\'');
     for c in s.chars() {
         match c {
-            '\n' | '\r' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.push(' '),
             '\'' => out.push_str("'\"'\"'"),
             c => out.push(c),
         }
@@ -93,8 +93,8 @@ pub fn pair_hashes_before_expressions(format: &str) -> String {
 /// A custom folder as the value to quote: the profile's template, its own text as written
 /// (tmux formats such as `#S` still work) except that `#`s before an expression are paired,
 /// and each `\( )` value format-escaped so it can never begin a format. `eval` evaluates one
-/// `\( )` expression; one that fails leaves the template's text escaped, never raw.
-pub fn custom_dir(template: &str, eval: &dyn Fn(&str) -> Result<String, String>) -> String {
+/// `\( )` expression; one that fails gives None, so no `-c` is sent (upstream completes nil).
+pub fn custom_dir(template: &str, eval: &dyn Fn(&str) -> Result<String, String>) -> Option<String> {
     let paired = pair_hashes_before_expressions(template);
     let mut out = String::new();
     let mut pending = String::new();
@@ -111,11 +111,11 @@ pub fn custom_dir(template: &str, eval: &dyn Fn(&str) -> Result<String, String>)
         out.push_str(&std::mem::take(&mut pending));
         match eval(&format!("\\({text})")) {
             Ok(v) => out.push_str(&escape_formats(&v)),
-            Err(_) => return escape_formats(template),
+            Err(_) => return None,
         }
     }
     out.push_str(&pending);
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -281,7 +281,7 @@ mod tests {
 
     fn dir(template: &str, value: &str) -> String {
         let eval = |e: &str| crate::interp::evaluate_lax(e, &|n: &str| (n == "mypath").then(|| value.to_string()), &[], true);
-        single_quoted(&custom_dir(template, &eval))
+        single_quoted(&custom_dir(template, &eval).unwrap())
     }
 
     #[test]
@@ -310,9 +310,18 @@ mod tests {
         assert_eq!(dir(r"#S/#\(mypath)", "(id)"), "'#S/##(id)'");
     }
     #[test]
-    fn a_failed_expression_leaves_escaped_text() {
+    fn a_failed_expression_gives_no_folder() {
         let eval = |_: &str| -> Result<String, String> { Err("no".into()) };
-        assert_eq!(custom_dir(r"#(id)\(x)", &eval), r"##(id)\(x)");
+        assert_eq!(custom_dir(r"#(id)\(x)", &eval), None);
+        assert_eq!(custom_dir(r"~/plain", &eval).as_deref(), Some("~/plain"), "no expression, nothing to fail");
+    }
+    #[test]
+    fn every_newline_character_is_one_space() {
+        for c in ['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(single_quoted(&format!("a{c}b")), "'a b'", "{:?}", c);
+        }
+        assert_eq!(single_quoted("a\r\nb"), "'a  b'");
+        assert_eq!(single_quoted("a\tb"), "'a\tb'", "a tab is not a newline");
     }
 }
 
@@ -331,11 +340,13 @@ mod live {
     #[test]
     fn real_tmux_keeps_hostile_names_and_folders_as_text() {
         if Command::new("tmux").arg("-V").output().is_err() {
+            eprintln!("real_tmux_keeps_hostile_names_and_folders_as_text: tmux was not found; skipped");
             return;
         }
         let sock = format!("tq{}", std::process::id());
-        let pwn = std::env::temp_dir().join(format!("tmux-quote-pwn-{}", std::process::id()));
-        let folder = std::env::temp_dir().join(format!("it's #(x) {}", std::process::id()));
+        let tmp = crate::test_tmp::TempDir::new("tmuxq");
+        let pwn = tmp.file("pwn");
+        let folder = tmp.file("it's #(x)");
         std::fs::create_dir_all(&folder).unwrap();
         tmux(&sock, &["new-session", "-d", "-s", "s", "sleep 60"]).unwrap();
         let version = tmux(&sock, &["display-message", "-p", "#{version}"]).and_then(|v| v.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().ok());
@@ -348,14 +359,21 @@ mod live {
         );
         let mut c = Command::new("tmux").args(["-L", &sock, "-C", "attach", "-t", "s"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         c.stdin.as_mut().unwrap().write_all(cmds.as_bytes()).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // The session rename is the last command: once it shows, the others have landed.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut sessions = None;
+        while std::time::Instant::now() < until {
+            sessions = tmux(&sock, &["list-sessions", "-F", "#{session_name}"]);
+            if sessions.as_deref() == Some("it's #(touch x)") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let names = tmux(&sock, &["list-windows", "-t", "$0", "-F", "#{window_name}"]);
         let paths = tmux(&sock, &["list-panes", "-s", "-t", "$0", "-F", "#{pane_current_path}"]);
-        let sessions = tmux(&sock, &["list-sessions", "-F", "#{session_name}"]);
         drop(c.stdin.take());
         let _ = c.kill();
         tmux(&sock, &["kill-server"]);
-        let _ = std::fs::remove_dir_all(&folder);
         assert!(!pwn.exists(), "a window name ran a command");
         assert!(names.as_deref().is_some_and(|n| n.lines().any(|l| l == name)), "window names {names:?}");
         assert!(paths.as_deref().is_some_and(|p| p.lines().any(|l| l == folder.to_string_lossy())), "paths {paths:?}");

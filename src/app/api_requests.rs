@@ -1349,7 +1349,10 @@ impl App {
                 let affinity = c.affinity.as_deref().and_then(api_misc::window_number);
                 let guid = self.tmux_profile_guid(gw);
                 let profile = self.profile(Some(&guid));
-                let dir = super::tmux_tabs_ui::tmux_dir_of(Some(&profile));
+                // The API has no session: globals scope, as upstream's API helper.
+                let vars = self.app_variables();
+                let lax = self.globals.bool("LaxNilPolicyInInterpolatedStrings");
+                let dir = super::tmux_tabs_ui::tmux_dir_of(Some(&profile), &|e| crate::interp::evaluate_lax(e, &|n| crate::prompted::variable(n, &vars), &[], lax));
                 let cells = |key: &str, default: u32| u32::try_from(profile.int(key)).ok().filter(|n| *n > 0).unwrap_or(default);
                 let size = affinity.and_then(|a| self.tmux.get(&gw)?.tab_sizes.get(&a).copied()).unwrap_or_else(|| (cells("Columns", 80), cells("Rows", 25)));
                 let Some(t) = self.tmux.get_mut(&gw) else { return status(Status::InvalidConnectionId) };
