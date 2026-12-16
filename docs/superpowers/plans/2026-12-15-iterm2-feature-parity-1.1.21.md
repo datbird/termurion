@@ -539,6 +539,17 @@ Ports 89ed9c888, 4059f0fa9, 00d501628, 33ea85c75, 6d7dafcb5, 2ac0efa2e, 944ac95c
 - [ ] **Step 4: Run** on all three OSes and all three draw-bench scripts with the setting off and on.
 - [ ] **Step 5: Commit** `Natural-width complex scripts behind upstream's setting (iTerm2 <shas>)`.
 
+### Task F9: Leftovers from the 1.1.20 security review
+
+**Files:** `src/platform/macos/browser/perms.rs:620-635,1190`, `resources/browser/mute-audio.js`, `src/screen.rs:2016`, `tests/webkit_probe.rs`, `src/dlog.rs` tests.
+
+- [ ] **Step 1:** Unmute reaches a late-installed page restored from the back-forward cache: on `set_muted(false)` with `!may_call_audio`, inject a late copy with a fresh one-shot secret, then unmute. Probe: permissions off, mute late, navigate away, go back, unmute, page plays.
+- [ ] **Step 2:** A page with a late copy shows the audio indicator after permissions are turned on mid-page (accept `play`/`audioContextCreated` once a fresh one-shot is installed, or re-install on the permission change).
+- [ ] **Step 3:** Copy capture keeps a given-back ESC that is followed by `ESC _` (`ESC` held in an APC, then `ESC _...`): test in the copy-capture tests.
+- [ ] **Step 4:** Tests that the one-shot secret is refused a second time and refused for `play`.
+- [ ] **Step 5:** Fix the flaky 50 ms timing test `send_never_blocks_when_helper_stalls` (failed in 2 of 4 full Linux runs under load during 1.1.20, passes alone): wait on a signal, not a fixed time.
+- [ ] **Step 6: Commit** `fix: 1.1.20 review leftovers (mute after cache restore, copy capture ESC, one-shot tests, flaky stall test)`.
+
 # Wave G: docs, triage, release
 
 ### Task G1: Parity docs and the 2026-12-15 triage file
