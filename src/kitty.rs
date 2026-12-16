@@ -192,6 +192,14 @@ impl Kitty {
         self.covered.retain(|store| !gone.contains(store));
     }
 
+    /// A gone parent kept only for a put that then failed: no child names it, so it goes now.
+    fn forget_unnamed_dead_parent(&mut self, store: u32) {
+        if self.dead_parents.contains(&store) && !self.placement_parents.values().any(|p| *p == store) {
+            self.dead_parents.remove(&store);
+            self.store_pair.remove(&store);
+        }
+    }
+
     /// Notes that another image was drawn over the placement shown by bitmap `store`.
     pub(crate) fn note_covered(&mut self, store: u32) {
         if self.store_pair.contains_key(&store) {
@@ -722,9 +730,12 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
                 // How much a file held is not told to the program, which may not be allowed to learn it.
                 return Err(bad_file());
             }
-            if bytes.len() != need {
-                return Err("EINVAL:The data does not match the image size".into());
+            // kitty's rule: too little data is refused with both sizes, and more is cut to the size.
+            if bytes.len() < need {
+                return Err(format!("ENODATA:Insufficient image data: {} < {need}", bytes.len()));
             }
+            let mut bytes = bytes;
+            bytes.truncate(need);
             let rgba = if px == 4 { bytes } else { bytes.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
             (w, h, rgba)
         }
@@ -1255,7 +1266,11 @@ impl Screen {
             self.term_mut().grid_mut().cursor.point = saved_cursor;
         }
         if store_id == 0 {
-            // Over the memory limit for pictures: nothing was placed, so nothing is recorded.
+            // Over the memory limit for pictures: nothing was placed, so nothing is recorded, and
+            // a parent the prune took while it was pinned has no child to wait for.
+            if let Some(p_pl) = parent {
+                self.kitty.forget_unnamed_dead_parent(p_pl.2);
+            }
             return Err(DATA_TOO_LARGE.into());
         }
         // One placement per image and placement id: the new one replaces the old, and the old
@@ -1523,7 +1538,7 @@ mod tests {
     #[test]
     fn bad_kitty_commands_reply_errors() {
         let mut s = Screen::new(20, 6);
-        assert!(send(&mut s, "a=t,f=24,s=2,v=2,i=4", &[1, 2, 3]).contains("EINVAL"));
+        assert_eq!(send(&mut s, "a=t,f=24,s=2,v=2,i=4", &[1, 2, 3]), "\x1b_Gi=4;ENODATA:Insufficient image data: 3 < 12\x1b\\");
         assert!(send(&mut s, "a=t,t=s,i=4", b"/shm").contains("EINVAL"));
         assert!(send(&mut s, "a=t,f=32,s=100000,v=100000,i=4", &[0; 16]).contains("EINVAL"));
         assert!(send(&mut s, "a=p,i=77", b"").contains("ENOENT"));
@@ -1536,7 +1551,7 @@ mod tests {
     fn quiet_levels() {
         let mut s = Screen::new(20, 6);
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=1,q=1", &[1, 2, 3, 4]), "");
-        assert!(send(&mut s, "a=t,f=24,s=9,v=9,i=1,q=1", &[1]).contains("EINVAL"));
+        assert!(send(&mut s, "a=t,f=24,s=9,v=9,i=1,q=1", &[1]).contains("ENODATA:Insufficient image data: 1 < 243"));
         assert_eq!(send(&mut s, "a=t,f=24,s=9,v=9,i=1,q=2", &[1]), "");
         assert_eq!(send(&mut s, "a=q,f=32,s=1,v=1,i=31", &[1, 2, 3, 4]), "\x1b_Gi=31;OK\x1b\\");
         assert!(!s.kitty.images.contains_key(&31), "a query stores nothing");
@@ -1993,8 +2008,8 @@ mod tests {
         assert!(r1.is_empty(), "no reply before final chunk: {r1}");
         let r2 = String::from_utf8(s.feed(b"\x1b_Gm=1;AAAA\x1b\\")).unwrap();
         assert!(r2.is_empty());
-        let r3 = String::from_utf8(s.feed(b"\x1b_Gm=0;AAAA\x1b\\")).unwrap();
-        assert_eq!(r3, "\x1b_Gi=5;EINVAL:The data does not match the image size\x1b\\");
+        let r3 = String::from_utf8(s.feed(b"\x1b_Gm=0;!!!!\x1b\\")).unwrap();
+        assert_eq!(r3, "\x1b_Gi=5;ENODATA:Insufficient image data: 3 < 4\x1b\\");
         assert!(s.kitty.images.is_empty());
         // Prefix bytes before '!' in a middle chunk combine with valid chunks to complete the image.
         let valid = b64(&[1, 2]);
@@ -2614,6 +2629,35 @@ mod tests {
         assert!(s.kitty.placements.is_empty());
     }
 
+    /// kitty's reply to short direct data names both sizes; longer data is cut to the size.
+    #[test]
+    fn short_direct_data_is_enodata_and_longer_data_is_cut() {
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=1,i=1", &[1u8; 7]), "\x1b_Gi=1;ENODATA:Insufficient image data: 7 < 8\x1b\\");
+        assert!(s.kitty.images.is_empty());
+        assert_eq!(send(&mut s, "a=t,f=24,s=1,v=1,i=2", &[1u8; 2]), "\x1b_Gi=2;ENODATA:Insufficient image data: 2 < 3\x1b\\");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=3", &[9u8; 10]), "\x1b_Gi=3;OK\x1b\\");
+        assert_eq!(s.kitty.images.get(&3).map(|i| i.2.len()), Some(4), "cut to the image size");
+    }
+
+    /// Task 8 parked: a put whose placement fails lets go of a parent that went while it was pinned.
+    #[test]
+    fn a_failed_put_lets_its_gone_parent_go() {
+        let mut s = Screen::new(30, 6);
+        s.set_cell_px(10, 20);
+        s.limits.images = 50;
+        assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,i=1,p=1,c=1,r=1,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=2,q=2", &[1u8; 100]), "");
+        // The parent's tile is erased; its placement is still recorded until a prune.
+        s.feed(b"\x1b[H\x1b[2K");
+        assert_eq!(s.kitty.placements.len(), 1, "the parent is still placed");
+        let reply = send(&mut s, "a=p,i=2,P=1,Q=1,c=1,r=1", b"");
+        assert_eq!(reply, "\x1b_Gi=2;ENOSPC:Image data exceeds the storage quota\x1b\\");
+        assert!(s.kitty.placements.is_empty(), "the prune made room by dropping the unshown parent");
+        assert!(s.kitty.dead_parents.is_empty(), "no child names the gone parent");
+        assert!(s.kitty.store_pair.is_empty(), "{:?}", s.kitty.store_pair);
+    }
+
     #[test]
     fn covered_parents_do_not_pile_up_in_the_pair_table() {
         let mut s = Screen::new(30, 6);
@@ -2772,6 +2816,41 @@ mod tests {
         let mut s = Screen::new(20, 6);
         assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
+    }
+
+    /// Windows twin: a directory junction on the way to the file is pointed at another folder
+    /// once the file is open. The name now resolves to another file, so the read is refused.
+    #[cfg(windows)] // test: a directory junction
+    #[test]
+    fn directory_replaced_after_opening_is_refused() {
+        let td = TempDir::new("kfd");
+        let (x, y) = (td.file("x"), td.file("y"));
+        std::fs::create_dir(&x).unwrap();
+        std::fs::create_dir(&y).unwrap();
+        std::fs::write(x.join("img.rgba"), pixels(0, 0, 255)).unwrap();
+        std::fs::write(y.join("img.rgba"), pixels(255, 0, 0)).unwrap();
+        let link = td.file("b");
+        let junction = |to: &std::path::Path| {
+            let o = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(to).output().unwrap();
+            assert!(o.status.success(), "mklink /J: {}", String::from_utf8_lossy(&o.stdout));
+        };
+        junction(&x);
+        let path = link.join("img.rgba");
+        // Through the junction, unswapped, the file loads: the refusal below is the swap's.
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(0, 0, 255)));
+        let (l2, y2) = (link.clone(), y.clone());
+        let _h = Hooks::will(|_| {}).did(move |_| {
+            // Removing a junction removes only the link.
+            std::fs::remove_dir(&l2).unwrap();
+            let o = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&l2).arg(&y2).output().unwrap();
+            assert!(o.status.success());
+        });
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert!(stored(&s, 1).is_none());
+        let _ = std::fs::remove_dir(&link);
     }
 
     #[test]

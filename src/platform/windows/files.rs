@@ -214,15 +214,20 @@ pub fn id_of_file(f: &File) -> Option<crate::localfs::FileId> {
     unsafe {
         let mut wide: FILE_ID_INFO = std::mem::zeroed();
         if GetFileInformationByHandleEx(handle, FileIdInfo, &mut wide as *mut _ as *mut _, std::mem::size_of::<FILE_ID_INFO>() as u32) != 0 {
-            return Some(crate::localfs::FileId { volume: wide.VolumeSerialNumber, file: u128::from_le_bytes(wide.FileId.Identifier) });
+            return known_id(crate::localfs::FileId { volume: wide.VolumeSerialNumber, file: u128::from_le_bytes(wide.FileId.Identifier) });
         }
         let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
         if GetFileInformationByHandle(handle, &mut info) == 0 {
             return None;
         }
         // Both sides of a comparison use this function on one file system, so they take the same branch.
-        Some(crate::localfs::FileId { volume: u64::from(info.dwVolumeSerialNumber), file: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow) })
+        known_id(crate::localfs::FileId { volume: u64::from(info.dwVolumeSerialNumber), file: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow) })
     }
+}
+
+/// A file id of zero names no file (a file system that cannot say): no id, so nothing matches it.
+fn known_id(id: crate::localfs::FileId) -> Option<crate::localfs::FileId> {
+    (id.file != 0).then_some(id)
 }
 
 /// The id of the entry at `p`, by opening it for attributes only (a link is followed when `follow`,
@@ -263,6 +268,19 @@ pub fn shell_verb(verb: &str, p: &LocalPath, cwd: Option<&LocalPath>, background
 mod tests {
     use super::*;
     use crate::test_tmp::TempDir;
+
+    #[test]
+    fn an_all_zero_id_is_no_id() {
+        use crate::localfs::FileId;
+        assert_eq!(known_id(FileId { volume: 0, file: 0 }), None);
+        assert_eq!(known_id(FileId { volume: 7, file: 0 }), None, "a zero file index names no file on any volume");
+        assert_eq!(known_id(FileId { volume: 0, file: 5 }), Some(FileId { volume: 0, file: 5 }));
+        // A real file has a real id.
+        let td = TempDir::new("zid");
+        let p = td.file("a");
+        std::fs::write(&p, b"x").unwrap();
+        assert!(id_of_file(&std::fs::File::open(&p).unwrap()).is_some_and(|id| id.file != 0));
+    }
 
     /// The file that replaces another takes its access list: one made owner-only stays owner-only,
     /// where the folder's inherited list would let others in.
