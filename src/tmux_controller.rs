@@ -1784,7 +1784,7 @@ impl Controller {
     }
 
     fn subscribe_pane_border_lines(&mut self, gw: &mut Gateway) {
-        if self.pane_border_lines_subscribed || self.v() < 3.2 || !allows_all_targets_subscription(self.version) {
+        if self.pane_border_lines_subscribed || !allows_all_targets_subscription(self.version) {
             return;
         }
         self.pane_border_lines_subscribed = true;
@@ -4903,13 +4903,37 @@ mod tests {
         // Every subscribe_command call site outside tests: all-target ones must be gated.
         let src = include_str!("tmux_controller.rs");
         let body = src.split("\nmod tests {").next().unwrap();
-        for (i, l) in body.lines().enumerate() {
-            if l.contains("subscribe_command(") && (l.contains("\"%*\"") || l.contains("\"@*\"")) {
-                let before: String = body.lines().take(i).collect::<Vec<_>>().join("\n");
-                let tail = &before[before.len().saturating_sub(700)..];
-                assert!(tail.contains("allows_all_targets_subscription"), "ungated all-target subscription at line {}", i + 1);
+        assert_eq!(ungated_all_target_subscriptions(body), Vec::<usize>::new());
+    }
+
+    /// The 1-based lines of all-target `subscribe_command` calls with no gate call in code
+    /// (not a comment) on the 12 lines before them.
+    fn ungated_all_target_subscriptions(body: &str) -> Vec<usize> {
+        let lines: Vec<&str> = body.lines().collect();
+        let code = |l: &str| !l.trim_start().starts_with("//");
+        let mut bad = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if code(l) && l.contains("subscribe_command(") && (l.contains("\"%*\"") || l.contains("\"@*\"")) {
+                let gated = lines[i.saturating_sub(12)..i].iter().any(|b| code(b) && b.contains("allows_all_targets_subscription("));
+                if !gated {
+                    bad.push(i + 1);
+                }
             }
         }
+        bad
+    }
+
+    #[test]
+    fn the_gate_scan_needs_a_real_gate_close_by() {
+        let call = "    let cmd = crate::tmux_monitor::subscribe_command(&id, \"%*\", \"#{x}\");\n";
+        let gate = "    if !allows_all_targets_subscription(self.version) { return; }\n";
+        assert_eq!(ungated_all_target_subscriptions(&format!("{gate}{call}")), Vec::<usize>::new());
+        assert_eq!(ungated_all_target_subscriptions(&format!("    // allows_all_targets_subscription( is checked by the caller\n{call}")), vec![2], "a comment is no gate");
+        let far = format!("{gate}{}{call}", "    let x = 1;\n".repeat(12));
+        assert_eq!(ungated_all_target_subscriptions(&far), vec![14], "a gate 13 lines up belongs to other code");
+        let wide = format!("{gate}    let s = \"{}\";\n{call}", "\u{e9}".repeat(400));
+        assert_eq!(ungated_all_target_subscriptions(&wide), Vec::<usize>::new(), "non-ASCII text is never sliced");
+        assert_eq!(ungated_all_target_subscriptions(&format!("    // {}", call.trim_start())), Vec::<usize>::new(), "a commented-out call is not a call");
     }
 
     #[test]
