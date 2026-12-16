@@ -203,6 +203,58 @@ pub fn watch_tree(dir: &LocalPath, filter: u32) -> Option<windows_sys::Win32::Fo
     (h != INVALID_HANDLE_VALUE).then_some(h)
 }
 
+/// `std::fs::Metadata` has no volume or file id on stable Rust; `fill_id_of_path` and
+/// `fill_id_of_file` add it from a handle.
+pub fn entry_id(_m: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+/// The volume serial number and 64 bit file index of an open handle (`GetFileInformationByHandle`).
+fn id_of_handle(f: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    // SAFETY: a valid handle and a zeroed out-structure.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) == 0 {
+            return None;
+        }
+        Some((u64::from(info.dwVolumeSerialNumber), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    }
+}
+
+/// Gives `st` the id of the entry at `p` by opening it for attributes only (a link is followed when
+/// `follow`, else the link itself is opened), so the id compares like for like with `fill_id_of_file`.
+/// Left at 0 when the open fails.
+pub fn fill_id_of_path(st: &mut crate::localfs::Stat, p: &LocalPath, follow: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let configure = |o: &mut OpenOptions| {
+        o.access_mode(FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    };
+    let opened = if follow {
+        // Backup semantics so a folder opens too.
+        crate::localfs::open_custom(p, |o| {
+            configure(o);
+            o.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        })
+    } else {
+        open_unfollowed(&Unfollowed::from(p.clone()), configure)
+    };
+    if let Some((dev, ino)) = opened.ok().and_then(|f| id_of_handle(&f)) {
+        st.dev = dev;
+        st.ino = ino;
+    }
+}
+
+/// Gives `st` the id of an open file.
+pub fn fill_id_of_file(st: &mut crate::localfs::Stat, f: &File) {
+    if let Some((dev, ino)) = id_of_handle(f) {
+        st.dev = dev;
+        st.ino = ino;
+    }
+}
+
 pub fn entry_is_reparse(m: &std::fs::Metadata) -> bool {
     std::os::windows::fs::MetadataExt::file_attributes(m) & 0x400 != 0
 }

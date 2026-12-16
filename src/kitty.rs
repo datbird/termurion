@@ -260,15 +260,6 @@ fn denied_path(path: &std::path::Path) -> bool {
     in_windows_config(&text, &root) || has_ssh_component(&text)
 }
 
-/// The bytes of an open file, at most `cap`: one more byte than that means it is too long, and
-/// nothing is returned.
-fn read_capped(f: impl std::io::Read, cap: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    f.take(cap.saturating_add(1)).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= cap).then_some(bytes)
-}
-
 /// The path an open file really is, where the system can say (a swapped folder cannot fool it).
 #[cfg(target_os = "linux")]
 fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
@@ -309,12 +300,78 @@ fn handle_allowed(opened: Option<&std::path::Path>, rule: &Rule) -> bool {
     }
 }
 
-/// Opens a judged file once and reads that handle: it must be a regular file no larger than
-/// `MAX_BYTES` (asked of the handle, not the name), the read stops at `MAX_BYTES`, and for a file
-/// the handle's own path is checked again (a temporary file must still be in the temp folder, named with the marker; a handle that cannot name its path is refused), so a folder swapped for a link
-/// after the name was checked still cannot reach a system folder. Never waits on a pipe.
-fn read_open(path: &crate::localfs::LocalPath, rule: &Rule) -> Option<Vec<u8>> {
-    let file = {
+/// What part of a file to read, as kitty's `read_img_file` chooses it.
+struct ReadSpec {
+    /// `O`: where to start.
+    offset: u64,
+    /// `S`: how many bytes; 0 means the rest of the file.
+    size: u64,
+    /// The most the image can use (the data budget, or width x height x bytes for plain pixels).
+    usable: u64,
+    /// The data budget: a file named by t=f larger than this is refused, whatever part is asked for.
+    budget: u64,
+}
+
+impl ReadSpec {
+    /// The whole file up to the transmission budget.
+    fn whole(budget: u64) -> ReadSpec {
+        ReadSpec { offset: 0, size: 0, usable: budget, budget }
+    }
+
+    /// How many bytes to read from a file of `len` bytes: S, or all that follows the offset, but no
+    /// more than the image can use. The buffer is bounded before anything is read.
+    fn count(&self, len: u64) -> u64 {
+        let available = len.saturating_sub(self.offset);
+        (if self.size != 0 { self.size } else { available }).min(self.usable).min(available)
+    }
+}
+
+/// Test hooks: called with the checked path just before it is opened, and just after it is open and
+/// known to be a file, so a test can change the file system at that moment. Never set in production.
+#[cfg(test)]
+thread_local! {
+    static WILL_OPEN: std::cell::RefCell<Option<Box<dyn Fn(&std::path::Path)>>> = const { std::cell::RefCell::new(None) };
+    static DID_OPEN: std::cell::RefCell<Option<Box<dyn Fn(&std::path::Path)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn will_open(_path: &std::path::Path) {
+    #[cfg(test)]
+    WILL_OPEN.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(_path);
+        }
+    });
+}
+
+fn did_open(_path: &std::path::Path) {
+    #[cfg(test)]
+    DID_OPEN.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(_path);
+        }
+    });
+}
+
+/// Opens a judged file once and reads that handle, as kitty's `read_img_file` does: the name was
+/// looked at just before (`pre`: a regular file, not a link), the handle must be that same file
+/// (volume and file id) and a regular file, and the part chosen by `spec` is read (a read
+/// that stops short is just short data). For a file the handle's own path is checked again (a
+/// temporary file must still be in the temp folder, named with the marker; a handle that cannot name
+/// its path is refused), and `named` (the path as given) must still lead to the file that was
+/// opened, so a folder swapped for a link or another folder after the name was checked cannot
+/// reach anything else. A file named by t=f larger than the budget is refused; a temporary file is
+/// read up to the bound and deleted once it is known to be the right file, whether or not its data
+/// turns out to be usable. Never waits on a pipe.
+fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, named: &crate::localfs::LocalPath) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let pre = crate::localfs::lstat(path).ok()?;
+    if !pre.is_file || pre.is_link {
+        return None;
+    }
+    // No id (a system that cannot say) refuses: the same file cannot be told from another.
+    let pre_id = pre.id()?;
+    will_open(path.path());
+    let mut file = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -329,24 +386,52 @@ fn read_open(path: &crate::localfs::LocalPath, rule: &Rule) -> Option<Vec<u8>> {
     }
     .ok()?;
     let meta = crate::localfs::file_stat(&file).ok()?;
-    if !meta.is_file || meta.len > MAX_BYTES {
+    if !meta.is_file || meta.id() != Some(pre_id) {
+        return None;
+    }
+    if matches!(rule, Rule::System) && meta.len > spec.budget {
         return None;
     }
     if !handle_allowed(opened_path(&file).as_deref(), rule) {
         return None;
     }
-    read_capped(file, MAX_BYTES)
+    // A temporary file is consumed once it is known to be the right one.
+    let remove = matches!(rule, Rule::Temporary(_));
+    did_open(path.path());
+    let result = (|| {
+        if matches!(rule, Rule::System) {
+            // The name must still resolve to an allowed path that is the file that was opened.
+            let again = crate::localfs::canonicalize(named)?;
+            if denied_path(again.path()) || crate::localfs::stat(&again).ok()?.id() != meta.id() {
+                return None;
+            }
+        }
+        let count = spec.count(meta.len);
+        file.seek(SeekFrom::Start(spec.offset)).ok()?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(count).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    })();
+    drop(file);
+    if remove {
+        let _ = crate::localfs::remove_file(path);
+    }
+    result
 }
 
 /// A file a program asked Termurion to read: only a regular local file (no share, device, or
 /// folder); a temporary file (`t=t`) only in the temp folder with kitty's marker in its
 /// name, deleted after reading.
 fn read_file(raw: &[u8], temporary: bool) -> Option<Vec<u8>> {
+    read_media(raw, temporary, &ReadSpec::whole(MAX_BYTES))
+}
+
+fn read_media(raw: &[u8], temporary: bool, spec: &ReadSpec) -> Option<Vec<u8>> {
     let path = std::str::from_utf8(raw).ok()?;
     // The one judge (network and device paths, mapped and SUBST drives, links to shares).
     let path = crate::localfs::LocalPath::judge(path)?;
     let meta = crate::localfs::stat(&path).ok()?;
-    if !meta.is_file || meta.len > MAX_BYTES {
+    if !meta.is_file {
         return None;
     }
     if temporary {
@@ -356,16 +441,14 @@ fn read_file(raw: &[u8], temporary: bool) -> Option<Vec<u8>> {
         if !real.path().starts_with(tmp.path()) || !named {
             return None;
         }
-        let bytes = read_open(&real, &Rule::Temporary(tmp.path()));
-        let _ = crate::localfs::remove_file(&real);
-        return bytes;
+        return read_open(&real, &Rule::Temporary(tmp.path()), spec, &path);
     }
     // Resolved first, so a link into a system folder is refused as the folder is.
     let real = crate::localfs::canonicalize(&path)?;
     if denied_path(real.path()) {
         return None;
     }
-    read_open(&real, &Rule::System)
+    read_open(&real, &Rule::System, spec, &path)
 }
 
 const DATA_TOO_LARGE: &str = "ENOSPC:Image data exceeds the storage quota";
@@ -414,16 +497,43 @@ fn sync_numbers(k: &mut Kitty) {
 
 /// The picture a transmit or query carries: width, height, RGBA.
 fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Result<(u32, u32, Vec<u8>), String> {
-    // A file that is read but is not a picture gets the same answer as one that cannot be read.
-    let from_file = matches!(cmd.char('t', 'd'), 'f' | 't');
+    // A file named by t=f may lie anywhere outside the deny list: one that is read but is not a
+    // picture gets the same answer as one that cannot be read, so no reply tells a program that a
+    // file exists. A temporary file must sit in the temp folder with kitty's marker in its name, and
+    // gets kitty's own replies for bad data.
+    let from_file = cmd.char('t', 'd') == 'f';
     decode_payload(cmd, predecoded, budget).map_err(|e| if from_file { bad_file() } else { e })
+}
+
+/// kitty's reply for data that does not inflate, naming the zlib result.
+fn inflate_error(name: &str) -> String {
+    format!("EINVAL:Failed to inflate image data with error: {name}")
+}
+
+/// What to read of a file or temporary file for this command: S bytes (or the rest) from offset O,
+/// no more than the image can use and no more than the data budget.
+fn read_spec(cmd: &Command, budget: usize) -> ReadSpec {
+    let budget = budget as u64;
+    let mut usable = budget;
+    if cmd.char('o', ' ') != 'z' {
+        let bpp = match cmd.num('f').unwrap_or(32) {
+            24 => Some(3u64),
+            32 => Some(4),
+            _ => None,
+        };
+        let (w, h) = (u64::from(cmd.num('s').unwrap_or(0)), u64::from(cmd.num('v').unwrap_or(0)));
+        if let Some(need) = bpp.and_then(|b| w.checked_mul(h)?.checked_mul(b)) {
+            usable = usable.min(need);
+        }
+    }
+    ReadSpec { offset: u64::from(cmd.num('O').unwrap_or(0)), size: u64::from(cmd.num('S').unwrap_or(0)), usable, budget }
 }
 
 fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Result<(u32, u32, Vec<u8>), String> {
     let raw = predecoded.unwrap_or_else(|| decoded_prefix(&cmd.payload));
     let bytes = match cmd.char('t', 'd') {
         'd' => raw,
-        m @ ('f' | 't') => read_file(&raw, m == 't').ok_or_else(bad_file)?,
+        m @ ('f' | 't') => read_media(&raw, m == 't', &read_spec(cmd, budget)).ok_or_else(bad_file)?,
         's' => return Err("EINVAL:Shared memory is not supported".into()),
         _ => return Err("EINVAL:Unknown transmission medium".into()),
     };
@@ -432,14 +542,16 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
     }
     let bytes = if cmd.char('o', ' ') == 'z' {
         use std::io::Read;
-        if bytes.is_empty() {
-            return Err("EINVAL:The zlib data is bad".into());
-        }
         let mut out = Vec::new();
+        // The inflated size is bounded by the same budget as the raw read: a small stream that
+        // inflates past it stops one byte over and is refused (no zip bomb).
         flate2::read::ZlibDecoder::new(bytes.as_slice())
             .take(budget as u64 + 1)
             .read_to_end(&mut out)
-            .map_err(|_| "EINVAL:The zlib data is bad")?;
+            .map_err(|e| inflate_error(if e.kind() == std::io::ErrorKind::UnexpectedEof { "Z_BUF_ERROR" } else { "Z_DATA_ERROR" }))?;
+        if bytes.is_empty() {
+            return Err(inflate_error("Z_BUF_ERROR"));
+        }
         if out.len() > budget {
             return Err(DATA_TOO_LARGE.into());
         }
@@ -450,6 +562,10 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
     let (w, h, rgba) = match cmd.num('f').unwrap_or(32) {
         100 => {
             // Fixed string so decoder errors from untrusted bytes never echo to PTY input.
+            // Fixed texts: kitty's for data that is no PNG at all, ours for one that will not decode.
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("EBADPNG:Not a PNG file".into());
+            }
             let d = crate::images::decode(&bytes).map_err(|_| "EBADPNG:Failed to decode image")?;
             let f = d.frames.into_iter().next().ok_or("EBADPNG:No frames")?;
             (d.width, d.height, std::sync::Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone()))
@@ -500,7 +616,8 @@ impl Screen {
             }
             return;
         }
-        let more = cmd.num('m') == Some(1);
+        // kitty reads a file or temporary file at once and ignores m, so only direct data has chunks.
+        let more = cmd.num('m') == Some(1) && cmd.char('t', 'd') == 'd';
         let chunk_bytes = decoded_prefix(&cmd.payload);
         let (cmd, predecoded) = match self.kitty.pending.take() {
             Some(mut pend) => {
@@ -1196,12 +1313,15 @@ mod tests {
     }
 
     #[test]
-    fn read_is_capped_at_its_limit() {
-        assert_eq!(read_capped(&b"abcd"[..], 4), Some(b"abcd".to_vec()));
-        assert_eq!(read_capped(&b"abc"[..], 4), Some(b"abc".to_vec()));
-        assert_eq!(read_capped(&b"abcde"[..], 4), None, "one byte past the cap is refused");
-        // A source that never ends (a growing file, /dev/zero) stops at the cap instead of filling memory.
-        assert_eq!(read_capped(std::io::repeat(0), 1000), None);
+    fn read_count_is_bounded_before_reading() {
+        let spec = |offset, size, usable| ReadSpec { offset, size, usable, budget: 100 };
+        assert_eq!(spec(0, 0, 100).count(32), 32, "no S reads the rest");
+        assert_eq!(spec(16, 0, 100).count(32), 16, "O skips the start");
+        assert_eq!(spec(16, 8, 100).count(32), 8, "S limits the part");
+        assert_eq!(spec(16, u64::from(u32::MAX), 100).count(32), 16, "S past the end reads to the end");
+        assert_eq!(spec(40, 8, 100).count(32), 0, "O past the end leaves nothing");
+        assert_eq!(spec(0, 0, 100).count(1 << 40), 100, "a huge file is read up to the bound only");
+        assert_eq!(spec(0, 0, 16).count(1 << 40), 16, "or up to what the image can use");
     }
 
     #[cfg(unix)]
@@ -1811,5 +1931,272 @@ mod tests {
         send(&mut s, "a=d,d=i,i=9,p=2,q=2", b"");
         let child_count_after = s.kitty.placements.iter().filter(|p| p.0 == 5 && p.1 == 0).count();
         assert!(child_count_after < child_count_before, "deleting parent must delete relative child");
+    }
+
+    // ---- Files, temporary files and shared memory (iTerm2 bf47a10db) ----
+
+    const OK_1: &str = "\x1b_Gi=1;OK\x1b\\";
+    const READ_FAILED_1: &str = "\x1b_Gi=1;EBADF:Failed to read image file\x1b\\";
+
+    struct Hooks;
+    impl Hooks {
+        fn will(f: impl Fn(&std::path::Path) + 'static) -> Hooks {
+            WILL_OPEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+            Hooks
+        }
+        fn did(self, f: impl Fn(&std::path::Path) + 'static) -> Hooks {
+            DID_OPEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+            self
+        }
+    }
+    impl Drop for Hooks {
+        fn drop(&mut self) {
+            WILL_OPEN.with(|h| *h.borrow_mut() = None);
+            DID_OPEN.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    fn pixels(r: u8, g: u8, b: u8) -> Vec<u8> {
+        (0..4).flat_map(|_| [r, g, b, 255]).collect()
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// The pixels stored for image `id`, if any.
+    fn stored(s: &Screen, id: u32) -> Option<Vec<u8>> {
+        s.kitty.images.get(&id).map(|i| i.2.to_vec())
+    }
+
+    /// A new file in the temp folder, named with kitty's marker so t=t accepts it.
+    fn marked(td: &TempDir, name: &str, bytes: &[u8]) -> String {
+        let p = td.file(&format!("tty-graphics-protocol-{name}"));
+        std::fs::write(&p, bytes).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    fn plain(td: &TempDir, name: &str, bytes: &[u8]) -> String {
+        let p = td.file(name);
+        std::fs::write(&p, bytes).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn file_replaced_after_check_is_refused() {
+        let td = TempDir::new("kfr");
+        let path = plain(&td, "a.rgba", &pixels(0, 0, 255));
+        let other = plain(&td, "b.rgba", &pixels(255, 0, 0));
+        let (p2, o2) = (path.clone(), other.clone());
+        // The name is checked, then another file takes its place before it is opened.
+        let _h = Hooks::will(move |opened| {
+            assert_eq!(opened.file_name(), std::path::Path::new(&p2).file_name());
+            std::fs::rename(&o2, &p2).unwrap();
+        });
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.as_bytes()), READ_FAILED_1);
+        assert!(stored(&s, 1).is_none());
+    }
+
+    #[test]
+    fn file_replaced_after_opening_is_refused() {
+        let td = TempDir::new("kfo");
+        let path = plain(&td, "a.rgba", &pixels(0, 0, 255));
+        let p2 = path.clone();
+        // Opened, then the name is pointed at a different file: the name no longer names what was read.
+        let _h = Hooks::will(|_| {}).did(move |_| {
+            std::fs::rename(&p2, format!("{p2}.old")).unwrap();
+            std::fs::write(&p2, pixels(255, 0, 0)).unwrap();
+        });
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.as_bytes()), READ_FAILED_1);
+        assert!(stored(&s, 1).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_replaced_after_opening_is_refused() {
+        let td = TempDir::new("kfd");
+        let dir = td.file("b");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("img.rgba");
+        std::fs::write(&path, pixels(0, 0, 255)).unwrap();
+        let (d2, p2) = (dir.clone(), path.clone());
+        // A different folder with an allowed file of the same name takes the folder's place.
+        let _h = Hooks::will(|_| {}).did(move |_| {
+            std::fs::rename(&d2, d2.with_file_name("b-opened")).unwrap();
+            std::fs::create_dir(&d2).unwrap();
+            std::fs::write(&p2, pixels(255, 0, 0)).unwrap();
+        });
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert!(stored(&s, 1).is_none());
+    }
+
+    #[test]
+    fn file_read_without_a_swap_loads() {
+        let td = TempDir::new("kfn");
+        let path = plain(&td, "a.rgba", &pixels(0, 0, 255));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (c1, c2) = (calls.clone(), calls.clone());
+        let _h = Hooks::will(move |_| c1.set(c1.get() + 1)).did(move |_| c2.set(c2.get() + 1));
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.as_bytes()), OK_1);
+        assert_eq!(calls.get(), 2, "both hooks ran");
+    }
+
+    #[test]
+    fn size_and_offset_read_only_that_range() {
+        let td = TempDir::new("kso");
+        let both = [pixels(0, 0, 255), pixels(255, 0, 0)].concat();
+        for (i, medium) in ["f", "t"].into_iter().enumerate() {
+            let name = if medium == "t" { marked(&td, "both", &both) } else { plain(&td, "both", &both) };
+            let mut s = Screen::new(20, 6);
+            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,O=16,S=16"), name.as_bytes()), OK_1, "{i}");
+            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)), "O=16,S=16 reads the second picture from t={medium}");
+        }
+    }
+
+    #[test]
+    fn size_alone_reads_from_the_start() {
+        let td = TempDir::new("ksa");
+        let path = plain(&td, "both", &[pixels(0, 0, 255), pixels(255, 0, 0)].concat());
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1,S=16", path.as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(0, 0, 255)));
+    }
+
+    #[test]
+    fn too_little_data_after_the_offset_is_a_read_failure() {
+        let td = TempDir::new("ksl");
+        let path = plain(&td, "both", &[pixels(0, 0, 255), pixels(255, 0, 0)].concat());
+        for keys in ["O=24", "O=32", "S=8", "O=16,S=8", "O=4294967295", "O=4294967295,S=4294967295"] {
+            let mut s = Screen::new(20, 6);
+            assert_eq!(send(&mut s, &format!("a=t,t=f,f=32,s=2,v=2,i=1,{keys}"), path.as_bytes()), READ_FAILED_1, "{keys}");
+        }
+        // A size past the end reads to the end.
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1,O=16,S=4294967295", path.as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
+    }
+
+    #[test]
+    fn compressed_file_media_is_inflated() {
+        let td = TempDir::new("kz");
+        let packed = zlib(&pixels(255, 0, 0));
+        for medium in ["f", "t"] {
+            let name = if medium == "t" { marked(&td, "z", &packed) } else { plain(&td, "z", &packed) };
+            let mut s = Screen::new(20, 6);
+            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,o=z"), name.as_bytes()), OK_1, "t={medium}");
+            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)), "t={medium}");
+        }
+        // Shared memory is not supported on any OS here, compressed or not.
+        let mut s = Screen::new(20, 6);
+        assert!(send(&mut s, "a=t,t=s,f=32,s=2,v=2,i=1,o=z", b"/shm").contains("EINVAL:Shared memory is not supported"));
+    }
+
+    #[test]
+    fn small_compressed_file_that_inflates_past_the_budget_is_refused() {
+        let td = TempDir::new("kzb");
+        // A few dozen bytes of zlib that hold far more than the budget (a zip bomb).
+        let bomb = zlib(&vec![0u8; 1 << 20]);
+        assert!(bomb.len() < 4096);
+        for medium in ["f", "t"] {
+            let name = if medium == "t" { marked(&td, "bomb", &bomb) } else { plain(&td, "bomb", &bomb) };
+            let mut s = Screen::new(20, 6);
+            s.kitty.budget = 1024;
+            let reply = send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,o=z"), name.as_bytes());
+            let expected = if medium == "f" { READ_FAILED_1 } else { "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\" };
+            assert_eq!(reply, expected, "t={medium}");
+            assert!(stored(&s, 1).is_none(), "nothing past the budget is kept");
+        }
+        // The same stream sent directly is bounded the same way.
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = 1024;
+        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=1,o=z", &bomb), "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\");
+    }
+
+    #[test]
+    fn temporary_file_is_removed_after_a_failed_read() {
+        let td = TempDir::new("ktr");
+        let short = marked(&td, "bad", b"abc");
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1", short.as_bytes()), "\x1b_Gi=1;EINVAL:The data does not match the image size\x1b\\");
+        assert!(!std::path::Path::new(&short).exists(), "an opened temporary file is deleted whatever its data");
+        // A name that is not a regular file is never deleted.
+        let dir = td.file("tty-graphics-protocol-dir");
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1", dir.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn temp_file_over_the_budget_reads_up_to_the_bound() {
+        let td = TempDir::new("ktb");
+        let big = [pixels(255, 0, 0), vec![0u8; 400]].concat();
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = 64;
+        // Raw pixels need 16 bytes: only those are read, so the larger file loads.
+        let t = marked(&td, "big", &big);
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1", t.as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
+        // PNG data may use the whole budget: 64 bytes are read and are no PNG.
+        let t = marked(&td, "zeros", &vec![0u8; 400]);
+        assert_eq!(send(&mut s, "a=q,t=t,f=100,i=1", t.as_bytes()), "\x1b_Gi=1;EBADPNG:Not a PNG file\x1b\\");
+        // A file named by t=f over the budget is refused whatever part is asked for.
+        let f = plain(&td, "big", &big);
+        assert_eq!(send(&mut s, "a=q,t=f,f=32,s=2,v=2,i=1,S=16", f.as_bytes()), READ_FAILED_1);
+        // ... and read when it is exactly the budget.
+        let exact = plain(&td, "exact", &vec![7u8; 64]);
+        assert_eq!(send(&mut s, "a=q,t=f,f=24,s=1,v=1,i=1,S=3", exact.as_bytes()), OK_1);
+    }
+
+    #[test]
+    fn temp_file_failures_get_kittys_texts() {
+        let td = TempDir::new("ktx");
+        let mut s = Screen::new(20, 6);
+        let outside = td.file("plain.rgba");
+        std::fs::write(&outside, pixels(1, 2, 3)).unwrap();
+        for name in [td.file("tty-graphics-protocol-missing"), td.to_path_buf(), outside.clone()] {
+            assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1", name.to_string_lossy().as_bytes()), READ_FAILED_1, "{name:?}");
+        }
+        assert!(outside.exists(), "a file without the marker is not deleted");
+        let text = marked(&td, "text", b"0123456789abcdef");
+        assert_eq!(send(&mut s, "a=q,t=t,f=100,i=1", text.as_bytes()), "\x1b_Gi=1;EBADPNG:Not a PNG file\x1b\\");
+        let not_zlib = marked(&td, "nz", b"this is not zlib");
+        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1,o=z", not_zlib.as_bytes()), "\x1b_Gi=1;EINVAL:Failed to inflate image data with error: Z_DATA_ERROR\x1b\\");
+        // A file named by t=f answers every failure alike.
+        let text = plain(&td, "text", b"0123456789abcdef");
+        let not_zlib = plain(&td, "nz", b"this is not zlib");
+        let short = plain(&td, "short", b"abc");
+        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", text.as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=q,t=f,f=32,s=2,v=2,i=1,o=z", not_zlib.as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=q,t=f,f=32,s=2,v=2,i=1", short.as_bytes()), READ_FAILED_1);
+    }
+
+    #[test]
+    fn more_flag_is_ignored_for_file_media() {
+        let td = TempDir::new("kmf");
+        for medium in ["f", "t"] {
+            let name = if medium == "t" { marked(&td, "m", &pixels(255, 0, 0)) } else { plain(&td, "m", &pixels(255, 0, 0)) };
+            let mut s = Screen::new(20, 6);
+            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,m=1"), name.as_bytes()), OK_1, "t={medium}");
+            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_fifo_is_not_deleted_or_waited_on() {
+        let td = TempDir::new("ktf");
+        let fifo = td.file("tty-graphics-protocol-pipe");
+        let name = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=1,v=1,i=1", fifo.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert!(fifo.exists());
     }
 }
