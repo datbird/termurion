@@ -312,14 +312,12 @@ enum Str {
     Apc { buf: Vec<u8>, esc: ApcEsc },
 }
 
-/// Whether the byte before the next one in an APC string was an ESC that waits for its partner.
+/// Whether an ESC at the end of the last read, inside an APC string, waits for the byte that
+/// shows what it is. The emulator was not given it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ApcEsc {
     No,
-    /// At this offset in the current read.
-    Here(usize),
-    /// In an earlier read.
-    Before,
+    Held,
 }
 
 /// An event that waits for the `\` of its string terminator.
@@ -559,10 +557,6 @@ impl Scanner {
         }
         self.pending = (self.parser.state() != VState::Ground).then_some(began);
         self.sbegan = 0;
-        if let Str::Apc { esc, .. } = &mut self.string
-            && matches!(esc, ApcEsc::Here(_)) {
-                *esc = ApcEsc::Before;
-            }
         if let Some(d) = &mut self.deferred {
             d.began = 0;
         }
@@ -597,7 +591,14 @@ impl Scanner {
             self.sbegan = began;
         }
         if after == VState::SosPmApcString && before != VState::SosPmApcString {
-            self.string = if b == b'_' { Str::Apc { buf: Vec::new(), esc: ApcEsc::No } } else { Str::Sos };
+            self.string = if b == b'_' {
+                // The emulator behind does not read an APC string (it would end it at ESC `]`
+                // and run an OSC): it leaves it here, and the bytes of the string are dropped.
+                out.push((i + 1, i + 1, Osc::Held(crate::emu::Held::CancelString)));
+                Str::Apc { buf: Vec::new(), esc: ApcEsc::No }
+            } else {
+                Str::Sos
+            };
             self.sbegan = began;
         }
     }
@@ -654,54 +655,61 @@ impl Scanner {
         }
     }
 
-    /// One step inside an APC string, which ends only at ESC `\` or BEL (as kitty reads it): ESC `]`
+    /// One step inside an APC string, which ends only at ESC `\\` or BEL (as kitty reads it): ESC `]`
     /// and every byte of 0x80 or more are data. Returns how many bytes it took; 0 means the
     /// string is over and the byte at `i` is read again from the ground (or escape) state.
-    /// Leaves the parser out of the string whenever the string ends.
+    /// Leaves the parser out of the string whenever the string ends. The emulator never sees the
+    /// string: what the string takes is dropped, and what is given back (the byte past the limit
+    /// and the rest, an ESC that begins something else, CAN and SUB) is fed as output.
     fn apc_step(&mut self, bytes: &[u8], i: usize, began: &mut usize, out: &mut Vec<(usize, usize, Osc)>) -> usize {
+        use crate::emu::Held;
         let b = bytes[i];
         let Str::Apc { buf, esc } = &mut self.string else { return 0 };
-        if *esc != ApcEsc::No {
-            let at = if let ApcEsc::Here(p) = *esc { Some(p) } else { None };
-            match b {
-                b'\\' => {
-                    let body = buf.strip_prefix(b"G").map(<[u8]>::to_vec);
-                    self.leave_apc(&[0x1b, b'\\']);
-                    if let Some(body) = body {
-                        out.push((self.sbegan, i + 1, Osc::Kitty(body)));
-                    }
-                    return 1;
-                }
-                b']' if buf.len() + 2 <= APC_LIMIT => {
+        let held = *esc == ApcEsc::Held;
+        if b == 0x1b || held {
+            // The ESC and the byte after it are read together.
+            let next = if held { i } else { i + 1 };
+            let Some(&c) = bytes.get(next) else {
+                // The read ends after the ESC: it is kept back until the next read shows what it is.
+                out.push((i, i + 1, Osc::Held(Held::Drop)));
+                *esc = ApcEsc::Held;
+                return 1;
+            };
+            let taken = next + 1 - i;
+            *esc = ApcEsc::No;
+            if c == b'\\' || (c == b']' && buf.len() + 2 <= APC_LIMIT) {
+                out.push((i, i + taken, Osc::Held(Held::Drop)));
+                if c == b']' {
                     buf.extend_from_slice(b"\x1b]");
-                    *esc = ApcEsc::No;
-                    return 1;
+                    return taken;
                 }
-                _ => {
-                    // ESC ] that would pass the limit (given back as a pair), or an ESC that
-                    // begins something else: the string is dropped and the ESC starts afresh.
-                    if let Some(p) = at {
-                        out.push((p, p, Osc::Held(crate::emu::Held::CancelString)));
-                    }
-                    self.leave_apc(&[0x1b]);
-                    *began = at.unwrap_or(0);
-                    return 0;
+                let body = buf.strip_prefix(b"G").map(<[u8]>::to_vec);
+                self.leave_apc(&[0x1b, b'\\']);
+                if let Some(body) = body {
+                    out.push((self.sbegan, i + taken, Osc::Kitty(body)));
                 }
+                return taken;
             }
+            // ESC `]` that would pass the limit (given back as a pair), or an ESC that begins
+            // something else: the string is dropped and the ESC starts afresh.
+            if held {
+                out.push((i, i, Osc::Held(Held::Esc)));
+                self.leave_apc(&[0x1b]);
+                *began = 0;
+                return 0;
+            }
+            self.leave_apc(&[0x1b]);
+            *began = i;
+            return 1;
         }
         match b {
-            0x1b => {
-                *esc = ApcEsc::Here(i);
-                1
-            }
             0x07 => {
                 let body = buf.strip_prefix(b"G").map(<[u8]>::to_vec);
                 self.leave_apc(&[0x18]);
+                out.push((i, i + 1, Osc::Held(Held::Drop)));
                 if let Some(body) = body {
                     out.push((self.sbegan, i + 1, Osc::Kitty(body)));
                 }
-                // The terminal behind us does not end an APC at BEL: cancel it there.
-                out.push((i + 1, i + 1, Osc::Held(crate::emu::Held::CancelString)));
                 1
             }
             0x18 | 0x1a => {
@@ -709,15 +717,22 @@ impl Scanner {
                 1
             }
             _ => {
-                let run = bytes[i..].iter().position(|c| matches!(c, 0x07 | 0x18 | 0x1a | 0x1b)).unwrap_or(bytes.len() - i);
+                let rest = &bytes[i..];
+                let run = match memchr::memchr3(0x07, 0x18, 0x1b, rest) {
+                    Some(n) => n.min(rest[..n].iter().position(|c| *c == 0x1a).unwrap_or(n)),
+                    None => rest.iter().position(|c| *c == 0x1a).unwrap_or(rest.len()),
+                };
                 let room = APC_LIMIT - buf.len();
                 if run <= room {
-                    buf.extend_from_slice(&bytes[i..i + run]);
+                    buf.extend_from_slice(&rest[..run]);
+                    out.push((i, i + run, Osc::Held(Held::Drop)));
                     return run;
                 }
                 // The byte that would pass the limit and the rest are output.
+                if room > 0 {
+                    out.push((i, i + room, Osc::Held(Held::Drop)));
+                }
                 self.leave_apc(&[0x18]);
-                out.push((i + room, i + room, Osc::Held(crate::emu::Held::CancelString)));
                 room
             }
         }
@@ -978,10 +993,6 @@ mod tests {
             }
             self.pending = (self.parser.state() != VState::Ground).then_some(began);
             self.sbegan = 0;
-            if let Str::Apc { esc, .. } = &mut self.string
-                && matches!(esc, ApcEsc::Here(_)) {
-                    *esc = ApcEsc::Before;
-                }
             if let Some(d) = &mut self.deferred {
                 d.began = 0;
             }
@@ -1236,6 +1247,10 @@ mod tests {
         v
     }
 
+    fn kitty_only(ev: Vec<(usize, Osc)>) -> Vec<(usize, Osc)> {
+        ev.into_iter().filter(|e| matches!(e.1, Osc::Kitty(_))).collect()
+    }
+
     fn first_line(s: &crate::screen::Screen) -> String {
         s.line_text(0)
     }
@@ -1265,20 +1280,69 @@ mod tests {
     #[test]
     fn esc_bracket_inside_apc_is_data() {
         let mut sc = Scanner::default();
-        let ev = sc.scan(b"\x1b_Ga=q;\x1b]x\x1b\\after");
+        let ev = kitty_only(sc.scan(b"\x1b_Ga=q;\x1b]x\x1b\\after"));
         assert_eq!(ev, [(12, Osc::Kitty(b"a=q;\x1b]x".to_vec()))]);
         // Split anywhere, the same body arrives.
         let all = b"\x1b_Ga=q;\x1b]x\x1b\\";
         for cut in 1..all.len() {
             let mut sc = Scanner::default();
-            let mut ev = sc.scan(&all[..cut]);
-            ev.extend(sc.scan(&all[cut..]).into_iter().map(|(e, o)| (e + cut, o)));
+            let mut ev = kitty_only(sc.scan(&all[..cut]));
+            ev.extend(kitty_only(sc.scan(&all[cut..])).into_iter().map(|(e, o)| (e + cut, o)));
             assert_eq!(ev.len(), 1, "cut {cut}: {ev:?}");
             assert_eq!(ev[0].1, Osc::Kitty(b"a=q;\x1b]x".to_vec()), "cut {cut}");
         }
         // The C1 OSC byte is data too.
-        let ev = Scanner::default().scan(b"\x1b_Ga=q;\x9dx\x1b\\");
+        let ev = kitty_only(Scanner::default().scan(b"\x1b_Ga=q;\x9dx\x1b\\"));
         assert_eq!(ev[0].1, Osc::Kitty(b"a=q;\x9dx".to_vec()));
+    }
+
+    /// The emulator behind the scanner never sees what is inside an APC string: ESC `]` is data
+    /// to kitty, so it sets no title, prints nothing and asks nothing. Split at every offset.
+    #[test]
+    fn apc_content_never_reaches_the_emulator() {
+        // The BEL ends the APC (as in kitty), so "junk" after it is output; the ESC `]` before it is
+        // data. With ESC `\` only the text after the string prints.
+        for (probe, shown) in [
+            (&b"\x1b_Ga=q,i=5;\x1b]0;EVIL\x07junk\x1b\\tail"[..], "junktail"),
+            (b"\x1b_Ga=q,i=5;\x1b]0;EVIL junk\x1b\\tail", "tail"),
+        ] {
+            for cut in 0..=probe.len() {
+                let mut s = crate::screen::Screen::new(20, 4);
+                let mut reply = s.feed(&probe[..cut]);
+                reply.extend(s.feed(&probe[cut..]));
+                assert_eq!(s.title(), None, "cut {cut}");
+                assert!(first_line(&s).starts_with(shown), "cut {cut}: {:?}", first_line(&s));
+                assert!(!first_line(&s).contains("EVIL"), "cut {cut}");
+                // The kitty command still ran (a query of an image that is not there is answered).
+                assert!(String::from_utf8(reply).unwrap().starts_with("\x1b_Gi=5;"), "cut {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn color_query_inside_apc_gets_no_reply() {
+        let probe: &[u8] = b"\x1b_Ga=t,i=6,f=24,s=1,v=1;AAAA\x1b]10;?\x07\x1b\\";
+        for cut in 0..=probe.len() {
+            let mut s = crate::screen::Screen::new(20, 4);
+            let mut reply = s.feed(&probe[..cut]);
+            reply.extend(s.feed(&probe[cut..]));
+            // BEL ends the APC at the same place, so the bytes after are output; only the kitty
+            // reply is written.
+            assert_eq!(String::from_utf8(reply).unwrap(), "\x1b_Gi=6;OK\x1b\\", "cut {cut}");
+        }
+    }
+
+    /// An ESC that begins something else ends the string and is output, also when the read ends
+    /// right after the ESC.
+    #[test]
+    fn esc_after_apc_data_that_begins_something_else_is_output() {
+        let probe: &[u8] = b"\x1b_Ga=q,i=5;x\x1b[1mAB";
+        for cut in 0..=probe.len() {
+            let mut s = crate::screen::Screen::new(20, 4);
+            s.feed(&probe[..cut]);
+            s.feed(&probe[cut..]);
+            assert!(first_line(&s).starts_with("AB"), "cut {cut}: {:?}", first_line(&s));
+        }
     }
 
     /// 7ae95b41a: ESC `]` is kept or given back as a pair.
@@ -1292,6 +1356,7 @@ mod tests {
             assert!(reply.is_empty(), "{len}: {reply:?}");
             assert!(!s.kitty.images.contains_key(&8), "{len}");
             assert!(first_line(&s).starts_with("XYZ"), "{len}: {:?}", first_line(&s));
+            assert_eq!(s.title(), Some("T"), "{len}: the pair began an OSC");
         }
         // Guard: an APC that reaches exactly the limit with ESC `]` as its last two bytes runs.
         let mut s = crate::screen::Screen::new(20, 4);
@@ -1304,14 +1369,14 @@ mod tests {
         assert!(s.feed(&first).is_empty());
         assert!(s.feed(b"]0;T\x07XYZ").is_empty());
         assert!(first_line(&s).starts_with("XYZ"), "{:?}", first_line(&s));
+        assert_eq!(s.title(), Some("T"));
     }
 
     #[test]
     fn apc_ends_at_bel() {
         let mut sc = Scanner::default();
-        let ev = sc.scan(b"\x1b_Ga=q,i=1;x\x07rest");
-        // The BEL ends the string; the terminal behind is cancelled out of it there.
-        assert_eq!(ev, [(13, Osc::Kitty(b"a=q,i=1;x".to_vec())), (13, Osc::Held(crate::emu::Held::CancelString))]);
+        let ev = kitty_only(sc.scan(b"\x1b_Ga=q,i=1;x\x07rest"));
+        assert_eq!(ev, [(13, Osc::Kitty(b"a=q,i=1;x".to_vec()))]);
         // The screen runs it and the text after the BEL is output, not swallowed by the APC.
         let mut s = crate::screen::Screen::new(20, 4);
         let reply = s.feed(b"\x1b_Ga=t,i=3,f=24,s=1,v=1;AAAA\x07XYZ");

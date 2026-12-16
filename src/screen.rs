@@ -1996,6 +1996,7 @@ impl Screen {
                 let fed = match held {
                     crate::emu::Held::Drop => Vec::new(),
                     crate::emu::Held::CancelString => vec![0x18],
+                    crate::emu::Held::Esc => vec![0x1b],
                     _ => {
                         let keep = self.pass(held);
                         crate::emu::held_bytes(keep)

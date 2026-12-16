@@ -200,6 +200,9 @@ pub enum Held {
     CancelString,
     /// Bytes of a cancelled string: fed to nothing.
     Drop,
+    /// An ESC the scanner held back at the end of a read (inside an APC string) that turned out
+    /// to begin something else: fed as a plain ESC.
+    Esc,
 }
 
 impl Held {
@@ -227,6 +230,7 @@ pub fn rebuild(h: &Held) -> Vec<u8> {
         Held::Cup { params, fin } => format!("\x1b[{}{}", join(params), *fin as char).into_bytes(),
         Held::CancelString => vec![0x18],
         Held::Drop => Vec::new(),
+        Held::Esc => vec![0x1b],
     }
 }
 
