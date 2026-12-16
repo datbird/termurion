@@ -172,8 +172,8 @@ pub fn ancestry_shrank(old: &[String], new: &[String]) -> Vec<String> {
 }
 
 /// Logs a shrunken ancestry through `rlog!`: the line, then per vanished name whether a process
-/// of that name is still in the process list. The ring gets counts and the vanished name as a
-/// private value (a job name is private); the debug log keeps the names.
+/// of that name is still in the process list. Job names are private values: the ring gets their
+/// lengths, the debug log the names.
 fn log_ancestry_shrink(procs: &[Proc], root: u32, old: &[String], now: &ShellJob) {
     let removed = ancestry_shrank(old, &now.ancestors);
     if removed.is_empty() {
@@ -183,9 +183,9 @@ fn log_ancestry_shrink(procs: &[Proc], root: u32, old: &[String], now: &ShellJob
     crate::rlog!(
         "[ANCESTRYDIAG] tracked pid {}: ancestry shrank {} -> {} (removed {}); deepest fg job pid={}",
         root,
-        old.len(),
-        now.ancestors.len(),
-        removed.len(),
+        crate::dlog::private_names(old),
+        crate::dlog::private_names(&now.ancestors),
+        crate::dlog::private_names(&removed),
         crate::dlog::name(&deepest)
     );
     for gone in &removed {
@@ -524,7 +524,7 @@ mod tests {
         assert!(ancestry_shrank(&names(&["node"]), &names(&["claude", "node"])).is_empty(), "growth is not a shrink");
         assert!(ancestry_shrank(&names(&["node"]), &names(&["node"])).is_empty());
         assert_eq!(ancestry_shrank(&names(&["claude", "pwsh"]), &names(&["node", "pwsh"])), names(&["claude"]), "a swap of equal length loses a name too: iTerm2 has no length guard");
-        // `dlog::names` is the opt-in log's list spelling; the ring line carries counts instead.
+        // The line holds the lists as private values: whole in the debug log, a length in the ring.
         assert_eq!(crate::dlog::names(&names(&["claude", "node"])).to_string(), "[\"claude\", \"node\"]");
         assert_eq!(crate::dlog::names(&[]).to_string(), "[]");
     }

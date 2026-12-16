@@ -1,8 +1,10 @@
 //! The debug log (iTerm2's `DebugLogging.m`): `dlog!` lines kept in memory while Toggle Debug
 //! Logging is on, written as one file when it goes off. The file is the one place Termurion writes
 //! what it did, so it holds no secret: every argument of `dlog!` must be a `LogSafe` value (a
-//! number, a flag, a literal, or `name(..)`, which keeps a short plain-ASCII word), a format
-//! string never captures a variable inline, and the call sites are listed (`CALL_SITES`).
+//! number, a flag, a literal, `name(..)`, which keeps a short plain-ASCII word, or
+//! `private(..)`, which writes a path, host or profile name in full here and only as a length in
+//! the always-on ring), a format string never captures a variable inline, and the call sites are
+//! listed (`CALL_SITES`).
 //!
 //! The file lives in `log_dirs()`: `%TEMP%` when the path judge accepts it, else Local AppData.
 //! It is made owner-only, never follows a link, is appended to only when it is this user's own
@@ -10,7 +12,7 @@
 //! (`dlog_ui`) or, at exit, inside `teardown_process`.
 
 use std::collections::VecDeque;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -118,6 +120,22 @@ thread_local! {
     static FOR_RING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Marks the ring's formatting for its scope and puts the earlier state back on drop, even on a
+/// panic or a nested line.
+struct RingFormat(bool);
+
+impl RingFormat {
+    fn begin() -> Self {
+        RingFormat(FOR_RING.with(|r| r.replace(true)))
+    }
+}
+
+impl Drop for RingFormat {
+    fn drop(&mut self) {
+        FOR_RING.with(|r| r.set(self.0));
+    }
+}
+
 /// A private value (a path, host, title, URL, profile name): the opt-in debug log keeps it whole,
 /// the always-on retrospective ring keeps only its length (`<private, N chars>`). The choice is
 /// made by the line being written (`emit_retro` marks the ring's formatting), never by a later
@@ -137,11 +155,23 @@ impl fmt::Display for Private {
         if FOR_RING.with(|r| r.get()) {
             return write!(f, "<private, {} chars>", self.0.chars().count());
         }
-        for c in self.0.chars() {
-            fmt::Write::write_char(f, if c.is_control() { '?' } else { c })?;
+        for c in self.0.chars().take(PRIVATE_CAP) {
+            fmt::Write::write_char(f, if inert(c) { c } else { '?' })?;
+        }
+        if self.0.chars().count() > PRIVATE_CAP {
+            f.write_char('\u{2026}')?;
         }
         Ok(())
     }
+}
+
+/// How much of a private value the debug log keeps.
+const PRIVATE_CAP: usize = 1024;
+
+/// Whether a character may go into a log line as it is: not a control, a line or paragraph
+/// separator, or a format character (bidi marks and overrides, zero-width marks, the BOM).
+fn inert(c: char) -> bool {
+    !(c.is_control() || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'))
 }
 
 /// Never the value: a stray `{:?}` shows the same placeholder the ring does.
@@ -222,6 +252,17 @@ pub fn program(cmd: &str) -> Name {
     };
     let file = first.rsplit(['/', '\\']).next().unwrap_or("");
     name(file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file))
+}
+
+/// A list of short words (job names) as a private value: the ring gets its length, the debug
+/// log the list in `names` spelling.
+pub fn private_names(items: &[String]) -> Private {
+    Private(names(items).to_string())
+}
+
+/// `origin` as a private value: the page's scheme and host, a length in the ring.
+pub fn private_origin(url: &str) -> Private {
+    Private(origin(url).0)
 }
 
 /// `program` as a private value: the ring gets its length, the debug log the program name.
@@ -639,9 +680,10 @@ pub fn emit_retro(file: &str, line: u32, module: &str, args: fmt::Arguments<'_>)
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
-    FOR_RING.with(|r| r.set(true));
-    let text = args.to_string();
-    FOR_RING.with(|r| r.set(false));
+    let text = {
+        let _ring = RingFormat::begin();
+        args.to_string()
+    };
     let e = ring_entry(now.as_secs() as i64, now.subsec_micros(), file, line, module, &text);
     LOG.lock().unwrap_or_else(|e| e.into_inner()).remember(&e);
 }
@@ -994,14 +1036,14 @@ mod tests {
                         }
                         checked.push(c[1].to_string());
                         let args = c[2].replace("&'static str", "");
-                        let allowed = matches!(&c[1], "name" | "names" | "program" | "origin" | "private" | "private_program");
+                        let allowed = matches!(&c[1], "name" | "names" | "program" | "origin" | "private" | "private_program" | "private_names" | "private_origin");
                         assert!(allowed || !runtime.is_match(&args), "{p:?}: `{}` returns a log-safe value from a runtime string ({})", &c[1], &c[2]);
                     }
                 }
             }
         }
         checked.sort();
-        assert_eq!(checked, ["log_table", "name", "names", "origin", "private", "private_program", "program"], "the log-safe constructors");
+        assert_eq!(checked, ["log_table", "name", "names", "origin", "private", "private_names", "private_origin", "private_program", "program"], "the log-safe constructors");
     }
 
     /// T2 m5: `emit` and `emit_retro` are public for the macros only; no other code calls them, so
@@ -1216,135 +1258,231 @@ mod tests {
         clear_ring();
     }
 
-    /// Every live `rlog!` call in `src/`, joined across lines: (file, line, format, args split at
+    /// The `rlog!` calls of one source text, joined across lines: (line, format, args split at
     /// top-level commas, call text, exempt by a `// Not private:` comment just above).
-    fn rlog_calls() -> Vec<(String, usize, String, Vec<String>, String, bool)> {
+    fn calls_in(live: &str) -> Vec<(usize, String, Vec<String>, String, bool)> {
         let call = regex::Regex::new(r"\brlog!\s*[(\[{]").unwrap();
+        let mut found = Vec::new();
+        for m in call.find_iter(live) {
+            let line_start = live[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+            if live[line_start..m.start()].trim_start().starts_with("//") {
+                continue;
+            }
+            let rest = &live[m.end()..];
+            let (mut depth, mut end, mut in_str, mut esc) = (1, rest.len(), false, false);
+            let (mut args, mut cur) = (Vec::new(), String::new());
+            for (i, c) in rest.char_indices() {
+                if in_str {
+                    cur.push(c);
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' {
+                        esc = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => {
+                        in_str = true;
+                        cur.push(c);
+                    }
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                        cur.push(c);
+                    }
+                    ',' if depth == 1 => args.push(std::mem::take(&mut cur)),
+                    _ => cur.push(c),
+                }
+            }
+            if !cur.trim().is_empty() {
+                args.push(cur);
+            }
+            let mut args: Vec<String> = args.iter().map(|a| a.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+            let fmt = if args.is_empty() { String::new() } else { args.remove(0) };
+            let line = live[..m.start()].matches('\n').count() + 1;
+            let above = live[..line_start].lines().last().unwrap_or("").trim();
+            let call_text = live[m.start()..m.end() + end].split_whitespace().collect::<Vec<_>>().join(" ");
+            found.push((line, fmt, args, call_text, above.starts_with("// Not private:")));
+        }
+        found
+    }
+
+    /// The text of a call's argument list from `open` (just after a `(`) to its closing paren.
+    fn balanced(text: &str) -> &str {
+        let mut depth = 1;
+        for (i, c) in text.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        text
+    }
+
+    /// Every identifier an expression uses, including a `{name}` inside a string literal and
+    /// the names a `format!` captures; the words inside a literal are not identifiers.
+    fn idents(expr: &str) -> Vec<String> {
+        let lit = regex::Regex::new(r#""(?:[^"\\]|\\.)*""#).unwrap();
+        let word = regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap();
+        let cap = regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        let mut out: Vec<String> = Vec::new();
+        for l in lit.find_iter(expr) {
+            out.extend(cap.captures_iter(l.as_str()).map(|c| c[1].to_string()));
+        }
+        let bare = lit.replace_all(expr, "\"\"");
+        out.extend(word.find_iter(&bare).map(|w| w.as_str().to_string()));
+        out
+    }
+
+    /// The rules of the private-value scan, for one source text (the live part of a file): every
+    /// offender as `file:line: why`. A helper (`name`, `names`, `program`, `origin`) must not
+    /// wrap anything that is named like a private value, in any segment, method call or
+    /// `format!`; `program(`, `origin(` and `names(` never go in an `rlog!` raw; the word before
+    /// a `{}` names its argument, and an argument that is a bare variable or field under a private
+    /// word needs `private(..)` (or a `// Not private:` comment above the call); and a `Name`
+    /// bound with `let` from a private value must not reach an `rlog!` of the file.
+    fn private_offenses(file: &str, live: &str) -> Vec<String> {
+        let private_word = regex::Regex::new(r"(?i)title|path|dir|folder|host|user|url|origin|command|cmd|query|text|profile|notification|status|regex|subject|job|script").unwrap();
+        let helper = regex::Regex::new(r"\b(?:name|names|program|origin)\(").unwrap();
+        let direct = regex::Regex::new(r"\b(?:program|origin|names)\(").unwrap();
+        let hole = regex::Regex::new(r"\{[^{}]*\}").unwrap();
+        let word = regex::Regex::new(r"[A-Za-z]+").unwrap();
+        let bare = regex::Regex::new(r"^&?\s*\*?\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*(?:\.|::)\s*[A-Za-z_][A-Za-z0-9_]*(?:\(\))?)*$").unwrap();
+        let private_in = |expr: &str| idents(expr).into_iter().find(|i| private_word.is_match(i));
+        let calls = calls_in(live);
+        let mut out = Vec::new();
+        for (line, fmt, args, call, exempt) in &calls {
+            if *exempt {
+                continue;
+            }
+            let mut bad: Vec<String> = Vec::new();
+            for h in helper.find_iter(call) {
+                let inner = balanced(&call[h.end()..]);
+                if let Some(i) = private_in(inner) {
+                    bad.push(format!("{} wraps `{i}`", h.as_str()));
+                }
+            }
+            for d in direct.find_iter(call) {
+                bad.push(format!("{} in an rlog!", d.as_str()));
+            }
+            // The nearest word before the Nth `{}` names the Nth argument (None when there is none).
+            let plain = fmt.replace("{{", "  ").replace("}}", "  ");
+            let mut at = 0;
+            for (n, m) in hole.find_iter(&plain).enumerate() {
+                let before = &plain[at..m.start()];
+                at = m.end();
+                let w = word.find_iter(before).last().map(|w| w.as_str().to_string());
+                let (Some(w), Some(arg)) = (w, args.get(n)) else { continue };
+                if !private_word.is_match(&w) || arg.contains("private(") || arg.contains("private_program(") || arg.contains("private_names(") || arg.contains("private_origin(") {
+                    continue;
+                }
+                if helper.is_match(arg) || bare.is_match(arg.trim()) {
+                    bad.push(format!("`{w} {{}}` gets {arg} (use dlog::private)"));
+                }
+            }
+            bad.dedup();
+            if !bad.is_empty() {
+                out.push(format!("{file}:{line}: {}", bad.join("; ")));
+            }
+        }
+        // A `Name` bound ahead of the call.
+        let bound = regex::Regex::new(r"let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:crate::)?(?:dlog::)?(?:name|names|program|origin)\(").unwrap();
+        for b in bound.captures_iter(live) {
+            let inner = balanced(&live[b.get(0).unwrap().end()..]);
+            let Some(why) = private_in(inner).or_else(|| (b[0].contains("program(") || b[0].contains("origin(")).then(|| "program/origin".to_string())) else { continue };
+            let var = regex::Regex::new(&format!(r"\b{}\b", &b[1])).unwrap();
+            if let Some((line, ..)) = calls.iter().find(|(_, _, args, _, exempt)| !exempt && args.iter().any(|a| var.is_match(a))) {
+                out.push(format!("{file}:{line}: `{}` was made from `{why}` and is logged", &b[1]));
+            }
+        }
+        out
+    }
+
+    /// iTerm2 5a8bb341f's source scan: no `rlog!` in `src/` passes a private value through a
+    /// log-name helper. Error text stays plain by the owner's decision, as upstream.
+    #[test]
+    fn rlog_never_names_private_values() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let (mut found, mut dirs) = (Vec::new(), vec![src.clone()]);
+        let (mut offenders, mut calls, mut dirs) = (Vec::new(), 0, vec![src.clone()]);
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(d).unwrap().flatten() {
                 let p = e.path();
                 if p.is_dir() {
                     dirs.push(p);
-                    continue;
-                }
-                if p.extension().is_none_or(|x| x != "rs") {
-                    continue;
-                }
-                let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
-                let text = std::fs::read_to_string(&p).unwrap();
-                let live = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
-                for m in call.find_iter(live) {
-                    let line_start = live[..m.start()].rfind('\n').map_or(0, |i| i + 1);
-                    let before = live[line_start..m.start()].trim_start();
-                    if before.starts_with("//") {
-                        continue;
-                    }
-                    let rest = &live[m.end()..];
-                    let (mut depth, mut end, mut in_str, mut esc) = (1, rest.len(), false, false);
-                    let (mut args, mut cur) = (Vec::new(), String::new());
-                    for (i, c) in rest.char_indices() {
-                        if in_str {
-                            cur.push(c);
-                            if esc {
-                                esc = false;
-                            } else if c == '\\' {
-                                esc = true;
-                            } else if c == '"' {
-                                in_str = false;
-                            }
-                            continue;
-                        }
-                        match c {
-                            '"' => {
-                                in_str = true;
-                                cur.push(c);
-                            }
-                            '(' | '[' | '{' => {
-                                depth += 1;
-                                cur.push(c);
-                            }
-                            ')' | ']' | '}' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    end = i;
-                                    break;
-                                }
-                                cur.push(c);
-                            }
-                            ',' if depth == 1 => args.push(std::mem::take(&mut cur)),
-                            _ => cur.push(c),
-                        }
-                    }
-                    if !cur.trim().is_empty() {
-                        args.push(cur);
-                    }
-                    let mut args: Vec<String> = args.iter().map(|a| a.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
-                    let fmt = if args.is_empty() { String::new() } else { args.remove(0) };
-                    let line = live[..m.start()].matches('\n').count() + 1;
-                    let above = live[..line_start].lines().last().unwrap_or("").trim();
-                    let exempt = above.starts_with("// Not private:");
-                    found.push((rel.clone(), line, fmt, args, live[m.start()..m.end() + end].split_whitespace().collect::<Vec<_>>().join(" "), exempt));
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let rel = format!("src/{}", p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"));
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let live = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                    calls += calls_in(live).len();
+                    offenders.extend(private_offenses(&rel, live));
                 }
             }
         }
-        found.sort();
-        found
+        offenders.sort();
+        assert!(calls > 100, "the scan found only {calls} rlog! calls");
+        assert!(offenders.is_empty(), "these rlog! calls pass a private value through a log name; use dlog::private(..), a length or a bool, or put `// Not private: why` above the call:\n{}", offenders.join("\n"));
     }
 
-    /// iTerm2 5a8bb341f's source scan: no `rlog!` passes a private value through `name(`. The
-    /// helper may take a field (`self.title`, `tab.profile_name`) or a bare identifier; the
-    /// identifier or the word before its `{}` in the format names what it is. `program(`,
-    /// `origin(` (a program path, a URL) and `names(` (job names) are private too. Error text stays plain by the owner's
-    /// decision, as upstream. A call whose comment above says `// Not private:` is skipped.
+    /// The scan's own rules on planted code: each form must be reported.
     #[test]
-    fn rlog_never_names_private_values() {
-        let private_word = regex::Regex::new(r"(?i)title|path|dir|folder|host|user|url|origin|command|cmd|query|text|profile|notification|status|regex|subject|job|script").unwrap();
-        let helper = regex::Regex::new(r"\b(?:name|names|program|origin)\(\s*&?\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*(?:\.|::)\s*[A-Za-z_][A-Za-z0-9_]*)*)").unwrap();
-        let direct = regex::Regex::new(r"\b(?:program|origin|names)\(").unwrap();
-        let hole = regex::Regex::new(r"([A-Za-z]+)[^A-Za-z{}]*\{[^}]*\}").unwrap();
-        let calls = rlog_calls();
-        assert!(calls.len() > 100, "the scan found only {} rlog! calls", calls.len());
-        let mut offenders = Vec::new();
-        for (file, line, fmt, args, call, exempt) in &calls {
-            if *exempt {
-                continue;
-            }
-            let mut bad: Vec<String> = Vec::new();
-            for h in helper.captures_iter(call) {
-                let last = h[1].rsplit(['.', ':']).next().unwrap_or("").trim();
-                if private_word.is_match(last) {
-                    bad.push(h[0].to_string());
-                }
-            }
-            for d in direct.find_iter(call) {
-                bad.push(d.as_str().to_string());
-            }
-            // The word before the Nth `{}` names the Nth argument.
-            let words: Vec<String> = hole.captures_iter(&fmt.replace("{{", "").replace("}}", "")).map(|c| c[1].to_string()).collect();
-            for (word, arg) in words.iter().zip(args) {
-                if private_word.is_match(word) && helper.is_match(arg) {
-                    bad.push(format!("`{word} {{}}` gets {arg}"));
-                }
-            }
-            if !bad.is_empty() {
-                bad.dedup();
-                offenders.push(format!("src/{file}:{line}: {}", bad.join("; ")));
-            }
+    fn the_private_scan_catches_every_planted_form() {
+        let plant = |code: &str| private_offenses("plant.rs", code);
+        for bad in [
+            "crate::rlog!(\n    \"opened {}\",\n    crate::dlog::name(&self.tab.title)\n);",
+            "crate::rlog!(\"opened {}\", crate::dlog::name(&p.working_directory));",
+            "crate::rlog!(\"opened {}\", crate::dlog::name(&tab.profile_name));",
+            "crate::rlog!(\"x {}\", dlog::name(host.as_str()));",
+            "crate::rlog!(\"x {}\", dlog::name(&tab.title.clone()));",
+            "crate::rlog!(\"x {}\", dlog::name(&path.to_string()));",
+            "crate::rlog!(\"{} opened host {}\", n, dlog::name(&h));",
+            "crate::rlog!(\"x {}\", dlog::name(&format!(\"{}\", path)));",
+            "crate::rlog!(\"x {}\", dlog::name(&format!(\"{path}\")));",
+            "let shown = dlog::name(&window_title);\ncrate::rlog!(\"window {}\", shown);",
+            "crate::rlog!(\"opened host {}\", host);",
+            "crate::rlog!(\"x {}\", dlog::origin(&u));",
+            "crate::rlog!(\"x {}\", dlog::program(&c));",
+            "crate::rlog!(\"x {}\", dlog::names(&jobs));",
+        ] {
+            assert!(!plant(bad).is_empty(), "not caught: {bad}");
         }
-        assert!(offenders.is_empty(), "these rlog! calls pass a private value through name(); use dlog::private(..), a length or a bool:\n{}", offenders.join("\n"));
+        for good in [
+            "crate::rlog!(\"opened {}\", dlog::private(&self.tab.title));",
+            "crate::rlog!(\"x {}\", dlog::name(&e));",
+            "crate::rlog!(\"{} opened host {}\", n, dlog::private(&h));",
+            "// Not private: a fixed word\ncrate::rlog!(\"host {}\", host);",
+            "crate::rlog!(\"windows {}\", self.registry.order().len());",
+            "let kind = dlog::name(&k);\ncrate::rlog!(\"kind {}\", kind);",
+            "crate::rlog!(\"x {}\", dlog::private_program(&c));",
+        ] {
+            assert!(plant(good).is_empty(), "false alarm on: {good}: {:?}", plant(good));
+        }
+        assert!(plant("crate::rlog!(\"a\");\ncrate::rlog!(\"opened {}\",\n  dlog::name(&p.title));")[0].starts_with("plant.rs:2:"), "the line is the call's");
     }
 
-    /// The scan's own rules, on a made-up call: fields count, so do format words.
+    /// Debug-log values are masked and capped: line and bidi controls cannot reorder or split a log.
     #[test]
-    fn the_private_scan_catches_fields_and_format_words() {
-        let helper = regex::Regex::new(r"\b(?:name|names|program|origin)\(\s*&?\s*\*?\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*(?:\.|::)\s*[A-Za-z_][A-Za-z0-9_]*)*)").unwrap();
-        let last = |s: &str| helper.captures(s).map(|c| c[1].rsplit(['.', ':']).next().unwrap().to_string());
-        assert_eq!(last("crate::dlog::name(&self.title)").as_deref(), Some("title"));
-        assert_eq!(last("dlog::name(tab.profile_name)").as_deref(), Some("profile_name"));
-        assert_eq!(last("dlog::name( &*job )").as_deref(), Some("job"));
-        assert_eq!(last("dlog::name(&e)").as_deref(), Some("e"));
+    fn private_values_are_inert_in_the_debug_log() {
+        let shown = format!("{}", private("a\u{2028}b\u{202e}c\u{200f}d\u{feff}e"));
+        assert_eq!(shown, "a?b?c?d?e");
+        let long = format!("{}", private(&"x".repeat(5000)));
+        assert_eq!(long.chars().count(), 1025);
+        assert!(long.ends_with('\u{2026}'));
     }
 
     /// A click on a notification stops the log only when the automatic-start notice is still the

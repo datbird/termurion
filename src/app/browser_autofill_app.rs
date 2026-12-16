@@ -145,8 +145,9 @@ impl App {
     /// only; one question at a time per pane; an empty card opens the editor and the request waits.
     pub(super) fn browser_autofill_request(&mut self, pane: PaneId, fields: Vec<Field>) {
         let Some((url, epoch)) = self.page_bound_now(pane) else { return };
-        let host = crate::dlog::origin(&url);
-        crate::rlog!("Autofill requested for host: {} with {} fields", crate::dlog::private(&host.to_string()), fields.len());
+        let page_host = crate::dlog::private_origin(&url);
+        // Not private: page_host is a dlog::private_origin value, a length in the ring.
+        crate::rlog!("Autofill requested for host: {} with {} fields", page_host, fields.len());
         if let Some(why) = browser_autofill::refusal(&url) {
             self.show_toast(why);
             return;
