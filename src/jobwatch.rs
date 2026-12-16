@@ -181,8 +181,11 @@ fn log_ancestry_shrink(procs: &[Proc], root: u32, old: &[String], now: &ShellJob
     }
     let deepest = now.job.as_ref().map_or("nil".to_string(), |j| j.pid.to_string());
     crate::rlog!(
-        "[ANCESTRYDIAG] tracked pid {}: ancestry shrank {} -> {} (removed {}); deepest fg job pid={}",
+        "[ANCESTRYDIAG] tracked pid {}: ancestry shrank {} -> {} (removed {}), names {} -> {} (removed {}); deepest fg job pid={}",
         root,
+        old.len(),
+        now.ancestors.len(),
+        removed.len(),
         crate::dlog::private_names(old),
         crate::dlog::private_names(&now.ancestors),
         crate::dlog::private_names(&removed),
@@ -472,6 +475,20 @@ pub fn has_ssh_client(root: u32) -> bool {
 mod tests {
     use super::*;
     use crate::proctree::Job;
+
+    /// Task 9 parked: the ring line keeps how many jobs vanished as plain numbers, the names private.
+    #[test]
+    fn ancestry_ring_line_counts_in_the_clear() {
+        let _g = crate::dlog::test_guard();
+        crate::dlog::clear_ring();
+        let old: Vec<String> = vec!["zsh".into(), "secretjob".into(), "vim".into()];
+        let now = ShellJob { job: None, ancestors: vec!["zsh".into()], root: None };
+        log_ancestry_shrink(&[], 7, &old, &now);
+        let ring = crate::dlog::ring_text();
+        crate::dlog::clear_ring();
+        assert!(ring.contains("ancestry shrank 3 -> 1 (removed 2), names <private"), "{ring}");
+        assert!(!ring.contains("secretjob"), "{ring}");
+    }
 
     /// A console whose output budget is full is mid-flood: never attached to, so no attach
     /// lets the readers read past their budgets while nothing takes the output.

@@ -738,6 +738,13 @@ macro_rules! rlog {
 
 pub use crate::platform::log_store::{log_dirs, log_dirs_with, save, save_private};
 
+/// The process-wide log and ring are shared: a test that reads or starts them holds this.
+#[cfg(test)]
+pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static G: Mutex<()> = Mutex::new(());
+    G.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,8 +757,7 @@ mod tests {
 
     /// The process-wide log is shared by tests that start it.
     pub(crate) fn global_guard() -> std::sync::MutexGuard<'static, ()> {
-        static G: Mutex<()> = Mutex::new(());
-        G.lock().unwrap_or_else(|e| e.into_inner())
+        super::test_guard()
     }
 
     /// A fake disk: records each call, and fails on request.
@@ -1368,9 +1374,7 @@ mod tests {
         let calls = calls_in(live);
         let mut out = Vec::new();
         for (line, fmt, args, call, exempt) in &calls {
-            if *exempt {
-                continue;
-            }
+            // `// Not private:` vouches for the bare variables only; every other rule still holds.
             let mut bad: Vec<String> = Vec::new();
             for h in helper.find_iter(call) {
                 let inner = balanced(&call[h.end()..]);
@@ -1383,6 +1387,13 @@ mod tests {
             }
             // The nearest word before the Nth `{}` names the Nth argument (None when there is none).
             let plain = fmt.replace("{{", "  ").replace("}}", "  ");
+            // An inline `{name}` (or `{0}`) is a hole with no argument, which would shift the walk.
+            for m in hole.find_iter(&plain) {
+                let inner = &m.as_str()[1..m.as_str().len() - 1];
+                if !inner.split(':').next().unwrap_or("").trim().is_empty() {
+                    bad.push(format!("inline `{}` in the format", m.as_str()));
+                }
+            }
             let mut at = 0;
             for (n, m) in hole.find_iter(&plain).enumerate() {
                 let before = &plain[at..m.start()];
@@ -1392,7 +1403,7 @@ mod tests {
                 if !private_word.is_match(&w) || arg.contains("private(") || arg.contains("private_program(") || arg.contains("private_names(") || arg.contains("private_origin(") {
                     continue;
                 }
-                if helper.is_match(arg) || bare.is_match(arg.trim()) {
+                if helper.is_match(arg) || (!*exempt && bare.is_match(arg.trim())) {
                     bad.push(format!("`{w} {{}}` gets {arg} (use dlog::private)"));
                 }
             }
@@ -1407,7 +1418,7 @@ mod tests {
             let inner = balanced(&live[b.get(0).unwrap().end()..]);
             let Some(why) = private_in(inner).or_else(|| (b[0].contains("program(") || b[0].contains("origin(")).then(|| "program/origin".to_string())) else { continue };
             let var = regex::Regex::new(&format!(r"\b{}\b", &b[1])).unwrap();
-            if let Some((line, ..)) = calls.iter().find(|(_, _, args, _, exempt)| !exempt && args.iter().any(|a| var.is_match(a))) {
+            if let Some((line, ..)) = calls.iter().find(|(_, _, args, ..)| args.iter().any(|a| var.is_match(a))) {
                 out.push(format!("{file}:{line}: `{}` was made from `{why}` and is logged", &b[1]));
             }
         }
@@ -1458,6 +1469,12 @@ mod tests {
             "crate::rlog!(\"x {}\", dlog::origin(&u));",
             "crate::rlog!(\"x {}\", dlog::program(&c));",
             "crate::rlog!(\"x {}\", dlog::names(&jobs));",
+            // The hatch covers the bare variable, not a second leak in the same call.
+            "// Not private: a fixed word\ncrate::rlog!(\"host {} at {}\", host, dlog::name(&p.title));",
+            "// Not private: a fixed word\ncrate::rlog!(\"host {}\", dlog::origin(&u));",
+            "let shown = dlog::name(&window_title);\n// Not private: a fixed word\ncrate::rlog!(\"window {}\", shown);",
+            "crate::rlog!(\"opened {path} at {}\", n);",
+            "crate::rlog!(\"opened {0} at {}\", n);",
         ] {
             assert!(!plant(bad).is_empty(), "not caught: {bad}");
         }
@@ -1469,6 +1486,7 @@ mod tests {
             "crate::rlog!(\"windows {}\", self.registry.order().len());",
             "let kind = dlog::name(&k);\ncrate::rlog!(\"kind {}\", kind);",
             "crate::rlog!(\"x {}\", dlog::private_program(&c));",
+            "crate::rlog!(\"x {:?} {{literal}}\", n);",
         ] {
             assert!(plant(good).is_empty(), "false alarm on: {good}: {:?}", plant(good));
         }
