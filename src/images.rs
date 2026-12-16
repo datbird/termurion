@@ -166,14 +166,54 @@ pub fn size_in_cells(img: (u32, u32), w: Dim, h: Dim, keep_aspect: bool, cell: (
 pub struct Store {
     pub by_id: HashMap<u32, Image>,
     next: u32,
+    /// Bytes of pixels in `by_id`, kept as a running total: added by `add`, taken off where
+    /// pictures are forgotten, so a placement never walks every picture to learn it.
+    bytes: usize,
+}
+
+/// Bytes of pixels a picture holds.
+fn image_bytes(image: &Image) -> usize {
+    image.frames.iter().map(|f| f.rgba.len()).sum()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the whole store was summed by hand (tests assert it stays zero per put).
+    pub(crate) static FULL_SUMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Store {
     pub fn add(&mut self, mut image: Image) -> u32 {
         image.uid = next_uid();
         self.next += 1;
+        self.bytes += image_bytes(&image);
         self.by_id.insert(self.next, image);
         self.next
+    }
+
+    /// Bytes of pixels held.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Forgets every picture whose id is not in `used`.
+    fn retain_used(&mut self, used: &std::collections::HashSet<u32>) {
+        let mut freed = 0;
+        self.by_id.retain(|id, img| {
+            let keep = used.contains(id);
+            if !keep {
+                freed += image_bytes(img);
+            }
+            keep
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+    }
+
+    /// The total summed afresh, for tests.
+    #[cfg(test)]
+    pub(crate) fn fresh_sum(&self) -> usize {
+        FULL_SUMS.with(|c| c.set(c.get() + 1));
+        self.by_id.values().map(image_bytes).sum()
     }
 }
 
@@ -189,10 +229,9 @@ impl Screen {
         let (cols, rows) = (image.cols.max(1), image.rows.clamp(1, 65535));
         // All images together stay under the budget: drop unused ones, else refuse.
         let size: usize = image.frames.iter().map(|f| f.rgba.len()).sum();
-        let held = |s: &Screen| s.images.by_id.values().flat_map(|i| &i.frames).map(|f| f.rgba.len()).sum::<usize>();
-        if held(self) + size > self.limits.images {
+        if self.images.bytes() + size > self.limits.images {
             self.prune_images();
-            if held(self) + size > self.limits.images {
+            if self.images.bytes() + size > self.limits.images {
                 return 0;
             }
         }
@@ -326,7 +365,7 @@ impl Screen {
                 }
             }
         }
-        self.images.by_id.retain(|id, _| used.contains(id));
+        self.images.retain_used(&used);
     }
 }
 
@@ -539,6 +578,44 @@ mod tests {
         assert_eq!(size_in_cells((1000, 20_000), Dim::Cells(100), Dim::Cells(1000), true, (10.0, 20.0), (200, 24), 0), (26, MAX_ROWS));
         // Even with preserveAspectRatio=0, capping at 255 narrows width in proportion.
         assert_eq!(size_in_cells((100, 1020), Dim::Cells(10), Dim::Cells(510), false, (10.0, 20.0), (80, 24), 0), (5, MAX_ROWS));
+    }
+
+    #[test]
+    fn the_byte_total_is_a_running_total_and_a_put_does_not_sum() {
+        use crate::screen::Screen;
+        let mut s = Screen::with_scrollback(20, 4, 6);
+        s.set_cell_px(10, 20);
+        let px = vec![5u8; 400];
+        let send = |s: &mut Screen, keys: &str, data: &[u8]| {
+            use base64::Engine;
+            s.feed(format!("\x1b_G{keys};{}\x1b\\", base64::engine::general_purpose::STANDARD.encode(data)).as_bytes());
+        };
+        send(&mut s, "a=t,f=32,s=10,v=10,i=1,q=2", &px);
+        FULL_SUMS.with(|c| c.set(0));
+        for _ in 0..300 {
+            send(&mut s, "a=p,i=1,c=1,r=1,q=2", b"");
+            s.feed(b"\r\n");
+        }
+        assert_eq!(FULL_SUMS.with(|c| c.get()), 0, "a put sums nothing by hand");
+        let check = |s: &Screen, what: &str| assert_eq!(s.images.bytes(), s.images.fresh_sum(), "{what}");
+        check(&s, "after puts and scrolling");
+        // Drawn over, deleted, scrolled out of the scrollback, then a reset.
+        s.feed(b"\x1b[H");
+        send(&mut s, "a=p,i=1,c=1,r=1,q=2", b"");
+        check(&s, "after drawing over");
+        send(&mut s, "a=d,d=a,q=2", b"");
+        check(&s, "after delete");
+        send(&mut s, "a=p,i=1,c=1,r=1,q=2", b"");
+        for _ in 0..40 {
+            s.feed(b"x\r\n");
+        }
+        s.prune_tags();
+        check(&s, "after the scrollback trimmed it");
+        send(&mut s, "a=p,i=1,c=1,r=1,q=2", b"");
+        s.feed(b"\x1bc");
+        s.prune_tags();
+        check(&s, "after a reset");
+        assert_eq!(s.images.bytes(), 0);
     }
 
     #[test]

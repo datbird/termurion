@@ -91,8 +91,10 @@ pub struct Kitty {
     store_pair: HashMap<u32, (u32, u32)>,
     /// The newest placement (store id) of an image and nonzero placement id.
     by_pair: HashMap<(u32, u32), u32>,
-    /// Placements another image was drawn over; they leave without taking their children.
+    /// Placements another image was just drawn over; the next prune tells which lost every tile.
     covered: std::collections::HashSet<u32>,
+    /// Gone placements kept in `store_pair` only because a living child names them as parent.
+    dead_parents: std::collections::HashSet<u32>,
     /// The parent of the placement being made: drawing over it must not make it forgotten for good.
     pinned: Option<u32>,
     next_id: u32,
@@ -119,6 +121,7 @@ impl Default for Kitty {
             store_pair: HashMap::new(),
             by_pair: HashMap::new(),
             covered: Default::default(),
+            dead_parents: Default::default(),
             pinned: None,
             next_id: 0,
             arrivals: 0,
@@ -170,7 +173,22 @@ impl Kitty {
         self.by_pair.retain(|_, store| !gone.contains(store));
         let mut parents: std::collections::HashSet<u32> = self.placement_parents.values().copied().collect();
         parents.extend(self.pinned);
-        self.store_pair.retain(|store, _| !gone.contains(store) || parents.contains(store));
+        // A gone parent stays findable while a child names it, and not a moment longer.
+        for store in gone {
+            if parents.contains(store) {
+                self.dead_parents.insert(*store);
+            } else {
+                self.store_pair.remove(store);
+            }
+        }
+        let store_pair = &mut self.store_pair;
+        self.dead_parents.retain(|store| {
+            let keep = parents.contains(store);
+            if !keep {
+                store_pair.remove(store);
+            }
+            keep
+        });
         self.covered.retain(|store| !gone.contains(store));
     }
 
@@ -807,10 +825,16 @@ impl Screen {
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
                     resolved_id = Some(id);
-                    if a == 'T' {
-                        let _ = self.kitty_display(id, &cmd);
+                    if a == 'T'
+                        && let Err(e) = self.kitty_display(id, &cmd)
+                        && e.starts_with("ENOSPC")
+                    {
+                        // The picture is stored but could not be shown. Other display errors of
+                        // a=T go unreported, as in kitty and iTerm2.
+                        Err(e)
+                    } else {
+                        Ok(())
                     }
-                    Ok(())
                 }
             },
             _ => Err("EINVAL:Unknown action".into()),
@@ -1061,6 +1085,15 @@ impl Screen {
     fn kitty_drop_images(&mut self, ids: &[u32]) {
         let ids: std::collections::HashSet<u32> = ids.iter().copied().collect();
         self.kitty.virtual_placements.retain(|vp| !ids.contains(&vp.image_id));
+        // Covered parents of these images that only a child kept in the table go with the image.
+        let store_pair = &mut self.kitty.store_pair;
+        self.kitty.dead_parents.retain(|store| {
+            let keep = store_pair.get(store).is_none_or(|p| !ids.contains(&p.0));
+            if !keep {
+                store_pair.remove(store);
+            }
+            keep
+        });
         let stores: Vec<u32> = self.kitty.placements.iter().filter(|p| ids.contains(&p.0)).map(|p| p.2).collect();
         self.kitty_drop_stores(stores);
     }
@@ -1070,6 +1103,9 @@ impl Screen {
     /// out go with it (their tiles are returned for clearing); one that was merely covered
     /// leaves its children alone, since a child sits on its parent's cells by default.
     pub(crate) fn kitty_forget_gone_placements(&mut self) -> Option<std::collections::HashSet<u32>> {
+        // Only a placement that lost every tile to the drawing that just happened is covered;
+        // one that is still partly shown is not, and leaves the way a scrolled-out one does.
+        let was_covered = std::mem::take(&mut self.kitty.covered);
         if self.kitty.placements.is_empty() {
             return None;
         }
@@ -1078,7 +1114,7 @@ impl Screen {
         if dead.is_empty() {
             return None;
         }
-        let (covered, scrolled): (Vec<u32>, Vec<u32>) = dead.into_iter().partition(|sid| self.kitty.covered.contains(sid));
+        let (covered, scrolled): (Vec<u32>, Vec<u32>) = dead.into_iter().partition(|sid| was_covered.contains(sid));
         let mut gone = self.kitty_with_dependents(scrolled.iter().copied());
         gone.extend(covered.iter().copied());
         // Tiles to clear: relatives of the scrolled-out ones that were still showing.
@@ -2576,6 +2612,63 @@ mod tests {
             "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\"
         );
         assert!(s.kitty.placements.is_empty());
+    }
+
+    #[test]
+    fn covered_parents_do_not_pile_up_in_the_pair_table() {
+        let mut s = Screen::new(30, 6);
+        s.set_cell_px(10, 20);
+        for i in 1..=3 {
+            assert_eq!(send(&mut s, &format!("a=t,f=32,s=1,v=1,i={i},q=2"), &[1u8; 4]), "");
+        }
+        for _ in 0..300 {
+            s.feed(b"\x1b[H");
+            assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,q=2", b""), "");
+            assert_eq!(send(&mut s, "a=p,i=2,p=1,P=1,Q=1,H=5,c=1,r=1,q=2", b""), "");
+            // Cover the parent, then the child.
+            s.feed(b"\x1b[H");
+            assert_eq!(send(&mut s, "a=p,i=3,c=1,r=1,q=2", b""), "");
+            s.feed(b"\x1b[1;6H");
+            assert_eq!(send(&mut s, "a=p,i=3,c=1,r=1,q=2", b""), "");
+        }
+        assert!(s.kitty.store_pair.len() <= s.kitty.placements.len() + 1, "{} entries for {} placements", s.kitty.store_pair.len(), s.kitty.placements.len());
+        assert!(s.kitty.dead_parents.is_empty());
+        assert!(s.kitty.placement_parents.is_empty());
+    }
+
+    #[test]
+    fn a_partly_covered_placement_takes_its_relatives_when_it_scrolls_out() {
+        let mut s = Screen::with_scrollback(20, 4, 6);
+        s.set_cell_px(10, 20);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=1,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=2,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=p,i=1,p=1,c=2,r=1,q=2", b""), "");
+        assert_eq!(send(&mut s, "a=p,i=1,p=2,P=1,Q=1,V=3,c=1,r=1,q=2", b""), "");
+        // Cover one of the parent's two cells.
+        s.feed(b"\x1b[1;2H");
+        assert_eq!(send(&mut s, "a=p,i=2,c=1,r=1,q=2", b""), "");
+        assert_eq!(s.kitty.placements.len(), 3, "the parent is still shown");
+        s.feed(b"\x1b[4;1H");
+        for _ in 0..7 {
+            s.feed(b"\n");
+        }
+        s.prune_tags();
+        assert!(s.kitty.placements.is_empty(), "{:?}", s.kitty.placements);
+        assert!(s.images.by_id.is_empty());
+    }
+
+    #[test]
+    fn a_transmit_and_display_that_cannot_place_says_so() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.limits.images = 8;
+        assert_eq!(
+            send(&mut s, "a=T,f=32,s=5,v=5,i=1,c=1,r=1", &[1u8; 100]),
+            "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\"
+        );
+        assert!(s.kitty.placements.is_empty());
+        assert!(s.kitty.images.contains_key(&1), "the picture itself is stored");
     }
 
     // ---- Files, temporary files and shared memory (iTerm2 bf47a10db) ----
