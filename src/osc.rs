@@ -594,7 +594,7 @@ impl Scanner {
             self.string = if b == b'_' {
                 // The emulator behind does not read an APC string (it would end it at ESC `]`
                 // and run an OSC): it leaves it here, and the bytes of the string are dropped.
-                out.push((i + 1, i + 1, Osc::Held(crate::emu::Held::CancelString)));
+                out.push((began, i + 1, Osc::Held(crate::emu::Held::CancelApc)));
                 Str::Apc { buf: Vec::new(), esc: ApcEsc::No }
             } else {
                 Str::Sos
@@ -718,10 +718,9 @@ impl Scanner {
             }
             _ => {
                 let rest = &bytes[i..];
-                let run = match memchr::memchr3(0x07, 0x18, 0x1b, rest) {
-                    Some(n) => n.min(rest[..n].iter().position(|c| *c == 0x1a).unwrap_or(n)),
-                    None => rest.iter().position(|c| *c == 0x1a).unwrap_or(rest.len()),
-                };
+                // memchr has no four-byte search: the first of BEL, CAN, ESC, then SUB before it.
+                let end = memchr::memchr3(0x07, 0x18, 0x1b, rest).unwrap_or(rest.len());
+                let run = memchr::memchr(0x1a, &rest[..end]).unwrap_or(end);
                 let room = APC_LIMIT - buf.len();
                 if run <= room {
                     buf.extend_from_slice(&rest[..run]);
@@ -1640,6 +1639,36 @@ mod tests {
         }
         println!("skip fired on {} of {n} chunks", s.skips);
         assert!(s.skips * 10 >= n * 7, "{} of {n}", s.skips);
+    }
+
+    #[test]
+    fn an_apc_start_is_one_span_with_its_esc() {
+        let mut s = Scanner::default();
+        let ev = s.scan_spans(b"x\x1b_Gq\x1b\\");
+        assert_eq!(ev.iter().find(|e| e.2 == Osc::Held(crate::emu::Held::CancelApc)).map(|e| (e.0, e.1)), Some((1, 3)));
+        // The ESC in an earlier read: the span starts this read.
+        let mut s = Scanner::default();
+        assert!(s.scan_spans(b"x\x1b").is_empty());
+        let ev = s.scan_spans(b"_Gq\x1b\\");
+        assert_eq!(ev.iter().find(|e| e.2 == Osc::Held(crate::emu::Held::CancelApc)).map(|e| (e.0, e.1)), Some((0, 1)));
+    }
+
+    #[test]
+    fn apc_runs_are_scanned_in_bulk() {
+        let src = include_str!("osc.rs");
+        let from = src.find("fn apc_step(").unwrap();
+        let body = &src[from..from + src[from..].find("\n    }\n").unwrap()];
+        assert!(!body.contains(".position("), "SUB is searched with memchr like the other terminators");
+        // SUB still ends the string wherever it falls in a long run.
+        for at in [0usize, 1, 4095, 70_000] {
+            let mut s = Scanner::default();
+            let mut b = b"\x1b_G".to_vec();
+            b.extend(std::iter::repeat_n(b'A', at));
+            b.push(0x1a);
+            b.extend(b"\x1b\\");
+            let ev = s.scan_spans(&b);
+            assert!(!ev.iter().any(|e| matches!(e.2, Osc::Kitty(_))), "SUB at {at} fails the string");
+        }
     }
 
     #[test]

@@ -198,6 +198,9 @@ pub enum Held {
     /// An OSC that passed the length cap: the parser is sent CAN (vte ends the string there, as
     /// iTerm2 cuts it), and the rest of the string is dropped as `Drop` runs.
     CancelString,
+    /// ESC `_`, the start of an APC string, which the emulator never reads: fed as ESC `_` CAN.
+    /// The span covers the ESC `_`, so nothing (a copy capture) takes it as text.
+    CancelApc,
     /// Bytes of a cancelled string: fed to nothing.
     Drop,
     /// An ESC the scanner held back at the end of a read (inside an APC string) that turned out
@@ -229,6 +232,7 @@ pub fn rebuild(h: &Held) -> Vec<u8> {
         Held::Enq => vec![0x05],
         Held::Cup { params, fin } => format!("\x1b[{}{}", join(params), *fin as char).into_bytes(),
         Held::CancelString => vec![0x18],
+        Held::CancelApc => vec![0x1b, b'_', 0x18],
         Held::Drop => Vec::new(),
         Held::Esc => vec![0x1b],
     }

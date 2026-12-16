@@ -1996,7 +1996,12 @@ impl Screen {
                 let fed = match held {
                     crate::emu::Held::Drop => Vec::new(),
                     crate::emu::Held::CancelString => vec![0x18],
-                    crate::emu::Held::Esc => vec![0x1b],
+                    crate::emu::Held::CancelApc => vec![0x1b, b'_', 0x18],
+                    crate::emu::Held::Esc => {
+                        // A held ESC given back is output: the copy capture takes it too.
+                        self.capture_bytes(&[0x1b]);
+                        vec![0x1b]
+                    }
                     _ => {
                         let keep = self.pass(held);
                         crate::emu::held_bytes(keep)

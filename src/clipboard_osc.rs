@@ -276,6 +276,26 @@ mod tests {
         assert_eq!(s.take_requests(), vec![Request::ClipboardWrite("a\x1b[31mb".into())]);
     }
 
+    /// Task 6 M6: an APC inside a copy is not text (no stray ESC `_`), and an ESC the scanner held
+    /// back at the end of a read and then gave back is.
+    #[test]
+    fn copy_capture_skips_an_apc_and_keeps_a_given_back_esc() {
+        let whole: &[u8] = b"\x1b]1337;CopyToClipboard=\x07a\x1b_Ga=q,i=5;x\x1b\\b\x1b]1337;EndCopy\x07";
+        let start = b"\x1b]1337;CopyToClipboard=\x07".len();
+        for cut in start..whole.len() {
+            let mut s = Screen::new(40, 4);
+            s.clipboard_allowed = true;
+            s.feed(&whole[..cut]);
+            s.feed(&whole[cut..]);
+            assert_eq!(s.take_requests(), vec![Request::ClipboardWrite("ab".into())], "split at {cut}");
+        }
+        let mut s = Screen::new(40, 4);
+        s.clipboard_allowed = true;
+        s.feed(b"\x1b]1337;CopyToClipboard=\x07a\x1b_Ga=q,i=5;x\x1b");
+        s.feed(b"|[1mb\x1b]1337;EndCopy\x07");
+        assert_eq!(s.take_requests(), vec![Request::ClipboardWrite("a\x1b|[1mb".into())]);
+    }
+
     #[test]
     fn no_capture_without_clipboard_access() {
         let mut s = Screen::new(20, 4);
