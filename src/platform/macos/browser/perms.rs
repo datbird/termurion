@@ -620,9 +620,11 @@ fn handle_audio_message(
 ) {
     if obj.get("event").and_then(Value::as_str) == Some("scriptLoaded") {
         // A late copy's one-shot secret counts once, for the main frame's report only.
+        // Asked before the borrow: no RefCell borrow is held across a WebKit call.
+        let main = unsafe { frame_info.isMainFrame() };
         let late = {
             let mut i = inner.borrow_mut();
-            let ok = unsafe { frame_info.isMainFrame() } && i.perms.late_audio_secret.as_deref().is_some_and(|s| secret_matches(s, provided_secret));
+            let ok = main && i.perms.late_audio_secret.as_deref().is_some_and(|s| secret_matches(s, provided_secret));
             if ok {
                 i.perms.late_audio_secret = None;
                 Some(i.perms.audio_secret.clone())
