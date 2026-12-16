@@ -1,6 +1,21 @@
 (function() {
     'use strict';
     const secret = "{{SECRET}}";
+    // postMessage is bound now, before any page script runs, and called directly, so a page that
+    // replaces it later never sees the secret. Each message has no prototype.
+    const audioHandler = (window.webkit && window.webkit.messageHandlers &&
+                          window.webkit.messageHandlers.iTerm2AudioHandler) || null;
+    const post = audioHandler ?
+        Function.prototype.bind.call(audioHandler.postMessage, audioHandler) : null;
+    function report(event) {
+        if (!post) {
+            return;
+        }
+        try {
+            post({ __proto__: null, event: event, sessionSecret: secret });
+        } catch (error) {
+        }
+    }
 
     console.debug('[iTerm2 Audio] monitor-audio-context.js loaded');
 
@@ -14,9 +29,7 @@
         constructor(...args) {
             console.debug('[iTerm2 Audio] AudioContext created on', window.location.href);
             super(...args);
-            window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                event: 'audioContextCreated', sessionSecret: secret
-            });
+            report('audioContextCreated');
         }
     }
 
@@ -24,9 +37,7 @@
         constructor(...args) {
             console.debug('[iTerm2 Audio] OfflineAudioContext created on', window.location.href);
             super(...args);
-            window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                event: 'offlineAudioContextCreated', sessionSecret: secret
-            });
+            report('offlineAudioContextCreated');
         }
     }
 

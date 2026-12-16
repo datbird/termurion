@@ -100,6 +100,9 @@ pub struct PermsScriptConfig {
     pub note_secret: String,
     pub geo_secret: String,
     pub audio_secret: String,
+    /// The secret the app hands a frame's `iTerm2AudioMuting` calls. It is not `audio_secret`, so
+    /// a frame that defined the object itself learns nothing it can report audio or "installed" with.
+    pub audio_call_secret: String,
     pub muted: bool,
     pub macos_major: u32,
 }
@@ -293,6 +296,7 @@ pub struct PermsState {
     pub note_secret: String,
     pub geo_secret: String,
     pub audio_secret: String,
+    pub audio_call_secret: String,
     pub perm_limit: webhost::PermissionLimiter,
     pub note_limit: webhost::NotificationLimiter,
     pub held_perms: Held<PendingPerm>,
@@ -312,6 +316,7 @@ impl PermsState {
             note_secret: browser_js::new_secret(),
             geo_secret: browser_js::new_secret(),
             audio_secret: browser_js::new_secret(),
+            audio_call_secret: browser_js::new_secret(),
             perm_limit: webhost::PermissionLimiter::default(),
             note_limit: webhost::NotificationLimiter::default(),
             held_perms: Held::new(),
@@ -330,6 +335,7 @@ impl PermsState {
             note_secret: self.note_secret.clone(),
             geo_secret: self.geo_secret.clone(),
             audio_secret: self.audio_secret.clone(),
+            audio_call_secret: self.audio_call_secret.clone(),
             muted: self.muted,
             macos_major: super::store::macos_version().0,
         }
@@ -457,14 +463,14 @@ pub fn install_user_scripts(
         world::add_user_script(
             mtm,
             ucc,
-            &fill("mute-audio.js", &cfg.audio_secret),
+            &mute_script(&cfg.audio_secret, &cfg.audio_call_secret),
             true,
             &page,
         );
         if cfg.muted {
             let init_mute = format!(
                 "(function(){{if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute({});}})();",
-                browser_js::js_string(&cfg.audio_secret)
+                browser_js::js_string(&cfg.audio_call_secret)
             );
             world::add_user_script(mtm, ucc, &init_mute, true, &page);
         }
@@ -479,6 +485,13 @@ pub fn install_user_scripts(
             &page,
         );
     }
+}
+
+/// mute-audio.js with its two secrets: `secret` for its reports to the app, `call_secret` for the
+/// app's mute and unmute calls.
+fn mute_script(secret: &str, call_secret: &str) -> String {
+    let src = browser_js::resource("mute-audio.js").unwrap_or_default();
+    browser_js::fill_template(src, &[("SECRET", secret), ("CALL_SECRET", call_secret)])
 }
 
 pub fn is_perms_handler(name: &str) -> bool {
@@ -569,9 +582,9 @@ fn on_script_loaded(
     let wk: &objc2_web_kit::WKWebView = &wv;
     if bridge == Bridge::Audio {
         // A muted tab mutes the new document now that its script is known to be there.
-        let (muted, audio_secret) = {
+        let (muted, call_secret) = {
             let i = inner.borrow();
-            (i.perms.muted, i.perms.audio_secret.clone())
+            (i.perms.muted, i.perms.audio_call_secret.clone())
         };
         if muted {
             call_page_js(
@@ -579,7 +592,7 @@ fn on_script_loaded(
                 mtm,
                 None,
                 "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);",
-                json!({ "s": audio_secret }),
+                json!({ "s": call_secret }),
             );
         }
         return;
@@ -1132,7 +1145,8 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
 pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
     let (
         wv_opt,
-        audio_secret,
+        call_secret,
+        inject,
         setup_web_message,
         setup_scripts,
         world_opened,
@@ -1149,9 +1163,13 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
             .into_iter()
             .chain(i.frames.all_infos())
             .collect();
+        // A showing document that loaded with no mute script (permissions off, never muted)
+        // gets it now, so the mute reaches it at once and not at the next load.
+        let inject = if on && i.perms.bridges.take_audio_injection() { Some(mute_script(&i.perms.audio_secret, &i.perms.audio_call_secret)) } else { None };
         (
             i.web_view.clone(),
-            i.perms.audio_secret.clone(),
+            i.perms.audio_call_secret.clone(),
+            inject,
             i.setup.web_message,
             i.setup.scripts.clone(),
             i.world_opened,
@@ -1179,12 +1197,18 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.unmute(s);"
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
-    // The main frame is called only where mute-audio.js reported that it installed.
+    // Its report says installed and on_script_loaded mutes it then.
+    if let Some(script) = inject {
+        call_page_js(wk, mtm, None, &script, json!({}));
+    }
+    // The main frame is called only where mute-audio.js reported that it installed. Subframes get
+    // only the call secret: WebKit names no frame across messages, so a lookalike frame may get
+    // the call, and that secret lets it report nothing.
     if may_call_audio {
-        call_page_js(wk, mtm, None, body, json!({ "s": audio_secret }));
+        call_page_js(wk, mtm, None, body, json!({ "s": call_secret }));
     }
     for frame in subframes {
-        call_page_js(wk, mtm, Some(&frame), body, json!({ "s": audio_secret }));
+        call_page_js(wk, mtm, Some(&frame), body, json!({ "s": call_secret }));
     }
 }
 

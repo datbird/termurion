@@ -237,7 +237,7 @@
                 try {
                     // Send permission request to native code
                     post({
-                    __proto__: null,
+                        __proto__: null,
                         type: 'requestPermission',
                         requestId: currentRequestId,
                         sessionSecret: sessionSecret
@@ -270,7 +270,7 @@
             if (post) {
                 try {
                     post({
-                    __proto__: null,
+                        __proto__: null,
                         type: 'close',
                         id: notificationId,
                         sessionSecret: sessionSecret

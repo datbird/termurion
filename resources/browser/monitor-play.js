@@ -9,6 +9,24 @@
         return;
     }
     const sessionSecret = "{{SECRET}}";
+    // postMessage and Reflect.apply are taken now, before any page script runs, and called
+    // directly, so a page that replaces them later never sees the secret. Each message has no
+    // prototype.
+    const reflectApply = Reflect.apply;
+    const audioHandler = (window.webkit && window.webkit.messageHandlers &&
+                          window.webkit.messageHandlers.iTerm2AudioHandler) || null;
+    const post = audioHandler ?
+        Function.prototype.bind.call(audioHandler.postMessage, audioHandler) : null;
+    function report(event) {
+        if (!post) {
+            return;
+        }
+        try {
+            post({ __proto__: null, event: event, sessionSecret: sessionSecret });
+        } catch (error) {
+            console.error('[iTerm2 Audio] Failed to send message:', error);
+        }
+    }
 
     // Cache to store audio detection results per element
     const audioDetectionCache = new WeakMap();
@@ -43,15 +61,7 @@
             if (hasAudio) {
                 console.debug('[iTerm2 Audio] play() method will produce audio:', reason);
                 console.debug('[iTerm2 Audio] Sending message to handler...');
-                try {
-                    window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                        event: 'play',
-                        sessionSecret: sessionSecret
-                    });
-                    console.debug('[iTerm2 Audio] Message sent successfully');
-                } catch (err) {
-                    console.error('[iTerm2 Audio] Failed to send message:', err);
-                }
+                report('play');
             } else {
                 console.debug('[iTerm2 Audio] Not sending message, hasAudio=false, reason:', reason);
             }
@@ -60,7 +70,7 @@
         });
 
         // Call the original play method
-        return originalPlay.apply(this, args);
+        return reflectApply(originalPlay, this, args);
     };
 
     // Audio detection function for WKWebView
@@ -179,13 +189,13 @@
 
         // Only trigger if the media actually has audio and can make sound
         if (hasAudio) {
-            window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({ event: 'play', sessionSecret: sessionSecret });
+            report('play');
         }
     }, true);
 
     document.addEventListener('pause', function(e) {
         console.debug('[iTerm2 Audio] Pause event on', window.location.href);
-        window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({ event: 'pause', sessionSecret: sessionSecret });
+        report('pause');
     }, true);
 
     // Monitor for HTML Audio/Video element creation
@@ -200,10 +210,7 @@
         // Check if autoplay is set
         if (audio.autoplay) {
             console.debug('[iTerm2 Audio] Audio element has autoplay');
-            window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                event: 'play',
-                sessionSecret: sessionSecret
-            });
+            report('play');
         }
 
         // Monitor autoplay property changes
@@ -214,10 +221,7 @@
                 autoplayValue = value;
                 if (value) {
                     console.debug('[iTerm2 Audio] Audio element autoplay enabled');
-                    window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                        event: 'play',
-                        sessionSecret: sessionSecret
-                    });
+                    report('play');
                 }
             },
             configurable: true
@@ -241,10 +245,7 @@
             element.setAttribute = function(name, value) {
                 if (name === 'autoplay') {
                     console.debug(`[iTerm2 Audio] ${tagName} autoplay attribute set`);
-                    window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                        event: 'play',
-                        sessionSecret: sessionSecret
-                    });
+                    report('play');
                 }
                 return originalSetAttribute.call(this, name, value);
             };
@@ -257,10 +258,7 @@
                     autoplayValue = value;
                     if (value) {
                         console.debug(`[iTerm2 Audio] ${tagName} autoplay property set to true`);
-                        window.webkit.messageHandlers.iTerm2AudioHandler.postMessage({
-                            event: 'play',
-                            sessionSecret: sessionSecret
-                        });
+                        report('play');
                     }
                 },
                 configurable: true

@@ -79,14 +79,27 @@ for (const name of ['iTermNotification', 'iTermGeolocation']) {
   const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name];
   if (h) bridgeHandlers.push(h);
 }
+let replacedPostMessage = null;
 if (bridgeHandlers.length > 0) {
   const proto = Object.getPrototypeOf(bridgeHandlers[0]);
   const originalPostMessage = proto.postMessage;
-  proto.postMessage = function (message) {
+  replacedPostMessage = function (message) {
     if (bridgeHandlers.includes(this)) bridgeMessagesSeen += 1;
     keep(message);
     return reflectApply(originalPostMessage, this, [message]);
   };
+  proto.postMessage = replacedPostMessage;
+}
+
+// What the check stands on: both handlers exist, the replacement is the postMessage every handler
+// sees, and both bridges installed their handler objects. Without these the check proves nothing.
+function hostileSetup() {
+  return JSON.stringify({
+    handlers: bridgeHandlers.length,
+    replaced: replacedPostMessage !== null && bridgeHandlers.every(h => h.postMessage === replacedPostMessage),
+    notificationBridge: typeof window.iTermNotificationHandler,
+    geolocationBridge: typeof window.iTermGeolocationHandler
+  });
 }
 
 async function requestPermissionAndPost() {

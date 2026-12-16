@@ -1357,14 +1357,76 @@ mod tests {
         }
         assert!(text.contains("e.repeat"), "a held key's repeats are not presses");
     }
-    /// iTerm2 0ca3b2fe7, 96165d13b: the notification and geolocation scripts run in the page's own
-    /// world, so the secret must never go through a built-in the page can replace: no `slice`, no
-    /// `apply`, no `arguments[`, and no `messageHandlers` lookup after install (the handler's
-    /// postMessage is bound once, before any page script runs). Messages have no prototype.
+    /// Every page-world script that holds a secret (macOS perms.rs), with its message handler.
+    const PAGE_WORLD_SECRET_SCRIPTS: [(&str, &str); 5] = [
+        ("notification-bridge.js", "iTermNotification"),
+        ("geolocation-bridge.js", "iTermGeolocation"),
+        ("monitor-play.js", "iTerm2AudioHandler"),
+        ("mute-audio.js", "iTerm2AudioHandler"),
+        ("monitor-audio-context.js", "iTerm2AudioHandler"),
+    ];
+
+    /// Byte offsets of `post(` calls whose argument is not an object literal that opens with
+    /// `__proto__: null` (whitespace aside). `post(` is a call only after a non-name character.
+    fn posts_without_null_proto(src: &str) -> Vec<usize> {
+        let mut bad = Vec::new();
+        for (at, _) in src.match_indices("post(") {
+            let before = src[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') {
+                continue;
+            }
+            let rest = src[at + "post(".len()..].trim_start();
+            let ok = rest.strip_prefix('{').is_some_and(|r| r.trim_start().starts_with("__proto__: null"));
+            if !ok {
+                bad.push(at);
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn the_post_scan_wants_a_null_prototype_first() {
+        assert!(posts_without_null_proto("post({ __proto__: null, a: 1 });\npost({\n    __proto__: null,\n    b: 2 });").is_empty());
+        assert_eq!(posts_without_null_proto("post({ a: 1, __proto__: null });").len(), 1, "a later __proto__ is too late");
+        assert_eq!(posts_without_null_proto("post({ a: 1 }); x = { __proto__: null };").len(), 1, "another object's null prototype does not count");
+        assert_eq!(posts_without_null_proto("post(message);").len(), 1);
+        assert!(posts_without_null_proto("repost(x); a.post(y); const post = 1;").is_empty());
+    }
+
+    /// mute-audio.js says "installed" only once its own object is on window, says it again when a
+    /// page comes back from the back-forward cache, and takes calls only with the call secret.
+    #[test]
+    fn mute_script_reports_only_its_own_object() {
+        let src = fill_template(resource("mute-audio.js").unwrap(), &[("SECRET", "S1"), ("CALL_SECRET", "C1")]);
+        assert!(!src.contains("{{"), "every key is filled");
+        assert!(src.contains("'S1'") && src.contains("'C1'"));
+        assert_eq!(src.matches("sessionSecret != callSecret").count(), 2, "mute and unmute check the call secret");
+        assert!(!src.contains("sessionSecret != secret"), "the report secret never opens a call");
+        let define = src.find("Object.defineProperty(window, \"iTerm2AudioMuting\"").unwrap();
+        let yes = src.find("report(true)").unwrap();
+        assert!(yes > define, "installed is said after the object is defined");
+        assert!(src.contains("own.value === api && !own.writable && !own.configurable"));
+        let show = src.find("'pageshow'").unwrap();
+        assert!(show > yes && src[show..].contains("event.persisted"), "a restored page says it again");
+        assert_eq!(src.matches("report(false)").count(), 1, "only a challenge frame says not installed");
+    }
+
+    /// iTerm2 0ca3b2fe7, 96165d13b: the bridge and audio scripts run in the page's own world, so the
+    /// secret must never go through a built-in the page can replace: no `slice`, no `apply`, no
+    /// `arguments[`, and no `messageHandlers` lookup after install (the handler's postMessage is
+    /// bound once, before any page script runs). Messages have no prototype.
     #[test]
     fn bridges_never_use_patchable_builtins_on_the_secret() {
-        for (name, handler) in [("notification-bridge.js", "iTermNotification"), ("geolocation-bridge.js", "iTermGeolocation")] {
+        // The list is every page-world script macOS fills with a secret.
+        let perms = include_str!("platform/macos/browser/perms.rs");
+        for (at, _) in perms.match_indices("&fill(\"") {
+            let name = &perms[at + "&fill(\"".len()..];
+            let name = &name[..name.find('"').unwrap()];
+            assert!(PAGE_WORLD_SECRET_SCRIPTS.iter().any(|(n, _)| *n == name), "{name} holds a secret in the page world and is not checked");
+        }
+        for (name, handler) in PAGE_WORLD_SECRET_SCRIPTS {
             let src = resource(name).expect("the resource");
+            assert!(src.contains("{{SECRET}}"), "{name}");
             for bad in ["Array.prototype.slice", ".apply(", "arguments["] {
                 assert!(!src.contains(bad), "{name} uses {bad}");
             }
@@ -1373,11 +1435,11 @@ mod tests {
             assert!(src.find("Function.prototype.bind.call(").is_some_and(|b| b > last), "{name}: the bind follows the one lookup");
             assert_eq!(src.matches("messageHandlers").count(), 2, "{name}: only the install-time guard and lookup");
             assert!(src.contains(&format!("messageHandlers.{handler}")), "{name}");
-            assert!(src.contains("Function.prototype.bind.call("), "{name} binds postMessage at install");
             assert!(!src.contains("postMessage("), "{name} calls a postMessage that is not the bound one");
             // Every message to the app has no prototype, so an enumerable getter on
             // Object.prototype never runs on a message that holds the secret.
-            assert!(src.matches("post({").count() == src.matches("__proto__: null").count(), "{name}: every post has a null prototype");
+            assert!(src.contains("post({"), "{name} posts");
+            assert_eq!(posts_without_null_proto(src), Vec::<usize>::new(), "{name}: every post opens with a null prototype");
         }
     }
 }

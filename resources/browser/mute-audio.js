@@ -1,6 +1,9 @@
 ;(function() {
     'use strict';
     const secret = '{{SECRET}}';
+    // The app's mute and unmute calls carry this one, never `secret`: a frame that defined
+    // window.iTerm2AudioMuting itself may be handed a call, and must learn nothing it can report with.
+    const callSecret = '{{CALL_SECRET}}';
     // The handler's postMessage is bound now, before any page script runs, and called directly, so
     // a page that replaces it later learns nothing. Each message has no prototype.
     const audioHandler = (window.webkit && window.webkit.messageHandlers &&
@@ -13,16 +16,20 @@
     // the challenge-frame test here rather than reading a window flag,
     // because any such flag would itself be a detectable fingerprint.
     const installs = !({{INCLUDE:challenge-frame-detection.js}});
-    // Tell the app whether this script installed itself: a page this script leaves alone can define
-    // window.iTerm2AudioMuting itself, so the app calls the main frame unasked only after an
-    // installed report.
-    if (post) {
+    // Tell the app whether window.iTerm2AudioMuting is this script's: a page this script leaves
+    // alone can define it itself, so the app calls a frame only after an installed report. The
+    // report comes after the object is defined, so a page that defined one first gets no report.
+    function report(installed) {
+        if (!post) {
+            return;
+        }
         try {
-            post({ __proto__: null, event: 'scriptLoaded', installed: installs, sessionSecret: secret });
+            post({ __proto__: null, event: 'scriptLoaded', installed: installed, sessionSecret: secret });
         } catch (error) {
         }
     }
     if (!installs) {
+        report(false);
         return;
     }
     try {
@@ -150,7 +157,7 @@
 
         // API methods
         function mute(sessionSecret) {
-            if (sessionSecret != secret) return;
+            if (sessionSecret != callSecret) return;
             console.debug('[iTerm2-AudioMute] Muting audio in frame:', window.location.href);
             muted = true;
 
@@ -180,7 +187,7 @@
             console.debug('[iTerm2-AudioMute] Mute complete');
         }
         function unmute(sessionSecret) {
-            if (sessionSecret != secret) return;
+            if (sessionSecret != callSecret) return;
             muted = false;
 
             // Unmute all tracked elements
@@ -237,6 +244,19 @@
             } catch (assignError) {
                 console.error("[iTerm2-AudioMute] Failed to assign iTerm2AudioMuting:", assignError);
             }
+        }
+
+        // Report only when the object on window is really ours and cannot be replaced.
+        const own = Object.getOwnPropertyDescriptor(window, 'iTerm2AudioMuting');
+        if (own && own.value === api && !own.writable && !own.configurable) {
+            report(true);
+            // A page shown again from the back-forward cache runs no user script, and the app
+            // forgot the report at the commit, so say it again.
+            window.addEventListener('pageshow', function(event) {
+                if (event.persisted) {
+                    report(true);
+                }
+            }, true);
         }
 
         // Intercept Audio constructor to track elements

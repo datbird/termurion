@@ -19,6 +19,10 @@ pub struct BridgeState {
     notification: bool,
     geolocation: bool,
     audio: bool,
+    /// The audio script reported at all (installed or not) in this document.
+    audio_reported: bool,
+    /// The audio script was handed to this document already (`take_audio_injection`).
+    audio_injected: bool,
 }
 
 impl BridgeState {
@@ -26,8 +30,22 @@ impl BridgeState {
         match bridge {
             Bridge::Notification => self.notification = installed,
             Bridge::Geolocation => self.geolocation = installed,
-            Bridge::Audio => self.audio = installed,
+            Bridge::Audio => {
+                self.audio = installed;
+                self.audio_reported = true;
+            }
         }
+    }
+
+    /// A mute of a showing document whose audio script never reported (none was installed when it
+    /// loaded): true once per document, and the caller runs the script in it then. The script's
+    /// own report then lets the mute through, as at a load.
+    pub fn take_audio_injection(&mut self) -> bool {
+        if self.audio_reported || self.audio_injected {
+            return false;
+        }
+        self.audio_injected = true;
+        true
     }
 
     /// The main frame committed a document: whatever the old one reported no longer holds.
@@ -35,6 +53,8 @@ impl BridgeState {
         self.notification = false;
         self.geolocation = false;
         self.audio = false;
+        self.audio_reported = false;
+        self.audio_injected = false;
     }
 
     pub fn may_call(&self, bridge: Bridge) -> bool {
@@ -96,5 +116,20 @@ mod tests {
         assert!(!s.may_call(Bridge::Notification));
         s.on_report(Bridge::Audio, false);
         assert!(!s.may_call(Bridge::Audio));
+    }
+
+    #[test]
+    fn a_document_with_no_audio_report_gets_the_script_once() {
+        let mut s = BridgeState::default();
+        assert!(s.take_audio_injection(), "nothing reported: run the script");
+        assert!(!s.take_audio_injection(), "once per document");
+        assert!(!s.may_call(Bridge::Audio), "the injection itself allows no call");
+        s.on_report(Bridge::Audio, true);
+        assert!(s.may_call(Bridge::Audio));
+        s.on_main_frame_commit();
+        s.on_report(Bridge::Audio, false);
+        assert!(!s.take_audio_injection(), "a skipped report is a report: the page is left alone");
+        s.on_main_frame_commit();
+        assert!(s.take_audio_injection(), "a new document starts over");
     }
 }

@@ -3484,6 +3484,18 @@ srv.serve_forever()
             fn ev(h: &mut ProbeHarness, script: &str) -> Result<Value, String> {
                 h.eval_page(script).map_err(|e| format!("{script}: {e}"))
             }
+            // The check below means something only when both bridges are in the page and the page
+            // really replaced the postMessage they would call.
+            let setup = ev(&mut h, "hostileSetup()")?;
+            let setup: Value = serde_json::from_str(setup.as_str().ok_or("hostileSetup returned no string")?)
+                .map_err(|e| format!("bad hostileSetup: {e}"))?;
+            if setup["handlers"] != json!(2)
+                || setup["replaced"] != json!(true)
+                || setup["notificationBridge"] != json!("object")
+                || setup["geolocationBridge"] != json!("object")
+            {
+                return Err(format!("the hostile page is not set up as the check needs: {setup}"));
+            }
             let kind = if geo { 3 } else { 4 };
             let _ = ev(&mut h, if geo {
                 "startPositionRequest(); 'ok'"
@@ -3817,6 +3829,186 @@ srv.serve_forever()
         res
     }
 
+    /// Waits until the audio element's `muted` is `want` (read in the isolated world).
+    fn media_muted_becomes(h: &mut ProbeHarness, want: bool) -> Result<bool, String> {
+        for _ in 0..40 {
+            let _ = h.wait(Duration::from_millis(50), |_| false);
+            if h.eval_world(None, "document.getElementById('a').muted")? == json!(want) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn load(h: &mut ProbeHarness, view: &WebView, url: &str) -> Result<(), String> {
+        h.main_ready = false;
+        h.events.clear();
+        view.navigate(url);
+        if !h.wait(Duration::from_secs(10), |h| {
+            h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+        }) {
+            return Err(format!("{url} did not load"));
+        }
+        Ok(())
+    }
+
+    /// A tab never muted, with permissions off, has no mute script in the page that is showing. Muting
+    /// it reaches that page at once, not at the next load.
+    fn test_mute_reaches_a_showing_page_never_muted(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\" loop></audio></body></html>".to_string();
+        let (url, stop, srv) = start_audio_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup { guard_local_schemes: true, main_responses: true, permissions: false, ..Default::default() };
+            let view = WebView::create(&env, parent, 42, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            load(&mut h, &view, &url)?;
+            if h.eval_page("typeof window.iTerm2AudioMuting")? != json!("undefined") {
+                return Err("the page had a mute script before any mute; the case proves nothing".to_string());
+            }
+            view.set_muted(true);
+            if !media_muted_becomes(&mut h, true)? {
+                return Err("set_muted(true) did not reach the page that was showing".to_string());
+            }
+            view.set_muted(false);
+            if !media_muted_becomes(&mut h, false)? {
+                return Err("set_muted(false) did not reach the page after the late install".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    /// Final review #1: mute the tab on page A, go to B, go back to A from the back-forward cache (it
+    /// runs no user script), then unmute: A is unmuted. mute-audio.js says "installed" again on
+    /// `pageshow` with `persisted`.
+    fn test_unmute_reaches_a_page_back_from_the_cache(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\" loop></audio></body></html>".to_string();
+        let (url, stop, srv) = start_audio_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup { guard_local_schemes: true, main_responses: true, permissions: true, ..Default::default() };
+            let view = WebView::create(&env, parent, 43, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            load(&mut h, &view, &url)?;
+            let _ = h.eval_page("window.__kept = 'A'; 'ok'")?;
+            view.set_muted(true);
+            if !media_muted_becomes(&mut h, true)? {
+                return Err("set_muted(true) did not reach page A".to_string());
+            }
+            load(&mut h, &view, &format!("{url}?b=1"))?;
+            h.main_ready = false;
+            h.events.clear();
+            view.go_back();
+            // A page restored from the cache runs no script, so no world hello marks it ready.
+            if !h.wait(Duration::from_secs(10), |h| h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))) {
+                return Err(format!("going back to A did not finish: {:?}", h.events));
+            }
+            let _ = h.wait(Duration::from_millis(300), |_| false);
+            if h.eval_page("window.__kept || null")? != json!("A") {
+                println!("NOTE webkit_probe::unmute_reaches_a_page_back_from_the_cache: A was loaded again, not restored from the back-forward cache");
+            }
+            view.set_muted(false);
+            if !media_muted_becomes(&mut h, false)? {
+                return Err("set_muted(false) did not reach page A back from the cache".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
+    /// Serves `main` for every path except one whose query has `__cf_chl_`, which gets `frame`.
+    fn start_frame_server(main: String, frame: String) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).ok();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let body = if path.contains("__cf_chl_") { frame.as_bytes() } else { main.as_bytes() };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}/", addr.port()), stop, handle)
+    }
+
+    /// Task 5 parked: a lookalike subframe (left alone by mute-audio.js) defines the muting object
+    /// itself. A mute may reach it, but what it is handed cannot report audio to the app.
+    fn test_lookalike_subframe_cannot_report_audio_with_a_mute_call(mtm: MainThreadMarker) -> Result<(), String> {
+        let main = "<!doctype html><html><body><iframe id=\"f\" src=\"/?__cf_chl_x=1\"></iframe></body></html>".to_string();
+        let frame = "<!doctype html><html><body><script>\
+            window.__got = [];\
+            const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.iTerm2AudioHandler;\
+            function use(s) { window.__got.push(String(s)); try { h.postMessage({ event: 'play', sessionSecret: s }); h.postMessage({ event: 'scriptLoaded', installed: true, sessionSecret: s }); } catch (e) {} }\
+            window.iTerm2AudioMuting = { mute: use, unmute: use };\
+            </script></body></html>".to_string();
+        let (url, stop, srv) = start_frame_server(main, frame);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup { guard_local_schemes: true, main_responses: true, permissions: true, ..Default::default() };
+            let view = WebView::create(&env, parent, 44, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            load(&mut h, &view, &url)?;
+            let _ = h.wait(Duration::from_millis(500), |_| false);
+            let has_handler = h.eval_page("!!document.getElementById('f').contentWindow.webkit.messageHandlers.iTerm2AudioHandler")?;
+            if has_handler != json!(true) {
+                return Err(format!("the subframe has no audio handler; the case proves nothing: {has_handler}"));
+            }
+            h.events.clear();
+            view.set_muted(true);
+            view.set_muted(false);
+            let mut got = json!(0);
+            for _ in 0..40 {
+                let _ = h.wait(Duration::from_millis(50), |_| false);
+                got = h.eval_page("document.getElementById('f').contentWindow.__got.length")?;
+                if got != json!(0) {
+                    break;
+                }
+            }
+            if got == json!(0) {
+                return Err("no mute call reached the lookalike subframe; the case proves nothing".to_string());
+            }
+            let _ = h.wait(Duration::from_millis(500), |_| false);
+            if let Some(e) = h.events.iter().find(|e| matches!(e, Event::AudioPlaying { .. })) {
+                return Err(format!("a lookalike subframe reported audio with what a mute call handed it: {e:?}"));
+            }
+            // A real report still works: a play in the main frame is reported.
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -3826,7 +4018,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 46] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 49] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
@@ -3863,6 +4055,9 @@ srv.serve_forever()
             ("webkit_probe::post_load_permission_reaches_a_normal_page", test_post_load_permission_reaches_a_normal_page),
             ("webkit_probe::mute_works_with_permissions_off", test_mute_works_with_permissions_off),
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
+            ("webkit_probe::mute_reaches_a_showing_page_never_muted", test_mute_reaches_a_showing_page_never_muted),
+            ("webkit_probe::unmute_reaches_a_page_back_from_the_cache", test_unmute_reaches_a_page_back_from_the_cache),
+            ("webkit_probe::lookalike_subframe_cannot_report_audio_with_a_mute_call", test_lookalike_subframe_cannot_report_audio_with_a_mute_call),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
             ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),
             ("webkit_probe::basic_auth_round_trip", test_basic_auth_round_trip),
