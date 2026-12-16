@@ -101,21 +101,17 @@ pub fn entry_is_reparse(m: &std::fs::Metadata) -> bool {
     imp::entry_is_reparse(m)
 }
 
-/// The volume and file id of an entry's metadata: Unix `st_dev` and `st_ino`; (0, 0) on Windows,
-/// where `fill_id_of_path` and `fill_id_of_file` add them from a handle.
-pub fn entry_id(m: &std::fs::Metadata) -> (u64, u64) {
-    imp::entry_id(m)
+/// The id of the entry at a judged path (opened for attributes only; a link is followed when
+/// `follow`). Windows only: Unix reads it from metadata in `localfs`.
+#[cfg(windows)]
+pub fn id_of_path(p: &LocalPath, follow: bool) -> Option<crate::localfs::FileId> {
+    imp::id_of_path(p, follow)
 }
 
-/// Windows: gives `st` the volume serial number and file index of the entry at a judged path (opened
-/// for attributes only, a link followed when `follow`). Unix: nothing to add.
-pub fn fill_id_of_path(st: &mut crate::localfs::Stat, p: &LocalPath, follow: bool) {
-    imp::fill_id_of_path(st, p, follow)
-}
-
-/// Windows: gives `st` the volume serial number and file index of an open file. Unix: nothing to add.
-pub fn fill_id_of_file(st: &mut crate::localfs::Stat, f: &std::fs::File) {
-    imp::fill_id_of_file(st, f)
+/// The id of an open file. Windows only.
+#[cfg(windows)]
+pub fn id_of_file(f: &std::fs::File) -> Option<crate::localfs::FileId> {
+    imp::id_of_file(f)
 }
 
 /// The hidden attribute of the entry's metadata (Windows); a leading dot is the caller's rule.

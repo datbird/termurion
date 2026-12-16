@@ -369,7 +369,7 @@ fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, nam
         return None;
     }
     // No id (a system that cannot say) refuses: the same file cannot be told from another.
-    let pre_id = pre.id()?;
+    let pre_id = crate::localfs::file_id(path, false)?;
     will_open(path.path());
     let mut file = {
         #[cfg(unix)]
@@ -386,7 +386,7 @@ fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, nam
     }
     .ok()?;
     let meta = crate::localfs::file_stat(&file).ok()?;
-    if !meta.is_file || meta.id() != Some(pre_id) {
+    if !meta.is_file || crate::localfs::file_id_of(&file) != Some(pre_id) {
         return None;
     }
     if matches!(rule, Rule::System) && meta.len > spec.budget {
@@ -402,7 +402,7 @@ fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, nam
         if matches!(rule, Rule::System) {
             // The name must still resolve to an allowed path that is the file that was opened.
             let again = crate::localfs::canonicalize(named)?;
-            if denied_path(again.path()) || crate::localfs::stat(&again).ok()?.id() != meta.id() {
+            if denied_path(again.path()) || crate::localfs::file_id(&again, true) != Some(pre_id) {
                 return None;
             }
         }
@@ -540,20 +540,42 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
     if bytes.len() > budget {
         return Err(DATA_TOO_LARGE.into());
     }
+    // What plain pixels need, when the size keys are usable: kitty inflates them into a buffer of
+    // exactly this size.
+    let exact = match cmd.num('f').unwrap_or(32) {
+        bpp @ (24 | 32) => {
+            let (w, h) = (cmd.num('s').unwrap_or(0), cmd.num('v').unwrap_or(0));
+            if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+                None
+            } else {
+                (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul((bpp / 8) as usize))
+            }
+        }
+        _ => None,
+    };
     let bytes = if cmd.char('o', ' ') == 'z' {
         use std::io::Read;
+        if exact.is_some_and(|n| n > budget) {
+            return Err(DATA_TOO_LARGE.into());
+        }
         let mut out = Vec::new();
-        // The inflated size is bounded by the same budget as the raw read: a small stream that
-        // inflates past it stops one byte over and is refused (no zip bomb).
+        // The inflated size is bounded by the same budget as the raw read (and by what the pixels
+        // need): a small stream that inflates past it stops one byte over and is refused (no zip
+        // bomb).
+        let limit = exact.unwrap_or(budget) as u64;
         flate2::read::ZlibDecoder::new(bytes.as_slice())
-            .take(budget as u64 + 1)
+            .take(limit + 1)
             .read_to_end(&mut out)
             .map_err(|e| inflate_error(if e.kind() == std::io::ErrorKind::UnexpectedEof { "Z_BUF_ERROR" } else { "Z_DATA_ERROR" }))?;
         if bytes.is_empty() {
             return Err(inflate_error("Z_BUF_ERROR"));
         }
-        if out.len() > budget {
-            return Err(DATA_TOO_LARGE.into());
+        if out.len() as u64 > limit {
+            // More than the exact buffer holds is kitty's Z_BUF_ERROR; PNG data has only the budget.
+            return Err(if exact.is_some() { inflate_error("Z_BUF_ERROR") } else { DATA_TOO_LARGE.into() });
+        }
+        if exact.is_some_and(|n| out.len() != n) {
+            return Err("EINVAL:Image data size post inflation does not match expected size".into());
         }
         out
     } else {
@@ -563,8 +585,16 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
         100 => {
             // Fixed string so decoder errors from untrusted bytes never echo to PTY input.
             // Fixed texts: kitty's for data that is no PNG at all, ours for one that will not decode.
-            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            // libpng's replies: too short to hold a signature, a wrong start, a changed line ending.
+            const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+            if bytes.len() < 8 {
+                return Err("EBADPNG:PNG data is truncated: not enough bytes to satisfy read request".into());
+            }
+            if bytes[..4] != SIGNATURE[..4] {
                 return Err("EBADPNG:Not a PNG file".into());
+            }
+            if bytes[4..8] != SIGNATURE[4..] {
+                return Err("EBADPNG:PNG file corrupted by ASCII conversion".into());
             }
             let d = crate::images::decode(&bytes).map_err(|_| "EBADPNG:Failed to decode image")?;
             let f = d.frames.into_iter().next().ok_or("EBADPNG:No frames")?;
@@ -577,6 +607,10 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
             }
             let px = (bpp / 8) as usize;
             let need = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(px)).ok_or("EINVAL:Bad image size")?;
+            if bytes.len() < need && cmd.char('t', 'd') != 'd' {
+                // How much a file held is not told to the program, which may not be allowed to learn it.
+                return Err(bad_file());
+            }
             if bytes.len() != need {
                 return Err("EINVAL:The data does not match the image size".into());
             }
@@ -2072,15 +2106,23 @@ mod tests {
     #[test]
     fn too_little_data_after_the_offset_is_a_read_failure() {
         let td = TempDir::new("ksl");
-        let path = plain(&td, "both", &[pixels(0, 0, 255), pixels(255, 0, 0)].concat());
-        for keys in ["O=24", "O=32", "S=8", "O=16,S=8", "O=4294967295", "O=4294967295,S=4294967295"] {
+        let both = [pixels(0, 0, 255), pixels(255, 0, 0)].concat();
+        for medium in ["f", "t"] {
+            for keys in ["O=24", "O=32", "S=8", "O=16,S=8", "O=4294967295", "O=4294967295,S=4294967295"] {
+                let name = if medium == "t" { marked(&td, "both", &both) } else { plain(&td, "both", &both) };
+                let mut s = Screen::new(20, 6);
+                assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,{keys}"), name.as_bytes()), READ_FAILED_1, "t={medium} {keys}");
+            }
+            // A file shorter than the image needs is the same failure.
+            let name = if medium == "t" { marked(&td, "short", b"abc") } else { plain(&td, "short", b"abc") };
             let mut s = Screen::new(20, 6);
-            assert_eq!(send(&mut s, &format!("a=t,t=f,f=32,s=2,v=2,i=1,{keys}"), path.as_bytes()), READ_FAILED_1, "{keys}");
+            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1"), name.as_bytes()), READ_FAILED_1, "t={medium} short");
+            // A size past the end reads to the end.
+            let name = if medium == "t" { marked(&td, "both2", &both) } else { plain(&td, "both2", &both) };
+            let mut s = Screen::new(20, 6);
+            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,O=16,S=4294967295"), name.as_bytes()), OK_1, "t={medium}");
+            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
         }
-        // A size past the end reads to the end.
-        let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1,O=16,S=4294967295", path.as_bytes()), OK_1);
-        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
     }
 
     #[test]
@@ -2103,20 +2145,59 @@ mod tests {
         let td = TempDir::new("kzb");
         // A few dozen bytes of zlib that hold far more than the budget (a zip bomb).
         let bomb = zlib(&vec![0u8; 1 << 20]);
-        assert!(bomb.len() < 4096);
+        assert!(bomb.len() < 2048);
+        let quota = "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\";
+        let too_big = "\x1b_Gi=1;EINVAL:Failed to inflate image data with error: Z_BUF_ERROR\x1b\\";
         for medium in ["f", "t"] {
             let name = if medium == "t" { marked(&td, "bomb", &bomb) } else { plain(&td, "bomb", &bomb) };
+            // Plain pixels inflate into a buffer of exactly their size: more is kitty's Z_BUF_ERROR.
             let mut s = Screen::new(20, 6);
-            s.kitty.budget = 1024;
+            s.kitty.budget = 4096;
             let reply = send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,o=z"), name.as_bytes());
-            let expected = if medium == "f" { READ_FAILED_1 } else { "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\" };
-            assert_eq!(reply, expected, "t={medium}");
+            assert_eq!(reply, if medium == "f" { READ_FAILED_1 } else { too_big }, "t={medium}");
             assert!(stored(&s, 1).is_none(), "nothing past the budget is kept");
+            // PNG data has only the budget as its bound.
+            let mut s = Screen::new(20, 6);
+            s.kitty.budget = 4096;
+            let name = if medium == "t" { marked(&td, "bomb2", &bomb) } else { name };
+            let reply = send(&mut s, &format!("a=q,t={medium},f=100,i=1,o=z"), name.as_bytes());
+            assert_eq!(reply, if medium == "f" { READ_FAILED_1 } else { quota }, "png t={medium}");
+            // Pixels that need more than the budget are refused before anything is inflated.
+            let mut s = Screen::new(20, 6);
+            s.kitty.budget = 4096;
+            let name = if medium == "t" { marked(&td, "bomb3", &bomb) } else { name_of(&td, "bomb") };
+            let reply = send(&mut s, &format!("a=q,t={medium},f=32,s=100,v=100,i=1,o=z"), name.as_bytes());
+            assert_eq!(reply, if medium == "f" { READ_FAILED_1 } else { quota }, "big t={medium}");
         }
         // The same stream sent directly is bounded the same way.
         let mut s = Screen::new(20, 6);
-        s.kitty.budget = 1024;
-        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=1,o=z", &bomb), "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\");
+        s.kitty.budget = 4096;
+        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=1,o=z", &bomb), too_big);
+        assert_eq!(send(&mut s, "a=t,f=100,i=1,o=z", &bomb), quota);
+    }
+
+    fn name_of(td: &TempDir, name: &str) -> String {
+        td.file(name).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn inflated_data_of_the_wrong_size_gets_kittys_texts() {
+        let mut s = Screen::new(20, 6);
+        let more = zlib(&[pixels(1, 2, 3), vec![0; 4]].concat());
+        let less = zlib(&pixels(1, 2, 3)[..12]);
+        assert_eq!(send(&mut s, "a=q,f=32,s=2,v=2,i=1,o=z", &more), "\x1b_Gi=1;EINVAL:Failed to inflate image data with error: Z_BUF_ERROR\x1b\\");
+        assert_eq!(send(&mut s, "a=q,f=32,s=2,v=2,i=1,o=z", &less), "\x1b_Gi=1;EINVAL:Image data size post inflation does not match expected size\x1b\\");
+        assert_eq!(send(&mut s, "a=q,f=32,s=2,v=2,i=1,o=z", &zlib(&pixels(1, 2, 3))), OK_1);
+    }
+
+    #[test]
+    fn png_signature_problems_get_libpngs_texts() {
+        let mut s = Screen::new(20, 6);
+        let reply = |s: &mut Screen, data: &[u8]| send(s, "a=q,f=100,i=1", data);
+        assert_eq!(reply(&mut s, b"\x89PNG"), "\x1b_Gi=1;EBADPNG:PNG data is truncated: not enough bytes to satisfy read request\x1b\\");
+        assert_eq!(reply(&mut s, b""), "\x1b_Gi=1;EBADPNG:PNG data is truncated: not enough bytes to satisfy read request\x1b\\");
+        assert_eq!(reply(&mut s, b"0123456789abcdef"), "\x1b_Gi=1;EBADPNG:Not a PNG file\x1b\\");
+        assert_eq!(reply(&mut s, b"\x89PNG\n\x1a\r\n0000"), "\x1b_Gi=1;EBADPNG:PNG file corrupted by ASCII conversion\x1b\\");
     }
 
     #[test]
@@ -2124,7 +2205,7 @@ mod tests {
         let td = TempDir::new("ktr");
         let short = marked(&td, "bad", b"abc");
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1", short.as_bytes()), "\x1b_Gi=1;EINVAL:The data does not match the image size\x1b\\");
+        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1", short.as_bytes()), READ_FAILED_1);
         assert!(!std::path::Path::new(&short).exists(), "an opened temporary file is deleted whatever its data");
         // A name that is not a regular file is never deleted.
         let dir = td.file("tty-graphics-protocol-dir");
@@ -2198,5 +2279,115 @@ mod tests {
         let mut s = Screen::new(20, 6);
         assert_eq!(send(&mut s, "a=q,t=t,f=32,s=1,v=1,i=1", fifo.to_string_lossy().as_bytes()), READ_FAILED_1);
         assert!(fifo.exists());
+    }
+
+    /// Runs `body` on its own thread (the test hooks are per thread) and fails instead of hanging
+    /// when it does not finish; `release` unblocks a reader stuck on a pipe.
+    #[cfg(unix)]
+    fn bounded(what: &str, release: impl FnOnce(), body: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            body();
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+            release();
+            let _ = h.join();
+            panic!("{what} blocked");
+        }
+        h.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_replaced_by_a_fifo_after_the_checks_is_refused_without_waiting() {
+        for medium in ["f", "t"] {
+            let td = TempDir::new("kfi");
+            let path = if medium == "t" { marked(&td, "swapped", &pixels(255, 0, 0)) } else { plain(&td, "swapped.rgba", &pixels(255, 0, 0)) };
+            let (p1, p2) = (path.clone(), path.clone());
+            bounded(
+                "reading a pipe swapped in",
+                || {
+                    // Opening the pipe for writing ends a reader's wait.
+                    let _ = std::fs::OpenOptions::new().write(true).custom_flags_nonblock().open(&p2);
+                },
+                move || {
+                    let swap = p1.clone();
+                    let _h = Hooks::will(move |_| {
+                        std::fs::remove_file(&swap).unwrap();
+                        let name = std::ffi::CString::new(swap.as_bytes()).unwrap();
+                        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+                    });
+                    let mut s = Screen::new(20, 6);
+                    assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1"), p1.as_bytes()), READ_FAILED_1);
+                    assert!(stored(&s, 1).is_none());
+                },
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    trait NonBlockingOpen {
+        fn custom_flags_nonblock(&mut self) -> &mut Self;
+    }
+    #[cfg(unix)]
+    impl NonBlockingOpen for std::fs::OpenOptions {
+        fn custom_flags_nonblock(&mut self) -> &mut Self {
+            use std::os::unix::fs::OpenOptionsExt;
+            self.custom_flags(libc::O_NONBLOCK)
+        }
+    }
+
+    /// A folder `a/.ssh` holding the denied picture, a folder `b` holding an allowed one, and the
+    /// path of the allowed picture, all under a canonical temp folder.
+    #[cfg(unix)]
+    fn ssh_swap_setup(td: &TempDir) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = std::fs::canonicalize(td.path()).unwrap();
+        let denied = root.join("a/.ssh");
+        std::fs::create_dir_all(&denied).unwrap();
+        let denied_file = denied.join("img.rgba");
+        std::fs::write(&denied_file, pixels(0, 0, 255)).unwrap();
+        let allowed = root.join("b");
+        std::fs::create_dir(&allowed).unwrap();
+        let path = allowed.join("img.rgba");
+        std::fs::write(&path, pixels(0, 0, 255)).unwrap();
+        (root, allowed, denied_file, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_swapped_for_a_link_to_a_denied_place_is_refused() {
+        let td = TempDir::new("kds");
+        let (root, allowed, _denied_file, path) = ssh_swap_setup(&td);
+        // After the checks, the folder becomes a link to the .ssh folder.
+        let _h = Hooks::will(move |_| {
+            std::fs::rename(&allowed, root.join("b-moved")).unwrap();
+            std::os::unix::fs::symlink("a/.ssh", &allowed).unwrap();
+        });
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert!(stored(&s, 1).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_opened_in_a_denied_place_is_refused_when_its_name_looks_allowed_again() {
+        let td = TempDir::new("kdh");
+        let (root, allowed, denied_file, path) = ssh_swap_setup(&td);
+        let (a2, p2) = (allowed.clone(), path.clone());
+        // Opened through the link; then the name is put back as a real folder holding a hard link
+        // to the denied file, so the name resolves to an allowed place and names the opened file.
+        let _h = Hooks::will(move |_| {
+            std::fs::rename(&allowed, root.join("b-moved")).unwrap();
+            std::os::unix::fs::symlink("a/.ssh", &allowed).unwrap();
+        })
+        .did(move |_| {
+            std::fs::remove_file(&a2).unwrap();
+            std::fs::create_dir(&a2).unwrap();
+            std::fs::hard_link(&denied_file, &p2).unwrap();
+        });
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert!(stored(&s, 1).is_none());
     }
 }

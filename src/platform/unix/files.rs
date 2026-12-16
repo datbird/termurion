@@ -180,18 +180,6 @@ pub fn watch_tree(_dir: &LocalPath, _filter: u32) -> Option<*mut std::ffi::c_voi
     None
 }
 
-/// The device and inode of an entry.
-pub fn entry_id(m: &std::fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    (m.dev(), m.ino())
-}
-
-/// Unix metadata already holds the id; nothing to add.
-pub fn fill_id_of_path(_st: &mut crate::localfs::Stat, _p: &LocalPath, _follow: bool) {}
-
-/// Unix metadata already holds the id; nothing to add.
-pub fn fill_id_of_file(_st: &mut crate::localfs::Stat, _f: &File) {}
-
 pub fn entry_is_reparse(m: &std::fs::Metadata) -> bool {
     m.file_type().is_symlink()
 }

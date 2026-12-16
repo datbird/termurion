@@ -242,25 +242,23 @@ pub struct Stat {
     pub readonly: bool,
     /// The hidden attribute (Windows); a leading dot is the caller's rule.
     pub hidden: bool,
-    /// The volume and file id of a local entry, so two looks at a path can tell whether they met the
-    /// same file (Unix `st_dev` and `st_ino`; Windows the volume serial number and the 64 bit file
-    /// index). Both 0 when the system could not say; every `Stat` here comes from a local entry.
-    pub dev: u64,
-    pub ino: u64,
+}
+
+/// Which file an entry is: the volume and the file's id on it. Two looks at a path that give the same
+/// `FileId` met the same file. Asked only where that matters (a stat stays cheap on Windows, where
+/// the id needs a handle): see `file_id` and `file_id_of`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    pub volume: u64,
+    pub file: u128,
 }
 
 impl Stat {
-    /// The id of the entry, None when it is unknown (both 0).
-    pub fn id(&self) -> Option<(u64, u64)> {
-        (self.dev != 0 || self.ino != 0).then_some((self.dev, self.ino))
-    }
-
     fn of(m: &std::fs::Metadata) -> Stat {
         let t = m.file_type();
         let reparse = crate::platform::files::entry_is_reparse(m);
         let hidden = crate::platform::files::entry_is_hidden(m);
-        let (dev, ino) = crate::platform::files::entry_id(m);
-        Stat { is_dir: t.is_dir(), is_file: t.is_file(), is_link: t.is_symlink(), is_reparse: reparse || t.is_symlink(), len: m.len(), modified: m.modified().ok(), readonly: m.permissions().readonly(), hidden, dev, ino }
+        Stat { is_dir: t.is_dir(), is_file: t.is_file(), is_link: t.is_symlink(), is_reparse: reparse || t.is_symlink(), len: m.len(), modified: m.modified().ok(), readonly: m.permissions().readonly(), hidden }
     }
 }
 
@@ -278,9 +276,7 @@ pub fn exists(p: &LocalPath) -> bool {
 
 /// What the path leads to (a link is followed; its target was judged with it).
 pub fn stat(p: &LocalPath) -> io::Result<Stat> {
-    let mut st = std::fs::metadata(&p.0).map(|m| Stat::of(&m))?;
-    crate::platform::files::fill_id_of_path(&mut st, p, true);
-    Ok(st)
+    std::fs::metadata(&p.0).map(|m| Stat::of(&m))
 }
 
 /// The names of a judged folder's entries and whether each is a real folder (a link or reparse point
@@ -300,16 +296,37 @@ pub fn list_dir(p: &LocalPath, limit: usize) -> io::Result<Vec<(String, bool)>> 
 
 /// The entry itself (a link is not followed).
 pub fn lstat(p: &LocalPath) -> io::Result<Stat> {
-    let mut st = std::fs::symlink_metadata(&p.0).map(|m| Stat::of(&m))?;
-    crate::platform::files::fill_id_of_path(&mut st, p, false);
-    Ok(st)
+    std::fs::symlink_metadata(&p.0).map(|m| Stat::of(&m))
 }
 
 /// An open file's own facts (no path is touched).
 pub fn file_stat(f: &File) -> io::Result<Stat> {
-    let mut st = f.metadata().map(|m| Stat::of(&m))?;
-    crate::platform::files::fill_id_of_file(&mut st, f);
-    Ok(st)
+    f.metadata().map(|m| Stat::of(&m))
+}
+
+/// The id of the entry a judged path leads to (a link is followed when `follow`, else the link
+/// itself). None when the system cannot say; a caller that compares ids refuses then.
+pub fn file_id(p: &LocalPath, follow: bool) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = if follow { std::fs::metadata(&p.0) } else { std::fs::symlink_metadata(&p.0) }.ok()?;
+        Some(FileId { volume: m.dev(), file: u128::from(m.ino()) })
+    }
+    #[cfg(not(unix))]
+    crate::platform::files::id_of_path(p, follow)
+}
+
+/// The id of an open file, comparable with `file_id` of the path it was opened from.
+pub fn file_id_of(f: &File) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = f.metadata().ok()?;
+        Some(FileId { volume: m.dev(), file: u128::from(m.ino()) })
+    }
+    #[cfg(not(unix))]
+    crate::platform::files::id_of_file(f)
 }
 
 pub fn open(p: &LocalPath) -> io::Result<File> {
@@ -469,26 +486,25 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn stat_ids_tell_files_apart_and_agree_with_the_open_handle() {
+    fn file_ids_tell_files_apart_and_agree_with_the_open_handle() {
         let td = crate::test_tmp::TempDir::new("lfid");
         let (a, b) = (td.file("a"), td.file("b"));
         std::fs::write(&a, "1").unwrap();
         std::fs::write(&b, "2").unwrap();
         let (ja, jb) = (LocalPath::judge(&a).unwrap(), LocalPath::judge(&b).unwrap());
-        let (sa, sb) = (stat(&ja).unwrap(), stat(&jb).unwrap());
-        assert!(sa.id().is_some() && sb.id().is_some(), "a local file has an id");
-        assert_ne!(sa.id(), sb.id(), "two files differ");
+        let (ia, ib) = (file_id(&ja, true).unwrap(), file_id(&jb, true).unwrap());
+        assert_ne!(ia, ib, "two files differ");
         // The id of a name and of the handle opened from it are the same, so they compare like for like.
         let f = open(&ja).unwrap();
-        assert_eq!(file_stat(&f).unwrap().id(), sa.id());
-        assert_eq!(lstat(&ja).unwrap().id(), sa.id());
+        assert_eq!(file_id_of(&f), Some(ia));
+        assert_eq!(file_id(&ja, false), Some(ia));
         // A folder has an id too, and it is not a file's.
-        let d = stat(&LocalPath::judge(td.path()).unwrap()).unwrap();
-        assert!(d.id().is_some() && d.id() != sa.id());
+        let d = file_id(&LocalPath::judge(td.path()).unwrap(), true).unwrap();
+        assert_ne!(d, ia);
         // The same name holding another file has another id.
-        let kept = open(&ja).unwrap();
         std::fs::rename(&b, &a).unwrap();
-        assert_ne!(stat(&ja).unwrap().id(), file_stat(&kept).unwrap().id());
+        assert_ne!(file_id(&ja, true), file_id_of(&f));
+        assert_eq!(file_id(&ja, true), Some(ib));
     }
 
     #[test]
