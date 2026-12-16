@@ -38,6 +38,8 @@ struct ImageMeta {
     number: Option<u32>,
     seq: u64,
     uid: u64,
+    /// Sent with neither an id nor a number: no later command can name it.
+    idless: bool,
 }
 
 /// A Kitty Unicode placeholder virtual placement (`U=1`).
@@ -76,6 +78,23 @@ pub struct Kitty {
     /// The first chunk's command and accumulated data while `m=1` chunks arrive.
     pub pending: Option<Pending>,
     meta: HashMap<u32, ImageMeta>,
+    /// Bytes of pixels in `images`, kept as a running total.
+    held: usize,
+    /// How many direct placements each image has.
+    placed: HashMap<u32, u32>,
+    /// Id-less images with no direct placement: freed when the next transmission starts.
+    idless_free: std::collections::HashSet<u32>,
+    /// Images whose data a transmission under their id deleted when it started: the number and
+    /// sequence they keep if the new data loads. A put names them as unable to load.
+    unloaded: HashMap<u32, (Option<u32>, u64)>,
+    /// A placement's image id and placement id by its store id; kept for a covered parent too.
+    store_pair: HashMap<u32, (u32, u32)>,
+    /// The newest placement (store id) of an image and nonzero placement id.
+    by_pair: HashMap<(u32, u32), u32>,
+    /// Placements another image was drawn over; they leave without taking their children.
+    covered: std::collections::HashSet<u32>,
+    /// The parent of the placement being made: drawing over it must not make it forgotten for good.
+    pinned: Option<u32>,
     next_id: u32,
     arrivals: u64,
     seq: u64,
@@ -93,6 +112,14 @@ impl Default for Kitty {
             virtual_placements: Vec::new(),
             pending: None,
             meta: HashMap::new(),
+            held: 0,
+            placed: HashMap::new(),
+            idless_free: Default::default(),
+            unloaded: HashMap::new(),
+            store_pair: HashMap::new(),
+            by_pair: HashMap::new(),
+            covered: Default::default(),
+            pinned: None,
             next_id: 0,
             arrivals: 0,
             seq: 0,
@@ -102,6 +129,67 @@ impl Default for Kitty {
 }
 
 impl Kitty {
+    /// Records a placement of image `img` shown by bitmap `store`.
+    fn add_placement(&mut self, img: u32, pid: u32, store: u32) {
+        self.placements.push((img, pid, store));
+        *self.placed.entry(img).or_insert(0) += 1;
+        self.idless_free.remove(&img);
+        self.store_pair.insert(store, (img, pid));
+        if pid != 0 {
+            self.by_pair.insert((img, pid), store);
+        }
+    }
+
+    /// Forgets the placements with these store ids. Children keep their parent id; a parent
+    /// that still has a child stays in `store_pair` so cycle checks can walk through it.
+    fn remove_placements(&mut self, gone: &std::collections::HashSet<u32>) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut freed = Vec::new();
+        self.placements.retain(|p| {
+            if gone.contains(&p.2) {
+                freed.push(p.0);
+                false
+            } else {
+                true
+            }
+        });
+        for img in freed {
+            if let Some(n) = self.placed.get_mut(&img) {
+                *n -= 1;
+                if *n == 0 {
+                    self.placed.remove(&img);
+                    if self.meta.get(&img).is_some_and(|m| m.idless) {
+                        self.idless_free.insert(img);
+                    }
+                }
+            }
+        }
+        self.placement_parents.retain(|child, _| !gone.contains(child));
+        self.by_pair.retain(|_, store| !gone.contains(store));
+        let mut parents: std::collections::HashSet<u32> = self.placement_parents.values().copied().collect();
+        parents.extend(self.pinned);
+        self.store_pair.retain(|store, _| !gone.contains(store) || parents.contains(store));
+        self.covered.retain(|store| !gone.contains(store));
+    }
+
+    /// Notes that another image was drawn over the placement shown by bitmap `store`.
+    pub(crate) fn note_covered(&mut self, store: u32) {
+        if self.store_pair.contains_key(&store) {
+            self.covered.insert(store);
+        }
+    }
+
+    /// Frees the stored picture under `id`. Its placements are the caller's business.
+    fn free_image(&mut self, id: u32) {
+        if let Some(img) = self.images.remove(&id) {
+            self.held -= img.2.len();
+        }
+        self.meta.remove(&id);
+        self.idless_free.remove(&id);
+    }
+
     /// Marks `id` as most recently displayed so it outlives older unused images.
     pub fn touch(&mut self, id: u32) {
         if let Some(entry) = self.images.get_mut(&id) {
@@ -715,15 +803,7 @@ impl Screen {
         let result = match cmd.char('a', 't') {
             'q' => decode_data(&cmd, predecoded, self.kitty.budget).map(|_| ()),
             a @ ('t' | 'T') => match decode_data(&cmd, predecoded, self.kitty.budget) {
-                Err(e) => {
-                    // The transmission replaced the old image when it started, even though it failed.
-                    if let Some(id) = nonzero_id(&cmd) {
-                        self.kitty.images.remove(&id);
-                        self.kitty.meta.remove(&id);
-                        sync_numbers(&mut self.kitty);
-                    }
-                    Err(e)
-                }
+                Err(e) => Err(e),
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
                     resolved_id = Some(id);
@@ -738,17 +818,37 @@ impl Screen {
         self.kitty_reply(&cmd, result, resolved_id);
     }
 
-    /// kitty frees an image's placements as a transmission under its id starts, whether or not
-    /// the new data then loads, so the old and the new bitmap are never held together. A query
-    /// changes nothing.
+    /// What kitty does when a transmission starts (a whole command, or the first chunk): it
+    /// frees the id-less images nothing shows, forgets what earlier retransmissions deleted,
+    /// and, unless this is a query, deletes the image under the transmission's id with all its
+    /// placements, whether or not the new data then loads.
     fn kitty_start_transmit(&mut self, cmd: &Command) {
-        if !matches!(cmd.char('a', 't'), 't' | 'T') {
+        let action = cmd.char('a', 't');
+        if !matches!(action, 't' | 'T' | 'q') {
+            return;
+        }
+        if !self.kitty.idless_free.is_empty() {
+            let virt: std::collections::HashSet<u32> = self.kitty.virtual_placements.iter().map(|v| v.image_id).collect();
+            let stale: Vec<u32> = self.kitty.idless_free.iter().copied().filter(|i| !virt.contains(i)).collect();
+            for i in &stale {
+                self.kitty.free_image(*i);
+            }
+            if !stale.is_empty() {
+                sync_numbers(&mut self.kitty);
+            }
+        }
+        self.kitty.unloaded.clear();
+        if action == 'q' {
             return;
         }
         if let Some(id) = nonzero_id(cmd)
+            && let Some(m) = self.kitty.meta.get(&id).cloned()
             && self.kitty.images.contains_key(&id)
         {
             self.kitty_drop_images(&[id]);
+            self.kitty.free_image(id);
+            self.kitty.unloaded.insert(id, (m.number, m.seq));
+            sync_numbers(&mut self.kitty);
         }
     }
 
@@ -769,11 +869,12 @@ impl Screen {
         let id_val = id_key.unwrap_or(0);
         let num_val = num_key.unwrap_or(0);
         let Some(id) = self.kitty_id(cmd).filter(|id| self.kitty.images.contains_key(id)) else {
-            self.kitty_reply(
-                cmd,
-                Err(format!("ENOENT:Put command refers to non-existent image with id: {id_val} and number: {num_val}")),
-                None,
-            );
+            let err = if id_key.is_some_and(|i| self.kitty.unloaded.contains_key(&i)) {
+                format!("ENOENT:Put command refers to image with id: {id_val} that could not load its data")
+            } else {
+                format!("ENOENT:Put command refers to non-existent image with id: {id_val} and number: {num_val}")
+            };
+            self.kitty_reply(cmd, Err(err), None);
             return;
         };
         let res = self.kitty_display(id, cmd);
@@ -821,34 +922,64 @@ impl Screen {
             None => {
                 loop {
                     k.next_id = k.next_id.wrapping_add(1).max(1 << 31);
-                    if k.next_id != 0 && !k.images.contains_key(&k.next_id) {
+                    if k.next_id != 0 && !k.images.contains_key(&k.next_id) && !k.unloaded.contains_key(&k.next_id) {
                         break;
                     }
                 }
                 k.next_id
             }
         };
+        // A retransmission deleted the old image when it started and kept its number and place.
+        let before = k.unloaded.remove(&id);
         let prev = k.meta.get(&id).cloned();
         let had_image = k.images.contains_key(&id);
-        let kept_num = num.or_else(|| prev.as_ref().filter(|_| had_image).and_then(|m| m.number));
-        let seq = if let Some(p) = prev.filter(|_| had_image) {
+        let kept_num = num
+            .or_else(|| before.and_then(|b| b.0))
+            .or_else(|| prev.as_ref().filter(|_| had_image).and_then(|m| m.number));
+        let seq = if let Some(b) = before {
+            b.1
+        } else if let Some(p) = prev.filter(|_| had_image) {
             p.seq
         } else {
             k.seq += 1;
             k.seq
         };
+        let idless = nonzero_id(cmd).is_none() && num.is_none();
+        k.free_image(id);
         k.arrivals += 1;
+        k.held += px.len();
         k.images.insert(id, (w, h, std::sync::Arc::new(px), k.arrivals));
-        k.meta.insert(id, ImageMeta { number: kept_num, seq, uid: crate::images::next_uid() });
-        let mut gone_images = Vec::new();
-        let mut held: usize = k.images.values().map(|i| i.2.len()).sum();
-        while held > k.budget {
-            let Some(oldest) = k.images.iter().min_by_key(|(_, i)| i.3).map(|(id, _)| *id) else { break };
-            if let Some(img) = k.images.remove(&oldest) {
-                held -= img.2.len();
+        k.meta.insert(id, ImageMeta { number: kept_num, seq, uid: crate::images::next_uid(), idless });
+        if idless && !k.placed.contains_key(&id) {
+            k.idless_free.insert(id);
+        }
+        let mut gone_images: Vec<u32> = Vec::new();
+        if k.held > k.budget {
+            // As kitty does over its quota, images with no placement go first, even ones with an id.
+            let virt: std::collections::HashSet<u32> = k.virtual_placements.iter().map(|v| v.image_id).collect();
+            let mut free: Vec<(u64, u32)> = k
+                .images
+                .iter()
+                .filter(|(i, _)| **i != id && !k.placed.contains_key(i) && !virt.contains(i))
+                .map(|(i, img)| (img.3, *i))
+                .collect();
+            free.sort_unstable();
+            for (_, i) in free {
+                k.free_image(i);
+                gone_images.push(i);
             }
-            k.meta.remove(&oldest);
-            gone_images.push(oldest);
+            // Then the least recently displayed, oldest first, until the rest fits.
+            if k.held > k.budget {
+                let mut rest: Vec<(u64, u32)> = k.images.iter().filter(|(i, _)| **i != id).map(|(i, img)| (img.3, *i)).collect();
+                rest.sort_unstable();
+                for (_, i) in rest {
+                    if k.held <= k.budget {
+                        break;
+                    }
+                    k.free_image(i);
+                    gone_images.push(i);
+                }
+            }
         }
         if !gone_images.is_empty() || kept_num.is_some() {
             sync_numbers(k);
@@ -868,7 +999,7 @@ impl Screen {
         let mut cur = start_parent;
         // Chains are bounded when they are made; the cap only guards against a damaged table.
         for _ in 0..=MAX_PARENT_DEPTH + 1 {
-            if self.kitty.placements.iter().any(|pl| pl.2 == cur && (pl.0, pl.1) == target) {
+            if self.kitty.store_pair.get(&cur) == Some(&target) {
                 return true;
             }
             let Some(&next) = self.kitty.placement_parents.get(&cur) else { break };
@@ -890,16 +1021,13 @@ impl Screen {
         }
     }
 
-    /// Removes the placements with these store ids and every placement relative to them, on
-    /// an explicit stack so a long chain or a wide fan cannot run the stack out. Returns
-    /// whether any went. Leaves the unused bitmaps to `prune_images`.
-    fn kitty_drop_stores(&mut self, first: impl IntoIterator<Item = u32>) -> bool {
-        use alacritty_terminal::grid::Dimensions;
-        use alacritty_terminal::index::{Column, Line};
+    /// These store ids and every placement relative to them, found on an explicit stack so a
+    /// long chain or a wide fan cannot run the stack out.
+    fn kitty_with_dependents(&self, first: impl IntoIterator<Item = u32>) -> std::collections::HashSet<u32> {
         let mut gone: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut stack: Vec<u32> = first.into_iter().collect();
         if stack.is_empty() {
-            return false;
+            return gone;
         }
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         for (&child, &parent) in &self.kitty.placement_parents {
@@ -912,42 +1040,52 @@ impl Screen {
                 stack.extend(kids.iter().copied());
             }
         }
-        let had = self.kitty.placements.iter().any(|p| gone.contains(&p.2));
-        let grid = self.term_mut().grid_mut();
-        let top = -(grid.history_size() as i32);
-        for l in top..grid.screen_lines() as i32 {
-            for c in 0..grid.columns() {
-                let cell = &mut grid[Line(l)][Column(c)];
-                if cell.image().is_some_and(|t| gone.contains(&t.image)) {
-                    cell.set_image(None);
-                }
-            }
+        gone
+    }
+
+    /// Removes the placements with these store ids and every placement relative to them, clears
+    /// their tiles (any screen, folded rows too) and lets go of bitmaps nothing shows. Returns
+    /// whether any placement went.
+    fn kitty_drop_stores(&mut self, first: impl IntoIterator<Item = u32>) -> bool {
+        let gone = self.kitty_with_dependents(first);
+        if gone.is_empty() {
+            return false;
         }
-        self.kitty.placements.retain(|p| !gone.contains(&p.2));
-        self.kitty.placement_parents.retain(|sid, parent| !gone.contains(sid) && !gone.contains(parent));
+        let had = self.kitty.placements.iter().any(|p| gone.contains(&p.2));
+        self.kitty.remove_placements(&gone);
+        self.prune_clearing(Some(gone));
         had
     }
 
     /// Removes every placement of these kitty images (direct and virtual), and what hangs off them.
     fn kitty_drop_images(&mut self, ids: &[u32]) {
+        let ids: std::collections::HashSet<u32> = ids.iter().copied().collect();
         self.kitty.virtual_placements.retain(|vp| !ids.contains(&vp.image_id));
         let stores: Vec<u32> = self.kitty.placements.iter().filter(|p| ids.contains(&p.0)).map(|p| p.2).collect();
-        if self.kitty_drop_stores(stores) {
-            self.prune_images();
-        }
+        self.kitty_drop_stores(stores);
     }
 
-    /// Forgets placements whose bitmaps are gone because their rows left the scrollback. A
-    /// placement covered by a newer one is gone the same way and goes too; relatives that still
-    /// show stay, and go by themselves when their own rows leave.
-    pub(crate) fn kitty_forget_gone_placements(&mut self) {
+    /// Forgets placements whose bitmaps are gone: their rows left the scrollback, or another
+    /// image was drawn over them. As in iTerm2, the placements relative to one that scrolled
+    /// out go with it (their tiles are returned for clearing); one that was merely covered
+    /// leaves its children alone, since a child sits on its parent's cells by default.
+    pub(crate) fn kitty_forget_gone_placements(&mut self) -> Option<std::collections::HashSet<u32>> {
         if self.kitty.placements.is_empty() {
-            return;
+            return None;
         }
         let by_id = &self.images.by_id;
-        self.kitty.placements.retain(|p| by_id.contains_key(&p.2));
-        let live: std::collections::HashSet<u32> = self.kitty.placements.iter().map(|p| p.2).collect();
-        self.kitty.placement_parents.retain(|child, _| live.contains(child));
+        let dead: Vec<u32> = self.kitty.placements.iter().map(|p| p.2).filter(|sid| !by_id.contains_key(sid)).collect();
+        if dead.is_empty() {
+            return None;
+        }
+        let (covered, scrolled): (Vec<u32>, Vec<u32>) = dead.into_iter().partition(|sid| self.kitty.covered.contains(sid));
+        let mut gone = self.kitty_with_dependents(scrolled.iter().copied());
+        gone.extend(covered.iter().copied());
+        // Tiles to clear: relatives of the scrolled-out ones that were still showing.
+        let extra: std::collections::HashSet<u32> =
+            gone.iter().copied().filter(|sid| !covered.contains(sid) && by_id.contains_key(sid)).collect();
+        self.kitty.remove_placements(&gone);
+        (!extra.is_empty()).then_some(extra)
     }
 
     fn kitty_placement_origin(&self, store_id: u32) -> Option<(i32, usize)> {
@@ -995,13 +1133,19 @@ impl Screen {
             let (c, r) = crate::images::size_in_cells((sw, sh), dim(cols), dim(rows), keep, (cw as f32, ch as f32), grid, 0);
             let pid = cmd.num('p').unwrap_or(0);
             self.kitty.virtual_placements.retain(|vp| !(vp.image_id == id && vp.placement_id == pid));
+            // One placement per image and placement id: a virtual put replaces a direct one.
+            if pid != 0
+                && let Some(&old) = self.kitty.by_pair.get(&(id, pid))
+            {
+                self.kitty_drop_stores([old]);
+            }
             self.kitty.virtual_placements.push(VirtualPlacement { image_id: id, placement_id: pid, source: (x, y, sw, sh), cols: c, rows: r });
             let _ = self.term_mut();
             return Ok(());
         }
         let pid = cmd.num('p').unwrap_or(0);
         let parent = if let Some(p_img) = parent_image {
-            if !self.kitty.images.contains_key(&p_img) {
+            if !self.kitty.images.contains_key(&p_img) && !self.kitty.unloaded.contains_key(&p_img) {
                 return Err(format!("ENOPARENT:Put command refers to a parent image with id: {p_img} that does not exist"));
             }
             let Some(newest) = self.kitty.placements.iter().rev().find(|pl| pl.0 == p_img).copied() else {
@@ -1011,7 +1155,13 @@ impl Screen {
             let parent_pl = if req_pid == 0 {
                 newest
             } else {
-                let Some(matched) = self.kitty.placements.iter().rev().find(|pl| pl.0 == p_img && pl.1 == req_pid).copied() else {
+                let Some(matched) = self
+                    .kitty
+                    .by_pair
+                    .get(&(p_img, req_pid))
+                    .and_then(|sid| self.kitty.placements.iter().rev().find(|pl| pl.2 == *sid))
+                    .copied()
+                else {
                     return Err(format!(
                         "ENOPARENT:Put command refers to a parent image placement with id: {p_img} and placement id: {req_pid} that does not exist"
                     ));
@@ -1059,13 +1209,36 @@ impl Screen {
         let (c, r) = crate::images::size_in_cells((pw, ph), dim(cols), dim(rows), keep, (cw as f32, ch as f32), grid, col);
         let image = Image { width_px: pw, height_px: ph, cols: c, rows: r, frames: vec![Frame { rgba: pixels, delay_ms: 0 }], broken: false, keep_aspect: keep, uid: 0, filename: None, paused: None };
         let move_cursor = parent.is_none() && cmd.num('C') != Some(1);
+        // The placement this one replaces, found before drawing: drawing over it may already
+        // let it go.
+        let old = if pid != 0 { self.kitty.by_pair.get(&(id, pid)).copied() } else { None };
+        self.kitty.pinned = parent.map(|p| p.2);
         let store_id = self.place_image(image, move_cursor);
+        self.kitty.pinned = None;
         if parent.is_some() {
             self.term_mut().grid_mut().cursor.point = saved_cursor;
         }
-        self.kitty.placements.push((id, pid, store_id));
+        if store_id == 0 {
+            // Over the memory limit for pictures: nothing was placed, so nothing is recorded.
+            return Err(DATA_TOO_LARGE.into());
+        }
+        // One placement per image and placement id: the new one replaces the old, and the old
+        // one's children follow it.
+        self.kitty.virtual_placements.retain(|vp| !(pid != 0 && vp.image_id == id && vp.placement_id == pid));
+        self.kitty.add_placement(id, pid, store_id);
         if let Some(p_pl) = parent {
             self.kitty.placement_parents.insert(store_id, p_pl.2);
+        }
+        if let Some(old) = old {
+            for parent in self.kitty.placement_parents.values_mut() {
+                if *parent == old {
+                    *parent = store_id;
+                }
+            }
+            self.kitty.store_pair.remove(&old);
+            let gone = std::collections::HashSet::from([old]);
+            self.kitty.remove_placements(&gone);
+            self.prune_clearing(Some(gone));
         }
         Ok(())
     }
@@ -1138,7 +1311,6 @@ impl Screen {
         }
         if !gone.is_empty() {
             self.kitty_drop_stores(gone);
-            self.prune_images();
         }
         if free_images {
             match which {
@@ -1146,28 +1318,32 @@ impl Screen {
                     self.kitty.images.clear();
                     self.kitty.meta.clear();
                     self.kitty.numbers.clear();
+                    self.kitty.held = 0;
+                    self.kitty.idless_free.clear();
+                    self.kitty.unloaded.clear();
                 }
                 'i' | 'n' => {
-                    if let Some(id) = id
-                        && !self.kitty.placements.iter().any(|p| p.0 == id)
-                        && !self.kitty.virtual_placements.iter().any(|vp| vp.image_id == id)
-                    {
-                        self.kitty.images.remove(&id);
-                        self.kitty.meta.remove(&id);
-                        sync_numbers(&mut self.kitty);
+                    if let Some(id) = id {
+                        self.kitty.unloaded.remove(&id);
+                        if !self.kitty.placed.contains_key(&id) && !self.kitty.virtual_placements.iter().any(|vp| vp.image_id == id) {
+                            self.kitty.free_image(id);
+                            sync_numbers(&mut self.kitty);
+                        }
                     }
                 }
                 'r' => {
                     let (lo, hi) = (cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0));
-                    let active: std::collections::HashSet<u32> = self
+                    let virt: std::collections::HashSet<u32> = self.kitty.virtual_placements.iter().map(|vp| vp.image_id).collect();
+                    let doomed: Vec<u32> = self
                         .kitty
-                        .placements
-                        .iter()
-                        .map(|p| p.0)
-                        .chain(self.kitty.virtual_placements.iter().map(|vp| vp.image_id))
+                        .images
+                        .keys()
+                        .copied()
+                        .filter(|k| (lo..=hi).contains(k) && !self.kitty.placed.contains_key(k) && !virt.contains(k))
                         .collect();
-                    self.kitty.images.retain(|k, _| !(lo..=hi).contains(k) || active.contains(k));
-                    self.kitty.meta.retain(|k, _| self.kitty.images.contains_key(k));
+                    for k in doomed {
+                        self.kitty.free_image(k);
+                    }
                     sync_numbers(&mut self.kitty);
                 }
                 _ => {}
@@ -1197,7 +1373,7 @@ impl Screen {
                 continue;
             }
             if let Some(store_id) = self.images.by_id.iter().find(|(_, img)| img.uid == uid).map(|(id, _)| *id)
-                && let Some(kitty_id) = self.kitty.placements.iter().find(|p| p.2 == store_id).map(|p| p.0)
+                && let Some(kitty_id) = self.kitty.store_pair.get(&store_id).map(|p| p.0)
             {
                 self.kitty.touch(kitty_id);
             }
@@ -2126,7 +2302,7 @@ mod tests {
         // 10,000 more placements hang off the root of the chain.
         for k in 0..10_000u32 {
             let store = 1_000_000 + k;
-            s.kitty.placements.push((101, 100 + k, store));
+            s.kitty.add_placement(101, 100 + k, store);
             s.kitty.placement_parents.insert(store, root);
         }
         let s = on_small_stack(s, |s| {
@@ -2149,7 +2325,7 @@ mod tests {
         chain(&mut s, 9);
         let root = s.kitty.placements[0].2;
         for k in 0..10_000u32 {
-            s.kitty.placements.push((101, 100 + k, 1_000_000 + k));
+            s.kitty.add_placement(101, 100 + k, 1_000_000 + k);
             s.kitty.placement_parents.insert(1_000_000 + k, root);
         }
         let s = on_small_stack(s, |s| s.kitty(b"a=d,d=i,i=101,p=1,q=2"));
@@ -2231,6 +2407,175 @@ mod tests {
         assert!(s.kitty.placements.is_empty(), "{:?}", s.kitty.placements);
         assert!(s.kitty.placement_parents.is_empty());
         assert!(s.images.by_id.is_empty());
+    }
+
+    /// The running total of held bytes must equal the sum of the stored images.
+    fn total_is_exact(s: &Screen) {
+        assert_eq!(s.kitty.held, s.kitty.images.values().map(|i| i.2.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn unplaced_id_less_images_are_freed_and_the_total_is_exact() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        for _ in 0..3000 {
+            assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,q=2", &[1u8; 4]), "");
+        }
+        assert!(s.kitty.images.len() <= 1, "{}", s.kitty.images.len());
+        total_is_exact(&s);
+        // A placed one stays, and an image with an id is never taken for id-less.
+        assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,c=1,r=1,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=5,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,q=2", &[1u8; 4]), "");
+        assert_eq!(s.kitty.images.len(), 3, "the placed id-less one, image 5 and the newest");
+        total_is_exact(&s);
+        send(&mut s, "a=d,d=A,i=5,q=2", b"");
+        total_is_exact(&s);
+    }
+
+    #[test]
+    fn over_quota_images_without_placements_go_first() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.kitty.budget = 600;
+        let px = vec![1u8; 256];
+        assert_eq!(send(&mut s, "a=T,f=32,s=8,v=8,i=1,c=1,r=1,q=2", &px), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=8,v=8,i=2,q=2", &px), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=8,v=8,i=3,q=2", &px), "");
+        assert_eq!(s.kitty.images.len(), 2);
+        assert!(s.kitty.images.contains_key(&1), "the one with a placement stays");
+        assert_eq!(
+            send(&mut s, "a=p,i=2", b""),
+            "\x1b_Gi=2;ENOENT:Put command refers to non-existent image with id: 2 and number: 0\x1b\\"
+        );
+        total_is_exact(&s);
+    }
+
+    #[test]
+    fn a_retransmit_frees_the_old_data_when_it_starts() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=7,I=0,q=2", &[1u8; 100]), "");
+        s.kitty.budget = 150;
+        // The first chunk of a retransmit ends the old image: no old data, no old display.
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=7,m=1,q=2", &[2u8; 40]), "");
+        assert!(!s.kitty.images.contains_key(&7));
+        assert_eq!(s.kitty.held, 0);
+        assert_eq!(
+            send(&mut s, "a=p,i=7", b""),
+            "\x1b_Gi=7;ENOENT:Put command refers to image with id: 7 that could not load its data\x1b\\"
+        );
+        // A chunk refused for size leaves it deleted.
+        assert_eq!(send(&mut s, "m=0,q=1", &[2u8; 200]), "\x1b_Gi=7;EFBIG:Too much data\x1b\\".replace("q=1", ""));
+        assert!(!s.kitty.images.contains_key(&7));
+        // The next transmission to start forgets it.
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=8,q=2", &[1u8; 4]), "");
+        assert_eq!(
+            send(&mut s, "a=p,i=7", b""),
+            "\x1b_Gi=7;ENOENT:Put command refers to non-existent image with id: 7 and number: 0\x1b\\"
+        );
+        total_is_exact(&s);
+    }
+
+    #[test]
+    fn a_refused_or_failed_whole_retransmit_deletes_the_old_image() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.kitty.budget = 150;
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=7,q=2", &[1u8; 100]), "");
+        // 200 bytes decode over the budget.
+        assert_eq!(
+            send(&mut s, "a=t,f=32,s=10,v=5,i=7", &[1u8; 200]),
+            "\x1b_Gi=7;ENOSPC:Image data exceeds the storage quota\x1b\\"
+        );
+        assert!(!s.kitty.images.contains_key(&7));
+        assert_eq!(
+            send(&mut s, "a=p,i=7", b""),
+            "\x1b_Gi=7;ENOENT:Put command refers to image with id: 7 that could not load its data\x1b\\"
+        );
+    }
+
+    #[test]
+    fn one_placement_per_placement_id() {
+        let mut s = Screen::new(30, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=1,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=2,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=p,i=1,p=5,c=1,r=1,q=2", b""), "");
+        assert_eq!(send(&mut s, "a=p,i=2,p=1,P=1,Q=5,H=5,c=1,r=1,q=2", b""), "");
+        for k in 0..4 {
+            assert_eq!(send(&mut s, &format!("a=p,i=1,p=5,c=1,r=1,H={k},q=2"), b""), "");
+        }
+        assert_eq!(s.kitty.placements.iter().filter(|p| p.0 == 1 && p.1 == 5).count(), 1);
+        assert_eq!(s.kitty.placements.len(), 2, "the child stays attached to the new placement");
+        let (_, _, store) = s.kitty.placements.iter().copied().find(|p| p.0 == 1).unwrap();
+        let child = s.kitty.placements.iter().find(|p| p.0 == 2).unwrap().2;
+        assert_eq!(s.kitty.placement_parents.get(&child), Some(&store));
+        // The cycle check runs against the live state before anything is replaced.
+        assert_eq!(
+            send(&mut s, "a=p,i=1,p=5,P=2,Q=1", b""),
+            "\x1b_Gi=1,p=5;ECYCLE:This parent reference creates a cycle\x1b\\"
+        );
+        assert_eq!(s.kitty.placements.len(), 2);
+        // A virtual put with the same id replaces the direct placement.
+        assert_eq!(send(&mut s, "a=p,i=1,p=5,U=1,c=2,r=1,q=2", b""), "");
+        assert!(!s.kitty.placements.iter().any(|p| p.0 == 1));
+        assert_eq!(s.kitty.virtual_placements.len(), 1);
+    }
+
+    #[test]
+    fn a_covered_placement_is_forgotten_at_once() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=1,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,q=2", b""), "");
+        s.feed(b"\x1b[H");
+        assert_eq!(send(&mut s, "a=p,i=1,p=2,c=1,r=1,q=2", b""), "");
+        assert_eq!(s.kitty.placements.len(), 1, "the covered one is gone without waiting for a prune");
+        assert_eq!(s.images.by_id.len(), 1);
+    }
+
+    #[test]
+    fn relatives_leave_with_a_placement_that_scrolled_out() {
+        let mut s = Screen::with_scrollback(20, 4, 6);
+        s.set_cell_px(10, 20);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=1,q=2", &[1u8; 4]), "");
+        assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,q=2", b""), "");
+        // The child sits three rows down, so its rows outlast the parent's.
+        assert_eq!(send(&mut s, "a=p,i=1,p=2,P=1,Q=1,V=3,c=1,r=1,q=2", b""), "");
+        for _ in 0..10 {
+            s.feed(b"\r\n");
+        }
+        s.prune_tags();
+        assert!(s.kitty.placements.is_empty(), "{:?}", s.kitty.placements);
+        assert!(s.images.by_id.is_empty(), "the child's tiles go too");
+    }
+
+    #[test]
+    fn removing_a_placement_clears_its_tiles_on_the_main_screen_under_the_alternate() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,i=7,c=1,r=1,q=2", &[1u8; 4]), "");
+        s.feed(b"\x1b[?1049h");
+        assert!(s.alt_screen());
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=7,q=2", &[2u8; 4]), "");
+        assert!(s.kitty.placements.is_empty());
+        assert!(s.images.by_id.is_empty(), "the main screen's tile is cleared and its bitmap freed");
+        assert!(s.term().primary_grid()[Line(0)][Column(0)].image().is_none());
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_placed_is_an_error_and_no_placement() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.limits.images = 8;
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=1,q=2", &[1u8; 100]), "");
+        assert_eq!(
+            send(&mut s, "a=p,i=1,c=1,r=1", b""),
+            "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\"
+        );
+        assert!(s.kitty.placements.is_empty());
     }
 
     // ---- Files, temporary files and shared memory (iTerm2 bf47a10db) ----

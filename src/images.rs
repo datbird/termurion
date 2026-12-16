@@ -202,6 +202,7 @@ impl Screen {
         let columns = self.term().columns();
         let mut scrolled = 0i32;
         let mut overwrote = false;
+        let mut covered = Vec::new();
         for y in 0..rows {
             if y > 0 {
                 let before = self.term().grid().cursor.point.line;
@@ -219,8 +220,9 @@ impl Screen {
                     break;
                 }
                 let cell = &mut grid[line][Column(col)];
-                if cell.image().is_some() {
+                if let Some(t) = cell.image() {
                     overwrote = true;
+                    covered.push(t.image);
                 }
                 *cell = Cell::default();
                 cell.set_image(Some(Tile { image: id, x: x as u16, y: y as u16 }));
@@ -233,36 +235,94 @@ impl Screen {
         } else {
             grid.cursor.point = alacritty_terminal::index::Point::new(Line((start.line.0 - scrolled).max(0)), start.column);
         }
+        for c in covered {
+            self.kitty.note_covered(c);
+        }
         if overwrote {
             self.prune_images();
         }
         id
     }
 
-    /// Forgets images no cell shows any more.
+    /// Forgets images no cell shows any more, and the kitty placements that showed them.
     pub fn prune_images(&mut self) {
+        self.prune_clearing(None);
+    }
+
+    /// `prune_images`, first clearing the tiles of the bitmaps in `gone` from every screen
+    /// (the main one while the alternate is up, folded and porthole rows too) in the same pass
+    /// that finds what is still shown. Placements that lost their bitmap go, and the relatives
+    /// that go with them have their tiles cleared in a further pass.
+    pub(crate) fn prune_clearing(&mut self, mut gone: Option<std::collections::HashSet<u32>>) {
+        loop {
+            self.prune_unused_images(gone.as_ref());
+            gone = self.kitty_forget_gone_placements();
+            if gone.is_none() {
+                break;
+            }
+        }
+    }
+
+    fn prune_unused_images(&mut self, gone: Option<&std::collections::HashSet<u32>>) {
         use alacritty_terminal::grid::Dimensions;
         use alacritty_terminal::index::{Column, Line};
         if self.images.by_id.is_empty() {
             return;
         }
         let mut used = std::collections::HashSet::new();
-        for grid in [self.term().primary_grid(), self.term().grid()] {
-            let top = -(grid.history_size() as i32);
-            for l in top..grid.screen_lines() as i32 {
-                let row = &grid[Line(l)];
-                for c in 0..grid.columns() {
-                    if let Some(t) = row[Column(c)].image() {
+        fn sweep(row: &mut alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>, gone: &std::collections::HashSet<u32>, used: &mut std::collections::HashSet<u32>) {
+            for c in 0..row.len() {
+                let cell = &mut row[Column(c)];
+                if let Some(t) = cell.image() {
+                    if gone.contains(&t.image) {
+                        cell.set_image(None);
+                    } else {
                         used.insert(t.image);
                     }
                 }
             }
         }
-        // Folded and porthole-covered lines keep their images for when they come back.
-        for row in self.folded_rows() {
-            for c in 0..row.len() {
-                if let Some(t) = row[Column(c)].image() {
-                    used.insert(t.image);
+        if let Some(gone) = gone {
+            let alt = self.alt_screen();
+            let t = self.term_mut();
+            {
+                let grid = t.grid_mut();
+                let top = -(grid.history_size() as i32);
+                for l in top..grid.screen_lines() as i32 {
+                    sweep(&mut grid[Line(l)], gone, &mut used);
+                }
+            }
+            if alt {
+                let grid = t.primary_grid_mut();
+                let top = -(grid.history_size() as i32);
+                for l in top..grid.screen_lines() as i32 {
+                    sweep(&mut grid[Line(l)], gone, &mut used);
+                }
+            }
+            for row in self.folds.values_mut().flatten() {
+                sweep(row, gone, &mut used);
+            }
+            for row in self.portholes.values_mut().flat_map(|p| &mut p.saved) {
+                sweep(row, gone, &mut used);
+            }
+        } else {
+            for grid in [self.term().primary_grid(), self.term().grid()] {
+                let top = -(grid.history_size() as i32);
+                for l in top..grid.screen_lines() as i32 {
+                    let row = &grid[Line(l)];
+                    for c in 0..grid.columns() {
+                        if let Some(t) = row[Column(c)].image() {
+                            used.insert(t.image);
+                        }
+                    }
+                }
+            }
+            // Folded and porthole-covered lines keep their images for when they come back.
+            for row in self.folded_rows() {
+                for c in 0..row.len() {
+                    if let Some(t) = row[Column(c)].image() {
+                        used.insert(t.image);
+                    }
                 }
             }
         }
