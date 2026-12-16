@@ -577,11 +577,11 @@ impl App {
     /// evaluated in the tab's scope; a tmux tab's (the tmux window's name) as it is.
     pub(super) fn tab_title_text(&self, t: &super::Tab) -> Option<String> {
         let format = t.title.as_deref()?;
-        if self.tmux_window_of(t.focused()).is_some() {
-            return Some(format.to_string());
-        }
-        let lax = self.globals.bool("LaxNilPolicyInInterpolatedStrings");
-        Some(crate::wintitle::evaluate(format, &self.tab_title_lookup(t.focused()), lax))
+        let tmux = self.tmux_window_of(t.focused()).is_some();
+        Some(tab_title_of(format, tmux, |f| {
+            let lax = self.globals.bool("LaxNilPolicyInInterpolatedStrings");
+            crate::wintitle::evaluate(f, &self.tab_title_lookup(t.focused()), lax)
+        }))
     }
 
     /// The tmux gateway and tmux window id of a tmux pane.
@@ -731,6 +731,14 @@ fn local_host_name() -> &'static str {
     NAME.get_or_init(super::aps_ui::local_host)
 }
 
+/// A tab's title: a tmux tab's is the server's text and is never evaluated; others go to `eval`.
+fn tab_title_of(format: &str, tmux: bool, eval: impl FnOnce(&str) -> String) -> String {
+    if tmux {
+        return format.to_string();
+    }
+    eval(format)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,12 +772,16 @@ mod tests {
     /// any evaluation, so it never reaches the interpolated-string evaluator (iTerm2 c9f1ca0f0).
     #[test]
     fn a_tmux_tab_title_is_returned_before_evaluation() {
+        let hostile = r"\(user.x) \(iterm2.runCommand(cmd: 'id'))";
+        let title = super::tab_title_of(hostile, true, |_| panic!("a tmux title reached the evaluator"));
+        assert_eq!(title, hostile);
+        let mut asked = None;
+        assert_eq!(super::tab_title_of("\\(x)", false, |f| { asked = Some(f.to_string()); "v".into() }), "v");
+        assert_eq!(asked.as_deref(), Some("\\(x)"), "a local title is evaluated");
+        // tab_title_text decides `tmux` from the focused pane before anything is evaluated.
         let src = include_str!("prompted_ui.rs").split("#[cfg(test)]").next().unwrap();
         let from = src.find("fn tab_title_text(").unwrap();
         let body = &src[from..from + src[from..].find("\n    }\n").unwrap()];
-        let tmux = body.find("tmux_window_of(").unwrap();
-        let early = body[tmux..].find("return Some(format.to_string())").unwrap() + tmux;
-        let eval = body.find("wintitle::evaluate").unwrap();
-        assert!(tmux < early && early < eval, "{body}");
+        assert!(body.contains("tab_title_of(format, tmux,") && !body.contains("wintitle::evaluate(format"), "{body}");
     }
 }
