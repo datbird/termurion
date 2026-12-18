@@ -22,6 +22,15 @@ Each item says what is wrong, what it should do, and where it was seen.
     in the one he picks. Like Copy URL, it is never remembered by "Remember my choice". The link still
     goes through the same `web_link` / `guard_open` checks before any browser gets it.
 
+12. **Ctrl+right-click does not open the context menu.** In iTerm2, holding Ctrl and right-clicking
+    opens the terminal context menu, as a plain right-click does. In Termurion, Ctrl+right-click does
+    nothing, and the menu opens only on Ctrl+LEFT-click, which iTerm2 does not do on a right-click
+    path. It should match iTerm2: Ctrl+right-click opens the same menu as a right-click. Check how
+    iTerm2's default pointer bindings treat modifiers on a right-click (`PointerPrefs` /
+    `PointerController`), and whether the Ctrl+left-click menu is a macOS secondary-click convention
+    that leaked into the other OSes or is our own binding. Fix it on all 3 OSes. Seen 2026-12-17
+    (owner report). Queued for the next release.
+
 ## In progress
 
 (none)
