@@ -31,6 +31,19 @@ Each item says what is wrong, what it should do, and where it was seen.
     that leaked into the other OSes or is our own binding. Fix it on all 3 OSes. Seen 2026-12-17
     (owner report). Queued for the next release.
 
+13. **Lightning fires in the tmux pane you just left, not the one you moved to.** With plain tmux
+    split into panes inside one Termurion pane, clicking into another tmux pane moves the cursor
+    there at once, but the bolt draws about 100 ms later across the OLD pane: from its left edge,
+    along its prompt line, to the divider. The new pane gets nothing. Cause: the bolt is a jump from
+    the previous cursor spot to the new one, and Termurion has no tmux pane bounds, so the whole
+    screen row counts as "the line".
+    The rule (owner, 2026-12-17): it must fire, but ONLY in the newly selected pane, whether tmux has
+    2 panes or 20. Never draw in the pane being left or any other pane. Clamp the effect to the new
+    pane's bounds (the tmux `│` dividers and horizontal borders around the cursor, or the real pane
+    geometry under tmux `-CC`), start it at the new cursor, and fire it in the same frame the cursor
+    lands. The same clamp applies to the Enter surge and the input-box lines. Seen 2026-12-17 on
+    macOS (screen recording, two side-by-side tmux panes). Queued for the next release.
+
 ## In progress
 
 (none)
