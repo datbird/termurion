@@ -253,6 +253,24 @@ pub fn prompt_range(start: (i64, usize), end: (i64, usize)) -> ((i64, usize), (i
     (start, end)
 }
 
+/// Adjusts a prompt range `(start, end)` after scrollback above `screen_top` was cleared
+/// (`c45fd6568`): ends in the cleared scrollback move to `(screen_top, 0)`, and a range
+/// wholly in the cleared scrollback becomes `Default::default()`.
+pub fn clamp_prompt_range(
+    range: ((i64, usize), (i64, usize)),
+    screen_top: i64,
+) -> ((i64, usize), (i64, usize)) {
+    if range == Default::default() {
+        return range;
+    }
+    let (start, end) = range;
+    if end.0 < screen_top {
+        return Default::default();
+    }
+    let start = if start.0 < screen_top { (screen_top, 0) } else { start };
+    prompt_range(start, end)
+}
+
 /// A prompt drawn in the middle of the command line: a right prompt, or a continuation or
 /// secondary prompt (`OSC 133;P;k=r`, `k=c`, `k=s`). Its cells are not part of the command
 /// (`excludedSubranges`, iTerm2 `71309eb6b eaee1c8f4`). Positions are `(absolute line, column)`
@@ -530,6 +548,12 @@ mod tests {
         assert_eq!(prompt_range((10, 2), (14, 3)), ((11, 0), (14, 3)));
         assert_eq!(prompt_range((10, 0), (13, 3)), ((10, 0), (13, 3)));
         assert_eq!(prompt_range((10, 2), (10, 5)), ((10, 2), (10, 5)));
+
+        // Clearing scrollback clamps starts above screen_top and clears wholly-scrollback ranges.
+        assert_eq!(clamp_prompt_range(((1, 2), (3, 4)), 2), ((2, 0), (3, 4)));
+        assert_eq!(clamp_prompt_range(((1, 0), (2, 4)), 3), Default::default());
+        assert_eq!(clamp_prompt_range(((5, 0), (5, 2)), 3), ((5, 0), (5, 2)));
+        assert_eq!(clamp_prompt_range(Default::default(), 3), Default::default());
     }
 
     #[test]

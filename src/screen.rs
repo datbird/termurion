@@ -402,6 +402,8 @@ pub struct Screen {
     /// Clears seen: ED 2, ED 3, RIS and leaving the alternate screen (FX detection forgets on a change).
     pub clears: u64,
     erases_seen: u64,
+    /// `Term::history_clears` as last seen, so scrollback clears update marks and prompt ranges.
+    history_clears_seen: u64,
     /// History splices taken so far (an alternate screen's rows joined the main history).
     splices_taken: u64,
     /// When output last arrived (Idle and Activity After Idle event triggers).
@@ -662,6 +664,8 @@ pub enum Request {
     OfferKeyReportingReset,
     /// The shell enabled key reporting itself, so any pending reset offer is dismissed.
     DismissKeyReportingOffer,
+    /// The terminal left the alternate screen: resets the alternate-screen scroll inferrer.
+    LeftAltScreen,
 }
 
 /// Key reporting and emulation chosen in Session > Terminal State.
@@ -1021,6 +1025,7 @@ impl Screen {
             key_offer_pending: false,
             clears: 0,
             erases_seen: 0,
+            history_clears_seen: 0,
             splices_taken: 0,
             last_output: None,
             next_porthole: 0,
@@ -1334,11 +1339,13 @@ impl Screen {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.bump_ticks();
+        let unanchored_prompt_cursor_y = self.unanchored_prompt_cursor_y();
         // ConPTY adds rows below its cursor and pulls no scrollback down; the grid must do the
         // same or its prompt sits on another row than the one ConPTY addresses.
         self.term.set_grow_keeps_rows(self.pty_backed);
         self.cut_bar_tail(cols);
         self.term.resize(GridSize { cols, rows });
+        self.shift_unanchored_prompt_range(unanchored_prompt_cursor_y);
         self.note_own_vars();
         self.restore_fit_after_resize(cols, rows);
         // The watched pane moved: any output counts again.
@@ -3055,6 +3062,10 @@ impl Screen {
         // RIS stops the progress bar (`terminalDidReset`).
         self.clears += self.term.erases.saturating_sub(self.erases_seen);
         self.erases_seen = self.term.erases;
+        if self.term.history_clears != self.history_clears_seen {
+            self.history_clears_seen = self.term.history_clears;
+            self.on_scrollback_cleared();
+        }
         if self.term.resets != self.resets_seen {
             self.clears += 1;
             self.resets_seen = self.term.resets;
@@ -3104,6 +3115,7 @@ impl Screen {
             if !alt {
                 self.clears += 1;
                 self.composer_rows_moved();
+                self.requests.push(Request::LeftAltScreen);
             }
         }
         // Now and then, forget folds and notes whose rows scrolled out of the buffer.
@@ -3397,8 +3409,8 @@ impl Screen {
             self.term.goto(0, cursor.column.0);
         }
         self.term.clear_screen(ClearMode::Saved);
-        self.prune_tags();
-        self.prune_marks();
+        self.history_clears_seen = self.term.history_clears;
+        self.on_scrollback_cleared();
         self.sync_selection();
     }
 
@@ -9151,5 +9163,56 @@ mod tests {
         assert!(s.term().grid()[Line(2)][Column(0)].image().is_some(), "precondition: sixel placed");
         s.feed(b"\x1b[1;1H");
         assert_eq!(s.term().grid().history_size(), 0);
+    }
+
+    #[test]
+    fn scroll_offer_inferrer_resets_on_leaving_alt_screen() {
+        use crate::alt_infer::{Change, Inferrer, State};
+        let left_alt = |s: &mut Screen| {
+            s.take_requests()
+                .into_iter()
+                .filter(|r| matches!(r, Request::LeftAltScreen))
+                .count()
+        };
+
+        let mut s = Screen::new(40, 10);
+        let mut inf = Inferrer::default();
+
+        // Main screen output does not emit LeftAltScreen.
+        s.feed(b"hello\r\n");
+        assert_eq!(left_alt(&mut s), 0);
+
+        // Entering the alternate screen does not reset or emit LeftAltScreen;
+        // scrolling records an in-progress scroll.
+        s.feed(b"\x1b[?1049h");
+        assert_eq!(left_alt(&mut s), 0);
+        assert_eq!(inf.scroll(1.0, 0.0), Change::None);
+        assert_eq!(inf.state(), State::ScrolledUp);
+
+        // Leaving the alternate screen emits LeftAltScreen, resetting the inferrer
+        // so a subsequent Up arrow on the main screen does not trigger the offer.
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(left_alt(&mut s), 1);
+        assert_eq!(inf.reset(), Change::None);
+        assert_eq!(inf.state(), State::Initial);
+        assert_eq!(inf.key(Some(true)), Change::None);
+
+        // If the offer was already showing (Frustration), leaving alt screen dismisses it.
+        s.feed(b"\x1b[?1049h");
+        assert_eq!(left_alt(&mut s), 0);
+        assert_eq!(inf.scroll(-1.0, 0.0), Change::None);
+        assert_eq!(inf.key(Some(false)), Change::Infer(true));
+        assert_eq!(inf.state(), State::Frustration);
+        // RIS from the alternate screen also leaves it and emits LeftAltScreen.
+        s.feed(b"\x1bc");
+        assert_eq!(left_alt(&mut s), 1);
+        assert_eq!(inf.reset(), Change::Infer(false));
+        assert_eq!(inf.state(), State::Initial);
+
+        // App wiring: Request::LeftAltScreen reaches alt_infer_left_alt and resets App::alt_infer.
+        let req_ui = include_str!("app/requests_ui.rs");
+        let mouse_ui = include_str!("app/mouse_ui.rs");
+        assert!(req_ui.contains("Request::LeftAltScreen => self.alt_infer_left_alt(pane)"));
+        assert!(mouse_ui.contains("pub(super) fn alt_infer_left_alt(&mut self, id: PaneId)"));
     }
 }

@@ -732,6 +732,14 @@ impl App {
             }
     }
 
+    /// Leaving the alternate screen (`screenSoftAlternateScreenModeDidChangeTo:NO`): forget any
+    /// scroll in progress and dismiss a showing offer.
+    pub(super) fn alt_infer_left_alt(&mut self, id: PaneId) {
+        let Some(inf) = self.alt_infer.get_mut(&id) else { return };
+        let change = inf.reset();
+        self.alt_infer_changed(id, change);
+    }
+
     /// The question's answer. False for other bars. Yes turns the Advanced switch on; Don't
     /// Ask Again is remembered (`iTermNaggingController.m:408-420`); a close does nothing.
     pub(super) fn alt_scroll_bar(&mut self, _pane: PaneId, id: &str, button: Option<&str>) -> bool {

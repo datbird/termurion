@@ -216,6 +216,7 @@ impl App {
             Request::ClipboardWrite(_) | Request::ClipboardRead(_) => {}
             Request::OfferKeyReportingReset => self.offer_key_reporting_reset(pane),
             Request::DismissKeyReportingOffer => self.dismiss_key_reporting_offer(pane),
+            Request::LeftAltScreen => self.alt_infer_left_alt(pane),
         }
     }
 

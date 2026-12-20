@@ -487,43 +487,178 @@ impl Screen {
         self.path_probe = p;
     }
 
+    /// Updates marks and prompt coordinates after scrollback lines were purged
+    /// (`c45fd6568`, `bd7639cfb`): drops records and path marks from cleared history,
+    /// clamps `prompt_range` to the screen top (or clears it when wholly in history),
+    /// and discards right-prompt exclusions whose rows were cleared.
+    pub(crate) fn on_scrollback_cleared(&mut self) {
+        self.prune_tags();
+        self.prune_marks();
+        let screen_top = self.term.primary_grid().scrolled_off() as i64;
+        self.marks.prompt_range =
+            crate::prompt_state::clamp_prompt_range(self.marks.prompt_range, screen_top);
+        self.marks.right.retain(|r| r.start.0 >= screen_top);
+        if self.marks.right_open.is_some_and(|p| p.0 < screen_top) {
+            self.marks.right_open = None;
+        }
+        if let Some(cur) = self.marks.current
+            && !self.marks.records.contains_key(&cur)
+        {
+            self.marks.current = None;
+            self.marks.command_start = None;
+            self.marks.prompt_anchors = (None, None);
+            self.marks.in_command = false;
+        }
+        if let Some(last) = self.marks.last_command
+            && !self.marks.records.contains_key(&last)
+        {
+            self.marks.last_command = None;
+        }
+    }
+
     /// Clears from grid line `line` to the end (iTerm2 clearFromAbsoluteLineToEnd). The
-    /// cursor's row (the prompt) goes to the top of the screen, and the rows kept above move
-    /// into history, so the screen matches ConPTY after its own clear (which keeps only the
-    /// cursor row). The current prompt's mark moves onto that row when its own row went.
+    /// wrapped line holding the cursor goes to the top of the screen (keeping any rows above
+    /// `line` in history), so the screen matches ConPTY after its own clear (which keeps only
+    /// the cursor line). When `line` falls inside that wrapped line, the removal starts at the
+    /// wrapped line's first row so the line appears once and in full (`ca1157b8c`, `5ad4a4a28`,
+    /// `96f92bde1`, `faec569a0`).
     pub fn clear_from(&mut self, line: i32) {
         self.bump_ticks();
-        let grid = self.term.grid();
-        let top = -(grid.history_size() as i32);
-        let line = line.max(top);
-        let cursor = grid.cursor.point;
-        let mut saved = grid[cursor.line].clone();
+        let (top, bottom, screen_lines, old_off, cursor) = {
+            let grid = self.term.grid();
+            (
+                -(grid.history_size() as i32),
+                grid.screen_lines() as i32 - 1,
+                grid.screen_lines() as i32,
+                grid.scrolled_off() as i64,
+                grid.cursor.point,
+            )
+        };
+        let requested_line = line.max(top);
+
+        let row_wrapped = |grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>, r: i32| {
+            let cols = grid.columns();
+            r >= top
+                && r < screen_lines
+                && grid[Line(r)][Column(cols - 1)]
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WRAPLINE)
+        };
+        let (mut wrap_start, mut wrap_end) = (cursor.line.0, cursor.line.0);
+        {
+            let grid = self.term.grid();
+            while wrap_start > top && row_wrapped(grid, wrap_start - 1) {
+                wrap_start -= 1;
+            }
+            while wrap_end < bottom && row_wrapped(grid, wrap_end) {
+                wrap_end += 1;
+            }
+        }
+
+        // Clearing from inside the cursor's wrapped line starts at its first row so the line is
+        // put back once where it was (`ca1157b8c`).
+        let clearing_inside = wrap_start < requested_line && cursor.line.0 >= requested_line;
+        let line = if clearing_inside { wrap_start } else { requested_line };
+
         // Rows go and move: no selection maps onto them.
         self.clear_selection();
+
+        let mut saved: Vec<_> = {
+            let grid = self.term.grid();
+            (wrap_start..=wrap_end).map(|r| grid[Line(r)].clone()).collect()
+        };
+
+        // Adjust anchors on the current prompt mark when lines between the mark and `wrap_start`
+        // are removed, moving the mark down to `saved[0]` when its own row was cleared.
         let cur = self.marks.current;
-        // A prompt mark above the cursor row (a two-line prompt) moves down to it.
-        if let Some(cur) = cur.filter(|_| saved.mark() == 0)
-            && let Some(ml) = self.mark_line(cur).filter(|ml| *ml >= line && *ml < cursor.line.0) {
-                let skipped = self.anchor_at(cur, Point::new(cursor.line, Column(0))).map_or(0, |a| a.lines);
+        if let Some(cur) = cur.filter(|_| saved[0].mark() == 0)
+            && let Some(ml) = self.mark_line(cur).filter(|ml| *ml < wrap_start)
+        {
+            let skipped = if ml >= line {
+                saved[0].set_mark(cur);
+                self.anchor_at(cur, Point::new(Line(wrap_start), Column(0))).map_or(0, |a| a.lines)
+            } else {
+                let to_wrap = self.anchor_at(cur, Point::new(Line(wrap_start), Column(0))).map_or(0, |a| a.lines);
+                let to_cut = self.anchor_at(cur, Point::new(Line(line), Column(0))).map_or(0, |a| a.lines);
+                to_wrap.saturating_sub(to_cut)
+            };
+            if skipped > 0 {
                 let m = &mut self.marks;
-                for a in [&mut m.command_start, &mut m.output_start, &mut m.prompt_anchors.0, &mut m.prompt_anchors.1].into_iter().flatten() {
+                for a in [&mut m.command_start, &mut m.output_start, &mut m.prompt_anchors.0, &mut m.prompt_anchors.1]
+                    .into_iter()
+                    .flatten()
+                {
                     a.lines = a.lines.saturating_sub(skipped);
                 }
                 if let Some(r) = m.records.get_mut(&cur) {
                     for a in [&mut r.prompt_end, &mut r.output_start].into_iter().flatten() {
                         a.lines = a.lines.saturating_sub(skipped);
                     }
+                    if let Some((a, b)) = &mut r.command_range {
+                        a.lines = a.lines.saturating_sub(skipped);
+                        b.lines = b.lines.saturating_sub(skipped);
+                    }
                 }
-                let _ = ml;
-                saved.set_mark(cur);
             }
+        }
+
         self.edit_grid().cut_from(Line(line));
         if line > 0 {
             self.term.scroll_up(line as usize);
         }
-        let grid = self.edit_grid();
-        grid[Line(0)] = saved;
-        grid.cursor.point = Point::new(Line(0), cursor.column);
+
+        // Place the saved wrapped line starting at row 0, scrolling excess rows into history if it
+        // is taller than the screen (`ca1157b8c`).
+        let excess = (saved.len() as i32 - screen_lines).max(0) as usize;
+        {
+            let grid = self.edit_grid();
+            let first_screen = saved.len().min(screen_lines as usize);
+            for (i, row) in saved.drain(..first_screen).enumerate() {
+                grid[Line(i as i32)] = row;
+            }
+        }
+        for row in saved {
+            self.term.scroll_up(1);
+            let grid = self.edit_grid();
+            grid[Line(screen_lines - 1)] = row;
+        }
+
+        let cursor_row = (cursor.line.0 - wrap_start - excess as i32).clamp(0, screen_lines - 1);
+        self.edit_grid().cursor.point = Point::new(Line(cursor_row), cursor.column);
+
+        let new_off = self.term.primary_grid().scrolled_off() as i64;
+        let old_wrap_start_abs = old_off + i64::from(wrap_start);
+        let old_wrap_end_abs = old_off + i64::from(wrap_end);
+        let new_wrap_start_abs = new_off - excess as i64;
+        let delta = new_wrap_start_abs - old_wrap_start_abs;
+        let cut_abs = old_off + i64::from(line);
+        self.marks.right.retain_mut(|r| {
+            if r.start.0 < cut_abs {
+                return true;
+            }
+            if r.start.0 >= old_wrap_start_abs && r.end.0 <= old_wrap_end_abs {
+                r.start.0 += delta;
+                r.end.0 += delta;
+                return true;
+            }
+            false
+        });
+        if let Some(ro) = self.marks.right_open {
+            if ro.0 >= old_wrap_start_abs && ro.0 <= old_wrap_end_abs {
+                self.marks.right_open = Some((ro.0 + delta, ro.1));
+            } else if ro.0 >= cut_abs {
+                self.marks.right_open = None;
+            }
+        }
+        if let Some(cur) = cur
+            && let Some(r) = self.marks.records.get_mut(&cur)
+            && let Some(abs) = r.output_abs
+            && abs >= old_wrap_start_abs
+            && abs <= old_wrap_end_abs
+        {
+            r.output_abs = Some(abs + delta);
+        }
+
         self.prune_marks();
         self.composer_rows_moved();
     }
@@ -969,6 +1104,20 @@ impl Screen {
         (Some(out), cells)
     }
 
+    pub(crate) fn unanchored_prompt_cursor_y(&self) -> Option<i64> {
+        (self.marks.prompt_range != Default::default()
+            && self.marks.prompt_anchors == (None, None))
+            .then(|| self.abs_cursor().0)
+    }
+
+    pub(crate) fn shift_unanchored_prompt_range(&mut self, before_y: Option<i64>) {
+        if let Some(before) = before_y {
+            let shift = self.abs_cursor().0 - before;
+            self.marks.prompt_range.0 .0 += shift;
+            self.marks.prompt_range.1 .0 += shift;
+        }
+    }
+
     /// Rows moved without scrolling (a resize's reflow, a splice, a clear): absolute lines
     /// kept from before no longer name the same rows. The accrue checkpoint goes to the cursor
     /// (as the triggers do) and the prompt range is derived again from its anchors (zeros,
@@ -985,6 +1134,9 @@ impl Screen {
         self.marks.prompt_range = match (start, b, end) {
             (Some(s), None, _) => (s, s),
             (Some(s), Some(_), Some(e)) => crate::prompt_state::prompt_range(s, e),
+            (None, None, None) if self.marks.prompt_range != Default::default() => {
+                crate::prompt_state::clamp_prompt_range(self.marks.prompt_range, off)
+            }
             _ => Default::default(),
         };
     }
@@ -1173,7 +1325,13 @@ impl Screen {
         if !self.marks.running {
             return None;
         }
-        Some(self.resolve(self.marks.output_start?)?.line.0)
+        if let Some(p) = self.marks.output_start.and_then(|a| self.resolve(a)) {
+            return Some(p.line.0);
+        }
+        let abs = self.marks.last_command.and_then(|id| self.marks.records.get(&id)).and_then(|m| m.output_abs)?;
+        let g = self.term.primary_grid();
+        let top = -(g.history_size() as i64);
+        Some((abs - g.scrolled_off() as i64).max(top) as i32)
     }
 
     /// iTerm2's `saveScreenToScrollbackIfCursorMovedAboveCommandOutput` (`MS+TD:480-521`), run
@@ -3927,5 +4085,195 @@ mod tests {
         let mut s = Screen::new(40, 10);
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo a    \r\n\x1b]133;C\x07");
         assert_eq!(last_command(&s), "echo a");
+    }
+
+    #[test]
+    fn marks_move_up_when_scrollback_clears() {
+        let setup = || {
+            let mut s = Screen::with_scrollback(20, 6, 100);
+            s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+            // Earlier prompt and manual mark that will sit in scrollback.
+            s.feed(b"L0\r\nL1\r\n\x1b]133;A\x07$ \x1b]133;B\x07old\r\n\x1b]133;C\x07o0\r\n\x1b]133;D;0\x07");
+            let manual_id = s.set_manual_mark(0, Some("hist".into()));
+            // Scroll the old prompt and manual mark into history, then run `ls` on screen.
+            s.feed(b"L2\r\nL3\r\nL4\r\n\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+            (s, manual_id)
+        };
+        for via_escape in [false, true] {
+            let (mut s, manual_id) = setup();
+            let history_before = s.term().primary_grid().history_size() as i64;
+            assert!(history_before > 0, "precondition: scrollback populated");
+            let (old_line, old_id) = s.marks_in_order().iter().find(|(_, m)| m.command == "old").map(|(l, m)| (*l, m.id)).unwrap();
+            assert!(old_line < 0, "precondition: old mark is in scrollback ({old_line})");
+            let (ls_line, ls_id) = s.marks_in_order().iter().find(|(_, m)| m.command == "ls").map(|(l, m)| (*l, m.id)).unwrap();
+            assert!(ls_line >= 0, "precondition: ls mark is on screen ({ls_line})");
+            let before = s.prompt_facts(Some(ls_id)).unwrap();
+            assert_eq!(before.prompt, Some(((0, history_before + ls_line as i64), (2, history_before + ls_line as i64))));
+            assert_eq!(before.output_start, Some((0, history_before + ls_line as i64 + 1)));
+
+            if via_escape {
+                s.feed(b"\x1b[3J");
+            } else {
+                s.clear(true);
+            }
+
+            assert_eq!(s.term().primary_grid().history_size(), 0);
+            assert!(s.command_record(old_id).is_none(), "cleared scrollback prompt record dropped (via_escape={via_escape})");
+            assert!(!s.marks.records.contains_key(&manual_id), "cleared manual mark dropped (via_escape={via_escape})");
+            assert!(s.live_named_marks().is_empty());
+            let after = s.prompt_facts(Some(ls_id)).expect("surviving screen mark stays");
+            assert_eq!(after.prompt, Some(((0, ls_line as i64), (2, ls_line as i64))));
+            assert_eq!(after.command.map(|c| c.0), Some((2, ls_line as i64)));
+            assert_eq!(after.output_start, Some((0, ls_line as i64 + 1)));
+        }
+
+        // Running command whose prompt mark scrolled into history while output_start is on screen:
+        // clearing scrollback must still keep the running output row accurate so CUP above it saves
+        // the screen, while CUP to or below it leaves the screen alone.
+        let mut r = Screen::with_scrollback(5, 4, 100);
+        r.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        r.feed(b"A\r\nB\r\n\x1b]133;A\x07$ \x1b]133;B\x071234567890\r\n\x1b]133;C\x07out\r\n");
+        // Prompt mark is at -1 (scrolled into history), output_start is at screen row 2.
+        assert_eq!(r.running_output_row(), Some(2), "precondition: output starts on row 2");
+        r.feed(b"\x1b[3J");
+        assert_eq!(r.running_output_row(), Some(2), "output_start on screen survives prompt mark in cleared scrollback");
+        // Moving cursor above row 2 saves screen into scrollback.
+        r.printed_at_output = r.term().printed;
+        r.feed(b"\x1b[1;1Hhi");
+        assert!(r.term().primary_grid().history_size() > 0, "CUP above output_start saved screen");
+
+        // Moving cursor to output_start after clearing scrollback does not save the screen.
+        let mut k = Screen::with_scrollback(5, 4, 100);
+        k.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        k.feed(b"L0\r\nL1\r\nL2\r\nL3\r\nL4\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
+        k.clear(true);
+        k.feed(b"\x1b[4;1Hhi");
+        assert_eq!(k.term().primary_grid().history_size(), 0, "CUP at output_start keeps the screen");
+    }
+
+    #[test]
+    fn prompt_range_survives_scrollback_clear() {
+        // Multi-line prompt starting in scrollback and ending on screen: clearing scrollback clamps
+        // the start to the top of the screen and keeps the on-screen part across resizes.
+        for via_escape in [false, true] {
+            let mut s = Screen::with_scrollback(20, 3, 100);
+            s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+            s.feed(b"old\r\n\x1b]133;A\x07line1\r\nline2\r\nline3\r\n$ \x1b]133;B\x07");
+            assert_eq!(s.term().primary_grid().history_size(), 2, "precondition: old and line1 in scrollback");
+            assert_eq!(s.prompt_rows().1, vec!["line1", "line2", "line3", "$ "]);
+            if via_escape {
+                s.feed(b"\x1b[3J");
+            } else {
+                s.clear(true);
+            }
+            let screen_top = s.term().primary_grid().scrolled_off() as i64;
+            assert!(s.marks.prompt_range.0 .0 >= screen_top, "prompt_range start clamped to screen_top");
+            assert_eq!(s.prompt_start_row(), Some(0));
+            assert_eq!(s.prompt_rows().1, vec!["line2", "line3", "$ "]);
+            s.resize(30, 4);
+            assert_eq!(s.prompt_start_row(), Some(0));
+            assert_eq!(s.prompt_rows().1, vec!["line2", "line3", "$ "]);
+        }
+
+        // Prompt wholly in cleared scrollback becomes undefined (`prompt_start_row` is None).
+        let mut s = Screen::with_scrollback(20, 3, 100);
+        s.feed(b"\x1b]133;A\x07p1\r\n$ \x1b]133;B\x07\r\n\r\n\r\n\r\n");
+        assert!(s.marks.prompt_range != Default::default(), "precondition");
+        s.clear(true);
+        assert_eq!(s.marks.prompt_range, Default::default(), "wholly cleared prompt range becomes undefined");
+        assert_eq!(s.prompt_start_row(), None);
+        assert!(s.prompt_rows().1.is_empty());
+
+        // On-screen prompt survives scrollback clear intact, and running command stays None.
+        let mut s = Screen::with_scrollback(20, 4, 100);
+        s.feed(b"L0\r\nL1\r\nL2\r\nL3\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        s.clear(true);
+        assert_eq!(s.prompt_start_row(), Some(3));
+        assert_eq!(s.prompt_rows().1, vec!["$ "]);
+        s.resize(25, 4);
+        assert_eq!(s.prompt_start_row(), Some(3));
+        assert_eq!(s.prompt_rows().1, vec!["$ "]);
+        s.feed(b"ls\r\n\x1b]133;C\x07");
+        s.clear(true);
+        assert_eq!(s.prompt_start_row(), Some(2));
+        s.feed(b"\x1b]133;D;0\x07");
+        s.clear(true);
+        assert_eq!(s.prompt_start_row(), None);
+    }
+
+    #[test]
+    fn clear_to_last_mark_keeps_a_wrapped_line_once() {
+        // 1. Clearing from inside a wrapped command line keeps the whole line once, with its mark
+        //    and prompt/command ranges on the restored first row (`ca1157b8c`, `96f92bde1`).
+        let mut s = Screen::new(5, 6);
+        s.feed(b"A\r\nB\r\nC\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo hello");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(5), Column(2)), "precondition");
+        s.clear_from(4);
+        assert_eq!(s.all_text(), "A\nB\nC\n$ ech\no hel\nlo\n");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(2), Column(2)));
+        assert_eq!(s.marks_in_order().iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(s.typed_command().as_deref(), Some("echo hello"));
+        let f = s.prompt_facts(None).unwrap();
+        assert_eq!(f.prompt, Some(((0, 3), (2, 3))));
+        assert_eq!(f.command, Some(((2, 3), (2, 5))));
+
+        // 2. Clearing above a wrapped command line moves it up with the cursor's column and
+        //    row within the line, and updates prompt/command ranges (`ca1157b8c`, `faec569a0`).
+        let mut s = Screen::new(5, 6);
+        s.feed(b"A\r\nB\r\nC\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo hello");
+        s.feed(b"\x1b[2D");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(5), Column(0)), "precondition");
+        s.clear_from(1);
+        assert_eq!(s.all_text(), "A\n$ ech\no hel\nlo\n");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(2), Column(0)));
+        assert_eq!(s.marks_in_order().iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(s.prompt_rows().1, vec!["$ "]);
+        assert_eq!(s.typed_command().as_deref(), Some("echo hel"));
+        let f = s.prompt_facts(None).unwrap();
+        assert_eq!(f.prompt, Some(((0, 1), (2, 1))));
+        s.feed(b"\x1b[6;1H\r\n\x1b]133;C\x07");
+        let f_done = s.prompt_facts(None).unwrap();
+        assert_eq!(f_done.prompt, Some(((0, 1), (2, 1))));
+        assert_eq!(f_done.command.map(|c| c.0), Some((2, 1)));
+        assert_eq!(f_done.text.as_deref(), Some("echo hello"));
+
+        // 3. Cursor on empty row after full wrapped row, and cursor moved onto full wrapped row:
+        //    clearing keeps the soft wrap so typing continues the same wrapped line (`ca1157b8c`, `5ad4a4a28`).
+        let mut s = Screen::new(5, 6);
+        s.feed(b"A\r\nB\r\nC\r\n\x1b]133;A\x07$ \x1b]133;B\x07abc");
+        s.feed(b"x\x08\x1b[K");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(4), Column(0)), "precondition");
+        s.clear_from(4);
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(1), Column(0)));
+        assert!(s.wrapped(0), "row 0 keeps soft wrap onto row 1");
+        s.feed(b"y");
+        assert_eq!(s.typed_command().as_deref(), Some("abcy"));
+
+        let mut s = Screen::new(5, 6);
+        s.feed(b"A\r\nB\r\nC\r\nD\r\n\x1b]133;A\x07$ \x1b]133;B\x07abc");
+        s.feed(b"x\x08\x1b[K\x1b[A\x1b[5G");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(4), Column(4)), "precondition");
+        s.clear_from(1);
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(0), Column(4)));
+        assert!(s.wrapped(0), "full row 0 keeps soft wrap onto row 1");
+
+        // 4. Retyping a wrapped command keeps prompt_end on the prompt's row (`a1734487c`).
+        let mut s = Screen::new(5, 6);
+        s.feed(b"A\r\nB\r\nC\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo hello");
+        s.feed(b"\x1b[6;1H\x1b[K\x1b[5;1H\x1b[K\x1b[4;3H\x1b[Kx");
+        let f = s.prompt_facts(None).unwrap();
+        assert_eq!(f.prompt, Some(((0, 3), (2, 3))));
+
+        // 5. Wrapped command taller than the screen scrolls excess rows into history and keeps the
+        //    cursor's row and column (`ca1157b8c`).
+        let mut s = Screen::with_scrollback(5, 6, 100);
+        s.feed(b"A\r\nB\r\nC\r\nD\r\nE\r\n\x1b]133;A\x07$ \x1b]133;B\x07echo ");
+        s.feed(&b"x".repeat(27));
+        s.feed(b"\x1b[2D");
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(5), Column(2)), "precondition");
+        s.clear_from(7 - s.term().primary_grid().history_size() as i32);
+        assert_eq!(s.term().grid().cursor.point, Point::new(Line(5), Column(2)));
+        assert_eq!(s.term().primary_grid().history_size(), 6);
+        assert_eq!(s.marks_in_order().iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![-1]);
     }
 }
