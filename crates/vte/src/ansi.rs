@@ -614,8 +614,14 @@ pub trait Handler {
     /// Clear current line.
     fn clear_line(&mut self, _mode: LineClearMode) {}
 
+    /// DECSEL - Selectively clear current line.
+    fn selective_clear_line(&mut self, _mode: LineClearMode) {}
+
     /// Clear screen.
     fn clear_screen(&mut self, _mode: ClearMode) {}
+
+    /// DECSED - Selectively clear screen.
+    fn selective_clear_screen(&mut self, _mode: ClearMode) {}
 
     /// Clear tab stops.
     fn clear_tabs(&mut self, _mode: TabulationClearMode) {}
@@ -625,6 +631,18 @@ pub trait Handler {
 
     /// Reset terminal state.
     fn reset_state(&mut self) {}
+
+    /// DECSTR - Soft terminal reset (`CSI ! p`).
+    fn soft_reset(&mut self) {}
+
+    /// SPA - Start protected area (`ESC V`).
+    fn start_protected_area(&mut self) {}
+
+    /// EPA - End protected area (`ESC W`).
+    fn end_protected_area(&mut self) {}
+
+    /// DECSCA - Select character protection attribute (`CSI Ps " q`).
+    fn set_character_protection(&mut self, _mode: u16) {}
 
     /// Reverse Index.
     ///
@@ -760,6 +778,9 @@ pub trait Handler {
 
     /// DECERA - Erase rectangular area.
     fn erase_rect(&mut self, _r: Rect1) {}
+
+    /// DECSERA - Selectively erase rectangular area.
+    fn selective_erase_rect(&mut self, _r: Rect1) {}
 }
 
 /// 1-based rectangle parameters before clipping (0 means omitted / default).
@@ -1696,6 +1717,19 @@ where
 
                 handler.clear_screen(mode);
             },
+            ('J', [b'?']) => {
+                let mode = match next_param_or(0) {
+                    0 => ClearMode::Below,
+                    1 => ClearMode::Above,
+                    2 => ClearMode::All,
+                    _ => {
+                        unhandled!();
+                        return;
+                    },
+                };
+
+                handler.selective_clear_screen(mode);
+            },
             ('K', []) => {
                 let mode = match next_param_or(0) {
                     0 => LineClearMode::Right,
@@ -1708,6 +1742,19 @@ where
                 };
 
                 handler.clear_line(mode);
+            },
+            ('K', [b'?']) => {
+                let mode = match next_param_or(0) {
+                    0 => LineClearMode::Right,
+                    1 => LineClearMode::Left,
+                    2 => LineClearMode::All,
+                    _ => {
+                        unhandled!();
+                        return;
+                    },
+                };
+
+                handler.selective_clear_line(mode);
             },
             ('k', [b' ']) => {
                 // SCP control.
@@ -1770,6 +1817,7 @@ where
             },
             ('n', []) => handler.device_status(next_param_or(0) as usize),
             ('P', []) => handler.delete_chars(next_param_or(1) as usize),
+            ('p', [b'!']) => handler.soft_reset(),
             ('p', [b'$']) => {
                 let mode = next_param_or(0);
                 handler.report_mode(Mode::new(mode));
@@ -1778,6 +1826,7 @@ where
                 let mode = next_param_or(0);
                 handler.report_private_mode(PrivateMode::new(mode));
             },
+            ('q', [b'"']) => handler.set_character_protection(next_param_or(0)),
             ('q', [b' ']) => {
                 // DECSCUSR (CSI Ps SP q) -- Set Cursor Style.
                 let cursor_style_id = next_param_or(0);
@@ -1894,6 +1943,16 @@ where
                 };
                 handler.erase_rect(r);
             },
+            ('{', [b'$']) => {
+                // DECSERA: CSI Pt;Pl;Pb;Pr $ {.
+                let r = Rect1 {
+                    top: i64::from(next_param_or(1)),
+                    left: i64::from(next_param_or(1)),
+                    bottom: i64::from(next_param_or(0)),
+                    right: i64::from(next_param_or(0)),
+                };
+                handler.selective_erase_rect(r);
+            },
             _ => unhandled!(),
         }
     }
@@ -1934,6 +1993,8 @@ where
             },
             (b'H', []) => self.handler.set_horizontal_tabstop(),
             (b'M', []) => self.handler.reverse_index(),
+            (b'V', []) => self.handler.start_protected_area(),
+            (b'W', []) => self.handler.end_protected_area(),
             (b'Z', []) => self.handler.identify_terminal(None),
             (b'c', []) => self.handler.reset_state(),
             (b'0', intermediates) => {
@@ -2687,5 +2748,52 @@ mod tests {
 
         parser.advance(&mut handler, b"\x1b[55m");
         assert_eq!(handler.attr.take(), Some(Attr::CancelOverline));
+    }
+
+    #[test]
+    fn protection_and_decstr_dispatch() {
+        #[derive(Default)]
+        struct ProtectHandler {
+            events: Vec<&'static str>,
+            decsca_modes: Vec<u16>,
+            rects: Vec<Rect1>,
+        }
+        impl Handler for ProtectHandler {
+            fn start_protected_area(&mut self) {
+                self.events.push("spa");
+            }
+            fn end_protected_area(&mut self) {
+                self.events.push("epa");
+            }
+            fn set_character_protection(&mut self, mode: u16) {
+                self.events.push("decsca");
+                self.decsca_modes.push(mode);
+            }
+            fn selective_clear_screen(&mut self, _mode: ClearMode) {
+                self.events.push("decsed");
+            }
+            fn selective_clear_line(&mut self, _mode: LineClearMode) {
+                self.events.push("decsel");
+            }
+            fn selective_erase_rect(&mut self, r: Rect1) {
+                self.events.push("decsera");
+                self.rects.push(r);
+            }
+            fn soft_reset(&mut self) {
+                self.events.push("decstr");
+            }
+        }
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = ProtectHandler::default();
+        parser.advance(
+            &mut handler,
+            b"\x1bV\x1bW\x1b[\"q\x1b[1\"q\x1b[2\"q\x1b[?2J\x1b[?1K\x1b[1;2;3;4${\x1b[!p",
+        );
+        assert_eq!(
+            handler.events,
+            vec!["spa", "epa", "decsca", "decsca", "decsca", "decsed", "decsel", "decsera", "decstr"]
+        );
+        assert_eq!(handler.decsca_modes, vec![0, 1, 2]);
+        assert_eq!(handler.rects, vec![Rect1 { top: 1, left: 2, bottom: 3, right: 4 }]);
     }
 }

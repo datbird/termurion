@@ -41,4 +41,9 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
 
 10. `ansi.rs`: `Attr::{Overline, CancelOverline}` for SGR 53 and SGR 55 (iTerm2 `abda4180e`).
 
+11. `ansi.rs`: DECSCA (`CSI Ps " q` -> `set_character_protection`), SPA (`ESC V` -> `start_protected_area`),
+    EPA (`ESC W` -> `end_protected_area`), DECSED (`CSI ? Ps J` -> `selective_clear_screen`),
+    DECSEL (`CSI ? Ps K` -> `selective_clear_line`), DECSERA (`CSI Pt;Pl;Pb;Pr $ {` ->
+    `selective_erase_rect`), and DECSTR (`CSI ! p` -> `soft_reset`) (iTerm2 `d6e14191b`, `1945353fd`).
+
 To update vte, copy the new version here and apply these changes again.

@@ -3421,6 +3421,7 @@ impl Screen {
         self.repaint_hold_at = None;
         // Key reporting goes back to the profile's: no program flags, no menu choices.
         self.term.clear_keyboard_modes();
+        self.term.reset_protected_mode();
         self.term.bidi_explicit = false;
         self.term.bidi_dir = 0;
         self.bidi_explicit = false;
@@ -8590,5 +8591,120 @@ mod tests {
         assert_eq!(s.term().saved_private_modes_len(), 1);
         s.feed(b"\x1b[?7l\x1b[?7r");
         assert!(s.term().mode().contains(TermMode::LINE_WRAP));
+    }
+
+    #[test]
+    fn decsca_protected_cells_survive_decsed() {
+        let mut s = Screen::new(10, 4);
+        // Protect "P" with DECSCA 1, unprotect "ABCDE" with DECSCA 0, then DECSED 2.
+        s.feed(b"\x1b[1\"qP\x1b[0\"qABCDE\x1b[1;1H\x1b[?2J");
+        assert_eq!(raw_row(&s, 0), "P         ");
+
+        // DECSED 0 from col 2 erases after cursor, sparing protected chars on later rows.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"AB\x1b[1\"qC\x1b[0\"qD\r\n\x1b[1\"qE\x1b[0\"qF\x1b[1;2H\x1b[?0J");
+        assert_eq!(raw_row(&s, 0), "A C       ");
+        assert_eq!(raw_row(&s, 1), "E         ");
+
+        // DECSED 1 spares protected chars above/before cursor.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"qP\x1b[0\"qAB\r\nCD\x1b[2;2H\x1b[?1J");
+        assert_eq!(raw_row(&s, 0), "P         ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // DECSEL 0/1/2 spares DECSCA-protected cells on the cursor row.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"a\x1b[1\"qP\x1b[0\"qbc\x1b[1;1H\x1b[?2K");
+        assert_eq!(raw_row(&s, 0), " P        ");
+
+        // DECSERA keeps protected "P" and outside "Z", erases "ABCD" chars while keeping SGR color.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"qP\x1b[0\"q\x1b[31mABCD\x1b[0mZ\x1b[2;1H\x1b[1;1;1;5${");
+        assert_eq!(raw_row(&s, 0), "P    Z    ");
+        assert_eq!(s.term().grid()[Line(0)][Column(1)].fg, alacritty_terminal::vte::ansi::Color::Named(alacritty_terminal::vte::ansi::NamedColor::Red));
+
+        // Cells erased while DECSCA is on must not become protected.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"q\x1b[2J\x1b[0\"q\x1b[1;3HX\x1b[?2J");
+        assert_eq!(raw_row(&s, 0), "          ");
+    }
+
+    #[test]
+    fn decsca_cells_are_erased_by_plain_ed() {
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"qP\x1b[0\"qABC\x1b[1;1H\x1b[2J");
+        assert_eq!(raw_row(&s, 0), "          ");
+
+        // Plain EL and ECH also erase DECSCA-protected cells.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"qP\x1b[0\"qABC\x1b[1;1H\x1b[K");
+        assert_eq!(raw_row(&s, 0), "          ");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"qP\x1b[0\"qABC\x1b[1;1H\x1b[4X");
+        assert_eq!(raw_row(&s, 0), "          ");
+    }
+
+    #[test]
+    fn spa_epa_protects_until_epa() {
+        let mut s = Screen::new(10, 4);
+        // SPA (ESC V) protects "c"; EPA (ESC W) stops protecting "de", keeping ISO mode on screen.
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bWde");
+        // Plain EL spares "c" even after EPA.
+        s.feed(b"\x1b[1;1H\x1b[K");
+        assert_eq!(raw_row(&s, 0), "  c       ");
+
+        // Plain ED and ECH also spare "c" in ISO mode after EPA.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bWde\x1b[1;1H\x1b[5X");
+        assert_eq!(raw_row(&s, 0), "  c       ");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bWde\x1b[1;1H\x1b[2J");
+        assert_eq!(raw_row(&s, 0), "  c       ");
+    }
+
+    #[test]
+    fn reset_ends_iso_protection() {
+        // DECSTR (CSI ! p) ends ISO mode so EL and ED erase formerly protected cells.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bW");
+        s.feed(b"\x1b[!p\x1b[1;1H\x1b[K");
+        assert_eq!(raw_row(&s, 0), "          ");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bW");
+        s.feed(b"\x1b[!p\x1b[2J");
+        assert_eq!(raw_row(&s, 0), "          ");
+
+        // Screen::soft_reset() also ends ISO mode.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bW");
+        s.soft_reset();
+        s.feed(b"\x1b[1;1H\x1b[K");
+        assert_eq!(raw_row(&s, 0), "          ");
+
+        // RIS (ESC c) clears and ends ISO mode so later writes and erases work normally.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab\x1bVc\x1bW\x1bc\x1b[2;1Habcdefghij\x1b[2;5H\x1b[K");
+        assert_eq!(raw_row(&s, 1), "abcd      ");
+    }
+
+    #[test]
+    fn decrqss_reports_decsca() {
+        let mut s = Screen::new(10, 4);
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
+        s.feed(b"\x1b[1\"q");
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r1\"q\x1b\\");
+        s.feed(b"\x1b[0\"q");
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
+        s.feed(b"\x1b[1\"q\x1b[2\"q");
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
+        // SPA puts the screen in ISO mode, so DECRQSS for DECSCA reports 0.
+        s.feed(b"\x1bV");
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
+        // Reset ends DECSCA.
+        s.feed(b"\x1b[1\"q\x1b[!p");
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
     }
 }

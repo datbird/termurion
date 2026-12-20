@@ -90,7 +90,7 @@ fn decrqss(screen: &Screen, pt: &[u8]) -> Option<String> {
             } + if style.blinking { 0 } else { 1 };
             format!("{n} q")
         }
-        b"\"q" => "0\"q".to_string(),
+        b"\"q" => format!("{}\"q", u8::from(term.decsca_active())),
         b"r" => {
             let r = term.scroll_region();
             format!("{};{}r", r.start.0 + 1, r.end.0)
@@ -263,6 +263,10 @@ mod tests {
         s.feed(b"\x1b[4 q");
         assert_eq!(ask(&mut s, b"\x1bP$q q\x1b\\"), "\x1bP1$r4 q\x1b\\");
         assert_eq!(ask(&mut s, b"\x1bP$q\"p\x1b\\"), "\x1bP1$r65;1\"p\x1b\\");
+        assert_eq!(ask(&mut s, b"\x1bP$q\"q\x1b\\"), "\x1bP1$r0\"q\x1b\\");
+        s.feed(b"\x1b[1\"q");
+        assert_eq!(ask(&mut s, b"\x1bP$q\"q\x1b\\"), "\x1bP1$r1\"q\x1b\\");
+        s.feed(b"\x1b[0\"q");
         assert_eq!(ask(&mut s, b"\x1bP$q\"q\x1b\\"), "\x1bP1$r0\"q\x1b\\");
         assert_eq!(ask(&mut s, b"\x1bP$qs\x1b\\"), "\x1bP1$r1;80s\x1b\\");
         assert_eq!(ask(&mut s, b"\x1bP$qt\x1b\\"), "\x1bP1$r24t\x1b\\");

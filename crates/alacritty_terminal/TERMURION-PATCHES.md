@@ -311,4 +311,17 @@ test data) is left out. Changes:
     cleared by SGR 55 (`Attr::CancelOverline`) and `Attr::Reset`, and treated as non-empty by
     `GridCell::is_empty` (iTerm2 `abda4180e`).
 
+53. `term/cell.rs`, `term/mod.rs`: DECSCA (`CSI Ps " q`), SPA (`ESC V`), EPA (`ESC W`),
+    DECSED (`CSI ? Ps J`), DECSEL (`CSI ? Ps K`), DECSERA (`CSI Pt;Pl;Pb;Pr $ {`), and
+    DECSTR (`CSI ! p`) (iTerm2 `d6e14191b`, `1945353fd`). `Flags::PROTECTED` (bit 17) is
+    stamped onto newly written cells when DECSCA 1 or SPA is active (preserved across SGR 0,
+    never set by `Cell::blank_from`). `Term` separates character protection (`char_protected_mode`)
+    from screen protection (`screen_protected_mode`): `DECSCA` always puts the screen in DEC mode
+    (DECSED, DECSEL, DECSERA skip protected cells; plain ED, EL, ECH erase them), `SPA` puts the
+    screen in ISO mode (ED, EL, ECH, DECSED, DECSEL skip protected cells), `EPA` ends protection
+    for new characters while leaving ISO mode active on screen, and RIS / DECSTR (`soft_reset` /
+    `reset_protected_mode`) clear both. `Term::decsca_active` feeds DECRQSS `" q`, and
+    `Cell::clear_content_keep_attrs` clears character/payload while preserving SGR attributes for
+    DECSERA.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

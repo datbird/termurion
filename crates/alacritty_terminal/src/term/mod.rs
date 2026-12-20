@@ -340,6 +340,17 @@ pub struct Term<T> {
     /// (`CSI ? Pm r`), one slot per mode number.
     saved_private_modes: HashMap<u16, bool>,
 
+    /// Termurion patch: character-side protection mode (`DECSCA` / `SPA` / `EPA`), deciding whether
+    /// newly written cells carry `Flags::PROTECTED`.
+    char_protected_mode: ProtectedMode,
+
+    /// Termurion patch: screen-side protection mode (`DECSCA` sets `Dec`, `SPA` sets `Iso`, `EPA`
+    /// keeps `Iso`, `RIS`/`DECSTR` clear to `None`).
+    screen_protected_mode: ProtectedMode,
+
+    /// Termurion patch: saved `char_protected_mode` for `DECSC`/`DECRC` (main and alt screens).
+    saved_protected_mode: [ProtectedMode; 2],
+
     /// Scroll region.
     ///
     /// Range going from top to bottom of the terminal, indexed from the top of the viewport.
@@ -492,6 +503,15 @@ pub struct Term<T> {
     config: Config,
 }
 
+/// Termurion patch: character/screen protection mode (`DECSCA` vs `SPA`/`EPA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ProtectedMode {
+    #[default]
+    None,
+    Iso,
+    Dec,
+}
+
 /// Configuration options for the [`Term`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -556,6 +576,19 @@ impl<T> Term<T> {
     /// Termurion patch 51: number of DEC private modes currently held by XTSAVE.
     pub fn saved_private_modes_len(&self) -> usize {
         self.saved_private_modes.len()
+    }
+
+    /// Termurion patch: whether DECSCA protection is active (reported by DECRQSS `" q`).
+    pub fn decsca_active(&self) -> bool {
+        self.char_protected_mode != ProtectedMode::None
+            && self.screen_protected_mode == ProtectedMode::Dec
+    }
+
+    /// Termurion patch: end both character and screen protection (RIS, DECSTR).
+    pub fn reset_protected_mode(&mut self) {
+        self.char_protected_mode = ProtectedMode::None;
+        self.screen_protected_mode = ProtectedMode::None;
+        self.grid.cursor.template.flags.remove(Flags::PROTECTED);
     }
 
     #[inline]
@@ -655,6 +688,9 @@ impl<T> Term<T> {
             title: Default::default(),
             mode: Default::default(),
             saved_private_modes: HashMap::new(),
+            char_protected_mode: ProtectedMode::None,
+            screen_protected_mode: ProtectedMode::None,
+            saved_protected_mode: [ProtectedMode::None; 2],
         }
     }
 
@@ -1171,6 +1207,11 @@ impl<T> Term<T> {
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
+        self.grid
+            .cursor
+            .template
+            .flags
+            .set(Flags::PROTECTED, self.char_protected_mode != ProtectedMode::None);
         self.selection = None;
         self.mark_fully_damaged();
     }
@@ -1581,6 +1622,284 @@ impl<T> Term<T> {
         }
     }
 
+    /// Termurion patch: selectively erase cells in `[start..=end]` across lines, skipping
+    /// `Flags::PROTECTED` cells when `honor_protected` is true. Returns whether any protected
+    /// cell was encountered.
+    fn selective_erase_range(
+        &mut self,
+        start_line: Line,
+        start_col: Column,
+        end_line: Line,
+        end_col_incl: Column,
+        honor_protected: bool,
+    ) -> bool {
+        let blank = Cell::blank_from(&self.grid.cursor.template);
+        let cols = self.columns();
+        let mut found_protected = false;
+        for line_idx in start_line.0..=end_line.0 {
+            let line = Line(line_idx);
+            let from = if line == start_line { start_col.0 } else { 0 };
+            let to = if line == end_line {
+                end_col_incl.0.min(cols.saturating_sub(1))
+            } else {
+                cols.saturating_sub(1)
+            };
+            if from > to {
+                continue;
+            }
+            self.damage.damage_line(line_idx as usize, from, to);
+            let mut any_protected = false;
+            for col in from..=to {
+                if honor_protected && self.grid[line][Column(col)].flags.contains(Flags::PROTECTED)
+                {
+                    found_protected = true;
+                    any_protected = true;
+                    continue;
+                }
+                if col == from
+                    && self.grid[line][Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && col > 0
+                    && !(honor_protected
+                        && self.grid[line][Column(col - 1)].flags.contains(Flags::PROTECTED))
+                {
+                    self.grid[line][Column(col - 1)].clear_wide();
+                }
+                if col == to
+                    && self.grid[line][Column(col)].flags.contains(Flags::WIDE_CHAR)
+                    && col + 1 < cols
+                    && !(honor_protected
+                        && self.grid[line][Column(col + 1)].flags.contains(Flags::PROTECTED))
+                {
+                    self.grid[line][Column(col + 1)].flags.remove(Flags::WIDE_CHAR_SPACER);
+                }
+                self.grid[line][Column(col)] = blank.clone();
+            }
+            if from == 0 && to + 1 == cols && !any_protected {
+                self.grid[line].alt = false;
+            }
+        }
+        found_protected
+    }
+
+    /// Termurion patch: shared ED / DECSED implementation.
+    fn erase_in_display(&mut self, mode: ansi::ClearMode, dec: bool) {
+        trace!("Clearing screen (dec={dec}): {mode:?}");
+        let blank = Cell::blank_from(&self.grid.cursor.template);
+        let should_honor_protected = match self.screen_protected_mode {
+            ProtectedMode::None => false,
+            ProtectedMode::Iso => true,
+            ProtectedMode::Dec => dec,
+        };
+
+        let screen_lines = self.screen_lines();
+
+        match mode {
+            ansi::ClearMode::Above => {
+                let cursor = self.grid.cursor.point;
+                let end = cmp::min(cursor.column + 1, Column(self.columns()));
+                if should_honor_protected {
+                    let found = self.selective_erase_range(
+                        Line(0),
+                        Column(0),
+                        cursor.line,
+                        Column(end.0.saturating_sub(1)),
+                        true,
+                    );
+                    if !found
+                        && cursor.line.0 as usize + 1 == screen_lines
+                        && end.0 == self.columns()
+                        && self.char_protected_mode == ProtectedMode::None
+                    {
+                        self.screen_protected_mode = ProtectedMode::None;
+                    }
+                } else {
+                    // Termurion patch: every line above, the first one too when the cursor is on
+                    // the second (upstream skipped it).
+                    if cursor.line > 0 {
+                        self.grid.reset_region(..cursor.line);
+                    }
+
+                    // Clear up to the current column in the current line.
+                    for cell in &mut self.grid[cursor.line][..end] {
+                        *cell = blank.clone();
+                    }
+                    // Termurion patch 36: a row erased whole is this screen's blank row.
+                    if end.0 == self.columns() {
+                        self.grid[cursor.line].alt = false;
+                    }
+                }
+
+                let range = Line(0)..=cursor.line;
+                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+            },
+            ansi::ClearMode::Below => {
+                let cursor = self.grid.cursor.point;
+                // Termurion patch 50: while a wrap is pending, ED 0 leaves the cursor's row
+                // alone (preserving its last column) and erases only the rows below (iTerm2 d7bb3e289).
+                if self.grid.cursor.input_needs_wrap {
+                    if (cursor.line.0 as usize) + 1 < screen_lines {
+                        if should_honor_protected {
+                            let last_line = Line(screen_lines as i32 - 1);
+                            let last_col = Column(self.columns().saturating_sub(1));
+                            self.selective_erase_range(
+                                cursor.line + 1,
+                                Column(0),
+                                last_line,
+                                last_col,
+                                true,
+                            );
+                        } else {
+                            self.grid.reset_region((cursor.line + 1)..);
+                        }
+                        let range = (cursor.line + 1)..Line(screen_lines as i32);
+                        self.selection =
+                            self.selection.take().filter(|s| !s.intersects_range(range));
+                    }
+                } else if should_honor_protected {
+                    let last_line = Line(screen_lines as i32 - 1);
+                    let last_col = Column(self.columns().saturating_sub(1));
+                    let found = self.selective_erase_range(
+                        cursor.line,
+                        cursor.column,
+                        last_line,
+                        last_col,
+                        true,
+                    );
+                    if !found
+                        && cursor.line == Line(0)
+                        && cursor.column == Column(0)
+                        && self.char_protected_mode == ProtectedMode::None
+                    {
+                        self.screen_protected_mode = ProtectedMode::None;
+                    }
+                    let range = cursor.line..Line(screen_lines as i32);
+                    self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                } else {
+                    // Termurion patch: from the home cell of the alternate screen the screen is saved
+                    // first (screen clears with CSI H CSI J; `VT100ScreenMutableState.m:1729`).
+                    if cursor.line == 0
+                        && cursor.column == 0
+                        && self.save_screen_on_clear
+                        && self.alt_scrollback
+                        && self.mode.contains(TermMode::ALT_SCREEN)
+                    {
+                        self.scroll_screen_into_history();
+                    }
+                    for cell in &mut self.grid[cursor.line][cursor.column..] {
+                        *cell = blank.clone();
+                    }
+                    // Termurion patch 36: a row erased whole is this screen's blank row.
+                    if cursor.column.0 == 0 {
+                        self.grid[cursor.line].alt = false;
+                    }
+
+                    if (cursor.line.0 as usize) < screen_lines - 1 {
+                        self.grid.reset_region((cursor.line + 1)..);
+                    }
+
+                    let range = cursor.line..Line(screen_lines as i32);
+                    self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                }
+            },
+            ansi::ClearMode::All => {
+                if !dec {
+                    self.erases += 1;
+                }
+                if should_honor_protected {
+                    let last_line = Line(screen_lines as i32 - 1);
+                    let last_col = Column(self.columns().saturating_sub(1));
+                    let found = self.selective_erase_range(
+                        Line(0),
+                        Column(0),
+                        last_line,
+                        last_col,
+                        true,
+                    );
+                    if !found && self.char_protected_mode == ProtectedMode::None {
+                        self.screen_protected_mode = ProtectedMode::None;
+                    }
+                } else if self.mode.contains(TermMode::ALT_SCREEN) {
+                    // Termurion patch: iTerm2 always scrolls the alternate screen into its history
+                    // before a full clear (`VT100ScreenMutableState.m:1712-1720`).
+                    if self.alt_scrollback {
+                        self.scroll_screen_into_history();
+                    }
+                    self.grid.reset_region(..);
+                } else {
+                    let old_offset = self.grid.display_offset();
+
+                    self.grid.clear_viewport();
+
+                    // Compute number of lines scrolled by clearing the viewport.
+                    let lines = self.grid.display_offset().saturating_sub(old_offset);
+
+                    self.vi_mode_cursor.point.line =
+                        (self.vi_mode_cursor.point.line - lines).grid_clamp(self, Boundary::Grid);
+                }
+
+                self.selection = None;
+            },
+            ansi::ClearMode::Saved if !dec && self.history_size() > 0 => {
+                self.erases += 1;
+                self.grid.clear_history();
+                self.history_clears += 1;
+
+                self.vi_mode_cursor.point.line =
+                    self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
+
+                self.selection = self.selection.take().filter(|s| !s.intersects_range(..Line(0)));
+            },
+            // We have no history to clear.
+            ansi::ClearMode::Saved if !dec => self.erases += 1,
+            ansi::ClearMode::Saved => {},
+        }
+
+        self.mark_fully_damaged();
+    }
+
+    /// Termurion patch: shared EL / DECSEL implementation.
+    fn erase_in_line(&mut self, mode: ansi::LineClearMode, dec: bool) {
+        trace!("Clearing line (dec={dec}): {mode:?}");
+
+        let should_honor_protected = match self.screen_protected_mode {
+            ProtectedMode::None => false,
+            ProtectedMode::Iso => true,
+            ProtectedMode::Dec => dec,
+        };
+        let blank = Cell::blank_from(&self.grid.cursor.template);
+        let cursor = &self.grid.cursor;
+        let point = cursor.point;
+
+        let (left, right) = match mode {
+            ansi::LineClearMode::Right if cursor.input_needs_wrap => return,
+            ansi::LineClearMode::Right => (point.column, Column(self.columns())),
+            ansi::LineClearMode::Left => (Column(0), point.column + 1),
+            ansi::LineClearMode::All => (Column(0), Column(self.columns())),
+        };
+
+        if should_honor_protected {
+            if left < right {
+                self.selective_erase_range(point.line, left, point.line, Column(right.0 - 1), true);
+            }
+        } else {
+            self.damage.damage_line(point.line.0 as usize, left.0, right.0 - 1);
+
+            let whole = left.0 == 0 && right.0 == self.columns();
+            let row = &mut self.grid[point.line];
+            for cell in &mut row[left..right] {
+                *cell = blank.clone();
+            }
+            // Termurion patch 36: a row erased whole is this screen's blank row.
+            if whole {
+                row.alt = false;
+            }
+        }
+
+        let range = self.grid.cursor.point.line..=self.grid.cursor.point.line;
+        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+    }
+
+    #[inline]
     fn finish_rect_mutation(&mut self, top: usize, left: usize, bottom: usize, right: usize) {
         for row in top..=bottom {
             self.damage.damage_line(row, left, right);
@@ -2600,6 +2919,19 @@ impl<T: EventListener> Handler for Term<T> {
         let count = cmp::min(count, self.columns().saturating_sub(start.0));
         let end = start + count;
 
+        if self.screen_protected_mode == ProtectedMode::Iso {
+            if end > start {
+                self.selective_erase_range(
+                    cursor.point.line,
+                    start,
+                    cursor.point.line,
+                    Column(end.0 - 1),
+                    true,
+                );
+            }
+            return;
+        }
+
         // Cleared cells have current background color set.
         let blank = Cell::blank_from(&self.grid.cursor.template);
         let line = cursor.point.line;
@@ -2705,6 +3037,8 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Saving cursor position");
 
         self.grid.saved_cursor = self.grid.cursor.clone();
+        self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
+            self.char_protected_mode;
     }
 
     #[inline]
@@ -2713,38 +3047,28 @@ impl<T: EventListener> Handler for Term<T> {
 
         self.damage_cursor();
         self.grid.cursor = self.grid.saved_cursor.clone();
+        let saved =
+            self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))];
+        if saved != self.char_protected_mode {
+            self.char_protected_mode = saved;
+            self.screen_protected_mode = saved;
+        }
+        self.grid
+            .cursor
+            .template
+            .flags
+            .set(Flags::PROTECTED, self.char_protected_mode != ProtectedMode::None);
         self.damage_cursor();
     }
 
     #[inline]
     fn clear_line(&mut self, mode: ansi::LineClearMode) {
-        trace!("Clearing line: {mode:?}");
+        self.erase_in_line(mode, false);
+    }
 
-        let blank = Cell::blank_from(&self.grid.cursor.template);
-        let cursor = &self.grid.cursor;
-        let point = cursor.point;
-
-        let (left, right) = match mode {
-            ansi::LineClearMode::Right if cursor.input_needs_wrap => return,
-            ansi::LineClearMode::Right => (point.column, Column(self.columns())),
-            ansi::LineClearMode::Left => (Column(0), point.column + 1),
-            ansi::LineClearMode::All => (Column(0), Column(self.columns())),
-        };
-
-        self.damage.damage_line(point.line.0 as usize, left.0, right.0 - 1);
-
-        let whole = left.0 == 0 && right.0 == self.columns();
-        let row = &mut self.grid[point.line];
-        for cell in &mut row[left..right] {
-            *cell = blank.clone();
-        }
-        // Termurion patch 36: a row erased whole is this screen's blank row.
-        if whole {
-            row.alt = false;
-        }
-
-        let range = self.grid.cursor.point.line..=self.grid.cursor.point.line;
-        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+    #[inline]
+    fn selective_clear_line(&mut self, mode: ansi::LineClearMode) {
+        self.erase_in_line(mode, true);
     }
 
     /// Set the indexed color value.
@@ -2847,110 +3171,12 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn clear_screen(&mut self, mode: ansi::ClearMode) {
-        trace!("Clearing screen: {mode:?}");
-        let blank = Cell::blank_from(&self.grid.cursor.template);
+        self.erase_in_display(mode, false);
+    }
 
-        let screen_lines = self.screen_lines();
-
-        match mode {
-            ansi::ClearMode::Above => {
-                let cursor = self.grid.cursor.point;
-
-                // Termurion patch: every line above, the first one too when the cursor is on
-                // the second (upstream skipped it).
-                if cursor.line > 0 {
-                    self.grid.reset_region(..cursor.line);
-                }
-
-                // Clear up to the current column in the current line.
-                let end = cmp::min(cursor.column + 1, Column(self.columns()));
-                for cell in &mut self.grid[cursor.line][..end] {
-                    *cell = blank.clone();
-                }
-                // Termurion patch 36: a row erased whole is this screen's blank row.
-                if end.0 == self.columns() {
-                    self.grid[cursor.line].alt = false;
-                }
-
-                let range = Line(0)..=cursor.line;
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
-            },
-            ansi::ClearMode::Below => {
-                let cursor = self.grid.cursor.point;
-                // Termurion patch 50: while a wrap is pending, ED 0 leaves the cursor's row
-                // alone (preserving its last column) and erases only the rows below (iTerm2 d7bb3e289).
-                if self.grid.cursor.input_needs_wrap {
-                    if (cursor.line.0 as usize) + 1 < screen_lines {
-                        self.grid.reset_region((cursor.line + 1)..);
-                        let range = (cursor.line + 1)..Line(screen_lines as i32);
-                        self.selection =
-                            self.selection.take().filter(|s| !s.intersects_range(range));
-                    }
-                } else {
-                    // Termurion patch: from the home cell of the alternate screen the screen is saved
-                    // first (screen clears with CSI H CSI J; `VT100ScreenMutableState.m:1729`).
-                    if cursor.line == 0
-                        && cursor.column == 0
-                        && self.save_screen_on_clear
-                        && self.alt_scrollback
-                        && self.mode.contains(TermMode::ALT_SCREEN)
-                    {
-                        self.scroll_screen_into_history();
-                    }
-                    for cell in &mut self.grid[cursor.line][cursor.column..] {
-                        *cell = blank.clone();
-                    }
-                    // Termurion patch 36: a row erased whole is this screen's blank row.
-                    if cursor.column.0 == 0 {
-                        self.grid[cursor.line].alt = false;
-                    }
-
-                    if (cursor.line.0 as usize) < screen_lines - 1 {
-                        self.grid.reset_region((cursor.line + 1)..);
-                    }
-
-                    let range = cursor.line..Line(screen_lines as i32);
-                    self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
-                }
-            },
-            ansi::ClearMode::All => {
-                self.erases += 1;
-                if self.mode.contains(TermMode::ALT_SCREEN) {
-                    // Termurion patch: iTerm2 always scrolls the alternate screen into its history
-                    // before a full clear (`VT100ScreenMutableState.m:1712-1720`).
-                    if self.alt_scrollback {
-                        self.scroll_screen_into_history();
-                    }
-                    self.grid.reset_region(..);
-                } else {
-                    let old_offset = self.grid.display_offset();
-
-                    self.grid.clear_viewport();
-
-                    // Compute number of lines scrolled by clearing the viewport.
-                    let lines = self.grid.display_offset().saturating_sub(old_offset);
-
-                    self.vi_mode_cursor.point.line =
-                        (self.vi_mode_cursor.point.line - lines).grid_clamp(self, Boundary::Grid);
-                }
-
-                self.selection = None;
-            },
-            ansi::ClearMode::Saved if self.history_size() > 0 => {
-                self.erases += 1;
-                self.grid.clear_history();
-                self.history_clears += 1;
-
-                self.vi_mode_cursor.point.line =
-                    self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
-
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(..Line(0)));
-            },
-            // We have no history to clear.
-            ansi::ClearMode::Saved => self.erases += 1,
-        }
-
-        self.mark_fully_damaged();
+    #[inline]
+    fn selective_clear_screen(&mut self, mode: ansi::ClearMode) {
+        self.erase_in_display(mode, true);
     }
 
     #[inline]
@@ -3000,9 +3226,82 @@ impl<T: EventListener> Handler for Term<T> {
         self.mode &= TermMode::VI;
         self.mode.insert(TermMode::default());
         self.saved_private_modes.clear();
+        self.reset_protected_mode();
+        self.saved_protected_mode = [ProtectedMode::None; 2];
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
+    }
+
+    #[inline]
+    fn soft_reset(&mut self) {
+        self.mode.insert(TermMode::SHOW_CURSOR | TermMode::LINE_WRAP);
+        self.mode.remove(
+            TermMode::APP_CURSOR
+                | TermMode::APP_KEYPAD
+                | TermMode::ORIGIN
+                | TermMode::INSERT
+                | TermMode::LINE_FEED_NEW_LINE
+                | TermMode::META_SENDS_ESCAPE
+                | TermMode::ALTERNATE_SCROLL
+                | TermMode::MOUSE_REPORT_CLICK
+                | TermMode::MOUSE_DRAG
+                | TermMode::MOUSE_MOTION
+                | TermMode::UTF8_MOUSE
+                | TermMode::SGR_MOUSE
+                | TermMode::FOCUS_IN_OUT
+                | TermMode::BRACKETED_PASTE,
+        );
+        self.cursor_style = None;
+        self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
+        self.lr_mode = false;
+        self.lr_margin = (0, self.columns().saturating_sub(1));
+        self.resize_reports = false;
+        self.bidi_explicit = false;
+        self.bidi_dir = 0;
+        self.active_charset = CharsetIndex::G0;
+        self.grid.cursor.charsets = Default::default();
+        self.terminal_attribute(Attr::Reset);
+        self.grid.cursor.template.set_hyperlink(None);
+        self.reset_protected_mode();
+        self.grid.saved_cursor = self.grid.cursor.clone();
+        self.grid.saved_cursor.point = Point::default();
+        self.grid.saved_cursor.input_needs_wrap = false;
+        self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
+            ProtectedMode::None;
+        self.event_proxy.send_event(Event::CursorBlinkingChange);
+        self.mark_fully_damaged();
+    }
+
+    #[inline]
+    fn start_protected_area(&mut self) {
+        self.char_protected_mode = ProtectedMode::Iso;
+        self.screen_protected_mode = ProtectedMode::Iso;
+        self.grid.cursor.template.flags.insert(Flags::PROTECTED);
+    }
+
+    #[inline]
+    fn end_protected_area(&mut self) {
+        // EPA stops protecting newly written characters without leaving ISO mode on screen.
+        self.char_protected_mode = ProtectedMode::None;
+        self.grid.cursor.template.flags.remove(Flags::PROTECTED);
+    }
+
+    #[inline]
+    fn set_character_protection(&mut self, mode: u16) {
+        match mode {
+            0 | 2 => {
+                self.char_protected_mode = ProtectedMode::None;
+                self.grid.cursor.template.flags.remove(Flags::PROTECTED);
+            },
+            1 => {
+                self.char_protected_mode = ProtectedMode::Dec;
+                self.grid.cursor.template.flags.insert(Flags::PROTECTED);
+            },
+            _ => {},
+        }
+        // DECSCA puts the screen in DEC protection mode regardless of parameter (xterm 369).
+        self.screen_protected_mode = ProtectedMode::Dec;
     }
 
     #[inline]
@@ -3065,7 +3364,7 @@ impl<T: EventListener> Handler for Term<T> {
             Attr::Reset => {
                 cursor.template.fg = Color::Named(NamedColor::Foreground);
                 cursor.template.bg = Color::Named(NamedColor::Background);
-                cursor.template.flags = Flags::empty();
+                cursor.template.flags &= Flags::PROTECTED;
                 cursor.template.set_underline_color(None);
                 cursor.template.set_dark_fg(None);
                 cursor.template.set_dark_bg(None);
@@ -3693,6 +3992,52 @@ impl<T: EventListener> Handler for Term<T> {
             }
             for cell in &mut self.grid[line][Column(left)..Column(right + 1)] {
                 *cell = blank.clone();
+            }
+        }
+        self.finish_rect_mutation(top, left, bottom, right);
+    }
+
+    #[inline]
+    fn selective_erase_rect(&mut self, r: Rect1) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        let Some((top, left, bottom, right)) = self.resolve_rect(r) else {
+            return;
+        };
+        let honor = self.screen_protected_mode == ProtectedMode::Dec;
+        let cols = self.columns();
+        for row_idx in top..=bottom {
+            let line = Line(row_idx as i32);
+            for col in left..=right {
+                if honor && self.grid[line][Column(col)].flags.contains(Flags::PROTECTED) {
+                    continue;
+                }
+                if col <= 1
+                    && (col == 0
+                        || !(honor
+                            && self.grid[line][Column(0)].flags.contains(Flags::PROTECTED)))
+                    && self.grid[line][Column(0)].flags.contains(Flags::WIDE_CHAR)
+                    && line > self.topmost_line()
+                {
+                    let last = self.last_column();
+                    self.grid[line - 1i32][last].flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+                }
+                if col == left
+                    && self.grid[line][Column(col)].flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && col > 0
+                    && !(honor && self.grid[line][Column(col - 1)].flags.contains(Flags::PROTECTED))
+                {
+                    self.grid[line][Column(col - 1)].clear_wide();
+                }
+                if col == right
+                    && self.grid[line][Column(col)].flags.contains(Flags::WIDE_CHAR)
+                    && col + 1 < cols
+                    && !(honor && self.grid[line][Column(col + 1)].flags.contains(Flags::PROTECTED))
+                {
+                    self.grid[line][Column(col + 1)].flags.remove(Flags::WIDE_CHAR_SPACER);
+                }
+                self.grid[line][Column(col)].clear_content_keep_attrs();
             }
         }
         self.finish_rect_mutation(top, left, bottom, right);

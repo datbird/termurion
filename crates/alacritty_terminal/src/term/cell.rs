@@ -37,6 +37,8 @@ bitflags! {
         const BLINK                     = 0b0000_0000_1000_0000_0000_0000;
         // Termurion patch: SGR 53 (overline).
         const OVERLINE                  = 0b0000_0001_0000_0000_0000_0000;
+        // Termurion patch: DECSCA / SPA character protection.
+        const PROTECTED                 = 0b0000_0010_0000_0000_0000_0000;
         const ALL_UNDERLINES            = Self::UNDERLINE.bits() | Self::DOUBLE_UNDERLINE.bits()
                                         | Self::UNDERCURL.bits() | Self::DOTTED_UNDERLINE.bits()
                                         | Self::DASHED_UNDERLINE.bits();
@@ -368,6 +370,27 @@ impl Cell {
         };
         Cell { bg: template.bg, extra, ..Cell::default() }
     }
+
+    /// Termurion patch: clear the character and non-SGR payload while keeping SGR colors and
+    /// flags (used by DECSERA).
+    pub fn clear_content_keep_attrs(&mut self) {
+        self.c = ' ';
+        self.flags.remove(
+            Flags::WIDE_CHAR
+                | Flags::WIDE_CHAR_SPACER
+                | Flags::LEADING_WIDE_CHAR_SPACER
+                | Flags::PROTECTED,
+        );
+        if let Some(extra) = self.extra.as_mut() {
+            let e = Arc::make_mut(extra);
+            e.zerowidth.clear();
+            e.image = None;
+            e.hyperlink = None;
+            if e.is_empty() {
+                self.extra = None;
+            }
+        }
+    }
 }
 
 impl GridCell for Cell {
@@ -381,6 +404,7 @@ impl GridCell for Cell {
                     | Flags::ALL_UNDERLINES
                     | Flags::STRIKEOUT
                     | Flags::OVERLINE
+                    | Flags::PROTECTED
                     | Flags::WRAPLINE
                     | Flags::WIDE_CHAR_SPACER
                     | Flags::LEADING_WIDE_CHAR_SPACER,
