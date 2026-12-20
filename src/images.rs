@@ -280,9 +280,8 @@ impl Screen {
         }
         // Showing an image counts as drawn output, so a later cursor move above the command's
         // start does not save the screen into scrollback (iTerm2 60cedbc00).
-        let term = self.term_mut();
-        term.printed = term.printed.wrapping_add(1);
-        let grid = term.grid_mut();
+        self.term_mut().printed = self.term_mut().printed.wrapping_add(1);
+        let grid = self.term_mut().grid_mut();
         grid.cursor.input_needs_wrap = false;
         if move_cursor {
             grid.cursor.point.column = Column(start.column.0.saturating_add(cols).min(columns.saturating_sub(1)));
