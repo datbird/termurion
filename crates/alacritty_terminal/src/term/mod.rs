@@ -308,7 +308,7 @@ pub enum KittyScreenOp {
         alt_abs_base: i64,
     },
     ExitedAlt {
-        primary_abs_base_before_resize: i64,
+        primary_reflow_delta: i64,
         primary_abs_base_after_resize: i64,
         primary_dropped_after: u64,
         alt_dropped_before: u64,
@@ -558,6 +558,8 @@ pub struct Term<T> {
     pub kitty_watching: bool,
     /// Termurion patch 58: deepest on-screen primary direct placement abs line (-1 when none).
     pub kitty_primary_bottom_abs: i64,
+    /// Termurion patch 58: `abs_base` delta caused by column reflow in the last `Term::resize`.
+    pub last_reflow_delta: i64,
     /// Termurion patch 58: internal guard so IL/DL/screen-saves skip ScrollRegion emissions.
     suppress_kitty_scroll: bool,
 
@@ -753,6 +755,7 @@ impl<T> Term<T> {
             kitty_ops: Vec::new(),
             kitty_watching: false,
             kitty_primary_bottom_abs: -1,
+            last_reflow_delta: 0,
             suppress_kitty_scroll: false,
             active_charset: Default::default(),
             vi_mode_cursor: Default::default(),
@@ -1174,6 +1177,7 @@ impl<T> Term<T> {
 
         if old_cols == num_cols && old_lines == num_lines {
             debug!("Term::resize dimensions unchanged");
+            self.last_reflow_delta = 0;
             return;
         }
 
@@ -1191,7 +1195,7 @@ impl<T> Term<T> {
         self.vi_mode_cursor.point.line += delta;
 
         let is_alt = self.mode.contains(TermMode::ALT_SCREEN);
-        self.grid.resize(!is_alt, num_lines, num_cols);
+        self.last_reflow_delta = self.grid.resize_with_reflow_delta(!is_alt, num_lines, num_cols);
         // Termurion patch 35: while the alternate screen is up, the main screen is left as it
         // is, as conhost does (`SCREEN_INFORMATION::_handleDeferredResize`): it is resized once,
         // to the size in force, when the alternate screen ends. Resizing it step by step (a
@@ -1242,10 +1246,12 @@ impl<T> Term<T> {
     /// Swap primary and alternate screen buffer.
     /// Termurion patch 35: brings the main screen, held while the alternate screen is up, to the
     /// current size (one reflow, from the size it had when the alternate screen began).
-    fn resize_main_to_current(&mut self) {
+    fn resize_main_to_current(&mut self) -> i64 {
         let (cols, lines) = (self.grid.columns(), self.grid.screen_lines());
         if self.inactive_grid.columns() != cols || self.inactive_grid.screen_lines() != lines {
-            self.inactive_grid.resize(true, lines, cols);
+            self.inactive_grid.resize_with_reflow_delta(true, lines, cols)
+        } else {
+            0
         }
     }
 
@@ -1265,10 +1271,9 @@ impl<T> Term<T> {
             // Termurion patch: and its history, from the last time.
             self.inactive_grid.clear_history();
         } else {
-            let primary_abs_base_before_resize = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
             let old_primary_cols = self.inactive_grid.columns();
             // Termurion patch 35: the main screen takes the size that came while it was away.
-            self.resize_main_to_current();
+            let primary_reflow_delta = self.resize_main_to_current();
             let primary_abs_base_after_resize = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
             let primary_width_changed = self.inactive_grid.columns() != old_primary_cols;
             let alt_dropped_before = self.grid.dropped();
@@ -1301,7 +1306,7 @@ impl<T> Term<T> {
             self.inactive_grid.append_history(rows);
             let primary_dropped_after = self.inactive_grid.dropped();
             self.kitty_ops.push(KittyScreenOp::ExitedAlt {
-                primary_abs_base_before_resize,
+                primary_reflow_delta,
                 primary_abs_base_after_resize,
                 primary_dropped_after,
                 alt_dropped_before,
@@ -1402,7 +1407,6 @@ impl<T> Term<T> {
         let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
         let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
         let screen_lines = self.grid.screen_lines() as i32;
-        let into_history = !keep && region.start == 0 && (!alt_screen || self.alt_scrollback);
         if keep {
             self.grid.scroll_up_in_place(&region, lines);
         } else {
@@ -1410,9 +1414,9 @@ impl<T> Term<T> {
         }
         let abs_base_after = self.grid.dropped() as i64 + self.grid.history_size() as i64;
         if !self.suppress_kitty_scroll && self.kitty_watching && !self.lr_active() && lines > 0 {
-            if into_history {
+            if abs_base_after > abs_base_before {
                 let delta = abs_base_after - abs_base_before;
-                if delta > 0 && region.end.0 < screen_lines {
+                if region.end.0 < screen_lines {
                     self.kitty_ops.push(KittyScreenOp::ShiftEndingAtOrBelow {
                         alt_screen,
                         threshold_abs: abs_base_before + region.end.0 as i64,

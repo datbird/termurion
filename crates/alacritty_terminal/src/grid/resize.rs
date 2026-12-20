@@ -16,6 +16,16 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
+        let _ = self.resize_with_reflow_delta(reflow, lines, columns);
+    }
+
+    /// Termurion patch: resize returning the `abs_base` delta caused strictly by column reflow
+    /// (`grow_columns`/`shrink_columns`), excluding `resize_lines`.
+    pub fn resize_with_reflow_delta<D>(&mut self, reflow: bool, lines: usize, columns: usize) -> i64
+    where
+        T: ResetDiscriminant<D>,
+        D: PartialEq,
+    {
         // Use a blank template carrying only the current background (including dual-mode dark bg)
         // for cells created during resize.
         let blank = T::blank_from(&self.cursor.template);
@@ -29,11 +39,13 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
             self.resize_lines(lines);
         }
 
+        let abs_before_cols = self.dropped as i64 + self.history_size() as i64;
         match self.columns.cmp(&columns) {
             Ordering::Less => self.grow_columns(reflow, columns),
             Ordering::Greater => self.shrink_columns(reflow, columns),
             Ordering::Equal => (),
         }
+        let reflow_delta = (self.dropped as i64 + self.history_size() as i64) - abs_before_cols;
 
         if columns_first {
             self.resize_lines(lines);
@@ -41,6 +53,7 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
 
         // Restore template cell.
         self.cursor.template = template;
+        reflow_delta
     }
 
     fn resize_lines<D>(&mut self, lines: usize)

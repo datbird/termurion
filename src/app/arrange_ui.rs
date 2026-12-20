@@ -168,7 +168,7 @@ impl App {
                 let n = if let Contents::Styled(n) = contents { n } else { ARCHIVE_LINES };
                 let (text, (row, col)) = crate::styled_copy::sgr_restorable(&s);
                 let capped = crate::restore_state::cap_lines(&text, n);
-                let skipped_lines = text[..text.len() - capped.len()].bytes().filter(|&b| b == b'\n').count() as i64;
+                let (kept_abs, fallback_offset) = crate::styled_copy::restorable_abs_lines(&s, &text, capped);
                 if let Some(t) = v.as_table_mut() {
                     let mut c = toml::Table::new();
                     c.insert("Row".into(), Value::Integer(row as i64));
@@ -183,9 +183,8 @@ impl App {
                     {
                         t.insert(arrangement::SCROLL_REGION_KEY.into(), r);
                     }
-                    let line_offset = term.primary_grid().dropped() as i64 + skipped_lines;
                     let keeps_unplaced = contents.restoring() && self.globals.bool("RunJobsInServers");
-                    crate::restore_state::save_kitty(t, &s.kitty, &s.alt_kitty, line_offset, keeps_unplaced);
+                    crate::restore_state::save_kitty_mapped(t, &s.kitty, &kept_abs, fallback_offset, keeps_unplaced);
                 }
                 Some((arrangement::STYLED_KEY, capped.to_string()))
             }

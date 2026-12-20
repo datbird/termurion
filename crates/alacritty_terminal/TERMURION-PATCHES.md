@@ -353,11 +353,13 @@ test data) is left out. Changes:
 
 58. `grid/mod.rs`, `grid/resize.rs`, `term/mod.rs`: screen-level hooks for per-screen kitty
     graphics stores (`KittyScreenOp`, `take_kitty_ops`, `kitty_watching`,
-    `kitty_primary_bottom_abs`). `clear_viewport_min_rows` and
+    `kitty_primary_bottom_abs`, `last_reflow_delta`). `clear_viewport_min_rows` and
     `scroll_screen_into_history_with_min` include rows covered by direct kitty placements on the
-    primary screen, `splice_counted` returns the fitted row count for folds and portholes, and
-    `swap_alt`, `erase_in_display`, `reset_state`, `scroll_up_relative`, `scroll_down_relative`,
+    primary screen, `splice_counted` returns the fitted row count for folds and portholes,
+    `resize_with_reflow_delta` isolates column-reflow `abs_base` shifts from vertical line
+    resizing, `scroll_up_relative` branches on actual `abs_base` advancement, and `swap_alt`,
+    `erase_in_display`, `reset_state`, `scroll_up_relative`, `scroll_down_relative`,
     `insert_blank_lines`, and `delete_lines` record stream-ordered ops so placements follow their
-    screen across scrolls, ED 2, ED 3, RIS, and alternate-screen transitions.
+    screen across scrolls, ED 2, ED 3, RIS, resize, and alternate-screen transitions.
 
 To update alacritty_terminal, copy the new version here and apply these changes again.

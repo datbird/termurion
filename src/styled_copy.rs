@@ -427,6 +427,38 @@ pub fn restorable_lines(g: &alacritty_terminal::grid::Grid<Cell>) -> Vec<i32> {
     (top..g.screen_lines() as i32).filter(|&l| l >= cursor || !g[Line(l)].alt()).collect()
 }
 
+/// Maps the rows actually kept after `cap_lines` back to their original primary `abs_line`s
+/// (`(kept_abs, fallback_offset)`), accounting for wrapped rows and omitted `row.alt()` rows.
+pub fn restorable_abs_lines(screen: &Screen, full: &str, kept: &str) -> (Vec<i64>, i64) {
+    let g = screen.term().primary_grid();
+    let lines = restorable_lines(g);
+    let abs_base = g.dropped() as i64 + alacritty_terminal::grid::Dimensions::history_size(g) as i64;
+    let skipped_logical = if kept.len() < full.len() {
+        full[..full.len() - kept.len()].bytes().filter(|&b| b == b'\n').count()
+    } else {
+        0
+    };
+    let mut start_idx = 0usize;
+    if skipped_logical > 0 {
+        let mut rem = skipped_logical;
+        for (i, &l) in lines.iter().enumerate() {
+            if !wraps_in(g, l) {
+                rem -= 1;
+                if rem == 0 {
+                    start_idx = i + 1;
+                    break;
+                }
+            }
+        }
+        if rem > 0 {
+            start_idx = lines.len();
+        }
+    }
+    let kept_abs: Vec<i64> = lines[start_idx..].iter().map(|&l| abs_base + i64::from(l)).collect();
+    let fallback = kept_abs.first().copied().unwrap_or(abs_base);
+    (kept_abs, fallback)
+}
+
 pub fn sgr_text(screen: &Screen) -> String {
     sgr_over(screen, &spans(screen))
 }

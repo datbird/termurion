@@ -1365,10 +1365,9 @@ impl Screen {
         self.cut_bar_tail(cols);
         let alt_before = self.alt_screen();
         let old_cols = self.term.columns();
-        let old_abs_base = self.abs_base();
         self.term.resize(GridSize { cols, rows });
-        let new_abs_base = self.abs_base();
-        self.kitty_resize(alt_before, old_cols, cols, old_abs_base, new_abs_base);
+        let reflow_delta = self.term.last_reflow_delta;
+        self.kitty_resize(alt_before, old_cols != cols, reflow_delta);
         self.shift_unanchored_prompt_range(unanchored_prompt_cursor_y);
         self.note_own_vars();
         self.restore_fit_after_resize(cols, rows);

@@ -94,15 +94,14 @@ pub struct DirectPlacement {
 }
 
 impl DirectPlacement {
-    /// First and last absolute lines covered by this placement's own rows (after clipping).
-    pub fn own_row_bounds(&self) -> (i64, i64) {
-        let base = match self.origin {
-            PlacementOrigin::Absolute { abs_line, .. } => abs_line,
-            PlacementOrigin::Relative { .. } => self.cursor_at_put.0,
+    /// First and last absolute lines covered by this placement when its origin is absolute (after clipping).
+    pub fn abs_row_bounds(&self) -> Option<(i64, i64)> {
+        let PlacementOrigin::Absolute { abs_line, .. } = self.origin else {
+            return None;
         };
         let vis_lo = self.visible_rows.as_ref().map_or(0, |r| r.start as i64);
         let vis_hi = self.visible_rows.as_ref().map_or(self.covered_rows.max(1) as i64, |r| r.end as i64);
-        (base + vis_lo, base + vis_hi.max(vis_lo + 1) - 1)
+        Some((abs_line + vis_lo, abs_line + vis_hi.max(vis_lo + 1) - 1))
     }
 
     /// Shifts this placement's absolute row coordinates by `delta`.
@@ -426,8 +425,7 @@ impl Kitty {
         }
     }
 
-    /// Rebinds every child referencing `old_ref` (both `placement_parents` and `PlacementOrigin::Relative`)
-    /// to `new_ref`.
+    /// Rebinds every child referencing `old_ref` (both active and held) to `new_ref`.
     fn remap_parent(&mut self, old_ref: u32, new_ref: u32) {
         for parent in self.placement_parents.values_mut() {
             if *parent == old_ref {
@@ -439,6 +437,15 @@ impl Kitty {
                 && *parent_ref_id == old_ref
             {
                 *parent_ref_id = new_ref;
+            }
+        }
+        for saved in self.held_placements.values_mut() {
+            for pl in &mut saved.placements {
+                if let PlacementOrigin::Relative { parent_ref_id, .. } = &mut pl.origin
+                    && *parent_ref_id == old_ref
+                {
+                    *parent_ref_id = new_ref;
+                }
             }
         }
     }
@@ -583,15 +590,70 @@ impl Kitty {
         }
     }
 
+    /// Resolves `(top_abs, bot_abs)` for every placement anchored to an `Absolute` root (active or held).
+    fn resolved_row_bounds(&self, in_primary_history: Option<bool>) -> HashMap<u32, (i64, i64)> {
+        let mut by_ref: HashMap<u32, &DirectPlacement> = HashMap::new();
+        for pl in &self.direct_placements {
+            by_ref.insert(pl.ref_id, pl);
+        }
+        for saved in self.held_placements.values() {
+            for pl in &saved.placements {
+                by_ref.entry(pl.ref_id).or_insert(pl);
+            }
+        }
+        let mut out = HashMap::new();
+        for pl in &self.direct_placements {
+            if in_primary_history.is_some_and(|h| pl.in_primary_history != h) {
+                continue;
+            }
+            let mut cur = pl;
+            let mut dy = 0i64;
+            let mut steps = 0usize;
+            let root_abs = loop {
+                match cur.origin {
+                    PlacementOrigin::Absolute { abs_line, .. } => break Some(abs_line),
+                    PlacementOrigin::Relative { parent_ref_id, dy: pdy, .. } => {
+                        if steps >= MAX_PARENT_DEPTH {
+                            break None;
+                        }
+                        steps += 1;
+                        dy += i64::from(pdy);
+                        let Some(&parent) = by_ref.get(&parent_ref_id) else { break None };
+                        cur = parent;
+                    }
+                }
+            };
+            if let Some(base) = root_abs {
+                if steps > 0 {
+                    dy += cur.rows_clipped_at_region_top as i64;
+                }
+                let vis_lo = pl.visible_rows.as_ref().map_or(0, |r| r.start as i64);
+                let vis_hi = pl.visible_rows.as_ref().map_or(pl.covered_rows.max(1) as i64, |r| r.end as i64);
+                let top = base + dy + vis_lo;
+                let bot = base + dy + vis_hi.max(vis_lo + 1) - 1;
+                out.insert(pl.ref_id, (top, bot));
+            }
+        }
+        out
+    }
+
     /// Deletes non-virtual on-screen placements (`own_bottom >= screen_top`, `!in_primary_history`)
     /// and frees every image left with no placements.
     pub fn clear_on_screen_only(&mut self, screen_top: i64) {
-        let refs: Vec<u32> = self
-            .direct_placements
-            .iter()
-            .filter(|pl| !pl.in_primary_history && pl.own_row_bounds().1 >= screen_top)
-            .map(|pl| pl.ref_id)
-            .collect();
+        let refs: Vec<u32> = if screen_top == i64::MIN {
+            self.direct_placements
+                .iter()
+                .filter(|pl| !pl.in_primary_history)
+                .map(|pl| pl.ref_id)
+                .collect()
+        } else {
+            let bounds = self.resolved_row_bounds(Some(false));
+            self.direct_placements
+                .iter()
+                .filter(|pl| !pl.in_primary_history && bounds.get(&pl.ref_id).is_some_and(|&(_, bot)| bot >= screen_top))
+                .map(|pl| pl.ref_id)
+                .collect()
+        };
         self.remove_with_dependents(refs);
         self.free_all_unplaced();
     }
@@ -599,10 +661,11 @@ impl Kitty {
     /// Removes non-virtual placements whose bottom row is at or below `line` (`!in_primary_history`)
     /// and frees id-less images left with no placements.
     pub fn remove_placements_ending_at_or_below(&mut self, line: i64) {
+        let bounds = self.resolved_row_bounds(Some(false));
         let refs: Vec<u32> = self
             .direct_placements
             .iter()
-            .filter(|pl| !pl.in_primary_history && pl.own_row_bounds().1 >= line)
+            .filter(|pl| !pl.in_primary_history && bounds.get(&pl.ref_id).is_some_and(|&(_, bot)| bot >= line))
             .map(|pl| pl.ref_id)
             .collect();
         let imgs = self.remove_with_dependents(refs);
@@ -616,10 +679,11 @@ impl Kitty {
             return;
         }
         let abs_base_after = abs_base_before - history_before;
+        let bounds = self.resolved_row_bounds(Some(false));
         let gone: Vec<u32> = self
             .direct_placements
             .iter()
-            .filter(|pl| !pl.in_primary_history && pl.own_row_bounds().1 < abs_base_before)
+            .filter(|pl| !pl.in_primary_history && bounds.get(&pl.ref_id).is_some_and(|&(_, bot)| bot < abs_base_before))
             .map(|pl| pl.ref_id)
             .collect();
         let mut imgs = self.remove_with_dependents(gone);
@@ -689,8 +753,9 @@ impl Kitty {
             if pl.in_primary_history {
                 continue;
             }
-            if let PlacementOrigin::Absolute { abs_line, .. } = pl.origin {
-                let (top, bot) = pl.own_row_bounds();
+            if let PlacementOrigin::Absolute { abs_line, .. } = pl.origin
+                && let Some((top, bot)) = pl.abs_row_bounds()
+            {
                 if top < alt_abs_base_before {
                     if bot >= alt_abs_base_before {
                         let cur_lo = pl.visible_rows.as_ref().map_or(0, |r| r.start);
@@ -742,13 +807,14 @@ impl Kitty {
             return None;
         }
         let delta = added - (end_abs - start_abs);
+        let bounds = self.resolved_row_bounds(in_primary_history_only.then_some(true));
         let mut taken = Vec::new();
         let mut taken_refs = std::collections::HashSet::new();
         for pl in &mut self.direct_placements {
             if in_primary_history_only && !pl.in_primary_history {
                 continue;
             }
-            let first_row = pl.own_row_bounds().0;
+            let Some(&(first_row, _)) = bounds.get(&pl.ref_id) else { continue };
             if (start_abs..end_abs).contains(&first_row) {
                 taken_refs.insert(pl.ref_id);
                 taken.push(pl.clone());
@@ -1011,7 +1077,9 @@ impl Kitty {
             };
             let (sx, sy, sw, sh) = pl.source_rect;
             let (iw, ih) = (img_w as f32, img_h as f32);
-            let uv = [sx as f32 / iw, sy as f32 / ih, (sx + sw) as f32 / iw, (sy + sh) as f32 / ih];
+            let x_end = sx.saturating_add(sw).min(img_w);
+            let y_end = sy.saturating_add(sh).min(img_h);
+            let uv = [sx.min(img_w) as f32 / iw, sy.min(img_h) as f32 / ih, x_end as f32 / iw, y_end as f32 / ih];
             let (clip_x0, mut clip_y0) = (pane_rect.x, pane_rect.y);
             let (clip_x1, mut clip_y1) = (pane_rect.x + pane_rect.w, pane_rect.y + pane_rect.h);
             if let Some(max_line) = max_abs_line {
@@ -1060,11 +1128,12 @@ impl Kitty {
         if delta == 0 {
             return;
         }
+        let bounds = self.resolved_row_bounds(in_primary_history);
         for pl in &mut self.direct_placements {
             if in_primary_history.is_some_and(|h| pl.in_primary_history != h) {
                 continue;
             }
-            if pl.own_row_bounds().1 >= screen_top {
+            if bounds.get(&pl.ref_id).is_some_and(|&(_, bot)| bot >= screen_top) {
                 pl.shift_by(delta);
             }
         }
@@ -1125,18 +1194,15 @@ impl Kitty {
             let p_bot = *abs_line + vis_end - 1;
             let overlaps = if clips {
                 p_top >= region_top && p_top <= region_bottom
+            } else if by > 0 {
+                p_bot >= region_top && p_top <= region_bottom
             } else {
                 p_bot >= region_top
             };
             if !overlaps {
                 continue;
             }
-            if !clips && by > 0 {
-                *abs_line += by;
-                pl.cursor_at_put.0 += by;
-                continue;
-            }
-            let highest_bottom = if clips { region_bottom } else { i64::MAX };
+            let highest_bottom = if clips || by > 0 { region_bottom } else { i64::MAX };
             let new_abs = *abs_line + by;
             let new_top = (p_top + by).max(region_top);
             let new_bot = (p_bot + by).min(highest_bottom);
@@ -1163,16 +1229,48 @@ impl Kitty {
 
     /// Encodes this store for session restoration relative to `line_offset`.
     pub fn encode_store(&self, line_offset: i64, keeps_unplaced_with_ids: bool) -> Option<SavedStore> {
+        self.encode_store_with(line_offset, None, keeps_unplaced_with_ids)
+    }
+
+    /// Encodes this store using the sorted list of kept primary absolute lines from `sgr_restorable`.
+    pub(crate) fn encode_store_mapped(&self, kept_abs: &[i64], fallback_offset: i64, keeps_unplaced_with_ids: bool) -> Option<SavedStore> {
+        self.encode_store_with(fallback_offset, Some(kept_abs), keeps_unplaced_with_ids)
+    }
+
+    fn encode_store_with(&self, line_offset: i64, map_abs: Option<&[i64]>, keeps_unplaced_with_ids: bool) -> Option<SavedStore> {
         use std::io::Write;
         if self.images.is_empty() {
             return None;
         }
+        let kept = map_abs.filter(|s| !s.is_empty());
+        let first_kept = kept.map_or(line_offset, |s| s[0]);
+        let map_line = |old_abs: i64| -> i64 {
+            match kept {
+                None => old_abs - line_offset,
+                Some(s) => {
+                    if old_abs < s[0] {
+                        old_abs - s[0]
+                    } else {
+                        match s.binary_search(&old_abs) {
+                            Ok(idx) => idx as i64,
+                            Err(idx) => {
+                                if idx == s.len() {
+                                    idx as i64 + (old_abs - (*s.last().unwrap() + 1))
+                                } else {
+                                    idx as i64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
         let mut candidates: HashMap<u32, DirectPlacement> = HashMap::new();
         for pl in &self.direct_placements {
             if !self.images.contains_key(&pl.image_id) {
                 continue;
             }
-            if matches!(pl.origin, PlacementOrigin::Absolute { .. }) && pl.own_row_bounds().1 < line_offset {
+            if pl.abs_row_bounds().is_some_and(|(_, bot)| bot < first_kept) {
                 continue;
             }
             candidates.insert(pl.ref_id, pl.clone());
@@ -1205,7 +1303,11 @@ impl Kitty {
         for pl in &self.direct_placements {
             if candidates.contains_key(&pl.ref_id) && parents_resolve(pl) {
                 let mut saved = pl.clone();
-                saved.shift_by(-line_offset);
+                if let PlacementOrigin::Absolute { abs_line, .. } = pl.origin {
+                    saved.shift_by(map_line(abs_line) - abs_line);
+                } else {
+                    saved.shift_by(map_line(pl.cursor_at_put.0) - pl.cursor_at_put.0);
+                }
                 direct_placements.push(saved);
             }
         }
@@ -1268,16 +1370,28 @@ impl Kitty {
         })
     }
 
-    /// Restores a previously encoded store at `line_offset` using `cell_px` and `palette`.
-    pub fn restore_store(saved: SavedStore, line_offset: i64, cell_px: (u16, u16), palette: &[u8; 768]) -> Self {
+    /// Restores a previously encoded store at `line_offset` using `cell_px`, `palette`, and `budget`.
+    pub fn restore_store(saved: SavedStore, line_offset: i64, cell_px: (u16, u16), palette: &[u8; 768], budget: usize) -> Self {
         use std::io::Read;
-        let mut k = Self::default();
+        let mut k = Self { budget, ..Self::default() };
         k.next_id = saved.next_id;
         k.next_ref_id = saved.next_ref_id;
         k.seq = saved.next_seq;
+        let mut seen_ids = std::collections::HashSet::new();
         for simg in saved.images {
-            let pixels = (simg.width as usize).saturating_mul(simg.height as usize);
-            if pixels == 0 || simg.width > MAX_SIDE || simg.height > MAX_SIDE {
+            if simg.id == 0 || !seen_ids.insert(simg.id) {
+                continue;
+            }
+            if simg.width == 0 || simg.height == 0 || simg.width > MAX_SIDE || simg.height > MAX_SIDE {
+                continue;
+            }
+            let Some(pixels) = (simg.width as usize).checked_mul(simg.height as usize) else {
+                continue;
+            };
+            let Some(rgba_bytes) = pixels.checked_mul(4) else {
+                continue;
+            };
+            if rgba_bytes > k.budget || k.held.saturating_add(rgba_bytes) > k.budget {
                 continue;
             }
             let (rgba, indexed) = if let Some((z, has_alpha)) = simg.indexed {
@@ -1290,8 +1404,7 @@ impl Kitty {
                 (rgba, Some(IndexedPixels { indices: raw, width: simg.width, height: simg.height, has_alpha, palette: *palette }))
             } else {
                 let mut rgba = Vec::new();
-                let need = pixels * 4;
-                if flate2::read::ZlibDecoder::new(simg.pixels_zlib.as_slice()).take(need as u64 + 1).read_to_end(&mut rgba).is_err() || rgba.len() != need {
+                if flate2::read::ZlibDecoder::new(simg.pixels_zlib.as_slice()).take(rgba_bytes as u64 + 1).read_to_end(&mut rgba).is_err() || rgba.len() != rgba_bytes {
                     continue;
                 }
                 (rgba, None)
@@ -1305,30 +1418,48 @@ impl Kitty {
             k.seq = k.seq.max(simg.seq);
             k.meta.insert(simg.id, ImageMeta { number: simg.number, seq: simg.seq, uid: crate::images::next_uid(), idless: simg.idless });
         }
+        let valid_rect = |(sx, sy, sw, sh): (u32, u32, u32, u32), img_w: u32, img_h: u32| -> bool {
+            sx.checked_add(sw).is_some_and(|e| e <= img_w) && sy.checked_add(sh).is_some_and(|e| e <= img_h)
+        };
+        let mut used_refs = std::collections::HashSet::new();
         let mut max_ref = 0u32;
         for vp in saved.virtual_placements {
-            if k.images.contains_key(&vp.image_id) {
-                max_ref = max_ref.max(vp.ref_id);
-                k.add_virtual_placement(vp);
-            }
-        }
-        let parents: HashMap<u32, Option<u32>> = saved
-            .direct_placements
-            .iter()
-            .filter(|p| k.images.contains_key(&p.image_id))
-            .map(|p| {
-                let parent = match p.origin {
-                    PlacementOrigin::Relative { parent_ref_id, .. } => Some(parent_ref_id),
-                    PlacementOrigin::Absolute { .. } => None,
-                };
-                (p.ref_id, parent)
-            })
-            .collect();
-        let virt_refs: std::collections::HashSet<u32> = k.virtual_placements.iter().map(|v| v.ref_id).collect();
-        for mut pl in saved.direct_placements {
-            if !k.images.contains_key(&pl.image_id) {
+            if vp.ref_id == 0 || vp.cols == 0 || vp.rows == 0 {
                 continue;
             }
+            let Some(&(img_w, img_h, _, _)) = k.images.get(&vp.image_id) else {
+                continue;
+            };
+            if !valid_rect(vp.source, img_w, img_h) || !used_refs.insert(vp.ref_id) {
+                continue;
+            }
+            max_ref = max_ref.max(vp.ref_id);
+            k.add_virtual_placement(vp);
+        }
+        let mut direct_candidates = Vec::new();
+        let mut parents: HashMap<u32, Option<u32>> = HashMap::new();
+        for pl in saved.direct_placements {
+            if pl.ref_id == 0 || parents.contains_key(&pl.ref_id) || used_refs.contains(&pl.ref_id) {
+                continue;
+            }
+            let Some(&(img_w, img_h, _, _)) = k.images.get(&pl.image_id) else {
+                continue;
+            };
+            if !valid_rect(pl.source_rect, img_w, img_h) {
+                continue;
+            }
+            if pl.visible_rows.as_ref().is_some_and(|r| r.start >= r.end) {
+                continue;
+            }
+            let parent = match pl.origin {
+                PlacementOrigin::Relative { parent_ref_id, .. } => Some(parent_ref_id),
+                PlacementOrigin::Absolute { .. } => None,
+            };
+            parents.insert(pl.ref_id, parent);
+            direct_candidates.push(pl);
+        }
+        let virt_refs: std::collections::HashSet<u32> = k.virtual_placements.iter().map(|v| v.ref_id).collect();
+        for mut pl in direct_candidates {
             let mut cur_id = pl.ref_id;
             let mut steps = 0usize;
             let mut ok = true;
@@ -1347,7 +1478,7 @@ impl Kitty {
                     break;
                 }
             }
-            if !ok {
+            if !ok || !used_refs.insert(pl.ref_id) {
                 continue;
             }
             pl.shift_by(line_offset);
@@ -1357,6 +1488,9 @@ impl Kitty {
                 let (cc, cr) = pl.covered_cells((f32::from(cell_px.0), f32::from(cell_px.1)));
                 pl.covered_cols = cc;
                 pl.covered_rows = cr;
+                if pl.visible_rows.as_ref().is_some_and(|r| r.start >= r.end.min(cr as usize)) {
+                    continue;
+                }
             }
             if let PlacementOrigin::Relative { parent_ref_id, .. } = pl.origin {
                 k.placement_parents.insert(pl.ref_id, parent_ref_id);
@@ -2423,7 +2557,7 @@ impl Screen {
                     self.alt_kitty.clear_on_screen_only(i64::MIN);
                 }
                 alacritty_terminal::term::KittyScreenOp::ExitedAlt {
-                    primary_abs_base_before_resize,
+                    primary_reflow_delta,
                     primary_abs_base_after_resize,
                     primary_dropped_after: _,
                     alt_dropped_before,
@@ -2431,12 +2565,11 @@ impl Screen {
                     spliced_rows,
                     primary_width_changed,
                 } => {
-                    let delta = primary_abs_base_after_resize - primary_abs_base_before_resize;
-                    if delta != 0 || primary_width_changed {
-                        self.kitty.shift_all_non_virtual(None, delta);
+                    if primary_reflow_delta != 0 || primary_width_changed {
+                        self.kitty.shift_all_non_virtual(None, primary_reflow_delta);
                         for pl in &mut self.alt_kitty.direct_placements {
                             if pl.in_primary_history {
-                                pl.shift_by(delta);
+                                pl.shift_by(primary_reflow_delta);
                                 if primary_width_changed {
                                     pl.visible_rows = None;
                                     pl.rows_clipped_at_region_top = 0;
@@ -2445,9 +2578,9 @@ impl Screen {
                         }
                         for saved in self.alt_kitty.held_placements.values_mut() {
                             if saved.in_primary_history {
-                                saved.first_line += delta;
+                                saved.first_line += primary_reflow_delta;
                                 for pl in &mut saved.placements {
-                                    pl.shift_by(delta);
+                                    pl.shift_by(primary_reflow_delta);
                                     if primary_width_changed {
                                         pl.visible_rows = None;
                                         pl.rows_clipped_at_region_top = 0;
@@ -2535,7 +2668,7 @@ impl Screen {
                         if pl.in_primary_history {
                             continue;
                         }
-                        let (top, bot) = pl.own_row_bounds();
+                        let Some((top, bot)) = pl.abs_row_bounds() else { continue };
                         if top >= threshold_abs {
                             pl.shift_by(delta);
                         } else if bot >= threshold_abs
@@ -2584,11 +2717,12 @@ impl Screen {
             self.alt_kitty.remove_placements_ending_at_or_below(cut_abs);
         } else {
             self.kitty.remove_placements_ending_at_or_below(cut_abs);
+            let alt_bounds = self.alt_kitty.resolved_row_bounds(Some(true));
             let refs: Vec<u32> = self
                 .alt_kitty
                 .direct_placements
                 .iter()
-                .filter(|pl| pl.in_primary_history && pl.own_row_bounds().1 >= cut_abs)
+                .filter(|pl| pl.in_primary_history && alt_bounds.get(&pl.ref_id).is_some_and(|&(_, bot)| bot >= cut_abs))
                 .map(|pl| pl.ref_id)
                 .collect();
             if !refs.is_empty() {
@@ -2679,19 +2813,10 @@ impl Screen {
         self.sync_kitty_term_flags();
     }
 
-    /// Adjusts placements after `Term::resize` while preserving screen-relative placement positions.
-    pub(crate) fn kitty_resize(
-        &mut self,
-        alt_before: bool,
-        old_cols: usize,
-        new_cols: usize,
-        old_abs_base: i64,
-        new_abs_base: i64,
-    ) {
-        let delta = new_abs_base - old_abs_base;
-        let width_changed = old_cols != new_cols;
+    /// Adjusts placements after `Term::resize` using only column-reflow `delta` (since height
+    /// resize keeps every existing row's `abs_line` invariant).
+    pub(crate) fn kitty_resize(&mut self, alt_before: bool, width_changed: bool, reflow_delta: i64) {
         if alt_before {
-            self.alt_kitty.shift_all_non_virtual(Some(false), delta);
             if width_changed {
                 for pl in &mut self.alt_kitty.direct_placements {
                     if !pl.in_primary_history {
@@ -2700,8 +2825,8 @@ impl Screen {
                     }
                 }
             }
-        } else {
-            self.kitty.shift_all_non_virtual(None, delta);
+        } else if reflow_delta != 0 || width_changed {
+            self.kitty.shift_all_non_virtual(None, reflow_delta);
             if width_changed {
                 for pl in &mut self.kitty.direct_placements {
                     pl.visible_rows = None;
@@ -2716,7 +2841,7 @@ impl Screen {
             }
             for pl in &mut self.alt_kitty.direct_placements {
                 if pl.in_primary_history {
-                    pl.shift_by(delta);
+                    pl.shift_by(reflow_delta);
                     if width_changed {
                         pl.visible_rows = None;
                         pl.rows_clipped_at_region_top = 0;
@@ -2725,9 +2850,9 @@ impl Screen {
             }
             for saved in self.alt_kitty.held_placements.values_mut() {
                 if saved.in_primary_history {
-                    saved.first_line += delta;
+                    saved.first_line += reflow_delta;
                     for pl in &mut saved.placements {
-                        pl.shift_by(delta);
+                        pl.shift_by(reflow_delta);
                         if width_changed {
                             pl.visible_rows = None;
                             pl.rows_clipped_at_region_top = 0;
@@ -6953,5 +7078,130 @@ mod tests {
         let hist_q = draw_pane_rects(&s, 20, 10);
         assert!(hist_q.iter().any(|q| q.pixels[0] == 31), "i=1 and i=2 moved whole into scrollback");
         assert!(!hist_q.iter().any(|q| q.pixels[0] == 41), "oversized i=3 placement deleted on save");
+    }
+
+    #[test]
+    fn alt_screen_scroll_without_alt_scrollback_does_not_double_scroll() {
+        let mut s = Screen::with_look(
+            20,
+            6,
+            crate::palette::Palette::default(),
+            crate::screen::Look { alt_scrollback: false, ..crate::screen::Look::default() },
+        );
+        s.set_cell_px(10, 20);
+        let px_one = [11u8, 22, 33, 255].repeat(10 * 20);
+        s.feed(b"\x1b[?1049h\x1b[4;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=1,C=1,q=2", &px_one), "");
+        assert_eq!(draw_pane_rects(&s, 20, 6)[0].rect.y, 60.0);
+
+        // Full-screen SU by 1 line must move row 3 -> row 2 (y=40), never double-scroll to row 1.
+        s.feed(b"\x1b[1S");
+        assert_eq!(draw_pane_rects(&s, 20, 6)[0].rect.y, 40.0);
+
+        // Top-anchored partial scroll region keeps a placement below it (row 5 -> y=100) pinned.
+        send(&mut s, "a=d,d=A,q=2", b"");
+        s.feed(b"\x1b[6;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=2,C=1,q=2", &px_one), "");
+        s.feed(b"\x1b[1;4r\x1b[1S");
+        assert_eq!(draw_pane_rects(&s, 20, 6)[0].rect.y, 100.0);
+    }
+
+    #[test]
+    fn height_only_and_combined_resize_keep_placements() {
+        let mut s = Screen::new(40, 10);
+        s.set_cell_px(10, 20);
+        let px = [21u8, 22, 23, 255].repeat(10 * 20);
+        for i in 0..8 {
+            let line = format!("hist {i}");
+            let dots = ".".repeat(30 - line.len());
+            s.feed(format!("{line}{dots}\r\n").as_bytes());
+        }
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=1,C=1,q=2", &px), "");
+        s.feed(b"\r\nafter1\r\nafter2");
+        let abs_before = match s.kitty.direct_placements[0].origin {
+            PlacementOrigin::Absolute { abs_line, .. } => abs_line,
+            _ => panic!("expected absolute"),
+        };
+
+        // Height-only shrink and grow keep every placement's abs_line invariant.
+        s.resize(40, 6);
+        let abs_shrunk = match s.kitty.direct_placements[0].origin {
+            PlacementOrigin::Absolute { abs_line, .. } => abs_line,
+            _ => panic!("expected absolute"),
+        };
+        assert_eq!(abs_shrunk, abs_before, "vertical shrink must not shift placement abs_line");
+        s.resize(40, 12);
+        let abs_grown = match s.kitty.direct_placements[0].origin {
+            PlacementOrigin::Absolute { abs_line, .. } => abs_line,
+            _ => panic!("expected absolute"),
+        };
+        assert_eq!(abs_grown, abs_before, "vertical grow must not shift placement abs_line");
+        assert_eq!(draw_pane_rects(&s, 40, 12).len(), 1);
+
+        // Combined width + height resize keeps the on-screen placement aligned to its screen row.
+        s.feed(b"\x1b[10;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=2,C=1,q=2", &px), "");
+        s.resize(20, 7);
+        assert_eq!(draw_pane_rects(&s, 20, 7).len(), 2);
+    }
+
+    #[test]
+    fn remap_parent_updates_children_in_fold_and_sd_drops_bottom() {
+        let mut s = Screen::new(20, 8);
+        s.set_cell_px(10, 20);
+        let px_p = [15u8, 25, 35, 255].repeat(10 * 20);
+        let px_c = [45u8, 55, 65, 255].repeat(10 * 20);
+        let px_two = [75u8, 85, 95, 255].repeat(10 * 40);
+        s.feed(b"r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7");
+        s.feed(b"\x1b[1;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=1,p=1,C=1,q=2", &px_p), "");
+        // Child placed with V=3 so its resolved row falls inside fold 2..=4.
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=2,p=1,P=1,Q=1,H=1,V=3,q=2", &px_c), "");
+        let fid = s.fold(2, 4).expect("fold");
+        // Replace parent at row 1 (line 0-based 1) while child is held inside the fold.
+        s.feed(b"\x1b[2;1H");
+        assert_eq!(send(&mut s, "a=p,i=1,p=1,C=1,q=2", b""), "");
+        assert!(s.unfold(fid));
+        let q = draw_pane_rects(&s, 20, 8);
+        // After unfold, 2 pad rows entered history (abs_base=2), so parent at abs 1 puts child (V=3) at abs 4 (row 2, y=40).
+        assert!(q.iter().any(|r| r.pixels[0] == 45 && (r.rect.x - 10.0).abs() < 1e-3 && (r.rect.y - 40.0).abs() < 1e-3), "{q:?}");
+
+        // Downward scroll (SD) clips partial overhang at bottom and drops placements pushed off bottom.
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        s.feed(b"\x1b[3J");
+        send(&mut s, "a=d,d=I,i=1,q=2", b"");
+        send(&mut s, "a=d,d=I,i=2,q=2", b"");
+        s.feed(b"\x1b[6;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,C=1,q=2", &px_two), "");
+        s.feed(b"\x1b[2T");
+        let after_sd = draw_pane_rects(&s, 20, 8);
+        assert_eq!(after_sd.len(), 1);
+        assert_eq!(after_sd[0].rect, crate::layout::Rect { x: 0.0, y: 140.0, w: 10.0, h: 20.0 });
+        s.feed(b"\x1b[1T");
+        assert!(draw_pane_rects(&s, 20, 8).is_empty());
+        assert!(s.kitty.direct_placements.is_empty());
+        assert!(s.kitty.images.is_empty(), "idless image pushed off bottom by SD must be freed");
+    }
+
+    #[test]
+    fn relative_placement_lifecycle_uses_parent_bounds() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        let px = [81u8, 82, 83, 255].repeat(10 * 20);
+        s.feed(b"row0\r\n");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=1,p=1,C=1,q=2", &px), "");
+        // Scroll parent into history, then place child while cursor sits on screen row 5 (cursor_at_put != parent).
+        s.feed(b"\x1b[6;1H\r\n\r\n\r\n\r\n\r\n\r\n");
+        s.feed(b"\x1b[6;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=20,i=2,p=1,P=1,Q=1,H=1,V=0,q=2", &px), "");
+
+        // ED 2 clears only on-screen placements; parent and child in scrollback must survive.
+        s.feed(b"\x1b[2J");
+        assert_eq!(s.kitty.direct_placements.len(), 2, "history child must survive ED 2 even if cursor_at_put was on screen");
+
+        // ED 3 removes scrollback placements, taking both history parent and history child.
+        s.feed(b"\x1b[3J");
+        assert!(s.kitty.direct_placements.is_empty());
     }
 }

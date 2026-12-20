@@ -692,6 +692,9 @@ fn encode_saved_store(store: &crate::kitty::SavedStore) -> toml::Table {
     t
 }
 
+const MAX_RESTORE_IMAGES: usize = 4096;
+const MAX_RESTORE_PLACEMENTS: usize = 16_384;
+
 fn decode_saved_store(v: &Value) -> Option<crate::kitty::SavedStore> {
     use base64::Engine;
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).ok();
@@ -700,140 +703,171 @@ fn decode_saved_store(v: &Value) -> Option<crate::kitty::SavedStore> {
     let i32_of = |v: &Value| i32::try_from(v.as_integer()?).ok();
     let u64_of = |v: &Value| u64::try_from(v.as_integer()?).ok();
 
+    let arr = v.get("Images").and_then(Value::as_array)?;
     let mut images = Vec::new();
-    for entry in v.get("Images").and_then(Value::as_array)? {
-        let id = entry.get("Id").and_then(u32_of)?;
-        let number = entry.get("Number").and_then(u32_of);
-        let seq = entry.get("Seq").and_then(u64_of).unwrap_or(0);
-        let idless = entry.get("Idless").and_then(Value::as_bool).unwrap_or(false);
-        let width = entry.get("Width").and_then(u32_of)?;
-        let height = entry.get("Height").and_then(u32_of)?;
-        let (pixels_zlib, indexed) = if let Some(s) = entry.get("Indexed").and_then(Value::as_str) {
-            let Some(z) = b64(s) else { continue };
-            let has_alpha = entry.get("Has Alpha").and_then(Value::as_bool).unwrap_or(false);
-            (Vec::new(), Some((z, has_alpha)))
-        } else if let Some(s) = entry.get("Pixels").and_then(Value::as_str) {
-            let Some(z) = b64(s) else { continue };
-            (z, None)
-        } else {
+    for entry in arr.iter().take(MAX_RESTORE_IMAGES) {
+        let Some(img) = (|| -> Option<crate::kitty::SavedImage> {
+            let id = entry.get("Id").and_then(u32_of)?;
+            let number = entry.get("Number").and_then(u32_of);
+            let seq = entry.get("Seq").and_then(u64_of).unwrap_or(0);
+            let idless = entry.get("Idless").and_then(Value::as_bool).unwrap_or(false);
+            let width = entry.get("Width").and_then(u32_of)?;
+            let height = entry.get("Height").and_then(u32_of)?;
+            if id == 0 || width == 0 || height == 0 || width > 10_000 || height > 10_000 {
+                return None;
+            }
+            let (pixels_zlib, indexed) = if let Some(s) = entry.get("Indexed").and_then(Value::as_str) {
+                let z = b64(s)?;
+                let has_alpha = entry.get("Has Alpha").and_then(Value::as_bool).unwrap_or(false);
+                (Vec::new(), Some((z, has_alpha)))
+            } else if let Some(s) = entry.get("Pixels").and_then(Value::as_str) {
+                let z = b64(s)?;
+                (z, None)
+            } else {
+                return None;
+            };
+            Some(crate::kitty::SavedImage { id, number, seq, idless, width, height, pixels_zlib, indexed })
+        })() else {
             continue;
         };
-        images.push(crate::kitty::SavedImage { id, number, seq, idless, width, height, pixels_zlib, indexed });
+        images.push(img);
     }
 
     let mut direct_placements = Vec::new();
     if let Some(arr) = v.get("Direct Placements").and_then(Value::as_array) {
-        for entry in arr {
-            let Some(ref_id) = entry.get("Ref Id").and_then(u32_of) else { continue };
-            let Some(image_id) = entry.get("Image Id").and_then(u32_of) else { continue };
-            let placement_id = entry.get("Placement Id").and_then(u32_of).unwrap_or(0);
-            let image_seq = entry.get("Image Seq").and_then(u64_of).unwrap_or(0);
-            let z_index = entry.get("Z").and_then(i32_of).unwrap_or(0);
-            let po = entry.get("Pixel Offset").and_then(Value::as_array);
-            let pixel_offset = match po.and_then(|a| Some((a.first().and_then(u32_of)?, a.get(1).and_then(u32_of)?))) {
-                Some(p) => p,
-                None => (0, 0),
-            };
-            let clamped_at_put = entry.get("Clamped").and_then(Value::as_bool).unwrap_or(true);
-            let Some(src) = entry.get("Source").and_then(Value::as_array) else { continue };
-            let Some(source_rect) = (|| {
-                Some((
+        for entry in arr.iter().take(MAX_RESTORE_PLACEMENTS) {
+            let Some(pl) = (|| -> Option<crate::kitty::DirectPlacement> {
+                let ref_id = entry.get("Ref Id").and_then(u32_of)?;
+                let image_id = entry.get("Image Id").and_then(u32_of)?;
+                if ref_id == 0 || image_id == 0 {
+                    return None;
+                }
+                let placement_id = entry.get("Placement Id").and_then(u32_of).unwrap_or(0);
+                let image_seq = entry.get("Image Seq").and_then(u64_of).unwrap_or(0);
+                let z_index = entry.get("Z").and_then(i32_of).unwrap_or(0);
+                let po = entry.get("Pixel Offset").and_then(Value::as_array);
+                let pixel_offset = po
+                    .and_then(|a| Some((a.first().and_then(u32_of)?, a.get(1).and_then(u32_of)?)))
+                    .unwrap_or((0, 0));
+                let clamped_at_put = entry.get("Clamped").and_then(Value::as_bool).unwrap_or(true);
+                let src = entry.get("Source").and_then(Value::as_array)?;
+                let source_rect = (
                     src.first().and_then(u32_of)?,
                     src.get(1).and_then(u32_of)?,
                     src.get(2).and_then(u32_of)?,
                     src.get(3).and_then(u32_of)?,
-                ))
+                );
+                let columns = entry.get("Cols").and_then(u32_of);
+                let rows = entry.get("Rows").and_then(u32_of);
+                let cov = entry.get("Covered").and_then(Value::as_array);
+                let (covered_cols, covered_rows) = cov
+                    .and_then(|a| Some((a.first().and_then(u32_of)?, a.get(1).and_then(u32_of)?)))
+                    .unwrap_or((1, 1));
+                let cur = entry.get("Cursor At Put").and_then(Value::as_array);
+                let cursor_at_put = cur
+                    .and_then(|a| Some((a.first().and_then(Value::as_integer)?, a.get(1).and_then(i32_of)?)))
+                    .unwrap_or((0, 0));
+                let origin = match entry.get("Origin").and_then(Value::as_str)? {
+                    "abs" => crate::kitty::PlacementOrigin::Absolute {
+                        abs_line: entry.get("Abs Line").and_then(Value::as_integer)?,
+                        col: entry.get("Col").and_then(i32_of)?,
+                    },
+                    "rel" => crate::kitty::PlacementOrigin::Relative {
+                        parent_ref_id: entry.get("Parent Ref Id").and_then(u32_of)?,
+                        dx: entry.get("Dx").and_then(i32_of).unwrap_or(0),
+                        dy: entry.get("Dy").and_then(i32_of).unwrap_or(0),
+                    },
+                    _ => return None,
+                };
+                let rows_clipped_at_region_top = entry.get("Rows Clipped Top").and_then(usize_of).unwrap_or(0);
+                let visible_rows = match entry.get("Visible Rows") {
+                    None => None,
+                    Some(v) => {
+                        let a = v.as_array()?;
+                        let start = a.first().and_then(usize_of)?;
+                        let end = a.get(1).and_then(usize_of)?;
+                        if start >= end {
+                            return None;
+                        }
+                        Some(start..end)
+                    }
+                };
+                let alt_screen = entry.get("Alt Screen").and_then(Value::as_bool).unwrap_or(false);
+                let alt_epoch = entry.get("Alt Epoch").and_then(u64_of).unwrap_or(0);
+                let in_primary_history = entry.get("In Primary History").and_then(Value::as_bool).unwrap_or(false);
+                Some(crate::kitty::DirectPlacement {
+                    ref_id,
+                    image_id,
+                    placement_id,
+                    image_seq,
+                    z_index,
+                    pixel_offset,
+                    clamped_at_put,
+                    source_rect,
+                    columns,
+                    rows,
+                    covered_cols,
+                    covered_rows,
+                    cursor_at_put,
+                    origin,
+                    rows_clipped_at_region_top,
+                    visible_rows,
+                    alt_screen,
+                    alt_epoch,
+                    in_primary_history,
+                })
             })() else {
                 continue;
             };
-            let columns = entry.get("Cols").and_then(u32_of);
-            let rows = entry.get("Rows").and_then(u32_of);
-            let cov = entry.get("Covered").and_then(Value::as_array);
-            let (covered_cols, covered_rows) = cov
-                .and_then(|a| Some((a.first().and_then(u32_of)?, a.get(1).and_then(u32_of)?)))
-                .unwrap_or((1, 1));
-            let cur = entry.get("Cursor At Put").and_then(Value::as_array);
-            let cursor_at_put = cur
-                .and_then(|a| Some((a.first().and_then(Value::as_integer)?, a.get(1).and_then(i32_of)?)))
-                .unwrap_or((0, 0));
-            let origin = match entry.get("Origin").and_then(Value::as_str)? {
-                "abs" => crate::kitty::PlacementOrigin::Absolute {
-                    abs_line: entry.get("Abs Line").and_then(Value::as_integer)?,
-                    col: entry.get("Col").and_then(i32_of)?,
-                },
-                "rel" => crate::kitty::PlacementOrigin::Relative {
-                    parent_ref_id: entry.get("Parent Ref Id").and_then(u32_of)?,
-                    dx: entry.get("Dx").and_then(i32_of).unwrap_or(0),
-                    dy: entry.get("Dy").and_then(i32_of).unwrap_or(0),
-                },
-                _ => continue,
-            };
-            let rows_clipped_at_region_top = entry.get("Rows Clipped Top").and_then(usize_of).unwrap_or(0);
-            let visible_rows = entry
-                .get("Visible Rows")
-                .and_then(Value::as_array)
-                .and_then(|a| Some(a.first().and_then(usize_of)?..a.get(1).and_then(usize_of)?));
-            let alt_screen = entry.get("Alt Screen").and_then(Value::as_bool).unwrap_or(false);
-            let alt_epoch = entry.get("Alt Epoch").and_then(u64_of).unwrap_or(0);
-            let in_primary_history = entry.get("In Primary History").and_then(Value::as_bool).unwrap_or(false);
-            direct_placements.push(crate::kitty::DirectPlacement {
-                ref_id,
-                image_id,
-                placement_id,
-                image_seq,
-                z_index,
-                pixel_offset,
-                clamped_at_put,
-                source_rect,
-                columns,
-                rows,
-                covered_cols,
-                covered_rows,
-                cursor_at_put,
-                origin,
-                rows_clipped_at_region_top,
-                visible_rows,
-                alt_screen,
-                alt_epoch,
-                in_primary_history,
-            });
+            direct_placements.push(pl);
         }
     }
 
     let mut virtual_placements = Vec::new();
     if let Some(arr) = v.get("Virtual Placements").and_then(Value::as_array) {
-        for entry in arr {
-            let Some(ref_id) = entry.get("Ref Id").and_then(u32_of) else { continue };
-            let Some(image_id) = entry.get("Image Id").and_then(u32_of) else { continue };
-            let placement_id = entry.get("Placement Id").and_then(u32_of).unwrap_or(0);
-            let Some(src) = entry.get("Source").and_then(Value::as_array) else { continue };
-            let Some(source) = (|| {
-                Some((
+        for entry in arr.iter().take(MAX_RESTORE_PLACEMENTS) {
+            let Some(vp) = (|| -> Option<crate::kitty::VirtualPlacement> {
+                let ref_id = entry.get("Ref Id").and_then(u32_of)?;
+                let image_id = entry.get("Image Id").and_then(u32_of)?;
+                if ref_id == 0 || image_id == 0 {
+                    return None;
+                }
+                let placement_id = entry.get("Placement Id").and_then(u32_of).unwrap_or(0);
+                let src = entry.get("Source").and_then(Value::as_array)?;
+                let source = (
                     src.first().and_then(u32_of)?,
                     src.get(1).and_then(u32_of)?,
                     src.get(2).and_then(u32_of)?,
                     src.get(3).and_then(u32_of)?,
-                ))
+                );
+                let cols = entry.get("Cols").and_then(usize_of).unwrap_or(1);
+                let rows = entry.get("Rows").and_then(usize_of).unwrap_or(1);
+                if cols == 0 || rows == 0 {
+                    return None;
+                }
+                let columns_req = entry.get("Cols Req").and_then(u32_of);
+                let rows_req = entry.get("Rows Req").and_then(u32_of);
+                let z_index = entry.get("Z").and_then(i32_of).unwrap_or(0);
+                Some(crate::kitty::VirtualPlacement {
+                    ref_id,
+                    image_id,
+                    placement_id,
+                    source,
+                    cols,
+                    rows,
+                    columns_req,
+                    rows_req,
+                    z_index,
+                })
             })() else {
                 continue;
             };
-            let cols = entry.get("Cols").and_then(usize_of).unwrap_or(1);
-            let rows = entry.get("Rows").and_then(usize_of).unwrap_or(1);
-            let columns_req = entry.get("Cols Req").and_then(u32_of);
-            let rows_req = entry.get("Rows Req").and_then(u32_of);
-            let z_index = entry.get("Z").and_then(i32_of).unwrap_or(0);
-            virtual_placements.push(crate::kitty::VirtualPlacement {
-                ref_id,
-                image_id,
-                placement_id,
-                source,
-                cols,
-                rows,
-                columns_req,
-                rows_req,
-                z_index,
-            });
+            virtual_placements.push(vp);
         }
+    }
+
+    if images.is_empty() {
+        return None;
     }
 
     Some(crate::kitty::SavedStore {
@@ -856,6 +890,26 @@ pub fn save_kitty(
 ) {
     let p = primary.encode_store(line_offset, keeps_unplaced_with_ids);
     let a = alternate.encode_store(line_offset, keeps_unplaced_with_ids);
+    insert_saved_kitty(session, p, a);
+}
+
+/// Saves primary kitty graphics mapped onto the exact rows kept by `sgr_restorable` / `cap_lines`.
+pub fn save_kitty_mapped(
+    session: &mut toml::Table,
+    primary: &crate::kitty::Kitty,
+    kept_abs: &[i64],
+    fallback_offset: i64,
+    keeps_unplaced_with_ids: bool,
+) {
+    let p = primary.encode_store_mapped(kept_abs, fallback_offset, keeps_unplaced_with_ids);
+    insert_saved_kitty(session, p, None);
+}
+
+fn insert_saved_kitty(
+    session: &mut toml::Table,
+    p: Option<crate::kitty::SavedStore>,
+    a: Option<crate::kitty::SavedStore>,
+) {
     if p.is_none() && a.is_none() {
         return;
     }
@@ -1238,5 +1292,135 @@ mod tests {
         restored.feed(b"\x1b[1;1H\x1b_Ga=p,i=1,p=1,C=1,q=2;\x1b\\");
         let moved = draw_over(&restored);
         assert!(moved.iter().any(|q| q.pixels[0] == 40 && q.rect.x == 20.0 && q.rect.y == 20.0));
+    }
+
+    #[test]
+    fn restore_store_enforces_budget_and_validation() {
+        use std::io::Write;
+        let z = |raw: &[u8]| {
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        };
+        let px = vec![9u8; 10 * 20 * 4]; // 800 bytes RGBA
+        let pz = z(&px);
+        let mk_img = |id| crate::kitty::SavedImage {
+            id,
+            number: None,
+            seq: id as u64,
+            idless: false,
+            width: 10,
+            height: 20,
+            pixels_zlib: pz.clone(),
+            indexed: None,
+        };
+        let mk_pl = |ref_id, image_id, src: (u32, u32, u32, u32), vis: Option<std::ops::Range<usize>>| crate::kitty::DirectPlacement {
+            ref_id,
+            image_id,
+            placement_id: 1,
+            image_seq: 1,
+            z_index: 0,
+            pixel_offset: (0, 0),
+            clamped_at_put: true,
+            source_rect: src,
+            columns: Some(1),
+            rows: Some(1),
+            covered_cols: 1,
+            covered_rows: 1,
+            cursor_at_put: (0, 0),
+            origin: crate::kitty::PlacementOrigin::Absolute { abs_line: 0, col: 0 },
+            rows_clipped_at_region_top: 0,
+            visible_rows: vis,
+            alt_screen: false,
+            alt_epoch: 0,
+            in_primary_history: false,
+        };
+        let saved = crate::kitty::SavedStore {
+            images: vec![mk_img(1), mk_img(1), mk_img(2)],
+            direct_placements: vec![
+                mk_pl(0, 1, (0, 0, 10, 20), None),                 // zero ref_id -> skip
+                mk_pl(10, 1, (u32::MAX - 2, 0, 10, 20), None),    // overflow source_rect -> skip
+                mk_pl(11, 1, (0, 0, 10, 20), Some(2..1)),         // inverted visible_rows -> skip
+                mk_pl(12, 1, (0, 0, 10, 20), None),               // valid
+                mk_pl(12, 1, (0, 0, 10, 20), None),               // duplicate ref_id -> skip
+            ],
+            virtual_placements: Vec::new(),
+            next_id: 1 << 31,
+            next_ref_id: 20,
+            next_seq: 5,
+        };
+        let restored = crate::kitty::Kitty::restore_store(saved, 0, (10, 20), &[0u8; 768], 1000);
+        assert!(restored.images.contains_key(&1));
+        assert!(!restored.images.contains_key(&2), "second 800B image exceeds 1000B budget");
+        assert_eq!(restored.direct_placements.len(), 1);
+        assert_eq!(restored.direct_placements[0].ref_id, 12);
+
+        // A single malformed TOML entry must be skipped without discarding valid entries.
+        let mut store_tbl = encode_saved_store(&crate::kitty::SavedStore {
+            images: vec![mk_img(1)],
+            direct_placements: vec![mk_pl(5, 1, (0, 0, 10, 20), None)],
+            virtual_placements: Vec::new(),
+            next_id: 1 << 31,
+            next_ref_id: 6,
+            next_seq: 2,
+        });
+        if let Some(Value::Array(imgs)) = store_tbl.get_mut("Images") {
+            let mut bad_img = toml::Table::new();
+            bad_img.insert("Id".into(), Value::String("bad".into()));
+            imgs.insert(0, Value::Table(bad_img));
+        }
+        if let Some(Value::Array(pls)) = store_tbl.get_mut("Direct Placements") {
+            let mut bad_pl = toml::Table::new();
+            bad_pl.insert("Ref Id".into(), Value::Integer(99));
+            bad_pl.insert("Image Id".into(), Value::Integer(1));
+            bad_pl.insert("Origin".into(), Value::String("abs".into()));
+            // Missing Abs Line / Source -> must skip only this placement.
+            pls.insert(0, Value::Table(bad_pl));
+        }
+        let decoded = decode_saved_store(&Value::Table(store_tbl)).expect("valid entries must still decode");
+        assert_eq!(decoded.images.len(), 1);
+        assert_eq!(decoded.direct_placements.len(), 1);
+        assert_eq!(decoded.direct_placements[0].ref_id, 5);
+    }
+
+    #[test]
+    fn session_restore_maps_wrapped_and_alt_skipped_rows() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| Engine::encode(&base64::engine::general_purpose::STANDARD, b);
+        let draw_over = |sc: &crate::screen::Screen| {
+            let mut f = crate::scene::Frame::default();
+            let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+            let look = crate::cursor_look::CursorLook::shown(false);
+            crate::scene::pane_with(&mut f, sc, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+            f.images_over
+        };
+
+        let mut s = crate::screen::Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        // Wrapped 30-char logical line spans 2 rows, followed by an alt-screen block, then marker + image.
+        s.feed("first_wrapped_line_0123456789\r\n".as_bytes());
+        s.feed(b"\x1b[?1049halt_line1\r\nalt_line2\r\n\x1b[?1049l");
+        s.feed(b"kept1\r\nkept2\r\n");
+        let px = [51u8, 52, 53, 255].repeat(10 * 20);
+        s.feed(format!("\x1b_Ga=T,f=32,s=10,v=20,i=1,C=1,q=2;{}\x1b\\", b64(&px)).as_bytes());
+        s.feed(b"\r\nkept3\r\nkept4\r\nkept5");
+
+        let (text, cursor) = crate::styled_copy::sgr_restorable(&s);
+        // Capping past the wrapped line must align using screen rows and skip omitted alt rows.
+        let capped = cap_lines(&text, 6);
+        assert!(capped.len() < text.len(), "cap_lines must drop the leading wrapped line");
+        let (kept_abs, fallback) = crate::styled_copy::restorable_abs_lines(&s, &text, capped);
+        let mut session = toml::Table::new();
+        save_kitty_mapped(&mut session, &s.kitty, &kept_abs, fallback, false);
+
+        let mut restored = crate::screen::Screen::new(20, 6);
+        restored.set_cell_px(10, 20);
+        restored.stage_kitty(load_kitty(&Value::Table(session)));
+        restored.feed_restored_sized(capped, Some(cursor), None, Some((20, 6)));
+
+        let orig = draw_over(&s);
+        let rest = draw_over(&restored);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].rect, orig[0].rect, "restored image must land on the exact screen row of its text");
     }
 }

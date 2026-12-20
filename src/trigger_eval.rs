@@ -647,14 +647,10 @@ impl Screen {
         let primary_budget = self.kitty.budget;
         let alt_budget = self.alt_kitty.budget;
         if let Some(p) = saved.primary {
-            let mut k = crate::kitty::Kitty::restore_store(p, 0, cell_px, &pal);
-            k.budget = primary_budget;
-            self.kitty = k;
+            self.kitty = crate::kitty::Kitty::restore_store(p, 0, cell_px, &pal, primary_budget);
         }
         if let Some(a) = saved.alternate {
-            let mut k = crate::kitty::Kitty::restore_store(a, 0, cell_px, &pal);
-            k.budget = alt_budget;
-            self.alt_kitty = k;
+            self.alt_kitty = crate::kitty::Kitty::restore_store(a, 0, cell_px, &pal, alt_budget);
         }
         self.kitty_forget_gone_placements();
         self.sync_kitty_term_flags();
