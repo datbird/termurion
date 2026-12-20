@@ -2630,6 +2630,7 @@ pub fn draw_pane(
     face: u16,
     rows: Option<&mut RowCache>,
 ) {
+    screen.recolor_indexed_kitty();
     // A mark, not a length: a cut inside the draw settles rows that move this place.
     let from = frame.mark(List::Images);
     pane_with(frame, screen, rect, cell, focused, look, draw, highlights, face, rows);

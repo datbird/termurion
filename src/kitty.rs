@@ -116,11 +116,24 @@ pub struct Kitty {
     dead_parents: std::collections::HashSet<u32>,
     /// The parent of the placement being made: drawing over it must not make it forgotten for good.
     pinned: Option<u32>,
+    /// Images in an indexed color format (`f=8` or `f=16`), kept so palette changes recolor them.
+    indexed: HashMap<u32, IndexedPixels>,
+    /// Source crop `(x, y, sw, sh)` of each direct placement `store_id` for indexed recoloring.
+    placement_crops: HashMap<u32, (u32, u32, u32, u32)>,
     next_id: u32,
     arrivals: u64,
     seq: u64,
     /// Cache/transmission budget (defaults to `BUDGET`; tests may shrink it).
     pub budget: usize,
+}
+
+#[derive(Clone, Debug)]
+struct IndexedPixels {
+    indices: Vec<u8>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    palette: [u8; 768],
 }
 
 impl Default for Kitty {
@@ -143,6 +156,8 @@ impl Default for Kitty {
             covered: Default::default(),
             dead_parents: Default::default(),
             pinned: None,
+            indexed: HashMap::new(),
+            placement_crops: HashMap::new(),
             next_id: 0,
             arrivals: 0,
             seq: 0,
@@ -195,6 +210,7 @@ impl Kitty {
         parents.extend(self.pinned);
         // A gone parent stays findable while a child names it, and not a moment longer.
         for store in gone {
+            self.placement_crops.remove(store);
             if parents.contains(store) {
                 self.dead_parents.insert(*store);
             } else {
@@ -234,6 +250,7 @@ impl Kitty {
         }
         self.meta.remove(&id);
         self.idless_free.remove(&id);
+        self.indexed.remove(&id);
     }
 
     /// Marks `id` as most recently displayed so it outlives older unused images.
@@ -277,6 +294,11 @@ pub fn parse(body: &[u8]) -> Result<Command, String> {
     }
     if let Some(q) = cmd.keys.get(&'q') && q.parse::<u32>().is_err() {
         return Err(format!("Bad q {q:?}"));
+    }
+    if let Some(e) = cmd.keys.get(&'e')
+        && !(e.len() == 1 && e.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return Err(format!("Bad e {e:?}"));
     }
     Ok(cmd)
 }
@@ -642,10 +664,119 @@ fn apply_final_chunk_keys(first: &mut Command, final_cmd: &Command) {
     merge_chunk_q(first, final_cmd);
 }
 
+enum FeatureRule {
+    Flag(char, &'static str),
+    Format(&'static [u32]),
+    Unsigned(char, u32),
+    One(char),
+    Signed(char),
+}
+
+// Keys echoed in a feature query reply (`a=q` with `e=<action>`), in kitty's order.
+// `t=s` (shared memory) is omitted because Termurion refuses `t=s` with EINVAL.
+const TRANSMISSION_FEATURE_RULES: &[FeatureRule] = &[
+    FeatureRule::Flag('t', "dft"),
+    FeatureRule::Flag('o', "z"),
+    FeatureRule::Format(&[8, 16, 24, 32, 100]),
+    FeatureRule::Unsigned('s', MAX_SIDE),
+    FeatureRule::Unsigned('v', MAX_SIDE),
+    FeatureRule::Unsigned('S', u32::MAX),
+    FeatureRule::Unsigned('O', u32::MAX),
+];
+
+const PLACEMENT_FEATURE_RULES: &[FeatureRule] = &[
+    FeatureRule::Unsigned('p', u32::MAX),
+    FeatureRule::Unsigned('x', u32::MAX),
+    FeatureRule::Unsigned('y', u32::MAX),
+    FeatureRule::Unsigned('w', u32::MAX),
+    FeatureRule::Unsigned('h', u32::MAX),
+    FeatureRule::Unsigned('X', u32::MAX),
+    FeatureRule::Unsigned('Y', u32::MAX),
+    FeatureRule::Unsigned('c', u32::MAX),
+    FeatureRule::Unsigned('r', u32::MAX),
+    FeatureRule::One('C'),
+    FeatureRule::One('U'),
+    FeatureRule::Signed('z'),
+    FeatureRule::Unsigned('P', u32::MAX),
+    FeatureRule::Unsigned('Q', u32::MAX),
+    FeatureRule::Signed('H'),
+    FeatureRule::Signed('V'),
+];
+
+const DELETION_FEATURE_RULES: &[FeatureRule] = &[
+    FeatureRule::Flag('d', "aAiInNpPqQrRxXyYzZcC"),
+    FeatureRule::Unsigned('p', u32::MAX),
+    FeatureRule::Unsigned('x', u32::MAX),
+    FeatureRule::Unsigned('y', u32::MAX),
+    FeatureRule::Signed('z'),
+];
+
+fn feature_reported_keys(cmd: &Command) -> String {
+    let action = cmd.keys.get(&'e').and_then(|v| (v.len() == 1).then(|| v.as_bytes()[0] as char));
+    let rules: Box<dyn Iterator<Item = &FeatureRule>> = match action {
+        Some('t' | 'q') => Box::new(TRANSMISSION_FEATURE_RULES.iter()),
+        Some('T') => Box::new(TRANSMISSION_FEATURE_RULES.iter().chain(PLACEMENT_FEATURE_RULES.iter())),
+        Some('p') => Box::new(PLACEMENT_FEATURE_RULES.iter()),
+        Some('d') => Box::new(DELETION_FEATURE_RULES.iter()),
+        _ => return String::new(),
+    };
+    let mut out = format!(",e={}", action.unwrap());
+    for rule in rules {
+        match *rule {
+            FeatureRule::Flag(k, allowed) => {
+                if let Some(v) = cmd.keys.get(&k)
+                    && v.len() == 1
+                    && allowed.contains(v.as_bytes()[0] as char)
+                {
+                    out.push_str(&format!(",{k}={v}"));
+                }
+            }
+            FeatureRule::Format(fmts) => {
+                if let Some(f) = cmd.num('f')
+                    && fmts.contains(&f)
+                {
+                    out.push_str(&format!(",f={f}"));
+                }
+            }
+            FeatureRule::Unsigned(k, limit) => {
+                if let Some(v) = cmd.num(k)
+                    && v != 0
+                    && v <= limit
+                {
+                    out.push_str(&format!(",{k}={v}"));
+                }
+            }
+            FeatureRule::One(k) => {
+                if cmd.num(k) == Some(1) {
+                    out.push_str(&format!(",{k}=1"));
+                }
+            }
+            FeatureRule::Signed(k) => {
+                if let Some(v) = cmd.signed(k)
+                    && v != 0
+                {
+                    out.push_str(&format!(",{k}={v}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn raw_bpp(format: u32) -> Option<usize> {
+    match format {
+        8 => Some(1),
+        16 => Some(2),
+        24 => Some(3),
+        32 => Some(4),
+        _ => None,
+    }
+}
+
 fn format_error(cmd: &Command) -> Option<String> {
     let f = cmd.num('f').unwrap_or(32);
     match f {
-        24 | 32 => {
+        8 | 16 | 24 | 32 => {
             let (w, h) = (cmd.num('s').unwrap_or(0), cmd.num('v').unwrap_or(0));
             if w > MAX_SIDE || h > MAX_SIDE {
                 Some("EINVAL:Image too large, width or height greater than 10000".into())
@@ -667,11 +798,7 @@ fn format_error(cmd: &Command) -> Option<String> {
 }
 
 fn direct_data_capacity(cmd: &Command) -> Option<usize> {
-    let bpp = match cmd.num('f').unwrap_or(32) {
-        24 => 3usize,
-        32 => 4usize,
-        _ => return None,
-    };
+    let bpp = raw_bpp(cmd.num('f').unwrap_or(32))?;
     let (w, h) = (cmd.num('s').unwrap_or(0) as usize, cmd.num('v').unwrap_or(0) as usize);
     let slack = if cmd.char('o', ' ') == 'z' { 1024 } else { 10 };
     w.checked_mul(h)?.checked_mul(bpp)?.checked_add(slack)
@@ -917,8 +1044,29 @@ fn check_png(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// The picture a transmit or query carries: width, height, RGBA.
-fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Result<(u32, u32, Vec<u8>), String> {
+struct DecodedKitty {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    indexed: Option<IndexedPixels>,
+}
+
+fn indexed_to_rgba(indices: &[u8], pixel_count: usize, has_alpha: bool, palette: &[u8; 768]) -> Vec<u8> {
+    let stride = if has_alpha { 2 } else { 1 };
+    let mut rgba = vec![0u8; pixel_count * 4];
+    for p in 0..pixel_count {
+        let idx = indices[p * stride] as usize * 3;
+        let out = &mut rgba[p * 4..p * 4 + 4];
+        out[0] = palette[idx];
+        out[1] = palette[idx + 1];
+        out[2] = palette[idx + 2];
+        out[3] = if has_alpha { indices[p * stride + 1] } else { 255 };
+    }
+    rgba
+}
+
+/// The picture a transmit or query carries: width, height, RGBA, and indexed pixels if `f=8|16`.
+fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palette: Option<&[u8; 768]>) -> Result<DecodedKitty, String> {
     let medium = cmd.char('t', 'd');
     let raw = predecoded.unwrap_or_else(|| decoded_prefix(&cmd.payload));
     if medium != 'd' && raw.len() > MAX_MEDIUM_NAME_LEN {
@@ -929,7 +1077,7 @@ fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Res
     // file exists. A temporary file must sit in the temp folder with kitty's marker in its name, and
     // gets kitty's own replies for bad data.
     let from_file = medium == 'f';
-    decode_payload(cmd, Some(raw), budget).map_err(|e| if from_file { bad_file() } else { e })
+    decode_payload(cmd, Some(raw), budget, palette).map_err(|e| if from_file { bad_file() } else { e })
 }
 
 /// kitty's reply for data that does not inflate, naming the zlib result.
@@ -943,11 +1091,7 @@ fn read_spec(cmd: &Command, budget: usize) -> ReadSpec {
     let budget = budget as u64;
     let mut usable = budget;
     if cmd.char('o', ' ') != 'z' {
-        let bpp = match cmd.num('f').unwrap_or(32) {
-            24 => Some(3u64),
-            32 => Some(4),
-            _ => None,
-        };
+        let bpp = raw_bpp(cmd.num('f').unwrap_or(32)).map(|b| b as u64);
         let (w, h) = (u64::from(cmd.num('s').unwrap_or(0)), u64::from(cmd.num('v').unwrap_or(0)));
         if let Some(need) = bpp.and_then(|b| w.checked_mul(h)?.checked_mul(b)) {
             usable = usable.min(need);
@@ -956,7 +1100,7 @@ fn read_spec(cmd: &Command, budget: usize) -> ReadSpec {
     ReadSpec { offset: u64::from(cmd.num('O').unwrap_or(0)), size: u64::from(cmd.num('S').unwrap_or(0)), usable, budget }
 }
 
-fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palette: Option<&[u8; 768]>) -> Result<DecodedKitty, String> {
     let raw = predecoded.unwrap_or_else(|| decoded_prefix(&cmd.payload));
     let medium = cmd.char('t', 'd');
     if medium == 'd'
@@ -982,16 +1126,16 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
     }
     // What plain pixels need, when the size keys are usable: kitty inflates them into a buffer of
     // exactly this size.
-    let exact = match cmd.num('f').unwrap_or(32) {
-        bpp @ (24 | 32) => {
+    let exact = match raw_bpp(cmd.num('f').unwrap_or(32)) {
+        Some(bpp) => {
             let (w, h) = (cmd.num('s').unwrap_or(0), cmd.num('v').unwrap_or(0));
             if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
                 None
             } else {
-                (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul((bpp / 8) as usize))
+                (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(bpp))
             }
         }
-        _ => None,
+        None => None,
     };
     let bytes = if cmd.char('o', ' ') == 'z' {
         use std::io::Read;
@@ -1021,7 +1165,7 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
     } else {
         bytes
     };
-    let (w, h, rgba) = match cmd.num('f').unwrap_or(32) {
+    let decoded = match cmd.num('f').unwrap_or(32) {
         100 => {
             // Fixed string so decoder errors from untrusted bytes never echo to PTY input.
             let trimmed = check_png(&bytes)?;
@@ -1029,15 +1173,17 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
             let d = crate::images::decode_within_max_side(src, crate::images::FRAME_BUDGET, MAX_SIDE)
                 .map_err(|_| "EBADPNG:Failed to decode image")?;
             let f = d.frames.into_iter().next().ok_or("EBADPNG:No frames")?;
-            (d.width, d.height, std::sync::Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone()))
+            let rgba = std::sync::Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone());
+            DecodedKitty { width: d.width, height: d.height, rgba, indexed: None }
         }
-        bpp @ (24 | 32) => {
+        fmt @ (8 | 16 | 24 | 32) => {
             let (w, h) = (cmd.num('s').unwrap_or(0), cmd.num('v').unwrap_or(0));
             if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
                 return Err("EINVAL:Bad image size".into());
             }
-            let px = (bpp / 8) as usize;
-            let need = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(px)).ok_or("EINVAL:Bad image size")?;
+            let px = raw_bpp(fmt).unwrap();
+            let pixels = (w as usize).checked_mul(h as usize).ok_or("EINVAL:Bad image size")?;
+            let need = pixels.checked_mul(px).ok_or("EINVAL:Bad image size")?;
             if bytes.len() < need && cmd.char('t', 'd') != 'd' {
                 // How much a file held is not told to the program, which may not be allowed to learn it.
                 return Err(bad_file());
@@ -1046,17 +1192,33 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> 
             if bytes.len() < need {
                 return Err(format!("ENODATA:Insufficient image data: {} < {need}", bytes.len()));
             }
+            let rgba_len = pixels.checked_mul(4).ok_or("EINVAL:Bad image size")?;
+            if rgba_len > budget {
+                return Err(DATA_TOO_LARGE.into());
+            }
             let mut bytes = bytes;
             bytes.truncate(need);
-            let rgba = if px == 4 { bytes } else { bytes.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
-            (w, h, rgba)
+            if fmt == 8 || fmt == 16 {
+                let has_alpha = fmt == 16;
+                let pal = palette.copied().unwrap_or([0u8; 768]);
+                let rgba = indexed_to_rgba(&bytes, pixels, has_alpha, &pal);
+                DecodedKitty {
+                    width: w,
+                    height: h,
+                    rgba,
+                    indexed: Some(IndexedPixels { indices: bytes, width: w, height: h, has_alpha, palette: pal }),
+                }
+            } else {
+                let rgba = if px == 4 { bytes } else { bytes.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
+                DecodedKitty { width: w, height: h, rgba, indexed: None }
+            }
         }
         f => return Err(format!("EINVAL:Unknown image format: {f}")),
     };
-    if rgba.len() > budget {
+    if decoded.rgba.len() > budget {
         return Err(DATA_TOO_LARGE.into());
     }
-    Ok((w, h, rgba))
+    Ok(decoded)
 }
 
 impl Screen {
@@ -1186,6 +1348,10 @@ impl Screen {
     pub fn kitty(&mut self, body: &[u8]) {
         let Ok(cmd) = parse(body) else { return };
         let action = cmd.char('a', 't');
+        if action == 'q' && cmd.keys.contains_key(&'e') {
+            self.kitty_feature_query(&cmd);
+            return;
+        }
         if action == 'q' && nonzero_id(&cmd).is_none() && self.kitty.pending.is_none() {
             return;
         }
@@ -1323,9 +1489,10 @@ impl Screen {
             }
         };
         let mut resolved_id = None;
+        let pal = matches!(cmd.num('f'), Some(8 | 16)).then(|| self.kitty_indexed_palette());
         let result = match cmd.char('a', 't') {
-            'q' => decode_data(&cmd, predecoded, self.kitty.budget).map(|_| ()),
-            a @ ('t' | 'T') => match decode_data(&cmd, predecoded, self.kitty.budget) {
+            'q' => decode_data(&cmd, predecoded, self.kitty.budget, pal.as_ref()).map(|_| ()),
+            a @ ('t' | 'T') => match decode_data(&cmd, predecoded, self.kitty.budget, pal.as_ref()) {
                 Err(e) => Err(e),
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
@@ -1350,6 +1517,21 @@ impl Screen {
         } else {
             self.kitty_reply(&cmd, result, resolved_id);
         }
+    }
+
+    fn kitty_feature_query(&mut self, cmd: &Command) {
+        let id = nonzero_id(cmd);
+        let num = nonzero_num(cmd);
+        if id.is_some() && num.is_some() {
+            self.kitty_reply(cmd, Err(BOTH_ID_AND_NUM.into()), None);
+            return;
+        }
+        let Some(id) = id else { return };
+        if cmd.num('q').unwrap_or(0) >= 1 {
+            return;
+        }
+        let reported = feature_reported_keys(cmd);
+        self.replies.extend_from_slice(format!("\x1b_Gi={id}{reported};OK\x1b\\").as_bytes());
     }
 
     /// What kitty does when a transmission starts (a whole command, or the first chunk): it
@@ -1434,6 +1616,13 @@ impl Screen {
         self.kitty_reply(cmd, res, ok_id);
     }
 
+    fn named_image_is_indexed(&self, id: Option<u32>, num: Option<u32>) -> bool {
+        if let Some(id) = id {
+            return self.kitty.indexed.contains_key(&id);
+        }
+        matches!(self.resolve_by_number(num), Some((id, true, _)) if self.kitty.indexed.contains_key(&id))
+    }
+
     fn kitty_animation(&mut self, cmd: &Command, chunk_bytes: &[u8]) {
         let id_key = nonzero_id(cmd);
         let num_key = nonzero_num(cmd);
@@ -1462,9 +1651,28 @@ impl Screen {
         match cmd.char('a', 't') {
             'a' => {}
             'c' => {
-                self.kitty_reply(cmd, Err(ANIMATION_NOT_SUPPORTED.into()), None);
+                let msg = if self.named_image_is_indexed(id_key, num_key) {
+                    "EINVAL:Composition is not supported for indexed color images"
+                } else {
+                    ANIMATION_NOT_SUPPORTED
+                };
+                self.kitty_reply(cmd, Err(msg.into()), None);
             }
             'f' => {
+                if matches!(cmd.num('f'), Some(8 | 16)) || self.named_image_is_indexed(id_key, num_key) {
+                    let p = cmd.num('p').filter(|&v| v != 0);
+                    let r = cmd.num('r').filter(|&v| v != 0);
+                    let q = cmd.num('q').unwrap_or(0);
+                    self.kitty_reply_raw(
+                        id_key,
+                        num_key,
+                        p,
+                        r,
+                        q,
+                        Err("EINVAL:Animation is not supported for indexed color images".into()),
+                    );
+                    return;
+                }
                 let r = resolved_frame_number(cmd.num('r').unwrap_or(0));
                 let p = cmd.num('p').filter(|&v| v != 0);
                 let q = cmd.num('q').unwrap_or(0);
@@ -1496,7 +1704,8 @@ impl Screen {
 
     /// Keeps a transmitted picture under its id (a new one for an image number), dropping
     /// the least recently displayed pictures past the budget.
-    fn kitty_store(&mut self, cmd: &Command, (w, h, px): (u32, u32, Vec<u8>)) -> u32 {
+    fn kitty_store(&mut self, cmd: &Command, pic: DecodedKitty) -> u32 {
+        let DecodedKitty { width: w, height: h, rgba: px, indexed } = pic;
         let k = &mut self.kitty;
         let num = nonzero_num(cmd);
         let id = match nonzero_id(cmd) {
@@ -1531,6 +1740,9 @@ impl Screen {
         k.arrivals += 1;
         k.held += px.len();
         k.images.insert(id, (w, h, std::sync::Arc::new(px), k.arrivals));
+        if let Some(idx) = indexed {
+            k.indexed.insert(id, idx);
+        }
         k.meta.insert(id, ImageMeta { number: kept_num, seq, uid: crate::images::next_uid(), idless });
         if idless && !k.placed.contains_key(&id) {
             k.idless_free.insert(id);
@@ -1826,6 +2038,9 @@ impl Screen {
         // one's children follow it.
         self.kitty.virtual_placements.retain(|vp| !(pid != 0 && vp.image_id == id && vp.placement_id == pid));
         self.kitty.add_placement(id, pid, store_id);
+        if self.kitty.indexed.contains_key(&id) {
+            self.kitty.placement_crops.insert(store_id, (x, y, sw, sh));
+        }
         if let Some(p_pl) = parent {
             self.kitty.placement_parents.insert(store_id, p_pl.2);
         }
@@ -2042,6 +2257,93 @@ impl Screen {
                 self.kitty.touch(kitty_id);
             }
         }
+    }
+
+    /// The 256-entry RGB palette used by `f=8` and `f=16` indexed kitty images: indices 0..248
+    /// from the 256-color table (including OSC 4 overrides), and 248..256 from kitty's special
+    /// colors (background, foreground, selection, selected text, cursor, cursor text, link, fg).
+    pub(crate) fn kitty_indexed_palette(&self) -> [u8; 768] {
+        use alacritty_terminal::vte::ansi::NamedColor;
+        let colors = self.term.colors();
+        let mut rgb = [0u8; 768];
+        for i in 0..248usize {
+            let c = colors[i].unwrap_or_else(|| self.palette.indexed(i as u8));
+            rgb[i * 3] = c.r;
+            rgb[i * 3 + 1] = c.g;
+            rgb[i * 3 + 2] = c.b;
+        }
+        let bg = colors[NamedColor::Background].unwrap_or(self.palette.bg);
+        let fg = colors[NamedColor::Foreground].unwrap_or(self.palette.fg);
+        let cursor = colors[NamedColor::Cursor].unwrap_or(self.palette.cursor);
+        let specials = [
+            bg,
+            fg,
+            self.palette.selection,
+            self.palette.selected_text.unwrap_or(bg),
+            if self.palette.smart_cursor { fg } else { cursor },
+            if self.palette.smart_cursor { bg } else { self.palette.cursor_text },
+            self.palette.link,
+            fg,
+        ];
+        for (offset, c) in specials.into_iter().enumerate() {
+            let base = (248 + offset) * 3;
+            rgb[base] = c.r;
+            rgb[base + 1] = c.g;
+            rgb[base + 2] = c.b;
+        }
+        rgb
+    }
+
+    /// Recolors stored and placed `f=8`/`f=16` indexed kitty images when the palette changed.
+    pub(crate) fn recolor_indexed_kitty(&mut self) -> bool {
+        if self.kitty.indexed.is_empty() {
+            return false;
+        }
+        let pal = self.kitty_indexed_palette();
+        let mut updated: Vec<(u32, std::sync::Arc<Vec<u8>>, u32, u32)> = Vec::new();
+        for (&id, idx) in &mut self.kitty.indexed {
+            if idx.palette == pal {
+                continue;
+            }
+            let pixels = (idx.width as usize) * (idx.height as usize);
+            let rgba = std::sync::Arc::new(indexed_to_rgba(&idx.indices, pixels, idx.has_alpha, &pal));
+            idx.palette = pal;
+            if let Some(entry) = self.kitty.images.get_mut(&id) {
+                entry.2 = rgba.clone();
+            }
+            if let Some(meta) = self.kitty.meta.get_mut(&id) {
+                meta.uid = crate::images::next_uid();
+            }
+            updated.push((id, rgba, idx.width, idx.height));
+        }
+        if updated.is_empty() {
+            return false;
+        }
+        for &(id, ref rgba, w, h) in &updated {
+            for &(k_id, _, store_id) in &self.kitty.placements {
+                if k_id != id {
+                    continue;
+                }
+                let Some(img) = self.images.by_id.get_mut(&store_id) else { continue };
+                let next_rgba = match self.kitty.placement_crops.get(&store_id).copied() {
+                    Some((x, y, sw, sh)) if (x, y, sw, sh) != (0, 0, w, h) => {
+                        let mut out = Vec::with_capacity((sw * sh * 4) as usize);
+                        for row in y..y + sh {
+                            let start = ((row * w + x) * 4) as usize;
+                            out.extend_from_slice(&rgba[start..start + (sw * 4) as usize]);
+                        }
+                        std::sync::Arc::new(out)
+                    }
+                    _ => rgba.clone(),
+                };
+                if let Some(frame) = img.frames.first_mut() {
+                    frame.rgba = next_rgba;
+                }
+                img.uid = crate::images::next_uid();
+            }
+        }
+        self.bump_ticks();
+        true
     }
 
     fn kitty_reply(&mut self, cmd: &Command, result: Result<(), String>, resolved_id: Option<u32>) {
@@ -4164,5 +4466,288 @@ mod tests {
             "\x1b_Gi=5,r=2;EILSEQ:More payload loading refers to non-existent image\x1b\\"
         );
         assert!(s2.kitty.refused_frame.is_none());
+    }
+
+    #[test]
+    fn feature_query_e_key_answers() {
+        let one = |cmd: &str| -> String {
+            let mut s = Screen::new(20, 6);
+            send(&mut s, cmd, b"")
+        };
+        assert_eq!(one("a=q,i=31,e=T,U=1,C=1"), "\x1b_Gi=31,e=T,C=1,U=1;OK\x1b\\");
+        let all_keys = "t=f,o=z,f=100,s=10,v=20,S=30,O=40,N=1,p=2,x=3,y=4,w=5,h=6,X=7,Y=8,c=9,r=10,C=1,U=1,z=-3,P=11,Q=12,H=-2,V=5";
+        assert_eq!(
+            one(&format!("a=q,i=1,e=p,{all_keys}")),
+            "\x1b_Gi=1,e=p,p=2,x=3,y=4,w=5,h=6,X=7,Y=8,c=9,r=10,C=1,U=1,z=-3,P=11,Q=12,H=-2,V=5;OK\x1b\\"
+        );
+        assert_eq!(
+            one(&format!("a=q,i=1,e=T,{all_keys}")),
+            "\x1b_Gi=1,e=T,t=f,o=z,f=100,s=10,v=20,S=30,O=40,p=2,x=3,y=4,w=5,h=6,X=7,Y=8,c=9,r=10,C=1,U=1,z=-3,P=11,Q=12,H=-2,V=5;OK\x1b\\"
+        );
+        assert_eq!(
+            one(&format!("a=q,i=1,e=t,{all_keys}")),
+            "\x1b_Gi=1,e=t,t=f,o=z,f=100,s=10,v=20,S=30,O=40;OK\x1b\\"
+        );
+        assert_eq!(one("a=q,i=1,e=q,t=d,f=24,s=10,v=20"), "\x1b_Gi=1,e=q,t=d,f=24,s=10,v=20;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=t,f=8"), "\x1b_Gi=1,e=t,f=8;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=T,f=16"), "\x1b_Gi=1,e=T,f=16;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=q,f=8"), "\x1b_Gi=1,e=q,f=8;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=f,f=8"), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(
+            one("a=q,i=1,e=d,d=I,p=2,x=3,y=4,z=-5,w=5,h=6,c=9,r=10"),
+            "\x1b_Gi=1,e=d,d=I,p=2,x=3,y=4,z=-5;OK\x1b\\"
+        );
+        for d in "aAiInNpPqQrRxXyYzZcC".chars() {
+            assert_eq!(one(&format!("a=q,i=1,e=d,d={d}")), format!("\x1b_Gi=1,e=d,d={d};OK\x1b\\"));
+        }
+        assert_eq!(one("a=q,i=1,e=d,d=f"), "\x1b_Gi=1,e=d;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=d,d=F"), "\x1b_Gi=1,e=d;OK\x1b\\");
+        assert_eq!(one("a=q,i=31,e=z,U=1"), "\x1b_Gi=31;OK\x1b\\");
+        assert_eq!(one("a=q,i=31,e=Q"), "\x1b_Gi=31;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=f,t=f,o=z,f=32,s=10,v=20,r=10"), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=a,s=3,v=4,r=10"), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=c,r=10,c=9,C=1"), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=T,C=2,U=2,N=2"), "\x1b_Gi=1,e=T;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=t,f=99"), "\x1b_Gi=1,e=t;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=t,f=0"), "\x1b_Gi=1,e=t;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=t,s=10001,v=10000"), "\x1b_Gi=1,e=t,v=10000;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=t,f=32"), "\x1b_Gi=1,e=t,f=32;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=t,t=d,o=z"), "\x1b_Gi=1,e=t,t=d,o=z;OK\x1b\\");
+        // Shared memory (t=s) is not supported, so t=s is omitted.
+        assert_eq!(one("a=q,i=1,e=q,t=s,f=24,s=10,v=20"), "\x1b_Gi=1,e=q,f=24,s=10,v=20;OK\x1b\\");
+        assert_eq!(one("a=q,i=31,p=3,e=T,U=1"), "\x1b_Gi=31,e=T,p=3,U=1;OK\x1b\\");
+        assert_eq!(one("a=q,i=31,p=7,e=t,f=24"), "\x1b_Gi=31,e=t,f=24;OK\x1b\\");
+        // Missing id, both id and number, quiet levels, and e on transmission.
+        assert_eq!(one("a=q,e=T,U=1"), "");
+        assert_eq!(one("a=q,I=5,e=T,U=1"), "");
+        let both = "\x1b_Gi=1,I=5;EINVAL:Must not specify both image id and image number\x1b\\";
+        assert_eq!(one("a=q,i=1,I=5,e=T,U=1"), both);
+        assert_eq!(one("a=q,i=1,I=5,e=T,U=1,q=1"), both);
+        assert_eq!(one("a=q,i=1,I=5,e=T,U=1,q=2"), "");
+        assert_eq!(one("a=q,i=31,e=T,U=1,q=1"), "");
+        assert_eq!(one("a=q,i=31,e=T,U=1,q=2"), "");
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,i=50,e=T,U=1,f=24,s=1,v=1", &[1, 2, 3]), "\x1b_Gi=50;OK\x1b\\");
+        // Payload and m=1 are ignored, and uploads/frames in progress stay untouched.
+        let mut u = Screen::new(20, 6);
+        u.set_cell_px(10, 20);
+        assert_eq!(send(&mut u, "a=q,i=31,e=t,f=24,s=1,v=1", &[1, 2, 3]), "\x1b_Gi=31,e=t,f=24,s=1,v=1;OK\x1b\\");
+        assert_eq!(send(&mut u, "a=q,i=31,e=t,m=1,f=24", b""), "\x1b_Gi=31,e=t,f=24;OK\x1b\\");
+        assert!(u.kitty.images.is_empty());
+        let px = [1u8; 12];
+        assert_eq!(send(&mut u, "a=t,i=40,f=24,s=2,v=2,m=1", &px[..6]), "");
+        assert_eq!(send(&mut u, "a=q,e=T,U=1", b""), "");
+        assert_eq!(send(&mut u, "a=q,i=41,e=T,U=1,m=1", b"xyz"), "\x1b_Gi=41,e=T,U=1;OK\x1b\\");
+        assert_eq!(send(&mut u, "m=0", &px[6..]), "\x1b_Gi=40;OK\x1b\\");
+        assert_eq!(send(&mut u, "a=p,i=40,q=0,c=1,r=1", b""), "\x1b_Gi=40;OK\x1b\\");
+        assert_eq!(send(&mut u, "a=f,i=40,f=32,s=1,v=1,m=1", &[1, 2]), "");
+        assert_eq!(send(&mut u, "a=q,i=81,e=f,r=1", b""), "\x1b_Gi=81;OK\x1b\\");
+        assert_eq!(send(&mut u, "a=f,m=0", &[3, 4]), "\x1b_Gi=40,r=2;EINVAL:Animation is not supported\x1b\\");
+    }
+
+    #[test]
+    fn f8_indexed_decodes_with_palette() {
+        use crate::palette::{Palette, rgb};
+        let mut s = Screen::new(40, 10);
+        s.set_cell_px(10, 20);
+        let mut pal = Palette::default();
+        pal.ansi[1] = rgb(101, 0, 50);
+        pal.bg = rgb(1, 2, 3);
+        pal.fg = rgb(200, 201, 202);
+        pal.selection = rgb(4, 5, 6);
+        pal.selected_text = Some(rgb(7, 8, 9));
+        pal.cursor = rgb(10, 11, 12);
+        pal.cursor_text = rgb(13, 14, 15);
+        pal.link = rgb(16, 17, 18);
+        s.set_palette(pal);
+        s.feed(b"\x1b]4;2;rgb:12/34/56\x07\x1b]4;200;rgb:ab/cd/ef\x07\x1b]4;255;rgb:ff/00/ff\x07");
+
+        let indices = [1u8, 2, 200, 248, 249, 250, 251, 252, 253, 254, 255];
+        let reply = send(&mut s, "a=T,i=9,f=8,s=11,v=1,C=1", &indices);
+        assert_eq!(reply, "\x1b_Gi=9;OK\x1b\\");
+        let expected: Vec<u8> = [
+            [101, 0, 50, 255],
+            [0x12, 0x34, 0x56, 255],
+            [0xab, 0xcd, 0xef, 255],
+            [1, 2, 3, 255],
+            [200, 201, 202, 255],
+            [4, 5, 6, 255],
+            [7, 8, 9, 255],
+            [10, 11, 12, 255],
+            [13, 14, 15, 255],
+            [16, 17, 18, 255],
+            [200, 201, 202, 255],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(&*s.kitty.images.get(&9).unwrap().2, &expected);
+        let store_id = s.kitty.placements[0].2;
+        let uid_before = s.images.by_id.get(&store_id).unwrap().uid;
+        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &expected);
+
+        // OSC 4 recolors existing indexed image and bumps texture uid.
+        s.feed(b"\x1b]4;2;rgb:99/88/77\x07");
+        let px = &*s.images.by_id.get(&store_id).unwrap().frames[0].rgba;
+        assert_eq!(&px[4..8], &[0x99, 0x88, 0x77, 255]);
+        assert_ne!(s.images.by_id.get(&store_id).unwrap().uid, uid_before);
+    }
+
+    #[test]
+    fn f16_indexed_decodes() {
+        use crate::palette::{Palette, rgb};
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let mut pal = Palette::default();
+        pal.ansi[5] = rgb(5, 250, 7);
+        pal.ansi[6] = rgb(6, 249, 7);
+        pal.bg = rgb(248, 7, 7);
+        pal.fg = rgb(255, 0, 7);
+        s.set_palette(pal);
+
+        assert_eq!(s.feed(b"\x1b_Ga=T,i=62,f=16,s=2,v=2,C=1,m=1;BQA=\x1b\\"), b"");
+        let r2 = String::from_utf8(s.feed(format!("\x1b_Gm=0;{}\x1b\\", b64(&[6, 128, 255, 255, 248, 1])).as_bytes())).unwrap();
+        assert_eq!(r2, "\x1b_Gi=62;OK\x1b\\");
+        let expected: Vec<u8> = [
+            5, 250, 7, 0,
+            6, 249, 7, 128,
+            255, 0, 7, 255,
+            248, 7, 7, 1,
+        ]
+        .to_vec();
+        assert_eq!(&*s.kitty.images.get(&62).unwrap().2, &expected);
+        // Animation on an indexed image gets kitty's exact error text.
+        assert_eq!(
+            send(&mut s, "a=f,i=62,f=24,s=1,v=1", &[1, 2, 3]),
+            "\x1b_Gi=62;EINVAL:Animation is not supported for indexed color images\x1b\\"
+        );
+        assert_eq!(
+            send(&mut s, "a=c,i=62,r=1,c=1", b""),
+            "\x1b_Gi=62;EINVAL:Composition is not supported for indexed color images\x1b\\"
+        );
+    }
+
+    #[test]
+    fn kitty_query_flood_answers_each_once() {
+        let mut s = Screen::new(20, 6);
+        let mut batch = Vec::new();
+        for k in 1..=10_000u32 {
+            batch.extend_from_slice(format!("\x1b_Ga=q,i={k},e=T,U=1\x1b\\").as_bytes());
+        }
+        let out = String::from_utf8(s.feed(&batch)).unwrap();
+        let count = out.matches("\x1b_Gi=").count();
+        assert_eq!(count, 10_000);
+        assert!(out.starts_with("\x1b_Gi=1,e=T,U=1;OK\x1b\\"));
+        assert!(out.ends_with("\x1b_Gi=10000,e=T,U=1;OK\x1b\\"));
+        assert!(s.replies.is_empty(), "replies buffer drained after feed");
+        assert!(s.kitty.images.is_empty());
+        assert!(s.kitty.meta.is_empty());
+        assert!(s.kitty.pending.is_none());
+    }
+
+    #[test]
+    fn indexed_recolors_virtual_cropped_and_osc_colors() {
+        use crate::palette::{Palette, rgb};
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let mut pal = Palette::default();
+        pal.bg = rgb(10, 20, 30);
+        pal.fg = rgb(40, 50, 60);
+        pal.cursor = rgb(70, 80, 90);
+        pal.cursor_text = rgb(100, 110, 120);
+        pal.selected_text = None;
+        pal.smart_cursor = true;
+        s.set_palette(pal.clone());
+
+        // 2x1 f=8 image: pixel 0 is index 251 (selected_text -> bg), pixel 1 is index 252 (smart_cursor -> fg).
+        assert_eq!(send(&mut s, "a=t,i=10,f=8,s=2,v=1", &[251, 252]), "\x1b_Gi=10;OK\x1b\\");
+        // Direct cropped placement (x=1, w=1, h=1) and virtual U=1 placement.
+        assert_eq!(send(&mut s, "a=p,i=10,p=1,x=1,y=0,w=1,h=1,c=1,r=1", b""), "\x1b_Gi=10,p=1;OK\x1b\\");
+        assert_eq!(send(&mut s, "a=p,i=10,U=1,p=2,c=1,r=1", b""), "\x1b_Gi=10,p=2;OK\x1b\\");
+        let store_id = s.kitty.placements[0].2;
+        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &[40, 50, 60, 255]);
+        let crop_uid = s.images.by_id.get(&store_id).unwrap().uid;
+        let virt_uid = s.kitty.image_entry(10).unwrap().3;
+
+        // OSC 10 changes default fg -> smart_cursor 252 and cropped placement recolor, uid bumps.
+        s.feed(b"\x1b]10;#112233\x07");
+        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &[0x11, 0x22, 0x33, 255]);
+        assert_ne!(s.images.by_id.get(&store_id).unwrap().uid, crop_uid);
+        assert_ne!(s.kitty.image_entry(10).unwrap().3, virt_uid);
+        assert_eq!(&s.kitty.image_entry(10).unwrap().2[..4], &[10, 20, 30, 255]);
+
+        // OSC 11 changes default bg -> index 251 (selected_text=None) and 253 (smart_cursor) follow bg.
+        s.feed(b"\x1b]11;#445566\x07");
+        assert_eq!(&s.kitty.image_entry(10).unwrap().2[..4], &[0x44, 0x55, 0x66, 255]);
+
+        // OSC 110 resets fg back to profile palette fg.
+        s.feed(b"\x1b]110\x07");
+        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &[40, 50, 60, 255]);
+
+        // Turning smart_cursor off and setting selected_text uses cursor & selected_text colors.
+        pal.smart_cursor = false;
+        pal.selected_text = Some(rgb(1, 2, 3));
+        s.set_palette(pal);
+        assert_eq!(&s.kitty.image_entry(10).unwrap().2[..8], &[1, 2, 3, 255, 70, 80, 90, 255]);
+
+        // Replacing indexed image with RGBA removes it from indexed tracking.
+        assert_eq!(send(&mut s, "a=t,i=10,f=32,s=1,v=1", &[9, 8, 7, 255]), "\x1b_Gi=10;OK\x1b\\");
+        assert!(!s.kitty.indexed.contains_key(&10));
+    }
+
+    #[test]
+    fn indexed_errors_compression_and_animation_match_kitty() {
+        let mut s = Screen::new(20, 6);
+        // Validation errors for f=8 and f=16.
+        assert_eq!(send(&mut s, "a=q,i=1,f=8,s=2,v=2", &[0, 1, 2]), "\x1b_Gi=1;ENODATA:Insufficient image data: 3 < 4\x1b\\");
+        assert_eq!(send(&mut s, "a=q,i=1,f=16,s=2,v=2", &[0; 7]), "\x1b_Gi=1;ENODATA:Insufficient image data: 7 < 8\x1b\\");
+        assert_eq!(send(&mut s, "a=q,i=1,f=8,s=2,v=2", &[0; 8]), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(send(&mut s, "a=q,i=1,f=8,v=2", &[0; 4]), "\x1b_Gi=1;EINVAL:Zero width/height not allowed\x1b\\");
+        assert_eq!(
+            send(&mut s, "a=q,i=1,f=8,s=10001,v=1", &[0; 4]),
+            "\x1b_Gi=1;EINVAL:Image too large, width or height greater than 10000\x1b\\"
+        );
+        // Compressed o=z for f=8 and f=16.
+        assert_eq!(send(&mut s, "a=q,i=1,f=8,o=z,s=2,v=2", &zlib(&[0, 1, 2, 3])), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(send(&mut s, "a=q,i=1,f=16,o=z,s=2,v=1", &zlib(&[0, 1, 2, 3])), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(
+            send(&mut s, "a=q,i=1,f=8,o=z,s=2,v=2", &zlib(&[0, 1, 2])),
+            "\x1b_Gi=1;EINVAL:Image data size post inflation does not match expected size\x1b\\"
+        );
+        assert_eq!(
+            send(&mut s, "a=q,i=1,f=8,o=z,s=2,v=2", &zlib(&[0, 1, 2, 3, 4])),
+            "\x1b_Gi=1;EINVAL:Failed to inflate image data with error: Z_BUF_ERROR\x1b\\"
+        );
+        assert!(!s.kitty.images.contains_key(&1));
+
+        // Animation on indexed image (by i= or I=) or with f=8/16 on an RGB image.
+        assert_eq!(send(&mut s, "a=t,i=71,f=24,s=1,v=1,q=2", &[1, 2, 3]), "");
+        assert_eq!(send(&mut s, "a=t,I=9,f=8,s=2,v=1,q=2", &[1, 2]), "");
+        assert_eq!(
+            send(&mut s, "a=f,I=9,f=24,s=1,v=1", &[1, 2, 3]),
+            "\x1b_GI=9;EINVAL:Animation is not supported for indexed color images\x1b\\"
+        );
+        assert_eq!(
+            send(&mut s, "a=f,i=71,f=8,s=1,v=1", &[1]),
+            "\x1b_Gi=71;EINVAL:Animation is not supported for indexed color images\x1b\\"
+        );
+        assert_eq!(
+            send(&mut s, "a=f,i=71,f=16,r=1,s=1,v=1", &[1, 2]),
+            "\x1b_Gi=71,r=1;EINVAL:Animation is not supported for indexed color images\x1b\\"
+        );
+        assert_eq!(
+            send(&mut s, "a=c,I=9,r=1,c=1", b""),
+            "\x1b_GI=9;EINVAL:Composition is not supported for indexed color images\x1b\\"
+        );
+        // Chunked frame on indexed image replies on chunk 1 and does not leave refused_frame.
+        assert_eq!(
+            send(&mut s, "a=f,I=9,f=24,s=1,v=1,m=1", &[1]),
+            "\x1b_GI=9;EINVAL:Animation is not supported for indexed color images\x1b\\"
+        );
+        assert!(s.kitty.refused_frame.is_none());
+        assert_eq!(send(&mut s, "m=0", &[2, 3]), "");
+
+        // Invalid e= key is dropped silently.
+        assert_eq!(send(&mut s, "a=q,i=71,e=1", b""), "");
     }
 }

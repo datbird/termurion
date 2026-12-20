@@ -34,6 +34,8 @@ pub struct Palette {
     pub cube: Option<Box<[Rgb; 240]>>,
     /// The profile's Underline Color when "Use Underline Color" is on (the SGR 58 color wins).
     pub underline_color: Option<Rgb>,
+    /// True when Smart Cursor Color replaces fixed Cursor / Cursor Text colors on box cursors.
+    pub smart_cursor: bool,
 }
 
 impl Default for Palette {
@@ -79,6 +81,7 @@ impl Palette {
             min_contrast: p.float_for("Minimum Contrast", dark) as f32,
             cube,
             underline_color: p.bool_for("Use Underline Color", dark).then(|| c("Underline Color")),
+            smart_cursor: p.bool_for("Smart Cursor Color", dark),
         }
     }
 

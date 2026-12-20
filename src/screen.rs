@@ -1091,6 +1091,7 @@ impl Screen {
         }
         let report = self.color_scheme_change();
         self.replies.extend(report);
+        self.recolor_indexed_kitty();
     }
 
     /// The display order of grid line `line` (negative lines are history), or None when the row
@@ -2400,6 +2401,7 @@ impl Screen {
                 self.color_sets.push((name.to_string(), *c));
             }
         }
+        self.recolor_indexed_kitty();
     }
 
     /// One program-set named color after a preset (stream order); false for an unknown name.
@@ -2409,6 +2411,7 @@ impl Screen {
         }
         self.color_sets.retain(|(n, _)| n != name);
         self.color_sets.push((name.to_string(), c));
+        self.recolor_indexed_kitty();
         true
     }
 
@@ -3050,6 +3053,7 @@ impl Screen {
         self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
         self.term.bidi_enabled = self.bidi_rules.enabled;
         self.parser.advance(&mut self.term, bytes);
+        self.recolor_indexed_kitty();
         if self.term.kitty_whole_replaces != self.kitty_replaces_seen {
             self.kitty_replaces_seen = self.term.kitty_whole_replaces;
             self.stuck_keys.key_reporting_changed(true);
