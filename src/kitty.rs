@@ -1100,18 +1100,18 @@ impl Screen {
         let new_raw = pend.raw_len.saturating_add(cmd.payload.len());
         let new_dec = pend.decoded.len().saturating_add(chunk_bytes.len());
         if new_raw > self.limits.transfer || new_dec > limit {
-            let id = nonzero_id(cmd).or_else(|| nonzero_id(&pend.first));
-            let num = if nonzero_id(cmd).is_some() || nonzero_num(cmd).is_some() {
-                nonzero_num(cmd)
-            } else {
-                nonzero_num(&pend.first)
-            };
+            let cmd_id = nonzero_id(cmd);
+            let cmd_num = nonzero_num(cmd);
+            let names_image = cmd_id.is_some() || cmd_num.is_some();
+            let id = if names_image { cmd_id } else { nonzero_id(&pend.first) };
+            let num = if names_image { cmd_num } else { nonzero_num(&pend.first) };
             let p = cmd.num('p').filter(|&v| v != 0);
             let r = cmd.num('r').filter(|&v| v != 0).unwrap_or_else(|| resolved_frame_number(pend.first.num('r').unwrap_or(0)));
             let q = cmd.num('q').filter(|&v| v != 0).unwrap_or_else(|| pend.first.num('q').unwrap_or(0));
             self.kitty_reply_raw(id, num, p, Some(r), q, Err(CHUNK_DATA_TOO_LARGE.into()));
             return;
         }
+        merge_chunk_q(&mut pend.first, cmd);
         pend.raw_len = new_raw;
         pend.decoded.extend_from_slice(chunk_bytes);
         self.kitty.pending = Some(pend);
@@ -1905,13 +1905,15 @@ impl Screen {
                 let p = cmd.num('p').filter(|&v| v != 0);
                 match self.resolve_by_number(num) {
                     Some((id, false, _)) => {
-                        if free_images {
+                        if free_images && p.is_none() {
                             self.kitty.unloaded.remove(&id);
                         }
                         Vec::new()
                     }
                     Some((id, true, _)) => {
-                        candidates.insert(id);
+                        if free_images && p.is_none() {
+                            candidates.insert(id);
+                        }
                         let matched = by(&|pl| pl.0 == id && p.is_none_or(|p| p == pl.1));
                         self.kitty.virtual_placements.retain(|vp| {
                             let drop = vp.image_id == id && p.is_none_or(|p| p == vp.placement_id);
@@ -2617,9 +2619,10 @@ mod tests {
         assert!(r4.is_empty(), "q=2 on first chunk must suppress EFBIG reply: {r4}");
         // Nonzero q=2 on final chunk suppresses OK reply.
         let mut s2 = Screen::new(20, 6);
-        s2.feed(format!("\x1b_Ga=t,f=32,s=4,v=4,i=5,m=1;{chunk}\x1b\\").as_bytes());
+        s2.feed(format!("\x1b_Ga=t,f=32,s=2,v=4,i=5,m=1;{chunk}\x1b\\").as_bytes());
         let r5 = String::from_utf8(s2.feed(b"\x1b_Gm=0,q=2;AAAA\x1b\\")).unwrap();
-        assert!(r5.is_empty(), "q=2 on final chunk must suppress reply: {r5}");
+        assert!(r5.is_empty(), "q=2 on final chunk must suppress OK reply: {r5}");
+        assert!(s2.kitty.images.contains_key(&5), "final chunk must store image 5");
     }
 
     #[test]
@@ -4083,6 +4086,12 @@ mod tests {
         );
         send(&mut s, "a=d,d=N,I=7", b"");
         assert_eq!(send(&mut s, "a=p,I=7,c=1,r=1", b""), format!("\x1b_Gi={id1},I=7;OK\x1b\\"));
+
+        // d=N with a non-matching p= must leave an unplaced image intact.
+        let r3 = send(&mut s, "a=t,f=32,s=1,v=1,I=88", &px);
+        let id3: u32 = r3.strip_prefix("\x1b_Gi=").unwrap().split(',').next().unwrap().parse().unwrap();
+        send(&mut s, "a=d,d=N,I=88,p=99", b"");
+        assert!(s.kitty.images.contains_key(&id3), "d=N,I=88,p=99 must leave unplaced image intact");
     }
 
     #[test]
@@ -4119,15 +4128,41 @@ mod tests {
         assert_eq!(send(&mut s, "a=f,i=5,f=32,s=2,v=2,m=1", &px[..8]), "");
         // Middle chunk exceeding frame capacity returns EFBIG immediately.
         assert_eq!(send(&mut s, "m=1", &[0u8; 20]), "\x1b_Gi=5,r=2;EFBIG:Too much data\x1b\\");
-        // Image removed (e.g. freed outside a=d) between frame chunks:
+
+        // a=f,m=1 continuing an upload preserves q= and never mixes first chunk id with chunk I=.
+        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=10,m=1", &px[..4]), "");
+        assert_eq!(send(&mut s, "a=f,q=2,m=1", &px[4..8]), "");
+        assert_eq!(send(&mut s, "m=0", &px[8..]), "");
+        assert!(s.kitty.images.contains_key(&10));
+        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=11,m=1", &px[..4]), "");
+        assert_eq!(
+            send(&mut s, "a=f,I=7,m=1", &[0u8; 30]),
+            "\x1b_GI=7,r=2;EFBIG:Too much data\x1b\\"
+        );
+
+        // a=d abandons a pending chunked animation frame without a reply (bf904c0ff).
+        assert_eq!(send(&mut s, "a=f,i=5,f=32,s=2,v=2,m=1", &px[..8]), "");
+        send(&mut s, "a=d,d=i,i=5,p=4", b"");
+        assert!(s.kitty.refused_frame.is_none());
+        assert_eq!(send(&mut s, "m=0", &px[8..]), "");
+
+        // Image freed outside a=d between frame chunks (786be555c): implicit chunks stay in progress
+        // with no reply; explicit a=f,i=5 gets ENOENT; explicit a=t ends the frame with EILSEQ.
         let mut s2 = Screen::new(20, 6);
         assert_eq!(send(&mut s2, "a=t,f=32,s=2,v=2,i=5,q=2", &px), "");
         assert_eq!(send(&mut s2, "a=f,i=5,f=32,s=2,v=2,m=1", &px[..8]), "");
         s2.kitty.free_image(5);
         assert!(!s2.kitty.images.contains_key(&5));
+        assert_eq!(send(&mut s2, "m=1", &px[4..8]), "");
+        assert_eq!(send(&mut s2, "m=0", &px[8..]), "");
+        assert_eq!(
+            send(&mut s2, "a=f,i=5,m=0", &px[8..]),
+            "\x1b_Gi=5;ENOENT:Animation command refers to non-existent image with id: 5 and number: 0\x1b\\"
+        );
         assert_eq!(
             send(&mut s2, "a=t,m=1", &px[8..]),
             "\x1b_Gi=5,r=2;EILSEQ:More payload loading refers to non-existent image\x1b\\"
         );
+        assert!(s2.kitty.refused_frame.is_none());
     }
 }
