@@ -222,6 +222,8 @@ pub(super) struct MenuBar {
     /// iTerm2's rule (`move_session_enabled`; `sync_checks`).
     pub(super) move_to_window: Option<MenuItem>,
     pub(super) move_to_tab: Option<MenuItem>,
+    /// Window > Tab > Move Tab > Move Selected Tabs to New Window (`sync_checks`).
+    pub(super) move_selected_tabs_to_window: Option<MenuItem>,
     pub(super) float_items: FloatMenuItems,
     /// Shell > ssh > Disconnect, retitled and enabled for the focused session (`refresh_ssh_menu`).
     pub(super) ssh_disconnect: Option<MenuItem>,
@@ -344,6 +346,7 @@ impl MenuBar {
             tip_item: None,
             move_to_window: None,
             move_to_tab: None,
+            move_selected_tabs_to_window: None,
             float_items: FloatMenuItems::default(),
             ssh_disconnect: None,
             ssh_download_files: None,
@@ -455,6 +458,7 @@ impl App {
         let mut tip_item = None;
         let mut move_to_window = None;
         let mut move_to_tab = None;
+        let mut move_selected_tabs_to_window = None;
         let mut float_items = FloatMenuItems::default();
         let mut ssh_disconnect = None;
         let mut ssh_download_files = None;
@@ -525,6 +529,9 @@ impl App {
                     }
                     if item.selector == "moveSessionToTab:" {
                         move_to_tab = Some(m.clone());
+                    }
+                    if item.selector == "moveSelectedTabsToNewWindow:" {
+                        move_selected_tabs_to_window = Some(m.clone());
                     }
                     match item.selector.as_str() {
                         "newFloatingPaneWithCurrentProfile:" => float_items.new_float = Some(m.clone()),
@@ -665,7 +672,7 @@ impl App {
         });
         let id = next_bar_id();
         let web_conflicts_guard = WebConflictGuard(menu.clone());
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, float_items, ssh_disconnect, ssh_download_files, ssh_remote_control, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, move_selected_tabs_to_window, float_items, ssh_disconnect, ssh_download_files, ssh_remote_control, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -856,7 +863,7 @@ impl App {
         let Some(hwnd) = self.popup_hwnd() else { return };
         let menu = Menu::new();
         let mut results = Vec::new();
-        for (n, (label, color, _)) in picker_items(&swatches, matches!(target, ColorTarget::Tab(_))).into_iter().enumerate() {
+        for (n, (label, color, _)) in picker_items(&swatches, matches!(target, ColorTarget::Tab(_) | ColorTarget::Tabs(_))).into_iter().enumerate() {
             let id = format!("color-pick:{n}");
             results.push(match color {
                 Some(c) => menu.append(&IconMenuItem::with_id(id, label, true, swatch_icon(c), None)),
@@ -910,12 +917,16 @@ impl App {
     fn color_picked(&mut self, id: &str) -> bool {
         let Some(n) = id.strip_prefix("color-pick:").and_then(|n| n.parse::<usize>().ok()) else { return false };
         let Some((target, swatches)) = self.color_pick.take() else { return true };
-        let Some((_, color, kind)) = picker_items(&swatches, matches!(target, ColorTarget::Tab(_))).into_iter().nth(n) else { return true };
+        let Some((_, color, kind)) = picker_items(&swatches, matches!(target, ColorTarget::Tab(_) | ColorTarget::Tabs(_))).into_iter().nth(n) else { return true };
         match kind {
             PickKind::Default | PickKind::Swatch => self.apply_picked_color(target, color),
             PickKind::Choose => {
                 let current = match &target {
                     ColorTarget::Tab(id) => self.tabs.iter().find(|t| t.id == *id).and_then(|t| self.tab_look(t).color),
+                    ColorTarget::Tabs(ids) => ids
+                        .iter()
+                        .find_map(|id| self.tabs.iter().find(|t| t.id == *id))
+                        .and_then(|t| self.tab_look(t).color),
                     ColorTarget::Group(g) => self.tabs.iter().find_map(|t| t.group.as_ref().and_then(|x| x.color_of(g))),
                 };
                 if let Some(h) = self.hwnd() {
@@ -936,6 +947,19 @@ impl App {
         match target {
             ColorTarget::Tab(id) => {
                 if let Some(tab) = self.tabs.iter().position(|t| t.id == id) {
+                    self.set_tab_color_for(tab, color);
+                }
+            }
+            // Selected tabs still in this window (skipping closed ones; nothing if none remain).
+            ColorTarget::Tabs(ids) => {
+                let indices: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| ids.contains(&t.id))
+                    .map(|(i, _)| i)
+                    .collect();
+                for tab in indices {
                     self.set_tab_color_for(tab, color);
                 }
             }
@@ -1017,7 +1041,21 @@ impl App {
         let can_select_next = self.next_floating_pane().is_some();
         let can_move_float = active_is_float && focused.is_some_and(|id| self.float_can_move_or_resize(id));
         let has_floats = self.tabs.get(self.active).is_some_and(|t| !t.floats.is_empty());
+        let moving_ids = self.plan_moving_selected_tabs_to_new_window();
+        let move_selected_count = (moving_ids.len() >= 2).then_some(moving_ids.len());
         for bar in self.menu_bars_mut() {
+            if let Some(item) = &bar.move_selected_tabs_to_window {
+                match move_selected_count {
+                    Some(n) => {
+                        item.set_text(format!("Move {n} Tabs to New Window"));
+                        item.set_enabled(true);
+                    }
+                    None => {
+                        item.set_text("Move Selected Tabs to New Window");
+                        item.set_enabled(false);
+                    }
+                }
+            }
             if let Some(item) = &bar.engage_ai {
                 item.set_enabled(ai_allowed && !cockpit_key);
             }
@@ -1347,6 +1385,10 @@ impl App {
             "openSplitVerticallySheet:" => self.open_split_panel(event_loop, true),
             "terminate:" => self.quit(event_loop),
             "moveTabToNewWindow:" if self.layout_allowed(crate::winmodel::LayoutOp::MoveTab) => self.move_tab_to_new_window(),
+            "moveSelectedTabsToNewWindow:" if self.layout_allowed(crate::winmodel::LayoutOp::MoveTab) => {
+                let ids = self.multi_selected_tab_ids();
+                self.move_tabs_to_new_window(&ids, None, event_loop);
+            }
             // Disabled while a pick is on (`PTYTextView.m:587-591`).
             "movePane:" => {
                 if self.pane_move.is_none()
@@ -1367,7 +1409,7 @@ impl App {
             "moveFloatingPaneLeft:" => self.move_active_float(-1, 0),
             "moveFloatingPaneRight:" => self.move_active_float(1, 0),
             "mergeAllWindows:" if self.layout_allowed(crate::winmodel::LayoutOp::MoveTab) => self.merge_all_windows(),
-            "moveTabToNewWindow:" | "moveSessionToWindow:" | "mergeAllWindows:" => {}
+            "moveTabToNewWindow:" | "moveSelectedTabsToNewWindow:" | "moveSessionToWindow:" | "mergeAllWindows:" => {}
             "arrangeHorizontally:" => self.arrange_windows_horizontally(),
             s if self.broadcast_command(s) => {}
             "togglePinHotkeyWindow:" => {
@@ -1937,6 +1979,7 @@ const VIEW_COLOR_ID: &str = "view-tab-color:";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ColorTarget {
     Tab(u64),
+    Tabs(Vec<u64>),
     Group(String),
 }
 

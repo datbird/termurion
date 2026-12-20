@@ -686,6 +686,8 @@ pub enum CloseTabs {
     /// A tab's menu, Close Tabs to the Right (Below on a side bar): every tab after it but the
     /// pinned ones (`PT closeTabsToTheRight:`).
     RightOfTab,
+    /// A selected tab's menu, Close N Tabs (`PT closeSelectedTabs:`).
+    Selected,
 }
 
 impl CloseTabs {
@@ -714,6 +716,7 @@ pub fn close_question(what: CloseTabs, vertical: bool, count: usize) -> String {
         CloseTabs::Right => "Close all tabs to the right of this group?",
         CloseTabs::Others => crate::close_rules::CLOSE_OTHERS_QUESTION,
         CloseTabs::RightOfTab => crate::close_rules::close_right_question(vertical),
+        CloseTabs::Selected => "Close the selected tabs?",
     };
     format!("{question} ({count} tabs)")
 }

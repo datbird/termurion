@@ -385,6 +385,26 @@ pub fn arrangement_removing_parent(v: &Value) -> Value {
     Value::Table(out)
 }
 
+/// Strips all tab group and parent group keys from a tab arrangement table (used when saving a
+/// partial group selection as a window arrangement).
+pub fn arrangement_removing_group(v: &Value) -> Value {
+    let Some(t) = v.as_table() else { return v.clone() };
+    let mut out = t.clone();
+    for k in [
+        GROUP_ID,
+        GROUP_NAME,
+        GROUP_COLOR,
+        GROUP_COLLAPSED,
+        GROUP_PARENT_ID,
+        GROUP_PARENT_NAME,
+        GROUP_PARENT_COLOR,
+        GROUP_PARENT_COLLAPSED,
+    ] {
+        out.remove(k);
+    }
+    Value::Table(out)
+}
+
 /// A tab table's pinned flag and group (`TAB:3631-3638`). A group with no name reads "" and
 /// one with no color the palette's blue, iTerm2's `tabGroupsInWindow` fallbacks
 /// (`PT:9036-9038`); an empty id is no group.

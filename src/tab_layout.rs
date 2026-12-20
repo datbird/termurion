@@ -2512,10 +2512,194 @@ pub fn add_rect_px(bar: &Bar, offset: f32, origin: (f32, f32), scale: f32) -> Op
     })
 }
 
-/// A left press selects its tab at once: a single press without Alt when `SelectsTabsOnMouseDown`
-/// is on (`PSM mouseDown:`); otherwise the release decides.
-pub fn press_selects(selects_on_down: bool, alt: bool, clicks: u8) -> bool {
-    selects_on_down && !alt && clicks == 1
+/// A left press selects its tab at once: a single plain press on an unselected tab without Alt
+/// when `SelectsTabsOnMouseDown` is on (`PSM mouseDown:`); otherwise the release decides (so a
+/// Shortcut-key click toggles once on release, a Shift-click ranges without changing the active
+/// tab, and pressing a selected tab lets a drag take the whole selection).
+pub fn press_selects(
+    selects_on_down: bool,
+    alt: bool,
+    clicks: u8,
+    toggles_selection: bool,
+    extends_selection: bool,
+    pressed_selected: bool,
+) -> bool {
+    selects_on_down && !alt && clicks == 1 && !toggles_selection && !extends_selection && !pressed_selected
+}
+
+/// True when a left press toggles a tab in the multiple selection (`PSM eventTogglesTabSelection:`,
+/// `ShortcutKey` on all OSes plus plain `Ctrl` on Windows and Linux when the window is key).
+pub fn event_toggles_tab_selection(
+    mods: crate::mouse::Mods,
+    shortcut_key: crate::shortcut_key::ShortcutKey,
+    window_is_key: bool,
+) -> bool {
+    if !window_is_key {
+        return false;
+    }
+    if shortcut_key == crate::shortcut_key::ShortcutKey::Command {
+        return mods.cmd && !mods.shift;
+    }
+    let logical = shortcut_key.logical(mods);
+    if logical.cmd && !logical.ctrl && !logical.shift {
+        return true;
+    }
+    mods.ctrl && !mods.shift && !mods.alt && !mods.cmd
+}
+
+/// True when a left press extends the multiple selection as a Shift-click range.
+pub fn event_extends_tab_selection(
+    mods: crate::mouse::Mods,
+    shortcut_key: crate::shortcut_key::ShortcutKey,
+    window_is_key: bool,
+) -> bool {
+    if event_toggles_tab_selection(mods, shortcut_key, window_is_key) {
+        return false;
+    }
+    if shortcut_key == crate::shortcut_key::ShortcutKey::Command {
+        return mods.shift;
+    }
+    let logical = shortcut_key.logical(mods);
+    if logical.cmd && !logical.ctrl { logical.shift } else { mods.shift }
+}
+
+/// Pure toggle rule (`TabMultiSelectionToggle.selection(afterToggling:barOrder:selection:active:)`):
+/// adds `clicked` (starting from `active` when no selection exists) or removes it, returning
+/// `None` if `clicked` is absent or is `active` with no selection, `Some([])` if `< 2` remain.
+pub fn toggle_selection(clicked: u64, bar_order: &[u64], shown: &[u64], active: Option<u64>) -> Option<Vec<u64>> {
+    let clicked_pos = bar_order.iter().position(|&id| id == clicked)?;
+    let mut positions: Vec<usize> = shown
+        .iter()
+        .filter_map(|id| bar_order.iter().position(|b| b == id))
+        .collect();
+    positions.sort_unstable();
+    positions.dedup();
+    if positions.len() < 2 {
+        let active_pos = active.and_then(|a| bar_order.iter().position(|&id| id == a))?;
+        if clicked_pos == active_pos {
+            return None;
+        }
+        positions = vec![active_pos];
+    }
+    if let Some(at) = positions.iter().position(|&p| p == clicked_pos) {
+        positions.remove(at);
+    } else {
+        positions.push(clicked_pos);
+        positions.sort_unstable();
+    }
+    if positions.len() < 2 {
+        Some(Vec::new())
+    } else {
+        Some(positions.into_iter().map(|p| bar_order[p]).collect())
+    }
+}
+
+/// Per-window multiple tab selection (`TabMultiSelection.swift`), keeping off-view overflow items
+/// while a selection lasts and remembering the last Shortcut-key toggle so a double-click can undo it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabMultiSelection {
+    pub members: Vec<u64>,
+    toggled_item: Option<u64>,
+    members_before_toggle: Option<Vec<u64>>,
+}
+
+impl TabMultiSelection {
+    pub fn shown(&self, bar_order: &[u64]) -> Vec<u64> {
+        crate::tab_groups::multi_selected_in_bar(bar_order, &self.members)
+    }
+
+    pub fn contains_shown(&self, bar_order: &[u64], id: u64) -> bool {
+        self.shown(bar_order).contains(&id)
+    }
+
+    /// Applies a Shortcut-click toggle on `clicked`. Returns `false` when nothing changed.
+    pub fn toggle(&mut self, clicked: u64, bar_order: &[u64], active: Option<u64>) -> bool {
+        let shown = self.shown(bar_order);
+        let Some(mut selection) = toggle_selection(clicked, bar_order, &shown, active) else {
+            return false;
+        };
+        if !shown.is_empty() && !selection.is_empty() {
+            for &id in &self.members {
+                if !shown.contains(&id) && !selection.contains(&id) {
+                    selection.push(id);
+                }
+            }
+        }
+        self.toggled_item = Some(clicked);
+        self.members_before_toggle = Some(self.members.clone());
+        self.members = selection;
+        true
+    }
+
+    /// Shift-click range from `active` through `target` in `bar_order` without changing `active`.
+    /// Returns `true` if a multi-tab range (>= 2 tabs) was formed, `false` if cleared.
+    pub fn extend(&mut self, target: u64, bar_order: &[u64], active: Option<u64>) -> bool {
+        let range = active
+            .filter(|a| bar_order.contains(a))
+            .map(|a| crate::tab_groups::multi_selection_range(bar_order, a, target))
+            .unwrap_or_default();
+        if range.len() < 2 {
+            self.members.clear();
+            false
+        } else {
+            self.members = range;
+            true
+        }
+    }
+
+    pub fn forget_toggle(&mut self) {
+        self.toggled_item = None;
+        self.members_before_toggle = None;
+    }
+
+    /// Restores the selection from before the last Shortcut-click toggle if it was on `item`.
+    pub fn undo_toggle(&mut self, item: u64) -> bool {
+        if self.toggled_item != Some(item) {
+            return false;
+        }
+        let Some(before) = self.members_before_toggle.take() else {
+            self.toggled_item = None;
+            return false;
+        };
+        self.toggled_item = None;
+        self.members = before;
+        true
+    }
+
+    pub fn clear(&mut self) -> bool {
+        self.forget_toggle();
+        if self.members.is_empty() {
+            return false;
+        }
+        self.members.clear();
+        true
+    }
+
+    pub fn remove(&mut self, removed_id: u64, active_changed: bool) -> bool {
+        if active_changed {
+            return self.clear();
+        }
+        let before = self.members.len();
+        self.members.retain(|id| *id != removed_id);
+        if self.members.len() < 2 {
+            self.members.clear();
+        }
+        self.members.len() != before
+    }
+
+    pub fn deselect(&mut self, collapsed_ids: &[u64]) -> bool {
+        let before = self.members.len();
+        self.members.retain(|id| !collapsed_ids.contains(id));
+        if self.members.len() < 2 {
+            self.members.clear();
+        }
+        self.members.len() != before
+    }
+
+    pub fn replace(&mut self, items: Vec<u64>) {
+        self.forget_toggle();
+        self.members = items;
+    }
 }
 
 /// What a left release on the bar does (`PSM handleMouseUp:`).
@@ -3342,10 +3526,10 @@ mod tests {
     #[test]
     fn clicks_follow_iterm2() {
         use Hit::{Bar, Chip, Close, Tab};
-        assert!(press_selects(true, false, 1));
-        assert!(!press_selects(true, true, 1), "Alt waits for the release");
-        assert!(!press_selects(false, false, 1));
-        assert!(!press_selects(true, false, 2));
+        assert!(press_selects(true, false, 1, false, false, false));
+        assert!(!press_selects(true, true, 1, false, false, false), "Alt waits for the release");
+        assert!(!press_selects(false, false, 1, false, false, false));
+        assert!(!press_selects(true, false, 2, false, false, false));
         // Close buttons always visible: a press on the close button owns the release.
         assert_eq!(release(Some(Close(1)), Some(Close(1)), 1, true, true), Release::Close(1));
         assert_eq!(release(Some(Tab(1)), Some(Close(1)), 1, true, true), Release::Select(1), "the close button closes only when it was pressed");
@@ -3730,5 +3914,59 @@ mod tests {
         let bar_b = cache.get_or_build_with_probe(make_key(), p_b, &measure);
         assert_eq!(cache.builds(), 2, "rich line edit must invalidate BarCache");
         assert_eq!(bar_b.rich_cells[0][0].rows[0].runs[0].0.text, "one-edited");
+    }
+
+    #[test]
+    fn shortcut_click_toggles_tab_selection() {
+        use crate::mouse::Mods;
+        use crate::shortcut_key::ShortcutKey;
+
+        let mac = ShortcutKey::Command;
+        let win_cs = ShortcutKey::CtrlShift;
+        let win_ca = ShortcutKey::CtrlAlt;
+
+        // Cmd on macOS, Ctrl (and configured ShortcutKey) on Windows/Linux; Shift+Cmd extends instead of toggling.
+        assert!(event_toggles_tab_selection(Mods { cmd: true, ..Mods::default() }, mac, true));
+        assert!(!event_toggles_tab_selection(Mods { cmd: true, shift: true, ..Mods::default() }, mac, true));
+        assert!(!event_toggles_tab_selection(Mods { ctrl: true, ..Mods::default() }, mac, true));
+        assert!(!event_toggles_tab_selection(Mods { cmd: true, ..Mods::default() }, mac, false), "background window stays a plain switch");
+
+        assert!(event_toggles_tab_selection(Mods { ctrl: true, ..Mods::default() }, win_cs, true));
+        assert!(event_toggles_tab_selection(Mods { ctrl: true, shift: true, ..Mods::default() }, win_cs, true));
+        assert!(!event_toggles_tab_selection(Mods { shift: true, ..Mods::default() }, win_cs, true));
+        assert!(!event_toggles_tab_selection(Mods { ctrl: true, shift: true, alt: true, ..Mods::default() }, win_cs, true));
+        assert!(event_toggles_tab_selection(Mods { ctrl: true, ..Mods::default() }, win_ca, true));
+        assert!(event_toggles_tab_selection(Mods { ctrl: true, alt: true, ..Mods::default() }, win_ca, true));
+        assert!(!event_toggles_tab_selection(Mods { ctrl: true, ..Mods::default() }, win_cs, false));
+
+        // press_selects defers on toggle, extend, or pressing a selected tab.
+        assert!(!press_selects(true, false, 1, true, false, false));
+        assert!(!press_selects(true, false, 1, false, true, false));
+        assert!(!press_selects(true, false, 1, false, false, true));
+
+        // Toggling builds and shrinks the selection around active without changing active; overflow items survive while selection lasts.
+        let mut sel = TabMultiSelection::default();
+        let bar = [10, 20, 30, 40];
+        assert!(sel.toggle(30, &bar, Some(10)));
+        assert_eq!(sel.shown(&bar), vec![10, 30]);
+        assert!(sel.toggle(40, &bar, Some(10)));
+        assert_eq!(sel.shown(&bar), vec![10, 30, 40]);
+        // Active tab can be toggled out while staying on show.
+        assert!(sel.toggle(10, &bar, Some(10)));
+        assert_eq!(sel.shown(&bar), vec![30, 40]);
+        // Overflowed tab 40 remains selected across a toggle of visible tabs while >= 2 stay shown.
+        assert!(sel.toggle(20, &bar, Some(10)));
+        assert_eq!(sel.shown(&bar), vec![20, 30, 40]);
+        let narrow = [10, 20, 30];
+        assert!(sel.toggle(10, &narrow, Some(10)));
+        assert_eq!(sel.shown(&narrow), vec![10, 20, 30]);
+        assert_eq!(sel.shown(&bar), vec![10, 20, 30, 40]);
+        // Double-click undoes the immediately preceding toggle.
+        assert!(sel.undo_toggle(10));
+        assert_eq!(sel.shown(&bar), vec![20, 30, 40]);
+        assert!(!sel.undo_toggle(10));
+        // Taking out one when only 2 are visible ends the selection and drops off-view tabs too.
+        assert!(sel.toggle(20, &narrow, Some(10)));
+        assert_eq!(sel.shown(&bar), Vec::<u64>::new());
     }
 }

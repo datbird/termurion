@@ -2044,6 +2044,11 @@ selector = "moveTabToNewWindow:"
 identifier = "Move Tab to New Window"
 
 [[item]]
+path = ["Window", "Tab", "Move Tab", "Move Selected Tabs to New Window"]
+selector = "moveSelectedTabsToNewWindow:"
+identifier = "Move Selected Tabs to New Window"
+
+[[item]]
 path = ["Window", "Tab", "Move Tab"]
 separator = true
 

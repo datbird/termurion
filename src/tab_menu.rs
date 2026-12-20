@@ -51,7 +51,11 @@ pub struct TabCtx {
     pub groups: Vec<(String, String, bool)>,
     /// Each tab's group id, in tab order (parallel to `ids`).
     pub tab_groups: Vec<Option<String>>,
-    /// Currently Shift-selected tab ids in bar order (empty unless >= 2 tabs are selected).
+    /// Each tab's parent group id, in tab order (parallel to `ids`).
+    pub tab_parents: Vec<Option<String>>,
+    /// Each tab's tmux flag, in tab order (parallel to `ids`; empty falls back to `tmux` at `index`).
+    pub tab_tmux: Vec<bool>,
+    /// Currently selected tab ids in bar order (empty unless >= 2 tabs are selected).
     pub multi_selected: Vec<u64>,
     /// Lock Layout is on for the window.
     pub layout_locked: bool,
@@ -121,6 +125,182 @@ pub fn snooze_action_duration(action: &str) -> Option<Option<std::time::Duration
         .map(|(_, _, secs)| Some(std::time::Duration::from_secs(*secs)))
 }
 
+/// What happens to a moving or saved tab's group (`iTermTabGroupMoveAction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupMoveAction {
+    NotGrouped,
+    KeepGroup,
+    LeaveParentGroup,
+    LeaveGroup,
+}
+
+/// Computes `GroupMoveAction` for each index in `ordered_indexes` (in window order) when those
+/// tabs move to another window or are saved as an arrangement.
+pub fn group_move_actions(
+    ordered_indexes: &[usize],
+    groups: &[Option<&str>],
+    parents: &[Option<&str>],
+) -> Vec<GroupMoveAction> {
+    let is_in = |i: usize, gid: &str| groups.get(i).copied().flatten() == Some(gid) || parents.get(i).copied().flatten() == Some(gid);
+    let goes_whole = |gid: &str| (0..groups.len()).all(|i| !is_in(i, gid) || ordered_indexes.contains(&i));
+    ordered_indexes
+        .iter()
+        .map(|&i| {
+            let Some(gid) = groups.get(i).copied().flatten().filter(|g| !g.is_empty()) else {
+                return GroupMoveAction::NotGrouped;
+            };
+            if !goes_whole(gid) {
+                return GroupMoveAction::LeaveGroup;
+            }
+            if let Some(pid) = parents.get(i).copied().flatten().filter(|p| !p.is_empty())
+                && !goes_whole(pid)
+            {
+                return GroupMoveAction::LeaveParentGroup;
+            }
+            GroupMoveAction::KeepGroup
+        })
+        .collect()
+}
+
+/// Plan for moving several selected tabs to a new window (`TabsToNewWindowPlan.swift`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabsToNewWindowPlan {
+    pub indexes: Vec<usize>,
+    pub active_position: usize,
+    pub group_actions: Vec<GroupMoveAction>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_tabs_to_new_window(
+    tab_count: usize,
+    selected_indexes: &[usize],
+    active_index: Option<usize>,
+    pinned: &[bool],
+    groups: &[Option<&str>],
+    parents: &[Option<&str>],
+    layout_locked: bool,
+    searching: bool,
+) -> Option<TabsToNewWindowPlan> {
+    if layout_locked || searching {
+        return None;
+    }
+    let mut ordered: Vec<usize> = selected_indexes.iter().copied().filter(|&i| i < tab_count).collect();
+    ordered.sort_unstable();
+    ordered.dedup();
+    if ordered.len() < 2 || ordered.len() >= tab_count || ordered.iter().any(|&i| pinned.get(i).copied().unwrap_or(false)) {
+        return None;
+    }
+    let active_position = active_index.and_then(|a| ordered.iter().position(|&i| i == a)).unwrap_or(0);
+    let group_actions = group_move_actions(&ordered, groups, parents);
+    Some(TabsToNewWindowPlan { indexes: ordered, active_position, group_actions })
+}
+
+/// Targets for a context menu opened on one of several selected tabs (`TabSelectionTargets.swift`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabSelectionTargets {
+    pub indexes: Vec<usize>,
+    pub other_indexes: Vec<usize>,
+    pub can_duplicate: bool,
+    pub duplicate_insertion_index: usize,
+    pub copies_are_pinned: bool,
+    pub can_toggle_pinned: bool,
+    pub pins: bool,
+    pub pin_order: Vec<usize>,
+    pub pin_change_count: usize,
+    pub group_actions: Vec<GroupMoveAction>,
+}
+
+pub fn selection_targets(
+    pinned: &[bool],
+    tmux: &[bool],
+    groups: &[Option<&str>],
+    parents: &[Option<&str>],
+    selected_indexes: &[usize],
+    clicked_index: usize,
+) -> Option<TabSelectionTargets> {
+    let n = pinned.len();
+    let mut ordered: Vec<usize> = selected_indexes.iter().copied().filter(|&i| i < n).collect();
+    ordered.sort_unstable();
+    ordered.dedup();
+    if ordered.len() < 2 || !ordered.contains(&clicked_index) {
+        return None;
+    }
+    let last = *ordered.last()?;
+    let other_indexes: Vec<usize> = (0..n).filter(|i| !ordered.contains(i) && !pinned[*i]).collect();
+    let is_tmux = |i: usize| tmux.get(i).copied().unwrap_or(false);
+    let any_tmux = ordered.iter().any(|&i| is_tmux(i));
+    let can_duplicate = !any_tmux;
+
+    let top_group = |i: usize| {
+        parents
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|g| !g.is_empty())
+            .or_else(|| groups.get(i).copied().flatten().filter(|g| !g.is_empty()))
+    };
+    let is_in = |i: usize, gid: &str| groups.get(i).copied().flatten() == Some(gid) || parents.get(i).copied().flatten() == Some(gid);
+
+    let mut insertion = last + 1;
+    if let Some(gid) = top_group(last) {
+        while insertion < n && is_in(insertion, gid) {
+            insertion += 1;
+        }
+    }
+    let copies_are_pinned = pinned[last];
+
+    let pinning = !pinned[clicked_index];
+    let changing: Vec<usize> = ordered.iter().copied().filter(|&i| pinned[i] != pinning).collect();
+    let pin_order = if pinning { changing.clone() } else { changing.iter().copied().rev().collect() };
+    let mut changed: Vec<usize> = Vec::new();
+    for &i in &changing {
+        if let Some(gid) = top_group(i) {
+            let members: Vec<usize> = (0..n).filter(|&m| is_in(m, gid)).collect();
+            if members.iter().any(|&m| is_tmux(m)) {
+                continue;
+            }
+            for m in members {
+                if pinned[m] != pinning && !changed.contains(&m) {
+                    changed.push(m);
+                }
+            }
+        } else if !changed.contains(&i) {
+            changed.push(i);
+        }
+    }
+    let pin_change_count = changed.len();
+    let can_toggle_pinned = !any_tmux && pin_change_count > 0;
+    let group_actions = group_move_actions(&ordered, groups, parents);
+    Some(TabSelectionTargets {
+        indexes: ordered,
+        other_indexes,
+        can_duplicate,
+        duplicate_insertion_index: insertion,
+        copies_are_pinned,
+        can_toggle_pinned,
+        pins: pinning,
+        pin_order,
+        pin_change_count,
+        group_actions,
+    })
+}
+
+/// Resolves snapshotted menu tab ids to those still present in `open_ids`, preserving window order.
+pub fn resolve_surviving_ids(snapshotted: &[u64], open_ids: &[u64]) -> Vec<u64> {
+    open_ids.iter().copied().filter(|id| snapshotted.contains(id)).collect()
+}
+
+/// Parses `"<clicked>:<id1>,<id2>,..."` from a multi-tab context menu action target.
+pub fn parse_multi(target: &str) -> Option<(u64, Vec<u64>)> {
+    let (clicked_s, list_s) = target.split_once(':')?;
+    let clicked = clicked_s.parse::<u64>().ok()?;
+    let ids: Vec<u64> = list_s.split(',').filter_map(|s| s.parse::<u64>().ok()).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    Some((clicked, ids))
+}
+
 pub const TAB_PREFIX: &str = "tab-menu:";
 pub const GROUP_PREFIX: &str = "tab-group-menu:";
 
@@ -149,6 +329,30 @@ fn item(id: String, label: &str, enabled: bool) -> Entry {
 pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
     let id = |action: &str| format!("{TAB_PREFIX}{action}:{}", c.tab);
     let free = !c.layout_locked;
+    let multi = c.multi_selected.len() >= 2 && c.multi_selected.contains(&c.tab);
+    let selected_indexes: Vec<usize> = if multi {
+        c.ids.iter().enumerate().filter(|(_, tid)| c.multi_selected.contains(tid)).map(|(i, _)| i).collect()
+    } else {
+        Vec::new()
+    };
+    let multi_active = selected_indexes.len() >= 2 && selected_indexes.contains(&c.index);
+    let selected_csv: String = selected_indexes.iter().map(|&i| c.ids[i].to_string()).collect::<Vec<_>>().join(",");
+    let multi_id = |action: &str| format!("{TAB_PREFIX}{action}:{}:{selected_csv}", c.tab);
+    let tmux_flags: Vec<bool> = (0..c.ids.len())
+        .map(|i| c.tab_tmux.get(i).copied().unwrap_or(i == c.index && c.tmux))
+        .collect();
+    let group_strs: Vec<Option<&str>> = (0..c.ids.len())
+        .map(|i| c.tab_groups.get(i).and_then(|g| g.as_deref()).filter(|g| !g.is_empty()))
+        .collect();
+    let parent_strs: Vec<Option<&str>> = (0..c.ids.len())
+        .map(|i| c.tab_parents.get(i).and_then(|g| g.as_deref()).filter(|g| !g.is_empty()))
+        .collect();
+    let targets = if multi_active {
+        selection_targets(&c.pinned, &tmux_flags, &group_strs, &parent_strs, &selected_indexes, c.index)
+    } else {
+        None
+    };
+
     let mut menu = Vec::new();
     if c.labels.len() > 1 {
         let entries = c
@@ -167,32 +371,58 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
     menu.push(item(id("edit-session"), "Edit Session\u{2026}", true));
     separate(&mut menu);
     menu.push(item(id("new-tab"), if c.vertical { "New Tab Below" } else { "New Tab to the Right" }, free));
-    if !c.tmux {
+    if let Some(t) = &targets {
+        if t.can_duplicate {
+            menu.push(item(multi_id("duplicate-multi"), &format!("Duplicate {} Tabs", t.indexes.len()), free));
+        }
+    } else if !c.tmux {
         menu.push(item(id("duplicate"), "Duplicate Tab", free));
     }
     separate(&mut menu);
-    menu.push(item(id("close"), "Close Tab", free));
-    let unpinned_other = (0..c.pinned.len()).any(|i| i != c.index && !c.pinned[i]);
-    let unpinned_after = (c.index + 1..c.pinned.len()).any(|i| !c.pinned[i]);
-    if unpinned_other {
-        menu.push(item(id("close-others"), "Close Other Tabs", free && !c.searching));
+    if let Some(t) = &targets {
+        menu.push(item(multi_id("close-multi"), &format!("Close {} Tabs", t.indexes.len()), free));
+        if !t.other_indexes.is_empty() {
+            menu.push(item(multi_id("close-others-multi"), "Close Other Tabs", free && !c.searching));
+        }
+    } else {
+        menu.push(item(id("close"), "Close Tab", free));
+        let unpinned_other = (0..c.pinned.len()).any(|i| i != c.index && !c.pinned[i]);
+        if unpinned_other {
+            menu.push(item(id("close-others"), "Close Other Tabs", free && !c.searching));
+        }
     }
+    let unpinned_after = (c.index + 1..c.pinned.len()).any(|i| !c.pinned[i]);
     if unpinned_after {
         menu.push(item(id("close-right"), if c.vertical { "Close Tabs Below" } else { "Close Tabs to the Right" }, free && !c.searching && !c.sorted));
     }
     separate(&mut menu);
     let pinned = c.pinned.get(c.index).copied().unwrap_or(false);
-    if c.labels.len() > 1 && !pinned {
-        menu.push(item(id("move-window"), "Move to New Window", free));
-    }
-    if !c.tmux {
-        menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, !c.searching && !c.sorted));
+    if let Some(t) = &targets {
+        let plan = plan_tabs_to_new_window(c.ids.len(), &selected_indexes, Some(c.index), &c.pinned, &group_strs, &parent_strs, c.layout_locked, c.searching);
+        let count = plan.as_ref().map_or(t.indexes.len(), |p| p.indexes.len());
+        menu.push(item(multi_id("move-window-multi"), &format!("Move {count} Tabs to New Window"), plan.is_some()));
+        if t.can_toggle_pinned {
+            let k = t.pin_change_count;
+            let label = match (t.pins, k) {
+                (true, 1) => "Pin 1 Tab".to_string(),
+                (true, _) => format!("Pin {k} Tabs"),
+                (false, 1) => "Unpin 1 Tab".to_string(),
+                (false, _) => format!("Unpin {k} Tabs"),
+            };
+            menu.push(item(multi_id("pin-multi"), &label, !c.searching && !c.sorted));
+        }
+    } else {
+        if c.labels.len() > 1 && !pinned {
+            menu.push(item(id("move-window"), "Move to New Window", free));
+        }
+        if !c.tmux {
+            menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, !c.searching && !c.sorted));
+        }
     }
     if let Some(s) = &c.snooze {
         menu.push(snooze_submenu(TAB_PREFIX, &c.tab.to_string(), s.snoozed, s.until.as_deref()));
     }
     separate(&mut menu);
-    let multi = c.multi_selected.len() >= 2 && c.multi_selected.contains(&c.tab);
     if multi {
         let selected_groups: Vec<Option<&str>> = c
             .multi_selected
@@ -245,9 +475,15 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
         }
     }
     separate(&mut menu);
-    menu.push(item(id("save"), "Save Tab as Window Arrangement", true));
-    separate(&mut menu);
-    menu.push(item(id("color"), "Tab Color", true));
+    if let Some(t) = &targets {
+        menu.push(item(multi_id("save-multi"), &format!("Save {} Tabs as Window Arrangement\u{2026}", t.indexes.len()), true));
+        separate(&mut menu);
+        menu.push(item(multi_id("color-multi"), "Tab Color", true));
+    } else {
+        menu.push(item(id("save"), "Save Tab as Window Arrangement", true));
+        separate(&mut menu);
+        menu.push(item(id("color"), "Tab Color", true));
+    }
     menu
 }
 
@@ -349,6 +585,8 @@ mod tests {
             in_subgroup: false,
             groups: Vec::new(),
             tab_groups: vec![None; 3],
+            tab_parents: Vec::new(),
+            tab_tmux: Vec::new(),
             multi_selected: Vec::new(),
             layout_locked: false,
             snooze: None,
@@ -656,5 +894,58 @@ mod tests {
         }
         assert!(matches!(find(&gmenu, "New Tab in Group"), Entry::Item { enabled: true, .. }));
         assert!(matches!(find(&gmenu, "Rename Group\u{2026}"), Entry::Item { enabled: true, .. }));
+    }
+
+    #[test]
+    fn menu_acts_on_all_selected_tabs() {
+        // Tabs [1, 2, 3, 4], with [1, 3] selected and right-click on 3 (active is 0/1).
+        let c = TabCtx {
+            tab: 3,
+            labels: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            ids: vec![1, 2, 3, 4],
+            index: 2,
+            pinned: vec![false; 4],
+            multi_selected: vec![1, 3],
+            tab_groups: vec![None; 4],
+            ..ctx()
+        };
+        let menu = tab_menu(&c);
+        let l = labels(&menu);
+        assert!(l.contains(&"Close 2 Tabs".to_string()));
+        assert!(l.contains(&"Duplicate 2 Tabs".to_string()));
+        assert!(l.contains(&"Close Other Tabs".to_string()));
+        assert!(l.contains(&"Move 2 Tabs to New Window".to_string()));
+        assert!(l.contains(&"Pin 2 Tabs".to_string()));
+        assert!(l.contains(&"Save 2 Tabs as Window Arrangement\u{2026}".to_string()));
+        assert!(l.contains(&"Tab Color".to_string()));
+        // Single-tab items still act on the right-clicked tab.
+        assert!(matches!(find(&menu, "Rename Tab\u{2026}"), Entry::Item { id, .. } if id == "tab-menu:rename-tab:3"));
+        assert!(matches!(find(&menu, "Close Tabs to the Right"), Entry::Item { id, .. } if id == "tab-menu:close-right:3"));
+        // Color carries the selected tab ids.
+        assert!(matches!(find(&menu, "Tab Color"), Entry::Item { id, .. } if id == "tab-menu:color-multi:3:1,3"));
+        // A selection containing a pinned tab disables Move N Tabs to New Window (does not fall back to single tab).
+        let with_pinned = TabCtx {
+            tab: 3,
+            index: 2,
+            pinned: vec![true, false, false, false],
+            multi_selected: vec![1, 3],
+            ..c.clone()
+        };
+        let pm = tab_menu(&with_pinned);
+        assert!(matches!(find(&pm, "Move 2 Tabs to New Window"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&pm, "Pin 1 Tab"), Entry::Item { id, enabled: true, .. } if id.starts_with("tab-menu:pin-multi:")));
+        let pm_pinned = TabCtx { tab: 1, index: 0, ..with_pinned };
+        assert!(matches!(find(&tab_menu(&pm_pinned), "Unpin 1 Tab"), Entry::Item { id, enabled: true, .. } if id.starts_with("tab-menu:pin-multi:")));
+    }
+
+    #[test]
+    fn menu_on_selection_skips_closed_tabs() {
+        // Menu snapshotted [10, 20, 30]; tab 20 closed before the user picked an item.
+        let open = vec![10u64, 30, 40];
+        let surviving = resolve_surviving_ids(&[10, 20, 30], &open);
+        assert_eq!(surviving, vec![10, 30]);
+        assert_eq!(parse_multi("30:10,20,30"), Some((30, vec![10, 20, 30])));
+        // If all snapshotted tabs closed, nothing survives.
+        assert_eq!(resolve_surviving_ids(&[10, 20], &[40]), Vec::<u64>::new());
     }
 }

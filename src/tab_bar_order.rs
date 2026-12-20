@@ -766,6 +766,19 @@ pub fn replacement_index_in_order(
     replacement_index_in_manual(&visible_in_order, pos, prefer_left).map(|p| order[p])
 }
 
+/// Nearest visible tab to select when closing `closing_index` using a captured `display_ids` order
+/// (e.g. captured before tab removal cleared the closing tab's status).
+pub fn replacement_index_from_display_ids(
+    live_ids: &[u64],
+    display_ids: &[u64],
+    visible: &[bool],
+    closing_index: usize,
+    prefer_left: bool,
+) -> Option<usize> {
+    let order = tabs_in_display_order(live_ids, display_ids);
+    replacement_index_in_order(&order, visible, closing_index, prefer_left)
+}
+
 /// Move Tab Left/Right in a sorted bar: swaps with nearest visible peer in the same section/status
 /// and group (`TabBarOrder.moveOrder`).
 pub fn move_order_sorted(
@@ -1675,5 +1688,35 @@ mod tests {
         assert!(!state.is_holding_back());
         assert_eq!(v3.hidden, vec![true, true]);
         assert_eq!(state.cached_search.as_ref().unwrap().hidden, vec![true, true]);
+    }
+
+    #[test]
+    fn closing_in_status_sorted_bar_picks_the_neighbor() {
+        // Tabs: 0=Working, 1=Waiting, 2=Working, 3=Done.
+        // Status order before closing tab 3: [1 (Waiting), 3 (Done), 0 (Working), 2 (Working)].
+        let patterns = ["wait", "done", "work"];
+        let pre_tabs = vec![
+            order_tab(10, false, 2, false, None),
+            order_tab(20, false, 0, false, None),
+            order_tab(30, false, 2, false, None),
+            order_tab(40, false, 1, false, None),
+        ];
+        let pre = apply_order(TabBarOrder::Status, &pre_tabs, &patterns, None);
+        assert_eq!(pre.order, vec![1, 3, 0, 2]);
+        // Clearing tab 3's status before removal would re-sort it to the end [1, 0, 2, 3].
+        let mut cleared_tabs = pre_tabs.clone();
+        cleared_tabs[3].status_priority = 4;
+        let cleared = apply_order(TabBarOrder::Status, &cleared_tabs, &patterns, None);
+        assert_eq!(cleared.order, vec![1, 0, 2, 3]);
+        // Choosing replacement using the pre-removal display order picks tab 0 (below 3 in the bar),
+        // rather than tab 2 (to the left of 3 in the cleared order).
+        let live_ids = [10u64, 20, 30, 40];
+        let pre_ids: Vec<u64> = pre.order.iter().map(|&i| live_ids[i]).collect();
+        let visible = [true; 4];
+        assert_eq!(
+            replacement_index_from_display_ids(&live_ids, &pre_ids, &visible, 3, false),
+            Some(0),
+            "closing tab 3 picks tab 0 below it in the pre-removal bar"
+        );
     }
 }

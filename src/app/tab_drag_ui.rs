@@ -39,7 +39,17 @@ impl App {
             (Arm::Tab, tab_layout::Hit::Tab(from)) => {
                 // Called before the press selects the tab: this is the selection before it.
                 let before = self.tabs.get(self.active).map(|t| t.id);
-                self.drag = Drag::Tab { from, start, began: false, before, exceeded: false };
+                let selected_ids = self.multi_selected_tab_ids();
+                let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+                let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+                let moving = if let Some(pid) = ids.get(from).copied()
+                    && tab_drag::can_drag_selection(&selected_ids, pid, &ids, &pinned, self.win_locks.layout, self.is_searching_tab_bar(), self.tab_bar_is_sorted())
+                {
+                    ids.into_iter().filter(|id| selected_ids.contains(id)).collect()
+                } else {
+                    Vec::new()
+                };
+                self.drag = Drag::Tab { from, moving, start, began: false, before, exceeded: false };
             }
             (Arm::Chip, _) => {
                 if let Some(group) = self.bar_chip_at(start.0, start.1) {
@@ -142,7 +152,9 @@ impl App {
             if let Drag::Tab { began, .. } | Drag::Chip { began, .. } = &mut self.drag {
                 *began = true;
             }
-            self.clear_multi_selection();
+            if !matches!(&self.drag, Drag::Tab { moving, .. } if moving.len() >= 2) {
+                self.clear_multi_selection();
+            }
             self.hide_tab_tip();
         }
         // Leaving the bar by far enough stays left for the rest of the drag.
@@ -158,23 +170,31 @@ impl App {
                 self.tab_drop_marker = self.own_bar_group_slot(&group, x, y);
                 None
             }
-            Drag::Tab { from, exceeded, .. } => match self.own_bar_drop(x, y, *from, *exceeded) {
-                Some(Drop::Slot(slot)) => {
-                    self.tab_drop_marker = Some(slot);
-                    None
-                }
-                Some(Drop::Join(group)) => {
-                    self.tab_drop_marker = None;
-                    self.current_window().map(|w| (w, group))
-                }
-                None => {
-                    self.tab_drop_marker = None;
-                    match cursor_screen().and_then(|p| self.window_bar_drop(p)) {
-                        Some((k, Drop::Join(group))) => self.window_id_of_key(k).map(|w| (w, group)),
-                        _ => None,
+            Drag::Tab { from, moving, exceeded, .. } => {
+                let drop = if moving.len() >= 2 {
+                    let indices: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| moving.contains(&t.id)).map(|(i, _)| i).collect();
+                    self.own_bar_drop_multi(x, y, *from, &indices, *exceeded)
+                } else {
+                    self.own_bar_drop(x, y, *from, *exceeded)
+                };
+                match drop {
+                    Some(Drop::Slot(slot)) => {
+                        self.tab_drop_marker = Some(slot);
+                        None
+                    }
+                    Some(Drop::Join(group)) => {
+                        self.tab_drop_marker = None;
+                        self.current_window().map(|w| (w, group))
+                    }
+                    None => {
+                        self.tab_drop_marker = None;
+                        match cursor_screen().and_then(|p| self.window_bar_drop(p)) {
+                            Some((k, Drop::Join(group))) => self.window_id_of_key(k).map(|w| (w, group)),
+                            _ => None,
+                        }
                     }
                 }
-            },
+            }
             _ => None,
         };
         self.set_tab_join(join);
@@ -188,7 +208,13 @@ impl App {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         self.end_tab_drag();
         match drag {
-            Drag::Tab { from, start, began: true, before, exceeded } => self.drop_tab(from, start, exceeded, before, event_loop),
+            Drag::Tab { from, moving, start, began: true, before, exceeded } => {
+                if moving.len() >= 2 {
+                    self.drop_selection(from, moving, start, exceeded, before, event_loop);
+                } else {
+                    self.drop_tab(from, start, exceeded, before, event_loop);
+                }
+            }
             Drag::Chip { group, began: true, .. } => self.drop_group(&group, event_loop),
             _ => {}
         }
@@ -233,6 +259,252 @@ impl App {
                 }
             }
             Target::Nowhere => {}
+        }
+    }
+
+    /// Drops a dragged multi-tab selection: in this bar (`selection_order_zoned`), in another
+    /// window's bar, or torn off into a new window (or moving this window if all tabs were dragged).
+    fn drop_selection(&mut self, from: usize, moving_ids: Vec<u64>, start: (f32, f32), exceeded: bool, before: Option<u64>, event_loop: &ActiveEventLoop) {
+        let moving_indices: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| moving_ids.contains(&t.id)).map(|(i, _)| i).collect();
+        if moving_indices.len() < 2 {
+            let fallback = moving_indices.first().copied().unwrap_or(from);
+            self.drop_tab(fallback, start, exceeded, before, event_loop);
+            return;
+        }
+        let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+        let all_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let surviving_ids: Vec<u64> = moving_indices.iter().map(|&i| self.tabs[i].id).collect();
+        let from_live = moving_indices.contains(&from).then_some(from).unwrap_or(moving_indices[0]);
+        let from_id = all_ids[from_live];
+        if !tab_drag::can_drag_selection(&surviving_ids, from_id, &all_ids, &pinned, self.win_locks.layout, self.is_searching_tab_bar(), self.tab_bar_is_sorted()) {
+            return;
+        }
+        let (x, y) = self.cursor;
+        let exceeded = self.drag_exceeded(from_live, start, exceeded, (x, y));
+        let own = self.own_bar_drop_multi(x, y, from_live, &moving_indices, exceeded);
+        let screen = cursor_screen();
+        let other = if own.is_none() { screen.and_then(|p| self.window_bar_drop(p)) } else { None };
+        let slot_of = |d: &Drop| match d {
+            Drop::Slot(slot) => *slot,
+            Drop::Join(_) => from_live,
+        };
+        let own_slot = own.as_ref().map(slot_of);
+        let other_slot = other.as_ref().map(|(k, d)| (*k, slot_of(d)));
+        let allow_new_window = self.globals.bool("AllowDragOfTabIntoNewWindow");
+        match tab_drag::target(own_slot, other_slot, self.tabs.len(), false, allow_new_window) {
+            Target::OwnBar(slot) => {
+                if tab_drag::dragged_selection_is_whole_bar(moving_indices.len(), self.tabs.len()) {
+                    return;
+                }
+                self.clear_multi_selection();
+                match own {
+                    Some(Drop::Join(group)) => {
+                        for &i in &moving_indices {
+                            self.set_tab_group(i, Some(group.clone()));
+                        }
+                        let hidden_at = |i: usize| self.tabs[i].group.as_ref().is_some_and(|g| g.hidden());
+                        let index_of = |id: u64| self.tabs.iter().position(|t| t.id == id);
+                        let dropped_hidden = surviving_ids.iter().any(|&id| index_of(id).is_some_and(hidden_at));
+                        let shown = |id: u64| index_of(id).is_some_and(|i| !hidden_at(i));
+                        if let Some(restore) = tab_drag::keep_collapsed_multi(&surviving_ids, dropped_hidden, before, before, &shown)
+                            && let Some(r_idx) = index_of(restore)
+                        {
+                            self.select_tab(r_idx);
+                        }
+                        self.group_changed();
+                    }
+                    _ => {
+                        self.drop_selection_in_own_bar(&moving_indices, &surviving_ids, slot);
+                    }
+                }
+            }
+            Target::OtherWindow(window, slot) => {
+                let join = match other {
+                    Some((_, Drop::Join(group))) => Some(group),
+                    _ => None,
+                };
+                self.drop_selection_in_window(&moving_indices, &surviving_ids, window, slot, join, before);
+            }
+            Target::NewWindow => {
+                if let Some(p) = screen {
+                    if tab_drag::dragged_selection_is_whole_bar(moving_indices.len(), self.tabs.len()) {
+                        if allow_new_window && let Some(g) = &self.gpu {
+                            g.window.set_outer_position(winit::dpi::PhysicalPosition::new(p.0, p.1));
+                        }
+                    } else {
+                        self.move_tabs_to_new_window(&surviving_ids, Some(p), event_loop);
+                    }
+                }
+            }
+            Target::Nowhere => {}
+        }
+    }
+
+    /// Reorders `moving_indices` together into `slot` of this window's bar, keeping whole
+    /// groups intact and joining any enclosing group strictly surrounding the drop slot.
+    fn drop_selection_in_own_bar(&mut self, moving_indices: &[usize], surviving_ids: &[u64], slot: usize) {
+        let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+        let order = tab_drag::selection_order_zoned(&pinned, moving_indices, slot);
+        let actions = {
+            let groups = self.group_order();
+            let parents = self.parent_order();
+            crate::tab_menu::group_move_actions(moving_indices, &groups, &parents)
+        };
+        for (&idx, action) in moving_indices.iter().zip(actions) {
+            match action {
+                crate::tab_menu::GroupMoveAction::LeaveGroup => self.set_tab_group(idx, None),
+                crate::tab_menu::GroupMoveAction::LeaveParentGroup => {
+                    if let Some(g) = self.tabs[idx].group.as_mut() {
+                        g.clear_parent();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.apply_order(&order);
+        let enclosing = {
+            let moved_positions: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| surviving_ids.contains(&t.id)).map(|(i, _)| i).collect();
+            if let (Some(&first), Some(&last)) = (moved_positions.first(), moved_positions.last())
+                && first > 0
+                && last + 1 < self.tabs.len()
+            {
+                let before_g = self.tabs[first - 1].group.as_ref();
+                let after_g = self.tabs[last + 1].group.as_ref();
+                before_g.zip(after_g).and_then(|(b, a)| {
+                    if b.id == a.id {
+                        Some(b.id.clone())
+                    } else if let (Some(bp), Some(ap)) = (b.parent_id(), a.parent_id())
+                        && bp == ap
+                    {
+                        Some(bp.to_string())
+                    } else if b.parent_id() == Some(a.id.as_str()) {
+                        Some(a.id.clone())
+                    } else if a.parent_id() == Some(b.id.as_str()) {
+                        Some(b.id.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        };
+        if let Some(gid) = enclosing {
+            for id in surviving_ids {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == *id) {
+                    self.set_tab_group(i, Some(gid.clone()));
+                }
+            }
+        }
+        self.group_changed();
+    }
+
+    /// Moves `moving_indices` to `window` side-by-side at `slot` (or joining `join`), keeping the
+    /// active tab selected in the destination window unless `join` restores its collapsed state.
+    fn drop_selection_in_window(&mut self, moving_indices: &[usize], surviving_ids: &[u64], window: u64, slot: usize, join: Option<String>, before: Option<u64>) {
+        if moving_indices.iter().any(|&i| self.holds_recording(&self.tabs[i])) {
+            return;
+        }
+        let Some(dest) = self.window_id_of_key(window) else { return };
+        if self.windows.parked().any(|(k, s)| *k == window && (s.locks().forbids(LayoutOp::AddTab) || s.tab_bar_order.is_searching())) {
+            return;
+        }
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        let shown_id = if active_id.is_some_and(|a| surviving_ids.contains(&a)) {
+            active_id
+        } else {
+            surviving_ids.first().copied()
+        };
+        self.clear_multi_selection();
+        self.show_remaining_tab_instead_of(moving_indices);
+
+        let actions = if join.is_none() {
+            let groups = self.group_order();
+            let parents = self.parent_order();
+            crate::tab_menu::group_move_actions(moving_indices, &groups, &parents)
+        } else {
+            vec![crate::tab_menu::GroupMoveAction::LeaveGroup; surviving_ids.len()]
+        };
+        let mut moving: Vec<Tab> = Vec::with_capacity(surviving_ids.len());
+        let mut all_panes = Vec::new();
+        let mut gateways: Vec<PaneId> = Vec::new();
+        for (id, action) in surviving_ids.iter().zip(actions) {
+            if let Some(i) = self.tabs.iter().position(|t| t.id == *id) {
+                let mut tab = self.take_tab(i);
+                match action {
+                    crate::tab_menu::GroupMoveAction::LeaveGroup => tab.group = None,
+                    crate::tab_menu::GroupMoveAction::LeaveParentGroup => {
+                        if let Some(g) = tab.group.as_mut() {
+                            g.clear_parent();
+                        }
+                    }
+                    _ => {}
+                }
+                all_panes.extend(tab.layout.panes());
+                if let Some((gw, _, _)) = self.tmux_of(tab.focused())
+                    && !gateways.contains(&gw)
+                {
+                    gateways.push(gw);
+                }
+                moving.push(tab);
+            }
+        }
+        if moving.is_empty() {
+            return;
+        }
+        self.browser_views_follow(&all_panes, dest);
+        self.after_tabs_left();
+
+        self.enter(dest);
+        self.clear_tab_bar_search(false);
+        let dest_selected = self.tabs.get(self.active).map(|t| t.id);
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let join_at = join.as_ref().and_then(|g| self.members(g).first().map(|&at| (g.clone(), at)));
+        let ins = join_at.as_ref().map_or_else(|| slot.clamp(pinned_count, self.tabs.len()), |(_, at)| *at);
+        let enclosing = join_at.as_ref().map(|(g, _)| g.clone()).or_else(|| {
+            if ins > 0 && ins < self.tabs.len() {
+                let b = self.tabs[ins - 1].group.as_ref()?;
+                let a = self.tabs[ins].group.as_ref()?;
+                if b.id == a.id { Some(b.id.clone()) } else { None }
+            } else {
+                None
+            }
+        });
+        let moved_ids: Vec<u64> = moving.iter().map(|t| t.id).collect();
+        self.tabs.splice(ins..ins, moving);
+        if let Some(gid) = enclosing {
+            for id in &moved_ids {
+                if let Some(i) = self.tabs.iter().position(|t| t.id == *id) {
+                    self.set_tab_group(i, Some(gid.clone()));
+                }
+            }
+        }
+        let kept = if join_at.is_some() {
+            let hidden_at = |i: usize| self.tabs[i].group.as_ref().is_some_and(|g| g.hidden());
+            let index_of = |id: u64| self.tabs.iter().position(|t| t.id == id);
+            let dropped_hidden = moved_ids.iter().any(|&id| index_of(id).is_some_and(hidden_at));
+            let shown = |id: u64| index_of(id).is_some_and(|i| !hidden_at(i));
+            tab_drag::keep_collapsed_multi(&moved_ids, dropped_hidden, before, dest_selected, &shown).and_then(index_of)
+        } else {
+            None
+        };
+        if let Some(i) = kept {
+            self.active = i;
+            self.settle_tabs();
+        } else {
+            self.settle_tabs();
+            if let Some(i) = shown_id.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+                self.select_tab(i);
+            }
+        }
+        self.tmux_reorder();
+        self.tmux_groups_changed();
+        self.invalidate_tab_bar_scene();
+        self.relayout();
+        self.focus_terminal_window(dest);
+        self.redraw();
+        for gw in gateways {
+            self.tmux_save_affinities(gw);
         }
     }
 
@@ -330,6 +602,11 @@ impl App {
     /// held, the pointer's place along the bar still gives the slot, so a crooked reorder neither
     /// tears the tab off nor drops it in another window's bar.
     fn own_bar_drop(&self, x: f32, y: f32, from: usize, exceeded: bool) -> Option<Drop> {
+        self.own_bar_drop_multi(x, y, from, &[from], exceeded)
+    }
+
+    /// Multi-tab variant of `own_bar_drop` treating every index in `moving` as a gap between pills.
+    fn own_bar_drop_multi(&self, x: f32, y: f32, from: usize, moving: &[usize], exceeded: bool) -> Option<Drop> {
         if self.tab_bar_is_sorted() || self.is_searching_tab_bar() {
             return None;
         }
@@ -342,7 +619,7 @@ impl App {
         } else {
             return None;
         };
-        Some(tab_drag::tab_drop(&self.bar_tab_rects(), &self.bar_pills(Some(from)), x, y, vertical))
+        Some(tab_drag::tab_drop(&self.bar_tab_rects(), &self.bar_pills_multi(moving), x, y, vertical))
     }
 
     /// The drag's sticky "strayed far enough" flag after the pointer moved to `now`
@@ -745,7 +1022,15 @@ impl App {
     /// None while no drag is under way. The move stays inside the tabs' area.
     pub(super) fn dragged_bar(&self, bar: &tab_layout::Bar, looks: &mut [scene::TabLook], area: Rect) -> Option<tab_layout::Bar> {
         let (moving, start, chip): (Vec<usize>, (f32, f32), Option<usize>) = match &self.drag {
-            Drag::Tab { from, start, began: true, .. } => (vec![*from], *start, None),
+            Drag::Tab { from, moving, start, began: true, .. } => {
+                let indices = if moving.len() >= 2 {
+                    let resolved: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| moving.contains(&t.id)).map(|(i, _)| i).collect();
+                    if resolved.is_empty() { vec![*from] } else { resolved }
+                } else {
+                    vec![*from]
+                };
+                (indices, *start, None)
+            }
             Drag::Chip { group, start, began: true } => {
                 let k = bar.chips.iter().position(|(id, _)| id == group)?;
                 (bar.chip_texts.get(k)?.run.clone().collect(), *start, Some(k))

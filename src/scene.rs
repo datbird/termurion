@@ -4485,12 +4485,13 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
     if bar.vertical && !bar.section_headings.is_empty() {
         draw_section_headings(frame, tabs, active, bar, area, tabs_area, scale, font_scale, line, pal);
     }
-    // Tint non-active multi-selected tabs with 0.25 of the accent color (`drawMultiSelectionHighlights`).
+    // Tint multi-selected tabs with 0.25 of the accent color, including the active tab when selected
+    // (`drawMultiSelectionHighlights`, iTerm2 `762b87a65`).
     if bar.cells.iter().filter(|(i, _, _)| tabs.get(*i).is_some_and(|t| t.multi_selected)).count() >= 2 {
         let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
         let tint = rgba(rgb(ar, ag, ab), 0.25);
         for (i, _, r) in &bar.cells {
-            if *i != active && tabs.get(*i).is_some_and(|t| t.multi_selected) {
+            if tabs.get(*i).is_some_and(|t| t.multi_selected) {
                 frame.quads.push(Quad { rect: px(*r), color: tint });
             }
         }
@@ -12725,17 +12726,27 @@ mod drawn_overlay_tests {
         tab_bar(&mut f_one, &one, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
         assert_eq!(f_one.quads.iter().filter(|q| q.color == tint).count(), 0);
 
-        // Tabs 0 (active) and 1, 2 (non-active) selected -> tint quads only for tabs 1 and 2.
-        let mut multi = base;
+        // Tabs 0 (active) and 1, 2 (non-active) selected -> tint quads for all three selected tabs.
+        let mut multi = base.clone();
         for l in &mut multi {
             l.multi_selected = true;
         }
         let mut f_multi = Frame::default();
         tab_bar(&mut f_multi, &multi, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
         let tinted_rects: Vec<Rect> = f_multi.quads.iter().filter(|q| q.color == tint).map(|q| q.rect).collect();
-        assert_eq!(tinted_rects.len(), 2);
-        assert_eq!(tinted_rects[0], bar.cells[1].2);
-        assert_eq!(tinted_rects[1], bar.cells[2].2);
+        assert_eq!(tinted_rects.len(), 3);
+        assert_eq!(tinted_rects[0], bar.cells[0].2);
+        assert_eq!(tinted_rects[1], bar.cells[1].2);
+        assert_eq!(tinted_rects[2], bar.cells[2].2);
+
+        // Active tab left out of the selection (tabs 1 and 2 selected) -> tint only tabs 1 and 2.
+        let mut without_active = base;
+        without_active[1].multi_selected = true;
+        without_active[2].multi_selected = true;
+        let mut f_without = Frame::default();
+        tab_bar(&mut f_without, &without_active, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+        let tinted_without: Vec<Rect> = f_without.quads.iter().filter(|q| q.color == tint).map(|q| q.rect).collect();
+        assert_eq!(tinted_without, vec![bar.cells[1].2, bar.cells[2].2]);
     }
 
     #[test]

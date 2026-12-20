@@ -384,6 +384,136 @@ pub fn group_target(own_bar_hit: Option<usize>, other: Option<(u64, usize)>, tab
     }
 }
 
+/// Whether dragging `clicked` (a tab id) should carry the whole multi-tab `selected` block
+/// (`PSM selectedCellsToDragWithCell:`, `PT tabView:shouldDragTabViewItems:fromTabBar:`).
+pub fn can_drag_selection(
+    selected: &[u64],
+    clicked: u64,
+    ids: &[u64],
+    pinned: &[bool],
+    layout_locked: bool,
+    searching: bool,
+    sorted: bool,
+) -> bool {
+    if layout_locked || searching || sorted || !selected.contains(&clicked) {
+        return false;
+    }
+    let mut count = 0usize;
+    for (i, &id) in ids.iter().enumerate() {
+        if selected.contains(&id) {
+            if pinned.get(i).copied().unwrap_or(false) {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count >= 2
+}
+
+/// Reorders a window of `len` tabs so `moving` (window indices) sit side-by-side in window order
+/// just before the first non-moving tab at or after `slot` (or at the end).
+pub fn selection_order(len: usize, moving: &[usize], slot: usize) -> Vec<usize> {
+    let mut moved: Vec<usize> = moving.iter().copied().filter(|&i| i < len).collect();
+    moved.sort_unstable();
+    moved.dedup();
+    let anchor = (slot..len).find(|i| !moved.contains(i));
+    let mut order = Vec::with_capacity(len);
+    for i in (0..len).filter(|i| !moved.contains(i)) {
+        if Some(i) == anchor {
+            order.extend(&moved);
+        }
+        order.push(i);
+    }
+    if anchor.is_none() {
+        order.extend(&moved);
+    }
+    order
+}
+
+/// Same as `selection_order`, clamping `slot` past any leading pinned tabs (`pinned`).
+pub fn selection_order_zoned(pinned: &[bool], moving: &[usize], slot: usize) -> Vec<usize> {
+    let pinned_count = pinned.iter().filter(|p| **p).count();
+    selection_order(pinned.len(), moving, slot.max(pinned_count))
+}
+
+/// True when the dragged selection holds every tab in the source bar (`draggedSelectionIsWholeSourceBar`).
+pub fn dragged_selection_is_whole_bar(moving_count: usize, total_tabs: usize) -> bool {
+    total_tabs > 0 && moving_count >= total_tabs
+}
+
+/// Multi-tab variant of `pills`, treating every index in `dragged` as a gap.
+pub fn pills_multi(chips: &[(Rect, String, std::ops::Range<usize>, bool)], hidden: &[bool], dragged: &[usize]) -> Vec<Pill> {
+    let is_hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
+    let before = |start: usize| {
+        let mut i = start;
+        while i > 0 {
+            i -= 1;
+            if !dragged.contains(&i) {
+                return Some(i);
+            }
+        }
+        None
+    };
+    let after = |end: usize| {
+        let mut i = end;
+        while i < hidden.len() && dragged.contains(&i) {
+            i += 1;
+        }
+        i
+    };
+    chips
+        .iter()
+        .filter(|c| c.3)
+        .map(|(rect, group, run, _)| Pill {
+            rect: *rect,
+            group: group.clone(),
+            run: run.clone(),
+            left_pill: before(run.start).is_some_and(is_hidden),
+            right_pill: is_hidden(after(run.end)),
+        })
+        .collect()
+}
+
+/// Multi-tab variant of `keep_collapsed` when a dragged selection joins a collapsed group.
+pub fn keep_collapsed_multi(
+    dropped: &[u64],
+    dropped_hidden: bool,
+    before_press: Option<u64>,
+    restore: Option<u64>,
+    shown: &dyn Fn(u64) -> bool,
+) -> Option<u64> {
+    if !dropped_hidden || before_press.is_none_or(|b| dropped.contains(&b)) {
+        return None;
+    }
+    restore.filter(|r| !dropped.contains(r) && shown(*r))
+}
+
+/// Before moving `moving` tabs out of a window (with `active` currently shown), chooses the
+/// nearest staying tab to show so collapsed groups left behind stay closed (`showRemainingTab`,
+/// iTerm2 `942683520` and `6a79cb906`). Returns `None` if `active` stays.
+pub fn remaining_tab_on_move(
+    moving: &[bool],
+    hidden_in_collapsed: &[bool],
+    active: usize,
+    prefer_left: bool,
+    sorted_order: Option<&[usize]>,
+) -> Option<usize> {
+    if !moving.get(active).copied().unwrap_or(false) {
+        return None;
+    }
+    let stays: Vec<bool> = moving.iter().map(|&m| !m).collect();
+    if let Some(order) = sorted_order {
+        return crate::tab_bar_order::replacement_index_in_order(order, &stays, active, prefer_left);
+    }
+    let shown: Vec<bool> = stays
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| s && !hidden_in_collapsed.get(i).copied().unwrap_or(false))
+        .collect();
+    crate::tab_bar_order::replacement_index_in_manual(&shown, active, prefer_left)
+        .or_else(|| crate::tab_bar_order::replacement_index_in_manual(&stays, active, prefer_left))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,7 +709,7 @@ mod tests {
         // tab (with SelectsTabsOnMouseDown on, the default), then the drop asks.
         let (selected, dragged) = (10u64, 20u64);
         let before_press = Some(selected);
-        let selected_now = if crate::tab_layout::press_selects(true, false, 1) { dragged } else { selected };
+        let selected_now = if crate::tab_layout::press_selects(true, false, 1, false, false, false) { dragged } else { selected };
         assert_eq!(selected_now, dragged, "the press selected the dragged tab");
         let shown = |id: u64| id != 30;
         // A background tab that lands hidden: the tab selected before the press comes back,
@@ -595,6 +725,43 @@ mod tests {
         assert_eq!(keep_collapsed(dragged, true, None, Some(selected), &shown), None, "no press recorded");
         // Another window: its own selection before the drop is restored.
         assert_eq!(keep_collapsed(dragged, true, before_press, Some(40), &shown), Some(40));
+    }
+
+    #[test]
+    fn collapsed_group_stays_closed_on_move() {
+        // Tabs: [0, 1, 2, 3 (in collapsed group G)], active = 2, moving = [1, 2].
+        // Next neighbor in direction (right, prefer_left = false) is 3, hidden in collapsed G.
+        // Preferring a visible staying tab picks 0, keeping G closed.
+        let moving = [false, true, true, false];
+        let hidden = [false, false, false, true];
+        assert_eq!(remaining_tab_on_move(&moving, &hidden, 2, false, None), Some(0));
+        // When only hidden tabs remain (moving = [0, 1, 2]), falls back to 3 so G expands.
+        let moving_all_visible = [true, true, true, false];
+        assert_eq!(remaining_tab_on_move(&moving_all_visible, &hidden, 2, false, None), Some(3));
+        // In a sorted bar (display order [3, 2, 1, 0]), moving [1, 2] with active 2 picks 0 (bar neighbor),
+        // skipping collapsed preference since sorted bars show no groups.
+        let sorted_order = [3, 2, 1, 0];
+        assert_eq!(remaining_tab_on_move(&moving, &hidden, 2, false, Some(&sorted_order)), Some(0));
+    }
+
+    #[test]
+    fn dragging_a_selected_tab_moves_the_selection() {
+        let ids = [10u64, 20, 30, 40, 50];
+        let pinned = [false; 5];
+        assert!(can_drag_selection(&[20, 40], 40, &ids, &pinned, false, false, false));
+        assert!(!can_drag_selection(&[20, 40], 30, &ids, &pinned, false, false, false), "unselected tab drags alone");
+        assert!(!can_drag_selection(&[10, 40], 40, &ids, &[true, false, false, false, false], false, false, false), "pinned in selection");
+        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, false, true, false), "searching");
+        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, false, false, true), "sorted");
+        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, true, false, false), "layout locked");
+
+        // Dragging [1, 3] before slot 5 (the end) places them side by side at the end: [0, 2, 4, 1, 3].
+        assert_eq!(selection_order(5, &[1, 3], 5), vec![0, 2, 4, 1, 3]);
+        // Dragging [1, 3] before slot 0 places them at the front: [1, 3, 0, 2, 4].
+        assert_eq!(selection_order(5, &[1, 3], 0), vec![1, 3, 0, 2, 4]);
+        // Whole-window selection torn off moves the window instead.
+        assert!(dragged_selection_is_whole_bar(5, 5));
+        assert!(!dragged_selection_is_whole_bar(2, 5));
     }
 
     #[test]

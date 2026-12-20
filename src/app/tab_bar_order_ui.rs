@@ -384,7 +384,26 @@ impl App {
             return (0..self.tabs.len()).collect();
         }
         let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-        tabs_in_display_order(&ids, self.tab_bar_order.applied_tab_ids())
+        let display_ids = self.pre_removal_tab_order.as_deref().unwrap_or_else(|| self.tab_bar_order.applied_tab_ids());
+        tabs_in_display_order(&ids, display_ids)
+    }
+
+    /// Captures the current display tab IDs before a tab closes so clearing its sessions' statuses
+    /// cannot re-sort it away from its neighbors before `close_replacement_display` chooses the
+    /// next active tab (iTerm2 `f63a8bd6d`).
+    pub(super) fn capture_pre_removal_tab_order(&mut self) -> Option<Vec<u64>> {
+        if !self.tab_bar_is_sorted() {
+            return None;
+        }
+        let applied = self.tab_bar_order.applied_tab_ids();
+        if !applied.is_empty() {
+            return Some(applied.to_vec());
+        }
+        let by_dir = self.tab_bar_order.mode == TabBarOrder::Directory;
+        let (order_tabs, pattern_names) = self.tab_order_inputs(by_dir);
+        let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
+        let result = tab_bar_order::apply_order(self.tab_bar_order.mode, &order_tabs, &pattern_refs, cached_home_dir());
+        Some(result.order.into_iter().filter_map(|i| self.tabs.get(i).map(|t| t.id)).collect())
     }
 
     /// 1-based tab number shown in `TabLook.number` for the tab at `index` (`O(1)` using
@@ -445,8 +464,14 @@ impl App {
         let visible = self.visible_flags_for_navigation(searching);
         let move_left = self.globals.bool("MoveLeftAfterClosingTab");
         let rep = if sorted {
-            let order = self.tab_indices_in_shortcut_order();
-            replacement_index_in_order(&order, &visible, closing, move_left)
+            let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+            let display_ids = self.pre_removal_tab_order.as_deref().unwrap_or_else(|| self.tab_bar_order.applied_tab_ids());
+            if !display_ids.is_empty() {
+                crate::tab_bar_order::replacement_index_from_display_ids(&ids, display_ids, &visible, closing, move_left)
+            } else {
+                let order = self.tab_indices_in_shortcut_order();
+                replacement_index_in_order(&order, &visible, closing, move_left)
+            }
         } else {
             replacement_index_in_manual(&visible, closing, move_left)
         };

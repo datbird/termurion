@@ -108,6 +108,9 @@ pub(super) enum SaveWhat {
     /// (`PT saveTabGroupAsWindowArrangement:`, `PT:9782-9796`); the bool strips parent keys
     /// when saving a sub-group.
     Tabs(WindowId, Vec<u64>, bool),
+    /// Selected tabs (ids) of a window (`PT saveSelectedTabsAsWindowArrangement:`): keeps a
+    /// group only when every member is saved, and promotes a whole sub-group without its parent.
+    SelectedTabs(WindowId, Vec<u64>),
 }
 
 /// The working folder a saved arrangement keeps for a pane. A pane whose folder came from a
@@ -545,6 +548,37 @@ impl App {
                     {
                         for t in tabs.iter_mut() {
                             *t = arrangement::arrangement_removing_parent(t);
+                        }
+                    }
+                    snap.into_iter().collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            SaveWhat::SelectedTabs(window, ids) => {
+                if self.enter(*window) {
+                    let surviving: Vec<u64> = self.tabs.iter().filter(|t| ids.contains(&t.id)).map(|t| t.id).collect();
+                    if surviving.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut snap = self.snapshot_tabs(contents, Some(&surviving), true, false, false);
+                    let indices: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| surviving.contains(&t.id) && !self.is_tmux_tab(t)).map(|(i, _)| i).collect();
+                    let groups = self.group_order();
+                    let parents = self.parent_order();
+                    let actions = crate::tab_menu::group_move_actions(&indices, &groups, &parents);
+                    if let Some(Value::Table(wt)) = &mut snap
+                        && let Some(Value::Array(tabs)) = wt.get_mut("Tabs")
+                    {
+                        for (t, action) in tabs.iter_mut().zip(actions) {
+                            match action {
+                                crate::tab_menu::GroupMoveAction::NotGrouped | crate::tab_menu::GroupMoveAction::KeepGroup => {}
+                                crate::tab_menu::GroupMoveAction::LeaveParentGroup => {
+                                    *t = arrangement::arrangement_removing_parent(t);
+                                }
+                                crate::tab_menu::GroupMoveAction::LeaveGroup => {
+                                    *t = arrangement::arrangement_removing_group(t);
+                                }
+                            }
                         }
                     }
                     snap.into_iter().collect()

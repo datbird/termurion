@@ -44,14 +44,12 @@ pub(super) struct WinSlot {
     tab_keep_selected: bool,
     /// The selected tab's id and the tab count at the last layout: a change selects anew.
     tab_seen: Option<(u64, usize)>,
-    /// The press on the tab bar: what it hit, its click count, Alt, Shift, and the tab's id.
+    /// The press on the tab bar: what it hit, its click count, Alt, Shortcut, Shift, and the tab's id.
     tab_press: Option<super::TabPress>,
-    /// Multi-selected tab ids in bar order (empty unless >= 2 tabs are Shift-selected).
-    pub(super) multi_selected: Vec<u64>,
-    /// Anchor tab id for Shift-click range extension.
-    pub(super) multi_anchor: Option<u64>,
-    /// True while Shift-click calls `select_tab` so `select_tab` does not clear `multi_selected`.
-    pub(super) extending_multi: bool,
+    /// Multi-tab selection state for this window (`TabMultiSelection`).
+    pub(super) multi_selection: crate::tab_layout::TabMultiSelection,
+    /// Pre-removal display order snapshot for status-sorted tab bars.
+    pub(super) pre_removal_tab_order: Option<Vec<u64>>,
     /// `SelectsTabsOnMouseDown` as it was when the window opened.
     tab_selects_on_down: bool,
     dropdown_views: crate::dropdown_views::Opened,
@@ -211,9 +209,8 @@ impl WinSlot {
             tab_keep_selected: true,
             tab_seen: None,
             tab_press: None,
-            multi_selected: Vec::new(),
-            multi_anchor: None,
-            extending_multi: false,
+            multi_selection: crate::tab_layout::TabMultiSelection::default(),
+            pre_removal_tab_order: None,
             tab_selects_on_down: true,
             dropdown_views: Default::default(),
             side_bar_preferred: crate::tab_position::DEFAULT_SIDE_WIDTH,
@@ -368,9 +365,8 @@ impl App {
         swap(&mut self.tab_keep_selected, &mut s.tab_keep_selected);
         swap(&mut self.tab_seen, &mut s.tab_seen);
         swap(&mut self.tab_press, &mut s.tab_press);
-        swap(&mut self.multi_selected, &mut s.multi_selected);
-        swap(&mut self.multi_anchor, &mut s.multi_anchor);
-        swap(&mut self.extending_multi, &mut s.extending_multi);
+        swap(&mut self.multi_selection, &mut s.multi_selection);
+        swap(&mut self.pre_removal_tab_order, &mut s.pre_removal_tab_order);
         swap(&mut self.tab_selects_on_down, &mut s.tab_selects_on_down);
         swap(&mut self.dropdown_views, &mut s.dropdown_views);
         swap(&mut self.side_bar_preferred, &mut s.side_bar_preferred);
@@ -1099,11 +1095,14 @@ impl App {
     /// nothing.
     pub(super) fn close_tab_now(&mut self, index: usize, event_loop: &ActiveEventLoop) {
         let Some(panes) = self.tabs.get(index).map(|t| t.all_panes()) else { return };
+        let saved_order = self.pre_removal_tab_order.take();
+        self.pre_removal_tab_order = saved_order.clone().or_else(|| self.capture_pre_removal_tab_order());
         self.begin_undo(crate::undo_close::Kind::Tab, &panes);
         for id in panes {
             self.close_pane(id, event_loop);
         }
         self.end_undo();
+        self.pre_removal_tab_order = saved_order;
     }
 
     /// A session the person closes: alone in its tab it closes as the tab.
@@ -1277,9 +1276,8 @@ impl WinSlot {
             tab_keep_selected: true,
             tab_seen: None,
             tab_press: None,
-            multi_selected: Vec::new(),
-            multi_anchor: None,
-            extending_multi: false,
+            multi_selection: crate::tab_layout::TabMultiSelection::default(),
+            pre_removal_tab_order: None,
             tab_selects_on_down: true,
             dropdown_views: Default::default(),
             side_bar_preferred: crate::tab_position::DEFAULT_SIDE_WIDTH,
@@ -2774,16 +2772,15 @@ mod tests {
     #[test]
     fn multi_selection_is_in_swap_live() {
         let slot = WinSlot::new_empty();
-        assert!(slot.multi_selected.is_empty());
-        assert_eq!(slot.multi_anchor, None);
-        assert!(!slot.extending_multi);
+        assert!(slot.multi_selection.members.is_empty());
+        assert_eq!(slot.pre_removal_tab_order, None);
 
         let win = include_str!("windows_ui.rs");
         let swap_fn = &win[win.find("pub(super) fn swap_live(").unwrap()..];
         let swap_fn = &swap_fn[..swap_fn.find("\n    }\n").unwrap()];
-        for field in ["multi_selected", "multi_anchor", "extending_multi"] {
+        for field in ["multi_selection", "pre_removal_tab_order"] {
             assert!(win.contains(&format!("pub(super) {field}:")), "WinSlot must declare {field}");
-            assert_eq!(win.matches(&format!("{field}: ")).count() >= 2, true, "WinSlot::new and new_empty must init {field}");
+            assert!(win.matches(&format!("{field}: ")).count() >= 2, "WinSlot::new and new_empty must init {field}");
             assert!(swap_fn.contains(&format!("swap(&mut self.{field}, &mut s.{field});")), "swap_live must swap {field}");
         }
     }
