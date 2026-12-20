@@ -1698,7 +1698,7 @@ mod tests {
         }
         assert!(posts <= 10, "at most one post per interval, got {posts}");
         // A session announces only records whose state the user's patterns notify for.
-        assert_eq!(notice_text(None, true, "done"), "Status changed to \u{201c}done\u{201d}");
+        assert_eq!(notice_text(None, true, "done"), "Status changed to \u{201c}Done\u{201d}");
         assert_eq!(notice_text(Some("Build"), false, "waiting"), "Build changed to \u{201c}waiting\u{201d}");
         assert_eq!(notice_text(Some("deploy"), true, "waiting"), "Status changed to \u{201c}waiting\u{201d}");
     }

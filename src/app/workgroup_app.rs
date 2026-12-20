@@ -2483,7 +2483,8 @@ mod tests {
             }
         }
         let vars = include_str!("prompted_ui.rs");
-        assert!(vars.contains("if let Some(base) = self.workgroups.git_base_of_leader(pane) {\n            v.session.insert(\"gitBase\", base.to_string());"), "the session variable comes from the live instance");
+        assert!(vars.contains("git_base: self.workgroups.git_base_of_leader(pane)"), "the session variable reads the live instance");
+        assert!(vars.contains("if let Some(base) = inputs.git_base {\n        v.session.insert(\"gitBase\", base);"), "the session variable comes from the live instance");
     }
 
     /// The facts the Cockpit, the snapshot and the clipping tools read come from one place.

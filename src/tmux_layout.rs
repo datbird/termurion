@@ -439,7 +439,7 @@ pub fn move_divider(root: &Node, before: &[u32], cells: i32, axis: Axis) -> Opti
     let want: std::collections::BTreeSet<u32> = before.iter().copied().collect();
     let moved = moved_in(root, &want, cells, axis)?;
     let Node::Split { x, y, .. } = &moved else { return None };
-    layout_text(&placed(&moved, *x, *y)).map(|t| checksum(&t))
+    layout_string(&placed(&moved, *x, *y))
 }
 
 fn moved_in(n: &Node, want: &std::collections::BTreeSet<u32>, cells: i32, axis: Axis) -> Option<Node> {

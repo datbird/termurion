@@ -273,8 +273,9 @@ mod tests {
 
     #[test]
     fn save_panel_remembers_local_folders_only() {
-        let local_dir = std::env::temp_dir().join("termurion-save-test");
-        let local = local_dir.join("out.txt");
+        let td = crate::test_tmp::TempDir::new("save-panel-dir");
+        let local_dir = td.path().to_path_buf();
+        let local = td.file("out.txt");
         let remote = std::path::Path::new("/remote/host/out.txt");
         assert_eq!(directory_to_remember(true, &local), Some(local_dir.clone()));
         assert_eq!(directory_to_remember(false, remote), None);
@@ -292,7 +293,6 @@ mod tests {
         }
 
         // Globals helper remembers local folders and leaves existing folder untouched on remote/UNC/SMB.
-        let td = crate::test_tmp::TempDir::new("save-panel-dir");
         let mut g = crate::globals::Globals::empty(&td.file("globals.toml"));
         assert!(remember_directory(&mut g, true, &local));
         assert_eq!(remembered_directory(&g).as_ref().map(|p| p.path()), Some(local_dir.as_path()));

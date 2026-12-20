@@ -296,6 +296,7 @@ pub const TEXT_ONLY: &[(&str, &str, usize)] = &[
     ("resident.rs", "downloads_follow_iterm2", 3),
     ("resize_live.rs", "alt_child_cmd", 1),
     ("restore_state.rs", "undo_archives_are_saved_with_the_windows", 1),
+    ("save_panel.rs", "save_panel_remembers_local_folders_only", 1),
     ("screenshot.rs", "save_paths_keep_the_chosen_name", 3),
     ("script_console_ui.rs", "console_buttons_follow_iterm2", 1),
     ("script_deps.rs", "confirmation_names_the_configured_index", 2),
