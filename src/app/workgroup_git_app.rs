@@ -77,6 +77,12 @@ impl GitSide {
         self.pending.insert(config.to_string(), Pending { queued: false });
     }
 
+    /// Consumes a pending cache invalidation (`explicit` or `invalidate_next_poll`).
+    pub fn take_pending_invalidation(&mut self, dir: &str, explicit: Option<String>) -> Option<String> {
+        let pending = std::mem::take(&mut self.invalidate_next_poll);
+        explicit.or_else(|| pending.then(|| dir.to_string()))
+    }
+
     /// The statuses the poller last reported.
     pub fn statuses(&self) -> &[gs::FileStatus] {
         self.poller.state.as_ref().and_then(|s| s.file_statuses.as_deref()).unwrap_or(&[])
@@ -206,8 +212,23 @@ impl App {
         invalidate: Option<String>,
         now: Instant,
     ) {
-        let (search, timeout) = (self.git_search_path(), self.git_timeout());
-        if let Some(inv) = invalidate {
+        let key = gs::cache_key(&path, base.as_deref(), true);
+        let (poll_number, inv) = {
+            let Some(git) = self.workgroups.get_mut(instance).and_then(|i| i.git.as_mut()) else { return };
+            if git.poller.has_poll_in_flight(now) {
+                if invalidate.is_some() {
+                    git.invalidate_next_poll = true;
+                }
+                git.poller.note_poll_needed_when_done();
+                return;
+            }
+            let inv = git.take_pending_invalidation(&path, invalidate);
+            let num = git.poller.begin_in_flight_poll(now);
+            git.poller.last_poll = Some(now);
+            git.in_flight_polls.insert(key.clone(), num);
+            (num, inv)
+        };
+        if let Some(inv) = inv {
             if let Some((host_pane, guid)) = &remote {
                 if let Some(c) = self.panes.get_mut(host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
                     c.invalidate_remote_git(&inv);
@@ -216,18 +237,7 @@ impl App {
                 self.git_worker.invalidate(&inv);
             }
         }
-        let key = gs::cache_key(&path, base.as_deref(), true);
-        let poll_number = {
-            let Some(git) = self.workgroups.get_mut(instance).and_then(|i| i.git.as_mut()) else { return };
-            if git.poller.has_poll_in_flight(now) {
-                git.poller.note_poll_needed_when_done();
-                return;
-            }
-            let num = git.poller.begin_in_flight_poll(now);
-            git.poller.last_poll = Some(now);
-            git.in_flight_polls.insert(key.clone(), num);
-            num
-        };
+        let (search, timeout) = (self.git_search_path(), self.git_timeout());
         if let Some((host_pane, guid)) = remote {
             let req = gs::RemoteGitRequest {
                 path: path.clone(),
@@ -391,15 +401,16 @@ impl App {
         if is_leader {
             git.leader_last_tree_change_report = Some(now);
         }
+        git.invalidate_next_poll = true;
         if !has_visible {
             return;
         }
         if git.poller.has_poll_in_flight(now) {
             git.poller.note_poll_needed_when_done();
-            git.invalidate_next_poll = true;
             return;
         }
         if let Some(path) = dir {
+            git.invalidate_next_poll = false;
             self.start_workgroup_poll(&instance, path.clone(), base, remote, Some(path), now);
         }
     }
@@ -1207,5 +1218,39 @@ mod tests {
         let show_fn = &show_fn[..show_fn.find("\n    }\n").unwrap()];
         assert!(show_fn.contains("local || remote_polled"), "show_git_menu must pass local || remote_polled to show_timeout");
         assert!(git_ui.contains("fn pane_has_framing_conductor"), "git_ui must guard framing SSH panes before OSC 7 arrives");
+    }
+
+    #[test]
+    fn offscreen_tree_change_invalidates_next_poll() {
+        let w = crate::workgroup::Workgroup {
+            unique_identifier: "wg".into(),
+            name: "WG".into(),
+            sessions: vec![crate::workgroup::SessionConfig {
+                unique_identifier: "s1".into(),
+                parent_id: None,
+                kind: crate::workgroup::Kind::Root,
+                profile_guid: None,
+                command: String::new(),
+                per_file_command: String::new(),
+                url_string: String::new(),
+                toolbar_items: vec![],
+                display_name: "S1".into(),
+                mode: crate::workgroup::Mode::Diff,
+                peer_switch_shortcut: None,
+            }],
+        };
+        let mut git = super::GitSide::for_workgroup(&w).unwrap();
+        git.invalidate_next_poll = true;
+        // Next poll without explicit invalidation consumes the pending offscreen invalidation once.
+        assert_eq!(git.take_pending_invalidation("/repo", None).as_deref(), Some("/repo"));
+        assert!(!git.invalidate_next_poll);
+        assert_eq!(git.take_pending_invalidation("/repo", None), None);
+
+        // Production code sets invalidate_next_poll before the !has_visible early return and consumes it in start_workgroup_poll.
+        let live = THIS.split("\n#[cfg(test)]").next().unwrap();
+        let report_fn = &live[live.find("pub(super) fn member_reported_tree_change").unwrap()..live.find("pub(super) fn peer_did_swap_in").unwrap()];
+        assert!(report_fn.find("git.invalidate_next_poll = true;").unwrap() < report_fn.find("if !has_visible").unwrap());
+        let start_fn = &live[live.find("fn start_workgroup_poll(").unwrap()..live.find("fn deliver_workgroup_poll(").unwrap()];
+        assert!(start_fn.contains("take_pending_invalidation"));
     }
 }

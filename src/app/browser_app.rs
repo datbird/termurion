@@ -2005,16 +2005,18 @@ impl App {
         self.clear_preview_capture_pending(pane);
         let Some(img) = decode_png_rgba(json) else { return };
         self.quickly_browser_snapshot_ready(pane, img.clone());
-        self.tab_switcher_browser_snapshot_ready(pane, img);
+        let _ = self.in_pane_window(pane, |a| a.tab_switcher_browser_snapshot_ready(pane, img));
     }
 
     fn clear_preview_capture_pending(&mut self, pane: PaneId) {
         if let Some(q) = self.open_quickly.as_mut() {
             q.pending_browser.remove(&pane);
         }
-        if let Some(ui) = self.tab_switcher.as_mut() {
-            ui.pending_browser.remove(&pane);
-        }
+        let _ = self.in_pane_window(pane, |a| {
+            if let Some(ui) = a.tab_switcher.as_mut() {
+                ui.pending_browser.remove(&pane);
+            }
+        });
     }
 
     /// Triggers an async PNG snapshot on `pane` when its web view exists.

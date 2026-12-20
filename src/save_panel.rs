@@ -15,6 +15,8 @@ use crate::stamps::Parts;
 pub const INCLUDE_TIMESTAMPS: &str = "Include timestamps";
 /// Its remembered state (`iTermSaveWithTimestampsUserDefaultsKey`).
 pub const TIMESTAMPS_KEY: &str = "NoSyncSaveWithTimestamps";
+/// The remembered local folder for the save panel (`iTermSavePanel`).
+pub const DIR_KEY: &str = "NoSyncSavePanelDirectory";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -22,12 +24,40 @@ pub enum Format {
     Rtf,
 }
 
-/// Returns the local directory to remember for a save panel path, or None for remote saves.
+/// Returns the local directory to remember for a save panel path, or None for remote, UNC, SMB,
+/// or non-local paths without probing network shares.
 pub fn directory_to_remember(local: bool, path: &std::path::Path) -> Option<std::path::PathBuf> {
     if !local {
         return None;
     }
-    path.parent().map(std::path::Path::to_path_buf)
+    let raw = path.to_string_lossy();
+    let lower = raw.trim_start().to_ascii_lowercase();
+    if crate::scripts::is_network_path(&raw) || lower.starts_with("smb:") || raw.starts_with("\\\\") || raw.starts_with("//") {
+        return None;
+    }
+    let dir = path.parent()?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    crate::localfs::LocalPath::judge(dir).map(crate::localfs::LocalPath::into_path_buf)
+}
+
+/// Reads the remembered local save-panel directory after verifying it through the path judge.
+pub fn remembered_directory(globals: &crate::globals::Globals) -> Option<crate::localfs::LocalPath> {
+    let dir = globals.string(DIR_KEY);
+    if dir.is_empty() || crate::scripts::is_network_path(&dir) {
+        return None;
+    }
+    crate::localfs::LocalPath::judge(&dir)
+}
+
+/// Remembers `path`'s parent directory in `globals` when `directory_to_remember` accepts it.
+pub fn remember_directory(globals: &mut crate::globals::Globals, local: bool, path: &std::path::Path) -> bool {
+    let Some(dir) = directory_to_remember(local, path) else {
+        return false;
+    };
+    globals.set(DIR_KEY, toml::Value::String(dir.to_string_lossy().into_owned()));
+    true
 }
 
 /// What the person chose.
@@ -103,7 +133,7 @@ mod dialog {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileDialogCustomize, IFileSaveDialog, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog, IFileDialogCustomize, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
     use windows::core::{Interface, PCWSTR};
 
     const CHECK_ID: u32 = 1001;
@@ -113,13 +143,19 @@ mod dialog {
     }
 
     /// Shows the dialog. `formats` is the types offered, the first the default. None when cancelled.
-    pub fn pick(hwnd: Option<isize>, name: &str, formats: &[Format], timestamps: bool) -> Option<Picked> {
+    pub fn pick(hwnd: Option<isize>, name: &str, formats: &[Format], timestamps: bool, initial_dir: Option<&crate::localfs::LocalPath>) -> Option<Picked> {
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let options = dialog.GetOptions().ok()?;
             dialog.SetOptions(options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM).ok()?;
+            if let Some(dir) = initial_dir
+                && let Some(dir_str) = dir.path().to_str()
+                && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide(dir_str).as_ptr()), None)
+            {
+                let _ = dialog.SetFolder(&folder);
+            }
             let names: Vec<(Vec<u16>, Vec<u16>)> = formats
                 .iter()
                 .map(|f| match f {
@@ -151,14 +187,18 @@ mod dialog {
 
 /// Shows the save dialog with the accessory. `timestamps` is the check box's starting state.
 #[cfg(windows)]
-pub fn pick(hwnd: Option<isize>, name: &str, formats: &[Format], timestamps: bool) -> Option<Picked> {
-    dialog::pick(hwnd, name, formats, timestamps)
+pub fn pick(hwnd: Option<isize>, name: &str, formats: &[Format], timestamps: bool, initial_dir: Option<&crate::localfs::LocalPath>) -> Option<Picked> {
+    dialog::pick(hwnd, name, formats, timestamps, initial_dir)
 }
 
 #[cfg(not(windows))]
-pub fn pick(_hwnd: Option<isize>, name: &str, _formats: &[Format], _timestamps: bool) -> Option<Picked> {
+pub fn pick(_hwnd: Option<isize>, name: &str, _formats: &[Format], _timestamps: bool, initial_dir: Option<&crate::localfs::LocalPath>) -> Option<Picked> {
     let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
-    rfd::FileDialog::new().set_file_name(name).save_file().and_then(crate::localfs::save_panel_file).map(|path| Picked { path, timestamps: false, format: Format::Text })
+    let mut dialog = rfd::FileDialog::new().set_file_name(name);
+    if let Some(dir) = initial_dir {
+        dialog = dialog.set_directory(dir.path());
+    }
+    dialog.save_file().and_then(crate::localfs::save_panel_file).map(|path| Picked { path, timestamps: false, format: Format::Text })
 }
 
 #[cfg(test)]
@@ -233,9 +273,36 @@ mod tests {
 
     #[test]
     fn save_panel_remembers_local_folders_only() {
-        let local = std::path::Path::new("/tmp/termurion-save-test/out.txt");
+        let local_dir = std::env::temp_dir().join("termurion-save-test");
+        let local = local_dir.join("out.txt");
         let remote = std::path::Path::new("/remote/host/out.txt");
-        assert_eq!(directory_to_remember(true, local), Some(std::path::PathBuf::from("/tmp/termurion-save-test")));
+        assert_eq!(directory_to_remember(true, &local), Some(local_dir.clone()));
         assert_eq!(directory_to_remember(false, remote), None);
+        assert_eq!(directory_to_remember(false, &local), None);
+
+        // UNC and SMB paths are refused without probing shares.
+        for net in [
+            r"\\server\share\out.txt",
+            "//server/share/out.txt",
+            r"\\?\UNC\server\share\out.txt",
+            "smb://host/share/out.txt",
+            "SMB://host/share/out.txt",
+        ] {
+            assert_eq!(directory_to_remember(true, std::path::Path::new(net)), None, "network path must be refused: {net}");
+        }
+
+        // Globals helper remembers local folders and leaves existing folder untouched on remote/UNC/SMB.
+        let td = crate::test_tmp::TempDir::new("save-panel-dir");
+        let mut g = crate::globals::Globals::empty(&td.file("globals.toml"));
+        assert!(remember_directory(&mut g, true, &local));
+        assert_eq!(remembered_directory(&g).as_ref().map(|p| p.path()), Some(local_dir.as_path()));
+        assert!(!remember_directory(&mut g, false, remote));
+        assert!(!remember_directory(&mut g, true, std::path::Path::new(r"\\server\share\out.txt")));
+        assert!(!remember_directory(&mut g, true, std::path::Path::new("smb://host/share/out.txt")));
+        assert_eq!(remembered_directory(&g).as_ref().map(|p| p.path()), Some(local_dir.as_path()));
+
+        // Menu save_text must use remembered_directory and remember_directory.
+        let menu = include_str!("app/menu.rs");
+        assert!(menu.contains("sp::remembered_directory") && menu.contains("sp::remember_directory"));
     }
 }

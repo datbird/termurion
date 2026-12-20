@@ -1156,5 +1156,7 @@ mod tests {
         assert_eq!(&dst[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[42, 84, 126, 255]);
         assert_eq!(&dst[(2 * 4 + 2) * 4..(2 * 4 + 2) * 4 + 4], &[42, 84, 126, 255]);
         assert_eq!(&dst[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4], &[0, 0, 0, 0]);
+        let browser = include_str!("browser_app.rs");
+        assert!(browser.contains("self.in_pane_window(pane, |a| a.tab_switcher_browser_snapshot_ready(pane, img))"));
     }
 }

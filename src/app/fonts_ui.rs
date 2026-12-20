@@ -700,11 +700,11 @@ mod tests {
         let (mut plain, saved) = store_with("Consolas 12");
         let copy = apply(&mut plain, &saved, 1);
         assert!(!plain.sessions.iter().any(|s| s.profile.guid() == copy && s.overridden.contains("Special Font Config")));
-        // The size steps stay in the drawn range.
+        // The size steps stay in the clamped range.
         let (mut low, saved) = store_with("Consolas 12");
-        low.get_mut(&saved).unwrap().set("Special Font Config", table(4.0).into());
+        low.get_mut(&saved).unwrap().set("Special Font Config", table(2.0).into());
         let c = apply(&mut low, &saved, -1);
-        assert_eq!(low.get(&c).unwrap().string("Special Font Config"), table(4.0));
+        assert_eq!(low.get(&c).unwrap().string("Special Font Config"), table(2.0));
         // Size Changes Affect Profile grows the saved profile's table too.
         let (mut store, saved) = store_with("Consolas 12");
         store.get_mut(&saved).unwrap().set("Special Font Config", table(12.0).into());

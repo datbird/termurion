@@ -1785,8 +1785,10 @@ impl App {
         }
         let now = crate::stamps::local(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
         let (name, formats): (String, &[Format]) = if selection_only { (sp::log_filename(&now), &[Format::Text]) } else { (sp::session_filename(&now), &[Format::Text, Format::Rtf]) };
-        let Some(pick) = sp::pick(self.hwnd(), &name, formats, self.globals.bool(sp::TIMESTAMPS_KEY)) else { return };
+        let initial_dir = sp::remembered_directory(&self.globals);
+        let Some(pick) = sp::pick(self.hwnd(), &name, formats, self.globals.bool(sp::TIMESTAMPS_KEY), initial_dir.as_ref()) else { return };
         self.globals.set(sp::TIMESTAMPS_KEY, toml::Value::Boolean(pick.timestamps));
+        sp::remember_directory(&mut self.globals, true, pick.path.path());
         self.save_globals();
         let Some(p) = self.panes.get(&id) else { return };
         let bytes = match (pick.format, selected) {

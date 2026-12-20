@@ -25,9 +25,9 @@ pub const MAX_ENTRIES: usize = 512;
 pub const MAX_TEXT: usize = 256 * 1024;
 /// The longest font name an entry may carry.
 pub const MAX_FONT_NAME: usize = 256;
-/// The size range an entry's point size is kept in: the range `Profile::font` draws (P2).
-pub const MIN_POINT_SIZE: f64 = 4.0;
-pub const MAX_POINT_SIZE: f64 = 128.0;
+/// The size range an entry's point size is kept in (`fddb08449`).
+pub const MIN_POINT_SIZE: f64 = 2.0;
+pub const MAX_POINT_SIZE: f64 = 200.0;
 
 /// The editor's text for each refusal (`SpecialExceptions.Preview*`, Termurion's wording).
 pub const ASCII_ERROR: &str = "Start must be at least U+80. ASCII doesn\u{2019}t support special exceptions.";
@@ -407,9 +407,9 @@ mod tests {
         assert!(ok(r#"{"start":4096,"count":16,"fontName":""}"#).is_none());
         assert!(ok(r#"{"start":4096,"count":16,"fontName":"A\u0007"}"#).is_none());
         assert!(ok(&format!(r#"{{"start":4096,"count":16,"fontName":"{}"}}"#, "x".repeat(300))).is_none());
-        // A size is kept in the drawn range.
-        assert_eq!(ok(r#"{"start":4096,"count":16,"fontName":"A","pointSize":100000000}"#).unwrap().entries[0].point_size, Some(128.0));
-        assert_eq!(ok(r#"{"start":4096,"count":16,"fontName":"A","pointSize":0.5}"#).unwrap().entries[0].point_size, Some(4.0));
+        // A size is kept in the clamped range (2 to 200 points).
+        assert_eq!(ok(r#"{"start":4096,"count":16,"fontName":"A","pointSize":100000000}"#).unwrap().entries[0].point_size, Some(200.0));
+        assert_eq!(ok(r#"{"start":4096,"count":16,"fontName":"A","pointSize":0.5}"#).unwrap().entries[0].point_size, Some(2.0));
         // Overlap is kept; `resolved` makes `lookup` unambiguous.
         assert!(ok(r#"{"start":4096,"count":16,"fontName":"A"},{"start":4100,"count":16,"fontName":"B"}"#).is_some());
         assert!(ok(r#"{"start":4096,"count":16,"fontName":"A"},{"start":4112,"count":16,"fontName":"B"}"#).is_some());
@@ -561,16 +561,14 @@ mod tests {
             point_size: Some(12.0),
         }]);
         let small = base.grown(-100.0);
-        let small_sz = small.entries[0].point_size.unwrap();
-        assert!((2.0..=200.0).contains(&small_sz) && small_sz >= MIN_POINT_SIZE, "got {small_sz}");
+        assert_eq!(small.entries[0].point_size, Some(2.0));
 
         let large = base.grown(500.0);
-        let large_sz = large.entries[0].point_size.unwrap();
-        assert!((2.0..=200.0).contains(&large_sz) && large_sz <= MAX_POINT_SIZE, "got {large_sz}");
+        assert_eq!(large.entries[0].point_size, Some(200.0));
 
         let out_small = Config::parse(&grown_value(&base.string(), -50.0)).unwrap();
-        assert!((2.0..=200.0).contains(&out_small.entries[0].point_size.unwrap()));
+        assert_eq!(out_small.entries[0].point_size, Some(2.0));
         let out_large = Config::parse(&grown_value(&base.string(), 300.0)).unwrap();
-        assert!((2.0..=200.0).contains(&out_large.entries[0].point_size.unwrap()));
+        assert_eq!(out_large.entries[0].point_size, Some(200.0));
     }
 }
