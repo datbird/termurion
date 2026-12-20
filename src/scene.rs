@@ -2543,6 +2543,7 @@ struct Src<'a> {
     blink_allowed: bool,
     normalization: crate::encoding::Form,
     dropped: u64,
+    alt_screen: bool,
 }
 
 /// Reads what the frame needs from `screen` besides the rows' cells, and fills `orders` with each
@@ -2706,7 +2707,7 @@ pub fn pane_with(
     let mut cache = rows.filter(|_| draw.reuse_rows);
     let mut orders = cache.as_deref_mut().map(|c| std::mem::take(&mut c.orders)).unwrap_or_default();
     let read = read_pane(screen, palette, rect, cell, focused, look, draw, highlights.is_some_and(|h| h.key_cursor), focused || frame.fx.is_none(), &mut orders);
-    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization, dropped: term.grid().dropped() };
+    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization, dropped: term.grid().dropped(), alt_screen: screen.alt_screen() };
     build_pane(frame, &src, &read, &orders, palette, rect, cell, focused, look, draw, highlights, face, cache.as_deref_mut());
     // Hand the orders back, emptied, for the next frame.
     if let Some(c) = cache {
@@ -3153,7 +3154,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     let images_start = frame.at(images_mark);
     merge_vertical_image_quads(&mut frame.images, images_start);
     if let Some(kitty) = src.kitty {
-        let (below, under, over) = kitty.direct_quads(first_visible_abs_line, rect, cell, &anchors);
+        let (below, under, over) = kitty.direct_quads(src.alt_screen, first_visible_abs_line, rect, cell, &anchors);
         frame.images_below.extend(below);
         if !under.is_empty() {
             frame.images.splice(images_start..images_start, under);
@@ -5767,6 +5768,7 @@ pub fn cut_out(frame: &mut Frame, r: Rect, line_h: f32) {
     frame.rows.extend(extra);
     cut_quads(frame, r);
     cut_glyphs(frame, r);
+    cut_images(&mut frame.images_over, r);
 }
 
 /// A box drawn over the pane's rows: the text of the rows it touches stops where the box
@@ -5998,6 +6000,13 @@ fn cut_images(images: &mut Vec<ImageQuad>, hole: Rect) {
         }
     }
     *images = kept;
+}
+
+/// Crops `images[from..]` so nothing inside `hole` draws.
+pub(crate) fn cut_images_from(images: &mut Vec<ImageQuad>, from: usize, hole: Rect) {
+    let mut tail = images.split_off(from.min(images.len()));
+    cut_images(&mut tail, hole);
+    images.extend(tail);
 }
 
 /// Trims a quad list to parts outside `hole`.
@@ -14302,6 +14311,22 @@ mod row_reuse_tests {
         assert_eq!(f_with_ph.images.len(), 1);
         assert_eq!(f_with_ph.images_over.len(), 1);
         assert_eq!(f_with_ph.images_over[0].rect, Rect { x: 40.0, y: 40.0, w: 10.0, h: 20.0 });
+    }
+
+    #[test]
+    fn cut_out_clips_images_over() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[9u8, 8, 7, 255].repeat(40 * 40));
+        s.kitty(format!("a=T,f=32,s=40,v=40,i=1,z=0,C=1,q=2;{b64}").as_bytes());
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f.images_over.len(), 1);
+        // Cut a vertical popup strip covering x in 10..30 across the 40x40 image -> split into left & right strips.
+        cut_out(&mut f, Rect { x: 10.0, y: 0.0, w: 20.0, h: 40.0 }, 20.0);
+        assert_eq!(f.images_over.len(), 2);
+        assert_eq!(f.images_over[0].rect, Rect { x: 0.0, y: 0.0, w: 10.0, h: 40.0 });
+        assert_eq!(f.images_over[1].rect, Rect { x: 30.0, y: 0.0, w: 10.0, h: 40.0 });
     }
 
     #[test]

@@ -218,7 +218,8 @@ test data) is left out. Changes:
     margin; ICH and DCH stop at the right margin; origin mode counts columns from the left margin.
     RIS, mode 69 off and a resize reset them. tmux turns margins on for Termurion and redrew
     side-by-side panes wrongly without them. `Term::lr_active` is `pub` so kitty image cursor
-    moves know when left/right margins are in force.
+    moves know when left/right margins are in force, and `Term::alt_epoch` counts alternate-screen
+    switches and clears for direct kitty placement isolation.
 
 39. `term/mod.rs`: where printing lands, for the cursor effects. `echo_armed` (set by a
     keystroke) makes the next printed character record its cell in `echo_point`. `print_watch`

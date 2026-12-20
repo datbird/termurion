@@ -91,7 +91,7 @@ impl PaneCopy {
     }
 
     fn src(&self) -> Src<'_> {
-        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization, dropped: 0 }
+        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization, dropped: 0, alt_screen: false }
     }
 
     /// The room of every buffer, for the test that the copy allocates nothing once warm.

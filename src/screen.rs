@@ -393,6 +393,8 @@ pub struct Screen {
     pub progress_gen: u64,
     /// `Term::resets` as last looked at.
     resets_seen: u64,
+    /// `Term::alt_epoch` as last looked at, to drop expired alternate-screen kitty placements.
+    alt_epoch_seen: u64,
     /// `Term::kitty_whole_replaces` as last looked at.
     kitty_replaces_seen: u64,
     /// Tracks whether the shell owns the kitty key reporting mode (`1acab0d1d`).
@@ -1020,6 +1022,7 @@ impl Screen {
             progress: crate::progress::Progress::Stopped,
             progress_gen: 0,
             resets_seen: 0,
+            alt_epoch_seen: 0,
             kitty_replaces_seen: 0,
             stuck_keys: crate::stuck_keys::ShellOwnsMode::default(),
             key_offer_pending: false,
@@ -3122,10 +3125,14 @@ impl Screen {
                 self.requests.push(Request::LeftAltScreen);
             }
         }
+        if self.term.alt_epoch != self.alt_epoch_seen {
+            self.alt_epoch_seen = self.term.alt_epoch;
+            self.kitty_forget_gone_placements();
+        }
         // Now and then, forget folds and notes whose rows scrolled out of the buffer.
         self.feeds = self.feeds.wrapping_add(1);
         self.fed = true;
-        if self.feeds.is_multiple_of(256) && (!self.folds.is_empty() || !self.notes.by_id.is_empty() || !self.images.by_id.is_empty() || !self.portholes.is_empty()) {
+        if self.feeds.is_multiple_of(256) && (!self.folds.is_empty() || !self.notes.by_id.is_empty() || !self.images.by_id.is_empty() || !self.kitty.direct_placements.is_empty() || !self.portholes.is_empty()) {
             self.prune_tags();
         }
         self.sync_selection();

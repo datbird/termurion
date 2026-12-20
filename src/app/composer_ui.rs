@@ -282,7 +282,19 @@ fn prefix_runs(c: &composer::Composer) -> Vec<(Range<usize>, Rgb, bool, Rgb)> {
 /// are skipped, and so are the box glyphs (`glyphs` from `glyph_from`) in those rows. A quad reaching
 /// past them (the dimming over the whole pane) stays.
 #[allow(clippy::too_many_arguments)] // a parameter struct would only move the list; callers pass the pieces they already hold
-pub(super) fn skip_covered(overlay: &mut Vec<scene::Quad>, from: usize, underlines: &mut Vec<scene::Quad>, underline_from: usize, strikes: &mut Vec<scene::Quad>, strike_from: usize, glyphs: &mut Vec<scene::CellGlyph>, glyph_from: usize, cover: Rect) {
+pub(super) fn skip_covered(
+    overlay: &mut Vec<scene::Quad>,
+    from: usize,
+    underlines: &mut Vec<scene::Quad>,
+    underline_from: usize,
+    strikes: &mut Vec<scene::Quad>,
+    strike_from: usize,
+    glyphs: &mut Vec<scene::CellGlyph>,
+    glyph_from: usize,
+    images_over: &mut Vec<scene::ImageQuad>,
+    images_over_from: usize,
+    cover: Rect,
+) {
     let tail = glyphs.split_off(glyph_from.min(glyphs.len()));
     glyphs.extend(tail.into_iter().filter(|g| !(g.rect.y >= cover.y - 0.5 && g.rect.y + g.rect.h <= cover.y + cover.h + 0.5)));
     for (quads, from) in [(overlay, from), (underlines, underline_from), (strikes, strike_from)] {
@@ -292,6 +304,7 @@ pub(super) fn skip_covered(overlay: &mut Vec<scene::Quad>, from: usize, underlin
             !(r.y >= cover.y - 0.5 && r.y + r.h <= cover.y + cover.h + 0.5)
         }));
     }
+    scene::cut_images_from(images_over, images_over_from, cover);
 }
 
 /// A completion popup: its items, the typed line its rows show in bold, and the selected row.
@@ -2588,7 +2601,7 @@ mod tests {
         let mut underlines: Vec<scene::Quad> = (0..120_000).map(|i| q(if i % 10 == 0 { 500.0 } else { 45.0 })).collect();
         let (mut overlay, mut strikes) = (Vec::new(), Vec::new());
         let t = std::time::Instant::now();
-        skip_covered(&mut overlay, 0, &mut underlines, 0, &mut strikes, 0, &mut Vec::new(), 0, Rect { x: 0.0, y: 40.0, w: 100.0, h: 30.0 });
+        skip_covered(&mut overlay, 0, &mut underlines, 0, &mut strikes, 0, &mut Vec::new(), 0, &mut Vec::new(), 0, Rect { x: 0.0, y: 40.0, w: 100.0, h: 30.0 });
         assert_eq!(underlines.len(), 12_000);
         assert!(t.elapsed() < std::time::Duration::from_millis(300), "took {:?}", t.elapsed());
     }
@@ -2600,7 +2613,7 @@ mod tests {
         // The first glyph was drawn before the pane (index 0); the pane's start at 1.
         let mut glyphs = vec![g(40.0), g(40.0), g(0.0), g(60.0), g(80.0), g(100.0)];
         let (mut overlay, mut underlines, mut strikes) = (Vec::new(), Vec::new(), Vec::new());
-        skip_covered(&mut overlay, 0, &mut underlines, 0, &mut strikes, 0, &mut glyphs, 1, Rect { x: 0.0, y: 40.0, w: 100.0, h: 40.0 });
+        skip_covered(&mut overlay, 0, &mut underlines, 0, &mut strikes, 0, &mut glyphs, 1, &mut Vec::new(), 0, Rect { x: 0.0, y: 40.0, w: 100.0, h: 40.0 });
         assert_eq!(glyphs.iter().map(|g| g.rect.y).collect::<Vec<_>>(), vec![40.0, 0.0, 80.0, 100.0], "rows 40 to 80 are covered; the glyph before the pane stays");
     }
 
@@ -2612,7 +2625,7 @@ mod tests {
         let mut overlay = vec![q(45.0, 1.0), q(45.0, 1.0), q(0.0, 200.0), q(10.0, 1.0), q(69.0, 1.0)];
         let mut underlines = vec![q(45.0, 1.0), q(45.0, 1.0), q(10.0, 1.0), q(69.0, 1.0)];
         let mut strikes = vec![q(45.0, 1.0), q(10.0, 1.0)];
-        skip_covered(&mut overlay, 1, &mut underlines, 1, &mut strikes, 0, &mut Vec::new(), 0, Rect { x: 0.0, y: 40.0, w: 100.0, h: 30.0 });
+        skip_covered(&mut overlay, 1, &mut underlines, 1, &mut strikes, 0, &mut Vec::new(), 0, &mut Vec::new(), 0, Rect { x: 0.0, y: 40.0, w: 100.0, h: 30.0 });
         assert_eq!(strikes.iter().map(|o| o.rect.y).collect::<Vec<_>>(), vec![10.0], "strikethrough under the composer goes too");
         let ys: Vec<(f32, f32)> = overlay.iter().map(|o| (o.rect.y, o.rect.h)).collect();
         assert_eq!(ys, vec![(45.0, 1.0), (0.0, 200.0), (10.0, 1.0)]);

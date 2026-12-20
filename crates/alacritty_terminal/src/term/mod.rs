@@ -441,6 +441,9 @@ pub struct Term<T> {
     /// Termurion patch: how many times ED 2 or ED 3 ran, for detection that forgets on a clear.
     pub erases: u64,
 
+    /// Termurion patch: monotonic epoch incremented on alternate-screen switches, clears, and RIS.
+    pub alt_epoch: u64,
+
     /// Termurion patch: a tab at the last column wraps to the next line (iTerm2's tabsWrapAround).
     pub tabs_wrap: bool,
 
@@ -673,6 +676,7 @@ impl<T> Term<T> {
             resets: 0,
             history_clears: 0,
             erases: 0,
+            alt_epoch: 0,
             tabs_wrap: false,
             max_url_len: 2_097_152,
             alt_scrollback: true,
@@ -1222,6 +1226,7 @@ impl<T> Term<T> {
 
         mem::swap(&mut self.grid, &mut self.inactive_grid);
         self.mode ^= TermMode::ALT_SCREEN;
+        self.alt_epoch += 1;
         self.grid
             .cursor
             .template
@@ -1879,6 +1884,7 @@ impl<T> Term<T> {
                         self.scroll_screen_into_history();
                     }
                     self.grid.reset_region(..);
+                    self.alt_epoch += 1;
                 } else {
                     let old_offset = self.grid.display_offset();
 
@@ -3330,6 +3336,7 @@ impl<T: EventListener> Handler for Term<T> {
         if self.mode.contains(TermMode::ALT_SCREEN) {
             self.resize_main_to_current();
             mem::swap(&mut self.grid, &mut self.inactive_grid);
+            self.alt_epoch += 1;
         }
         self.active_charset = Default::default();
         self.cursor_style = None;

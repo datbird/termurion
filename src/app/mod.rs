@@ -8381,8 +8381,8 @@ impl App {
                             s.touch_drawn_kitty(&frame.images[from..]);
                             s.touch_drawn_kitty(&frame.images_over[from_o..]);
                             if let Some(c) = cover {
-                                let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
-                                composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
+                                let (o, u, st, g, io) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from), frame.at(images_over_from));
+                                composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, &mut frame.images_over, io, c);
                             }
                             let until = hold_at.map(|t| t + crate::flicker::HOLD);
                             out.held_updates.push(HeldUpdate::Replay { id, entered, until });
@@ -8410,8 +8410,8 @@ impl App {
                                 s.touch_drawn_kitty(&frame.images_over[from_o..]);
                             }
                             if let Some(c) = cover {
-                                let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
-                                composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
+                                let (o, u, st, g, io) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from), frame.at(images_over_from));
+                                composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, &mut frame.images_over, io, c);
                             }
                             // Only `Reduce Flicker` clones `Held::slice` per frame; `HoldScreenDuringPromptRepaint`
                             // records `Copy` slice bounds so visible-cursor frames incur zero cloning.
