@@ -40,12 +40,22 @@ pub(super) fn badge_family(profile_font: Option<&str>, advanced: &str) -> String
 }
 
 impl App {
+    /// Evaluates a badge-style profile template (`Badge Text` or `Subtitle`) over the pane's
+    /// session variables, including `note`.
+    pub(super) fn pane_template_text(&self, pane: PaneId, key: &str) -> String {
+        let Some(p) = self.panes.get(&pane) else { return String::new() };
+        let template = self.store.get(&p.profile).map(|pr| pr.string(key)).unwrap_or_default();
+        let note = (!p.session_note.is_empty()).then(|| p.session_note.clone());
+        let s = p.own();
+        badge::text(&template, &|n| match n {
+            "note" | "session.note" => note.clone(),
+            _ => s.trigger_var(n, 0),
+        })
+    }
+
     /// The badge's text for a pane: its profile's Badge Text over the session's variables.
     pub(super) fn badge_text(&self, pane: PaneId) -> String {
-        let Some(p) = self.panes.get(&pane) else { return String::new() };
-        let template = self.store.get(&p.profile).map(|pr| pr.string("Badge Text")).unwrap_or_default();
-        let s = p.own();
-        badge::text(&template, &|n| s.trigger_var(n, 0))
+        self.pane_template_text(pane, "Badge Text")
     }
 
     /// Lays out the badges of the panes in view whose text or size changed.

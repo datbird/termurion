@@ -589,7 +589,7 @@ pub fn evaluate_template(template: &str, html: bool, lookup: &dyn Fn(&str) -> Op
         Err(e) => Err(e),
     };
     match res {
-        Ok(s) => s,
+        Ok(s) => crate::inert_files::display_text(&s, usize::MAX, true),
         Err(e) => {
             let msg = format!("Error: {e}");
             if html { escape_html_str(&msg) } else { msg }

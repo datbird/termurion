@@ -33,7 +33,7 @@ pub fn window_title(custom: Option<&str>, bar_visible: bool, show_window_title: 
 /// every source is stripped: a custom title, a program's own (OSC 0 or 2, tmux) and the session
 /// title (which holds the profile name).
 pub fn caption_title(custom: Option<&str>, bar_visible: bool, show_window_title: bool, window_title_text: Option<&str>, session_title: Option<&str>, html: bool) -> String {
-    crate::tab_layout::plain_title(&window_title(custom, bar_visible, show_window_title, window_title_text, session_title), html)
+    crate::inert_files::clean_name(&crate::tab_layout::plain_title(&window_title(custom, bar_visible, show_window_title, window_title_text, session_title), html))
 }
 
 /// Whether a title a program sets goes to every session of its window: when each tab may
@@ -152,11 +152,11 @@ pub fn scoped_value(name: &str, own: &crate::api_vars::Values, session: &crate::
 /// backslash is returned as is, with nothing looked up.
 pub fn evaluate(format: &str, lookup: &dyn Fn(&str) -> Option<String>, lax: bool) -> String {
     if !format.contains('\\') || crate::interp::has_calls(format) {
-        return format.to_string();
+        return crate::inert_files::clean_name(format);
     }
     match crate::interp::evaluate_lax(format, lookup, &[], lax) {
-        Ok(text) => text,
-        Err(e) => format!("\u{1f41e} {e}"),
+        Ok(text) => crate::inert_files::clean_name(&text),
+        Err(e) => crate::inert_files::clean_name(&format!("\u{1f41e} {e}")),
     }
 }
 

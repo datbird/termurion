@@ -135,8 +135,8 @@ pub(super) struct WinSlot {
     laid_out: Option<crate::statusbar_layout::Room>,
     /// Set on a profile's hotkey window.
     pub(super) hotkey: Option<super::hotkey_ui::HotkeyWin>,
-    broadcast: crate::broadcast::Broadcast,
-    broadcast_tabs: std::collections::BTreeSet<u64>,
+    pub(super) broadcast: crate::broadcast::Broadcast,
+    pub(super) broadcast_tabs: std::collections::BTreeSet<u64>,
     belt: super::toolbelt_ui::Belt,
     /// Instant Replay's panel, and the tab and pane it last saw in front.
     replay_window: Option<crate::replay_window::ReplayWindow>,

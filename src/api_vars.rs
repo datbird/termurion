@@ -138,7 +138,26 @@ impl Store {
 }
 
 /// Names whose values are numbers in iTerm2's scopes.
-pub const NUMERIC: &[&str] = &["columns", "rows", "pid", "effective_root_pid", "jobPid", "number", "selectionLength", "showingAlternateScreen", "isLocalhost", "tmuxWindow", "sshIntegrationLevel", "workingSessionCount", "waitingSessionCount"];
+pub const NUMERIC: &[&str] = &[
+    "columns",
+    "rows",
+    "pid",
+    "effective_root_pid",
+    "jobPid",
+    "number",
+    "selectionLength",
+    "showingAlternateScreen",
+    "isLocalhost",
+    "tmuxWindow",
+    "tmuxWindowPane",
+    "mouseReportingMode",
+    "bellCount",
+    "applicationKeypad",
+    "isBroadcastSource",
+    "sshIntegrationLevel",
+    "workingSessionCount",
+    "waitingSessionCount",
+];
 
 /// A variable's text as iTerm2 types it: a number for the numeric names when it reads as
 /// one, a string otherwise.
@@ -868,5 +887,41 @@ mod tests {
         assert!(prompted.contains("fn app_variables(") && prompted.contains("menu_bar_item::count_states("));
         let api_req = include_str!("app/api_requests.rs");
         assert!(api_req.contains("Scope::App") && api_req.contains("app.app_variables()"));
+    }
+
+    #[test]
+    fn note_variable_follows_the_session_note() {
+        use crate::app::prompted_ui::{PaneVarInputs, pane_own_variables};
+        let mut p = crate::pane::Pane::for_test(1, 80, 24);
+        let read_note = |pane: &crate::pane::Pane| {
+            let v = pane_own_variables(pane, PaneVarInputs { pane: 1, ..Default::default() });
+            let scope = scope_values(&v, Scope::Session);
+            (scope.get("note").cloned(), gets(&["note".to_string()], &scope))
+        };
+        assert_eq!(read_note(&p), (None, vec!["null".to_string()]));
+        p.session_note = "hi".into();
+        assert_eq!(read_note(&p), (Some(json!("hi")), vec!["\"hi\"".to_string()]));
+        p.session_note.clear();
+        assert_eq!(read_note(&p), (None, vec!["null".to_string()]));
+    }
+
+    #[test]
+    fn note_variable_is_title_safe() {
+        let mut v = crate::prompted::Vars::default();
+        v.session.insert("note", "hi\x1b]0;x\x07!".into());
+        let sess = scope_values(&v, Scope::Session);
+        let tab = scope_values(&v, Scope::Tab);
+        let win = scope_values(&v, Scope::Window);
+
+        let tab_title = crate::wintitle::evaluate("\\(currentSession.note)", &|n| crate::wintitle::scoped_value(n, &tab, &sess, crate::wintitle::TAB_SESSION), true);
+        let win_title = crate::wintitle::evaluate("\\(currentTab.currentSession.note)", &|n| crate::wintitle::scoped_value(n, &win, &sess, crate::wintitle::WINDOW_SESSION), true);
+        let badge = crate::badge::text("\\(session.note)", &|n| crate::prompted::variable(n.strip_prefix("session.").unwrap_or(n), &v));
+        let rich_plain = crate::tab_content::evaluate_template("\\(session.note)", false, &|n| crate::prompted::variable(n.strip_prefix("session.").unwrap_or(n), &v));
+        let rich_html = crate::tab_content::evaluate_template("\\(session.note)", true, &|n| crate::prompted::variable(n.strip_prefix("session.").unwrap_or(n), &v));
+
+        for (label, out) in [("tab", tab_title), ("window", win_title), ("badge", badge), ("rich_plain", rich_plain), ("rich_html", rich_html)] {
+            assert!(!out.chars().any(char::is_control), "{label} kept control chars: {out:?}");
+            assert!(out.contains("hi") && out.contains("]0;x!"), "{label} lost visible text: {out:?}");
+        }
     }
 }

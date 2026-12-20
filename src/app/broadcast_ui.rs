@@ -39,6 +39,24 @@ impl App {
         self.broadcast_tabs = self.tabs.iter().zip(&v.tabs).filter(|(_, tv)| tv.broadcasting).map(|(t, _)| t.id).collect();
     }
 
+    /// Whether `pane` is currently an active broadcast source in its window.
+    pub(super) fn is_broadcast_source(&self, pane: PaneId) -> bool {
+        let exited: std::collections::BTreeSet<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_some() || p.browser_io().is_some()).map(|(id, _)| *id).collect();
+        let check = |tabs: &[Tab], active: usize, broadcast: &crate::broadcast::Broadcast, btabs: &std::collections::BTreeSet<u64>| {
+            let v = View {
+                tabs: tabs.iter().map(|t| TabView { broadcasting: btabs.contains(&t.id), panes: t.layout.panes() }).collect(),
+                current_tab: active,
+                current: tabs.get(active).map_or(0, |t| t.focused()),
+                exited: exited.clone(),
+            };
+            broadcast.sources.contains(&pane) && broadcast.receives(&v, pane)
+        };
+        if self.tabs.iter().any(|t| t.has_pane(pane)) {
+            return check(&self.tabs, self.active, &self.broadcast, &self.broadcast_tabs);
+        }
+        self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.has_pane(pane))).is_some_and(|(_, s)| check(&s.tabs, s.active, &s.broadcast, &s.broadcast_tabs))
+    }
+
     /// User input from `sender`: to every session of its broadcast domain (the same bytes,
     /// as the sender encoded them), or to the sender alone.
     pub(super) fn user_write(&mut self, sender: PaneId, bytes: &[u8], what: Write) {

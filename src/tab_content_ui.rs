@@ -375,6 +375,7 @@ impl TabContentEditorModel {
             "statusDetail" | "session.statusDetail" => {
                 Some("Reading the tab bar's layout code to find where rows get their height")
             }
+            "note" | "session.note" => Some("Waiting on review"),
             _ => None,
         }
     }

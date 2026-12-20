@@ -1239,6 +1239,16 @@ impl Pane {
         Pane::with(id, Some(io), cols, rows)
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(id: PaneId, cols: u16, rows: u16) -> Pane {
+        Pane::with(id, None, cols, rows)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_tmux(id: PaneId, gateway: PaneId, tmux_pane: u32, cols: u16, rows: u16) -> Pane {
+        Pane::with_io(id, Io::Tmux(TmuxIo::new(gateway, tmux_pane)), cols, rows)
+    }
+
     fn with(id: PaneId, pty: Option<Io>, cols: u16, rows: u16) -> Pane {
         let mut screen = Screen::new(cols as usize, rows as usize);
         screen.pty_backed = pty.is_some();

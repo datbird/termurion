@@ -126,7 +126,7 @@ mod progress_ui;
 mod sleep_ui;
 mod menu;
 mod porthole_ui;
-mod prompted_ui;
+pub(crate) mod prompted_ui;
 mod tab;
 mod floating_ui;
 mod tab_vars_app;

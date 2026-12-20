@@ -732,4 +732,162 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn report_variable_answers_every_iterm2_session_name() {
+        enum Entry {
+            Produced(&'static str),
+            Scope(&'static str, &'static str),
+            Unsupported(&'static str, &'static str),
+        }
+        use Entry::{Produced, Scope, Unsupported};
+
+        // Every session-scope key from upstream iTermVariableScope+Session.m (e91d51295).
+        const ITERM2_SESSION_VARS: &[Entry] = &[
+            Produced("autoLogId"),
+            Produced("columns"),
+            Produced("creationTimeString"),
+            Produced("hostname"),
+            Produced("id"),
+            Produced("lastCommand"),
+            Produced("path"),
+            Produced("name"),
+            Produced("rows"),
+            Unsupported("tty", "Termurion does not record a PTY slave device path, and Windows ConPTY has none"),
+            Produced("username"),
+            Produced("termid"),
+            Produced("profileName"),
+            Unsupported("terminalIconName", "alacritty_terminal merges OSC 0/1/2 into one title and does not track OSC 1 icon name separately"),
+            Unsupported("triggerName", "SetTitle triggers update Screen::title directly without storing a separate triggerName"),
+            Unsupported("terminalWindowName", "Screen::title is shared by OSC 0/2 and SetTitle triggers rather than stored as a separate terminalWindowName"),
+            Produced("jobName"),
+            Produced("processTitle"),
+            Produced("commandLine"),
+            Produced("presentationName"),
+            Produced("tmuxPaneTitle"),
+            Produced("tmuxRole"),
+            Produced("tmuxClientName"),
+            Unsupported("autoNameFormat", "Termurion formats titles in jobtitle::title without storing an interpolated autoNameFormat string"),
+            Unsupported("autoName", "Termurion computes session titles on demand in session_title rather than storing autoName"),
+            Produced("tmuxWindowPane"),
+            Unsupported("tmuxWindowPaneIndex", "Termurion's tmux controller does not query or store tmux #{pane_index}"),
+            Produced("jobPid"),
+            Produced("pid"),
+            Produced("effective_root_pid"),
+            Produced("tmuxStatusLeft"),
+            Produced("tmuxStatusRight"),
+            Produced("mouseReportingMode"),
+            Produced("badge"),
+            Scope("tab", "tab.id"),
+            Produced("selection"),
+            Produced("selectionLength"),
+            Produced("bellCount"),
+            Produced("showingAlternateScreen"),
+            Produced("logFilename"),
+            Unsupported("mouseInfo", "Termurion does not record the last click's 7-element mouseInfo array, and ReportVariable only returns scalar strings"),
+            Produced("applicationKeypad"),
+            Produced("homeDirectory"),
+            Produced("sshIntegrationLevel"),
+            Produced("shell"),
+            Produced("uname"),
+            Produced("isBroadcastSource"),
+            Produced("status"),
+            Produced("statusColor"),
+            Produced("statusDetail"),
+            Produced("note"),
+        ];
+
+        // Build live test panes (regular, tmux client, tmux gateway) and verify every Produced
+        // variable resolves non-empty via pane_own_variables + scope_variables / ReportVariable.
+        let mut regular = crate::pane::Pane::for_test(1, 80, 24);
+        regular.session_note = "waiting on review".into();
+        {
+            let mut s = regular.own_mut();
+            s.set_title(Some("build".into()));
+            s.bell_count = 2;
+            s.shell_mut().cwd = Some("/tmp".into());
+            s.shell_mut().host = Some("box".into());
+            s.shell_mut().user = Some("alice".into());
+            s.shell_mut().shell = Some("zsh".into());
+            s.shell_mut().job = Some(crate::proctree::Job { name: "cargo".into(), title: "cargo test".into(), cmdline: "cargo test".into(), pid: 42 });
+            s.shell_mut().history.push(crate::marks::CommandRecord { command: "ls".into(), cwd: None, host: None, start: std::time::SystemTime::UNIX_EPOCH, end: None, code: Some(0) });
+            s.tab_status = crate::tabstatus::Status { status: Some("working".into()), status_color: Some("#34c759".into()), detail: Some("compiling".into()), ..Default::default() };
+            s.feed(b"\x1b=\x1b[?1000hhello");
+            let mut sel = alacritty_terminal::selection::Selection::new(
+                alacritty_terminal::selection::SelectionType::Simple,
+                alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(0), alacritty_terminal::index::Column(0)),
+                alacritty_terminal::index::Side::Left,
+            );
+            sel.update(alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(0), alacritty_terminal::index::Column(4)), alacritty_terminal::index::Side::Right);
+            s.set_selection(Some(sel), crate::seltext::Mode::Character);
+        }
+        let mut regular_vars = crate::app::prompted_ui::pane_own_variables(
+            &regular,
+            crate::app::prompted_ui::PaneVarInputs {
+                pane: 1,
+                selection: true,
+                max_selection: 1024,
+                profile_name: Some("Default".into()),
+                badge: "build".into(),
+                is_broadcast_source: true,
+                ..Default::default()
+            },
+        );
+        // Simulate window/tab/log/pid fields populated by App::scope_variables & Pty.
+        regular_vars.session.insert("termid", "w0t0p0:1".into());
+        regular_vars.session.insert("logFilename", "/tmp/session.log".into());
+        regular_vars.session.insert("pid", "100".into());
+        regular_vars.session.insert("effective_root_pid", "100".into());
+
+        let tmux_client = crate::pane::Pane::for_test_tmux(2, 9, 7, 80, 24);
+        tmux_client.tmux_io().unwrap().info.borrow_mut().title = "pane-title".into();
+        let client_vars = crate::app::prompted_ui::pane_own_variables(
+            &tmux_client,
+            crate::app::prompted_ui::PaneVarInputs {
+                pane: 2,
+                tmux_status: Some(("left".into(), "right".into())),
+                ..Default::default()
+            },
+        );
+
+        let mut tmux_gw = crate::pane::Pane::for_test(3, 80, 24);
+        tmux_gw.gateway = true;
+        let gw_vars = crate::app::prompted_ui::pane_own_variables(
+            &tmux_gw,
+            crate::app::prompted_ui::PaneVarInputs {
+                pane: 3,
+                tmux_client: Some("sess".into()),
+                ..Default::default()
+            },
+        );
+
+        let mut missing = Vec::new();
+        for entry in ITERM2_SESSION_VARS {
+            let name = match entry {
+                Produced(n) | Scope(n, _) | Unsupported(n, _) => *n,
+            };
+            assert!(variable_name_ok(name), "variable_name_ok must accept {name}");
+            match entry {
+                Produced(n) => {
+                    let val = variable(n, &regular_vars)
+                        .or_else(|| variable(n, &client_vars))
+                        .or_else(|| variable(n, &gw_vars));
+                    if val.as_deref().is_none_or(str::is_empty) {
+                        missing.push(*n);
+                    }
+                }
+                Scope(n, sub) => {
+                    assert!(variable_name_ok(sub));
+                    assert_eq!(*n, "tab");
+                    let mut v = Vars::default();
+                    v.tab.insert("id", "7".into());
+                    assert_eq!(variable(sub, &v).as_deref(), Some("7"));
+                }
+                Unsupported(n, reason) => {
+                    assert!(!reason.is_empty(), "{n} needs a reason");
+                }
+            }
+        }
+        assert!(missing.is_empty(), "missing or empty iTerm2 session variables: {missing:?}");
+    }
 }

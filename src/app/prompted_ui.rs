@@ -345,114 +345,20 @@ impl App {
     /// The session's own variables, without its tab and window (`tab.currentSession.` of
     /// another session reads these, so it never recurses).
     fn own_variables(&self, pane: PaneId, selection: bool) -> prompted::Vars {
-        let mut v = prompted::Vars::default();
-        let Some(p) = self.panes.get(&pane) else { return v };
-        let log_path = p.state().log.as_ref().and_then(|l| l.path()).map(|path| path.display().to_string());
-        let s = p.own();
-        let title = s.title().unwrap_or("Shell").to_string();
-        let grid = s.term().grid();
-        use alacritty_terminal::grid::Dimensions;
-        v.session.insert("name", title.clone());
-        v.session.insert("presentationName", title);
-        v.session.insert("id", pane.to_string());
-        // The log name's variables (`PS:885-897`): set once at creation, kept across a restart.
-        let created = p.created.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        v.session.insert("creationTimeString", crate::session_log::creation_time_string(&crate::stamps::local(created)));
-        v.session.insert("autoLogId", p.auto_log_id.to_string());
-        if let Some(path) = log_path {
-            v.session.insert("logFilename", path);
-        }
-        v.session.insert("columns", grid.columns().to_string());
-        v.session.insert("rows", grid.screen_lines().to_string());
-        v.session.insert("showingAlternateScreen", if s.term().mode().contains(TermMode::ALT_SCREEN) { "1" } else { "0" }.to_string());
-        if let Some(c) = &s.shell().cwd {
-            v.session.insert("path", c.clone());
-        }
-        if let Some(h) = &s.shell().host {
-            v.session.insert("hostname", h.clone());
-        }
-        // Whether the session is on this computer (no reported host yet counts).
-        let local = super::statusbar_content::is_this_machine(s.shell().host.as_deref(), s.shell().machine_id.as_deref());
-        v.session.insert("isLocalhost", if local { "1" } else { "0" }.to_string());
-        // Ruling I-1: the one detector of the session's shell. The launch program is the
-        // shell's own process once the window has seen it, else the pane's command line.
-        let launch = s.shell().job_root.clone().or_else(|| Some(crate::proctree::argv0_title(&p.command).to_string()).filter(|n| !n.is_empty()));
-        let local_shell = crate::ai_terminal::detected_shell(s.shell().shell.as_deref(), launch.as_deref(), local).unwrap_or_default();
-        // `PS:25624-25660`: the SSH level, and the home directory, shell and uname of the local
-        // computer, none (level 1) or the remote's (level 2, made safe there).
-        let local_home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
-        for (name, value) in crate::conductor_framer::session_values(p.conductor.as_deref(), &local_home, &local_shell) {
-            v.session.insert(name, value);
-        }
-        if let Some(u) = &s.shell().user {
-            v.session.insert("username", u.clone());
-        }
-        if p.browser_io().is_some() {
-            v.session.insert("jobName", crate::browser::BROWSER_VALUE.to_string());
-        }
-        if let Some(j) = &s.shell().job {
-            v.session.insert("jobName", j.name.clone());
-            v.session.insert("deepestJob", j.name.clone());
-            v.session.insert("processTitle", j.title.clone());
-            v.session.insert("commandLine", j.cmdline.clone());
-            v.session.insert("jobPid", j.pid.to_string());
-        }
-        v.session.insert("foregroundJobAncestors", s.shell().job_ancestors.join("\n"));
-        // A tmux pane: tmux's monitors (iTerm2's tmuxPaneTitle, jobName, and path).
-        if let Some(io) = p.tmux_io() {
-            let info = io.info.borrow();
-            v.session.insert("tmuxPaneTitle", info.title.clone());
-            if !info.job.is_empty() && s.shell().job.is_none() {
-                v.session.insert("jobName", info.job.clone());
-            }
-            if !info.cwd.is_empty() && s.shell().cwd.is_none() {
-                v.session.insert("path", info.cwd.clone());
-            }
-            // The tmux status bar's lines of the pane's window (iTermTmuxStatusBarMonitor).
-            let (left, right) = self.tmux_status_of(pane).unwrap_or_default();
-            v.session.insert("tmuxStatusLeft", left);
-            v.session.insert("tmuxStatusRight", right);
-        }
-        if let Some(pid) = p.shell_pid() {
-            v.session.insert("pid", pid.to_string());
-            v.session.insert("effective_root_pid", pid.to_string());
-        }
-        if let Some(c) = s.shell().history.last() {
-            v.session.insert("lastCommand", c.command.clone());
-        }
-        if let Some(sel) = selection.then(|| s.selection_text()).flatten() {
-            let (capped, length) = capped_selection(&sel, self.globals.int("MaximumBytesToProvideToPythonAPI"));
-            v.session.insert("selectionLength", length.to_string());
-            v.session.insert("selection", capped);
-        }
-        if let Some(pr) = self.store.get(&p.profile) {
-            v.session.insert("profileName", pr.name());
-        }
-        if let Some(status) = &s.tab_status.status {
-            v.session.insert("status", status.clone());
-            if !status.is_empty()
-                && let Some(rgb) = s.tab_status.status_color.as_deref().and_then(crate::tabstatus::xterm_color)
-            {
-                v.session.insert("statusColor", format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b));
-            }
-        }
-        if let Some(detail) = &s.tab_status.detail {
-            v.session.insert("statusDetail", detail.clone());
-        }
-        for (k, val) in &s.shell().vars {
-            v.user.insert(k.clone(), val.clone());
-        }
-        drop(s);
-        let badge = self.badge_text(pane);
-        if !badge.is_empty() {
-            v.session.insert("badge", badge);
-        }
-        // iTerm2's gitBase on a workgroup's leader (13y1), from the live instance.
-        if let Some(base) = self.workgroups.git_base_of_leader(pane) {
-            v.session.insert("gitBase", base.to_string());
-        }
-        // Values the API set win over SetUserVar's until the script sets them null.
-        v.user.extend(user_strings(self.api_vars.user(crate::api_vars::Scope::Session, &pane.to_string())));
+        let Some(p) = self.panes.get(&pane) else { return prompted::Vars::default() };
+        let inputs = PaneVarInputs {
+            pane,
+            selection,
+            max_selection: self.globals.int("MaximumBytesToProvideToPythonAPI"),
+            profile_name: self.store.get(&p.profile).map(|pr| pr.name()),
+            tmux_status: self.tmux_status_of(pane),
+            tmux_client: self.tmux.get(&pane).map(|t| t.client.clone()),
+            badge: self.badge_text(pane),
+            git_base: self.workgroups.git_base_of_leader(pane).map(|b| b.to_string()),
+            is_broadcast_source: self.is_broadcast_source(pane),
+            api_user: user_strings(self.api_vars.user(crate::api_vars::Scope::Session, &pane.to_string())),
+        };
+        let mut v = pane_own_variables(p, inputs);
         self.populate_app_variables(&mut v);
         v
     }
@@ -710,6 +616,151 @@ impl App {
         self.ask(pane, ASK_ABORT_UPLOAD, "A file is being uploaded. Abort the upload?", &["OK", "Cancel"], true);
         true
     }
+}
+
+/// App-owned inputs needed to build a pane's own session variables.
+#[derive(Default)]
+pub(crate) struct PaneVarInputs {
+    pub(crate) pane: PaneId,
+    pub(crate) selection: bool,
+    pub(crate) max_selection: i64,
+    pub(crate) profile_name: Option<String>,
+    pub(crate) tmux_status: Option<(String, String)>,
+    pub(crate) tmux_client: Option<String>,
+    pub(crate) badge: String,
+    pub(crate) git_base: Option<String>,
+    pub(crate) is_broadcast_source: bool,
+    pub(crate) api_user: std::collections::BTreeMap<String, String>,
+}
+
+/// Builds a pane's own session variables from `p` and `inputs`.
+pub(crate) fn pane_own_variables(p: &crate::pane::Pane, inputs: PaneVarInputs) -> prompted::Vars {
+    let mut v = prompted::Vars::default();
+    let log_path = p.state().log.as_ref().and_then(|l| l.path()).map(|path| path.display().to_string());
+    let s = p.own();
+    let title = s.title().unwrap_or("Shell").to_string();
+    let grid = s.term().grid();
+    use alacritty_terminal::grid::Dimensions;
+    v.session.insert("name", title.clone());
+    v.session.insert("presentationName", title);
+    v.session.insert("id", inputs.pane.to_string());
+    // The log name's variables (`PS:885-897`): set once at creation, kept across a restart.
+    let created = p.created.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    v.session.insert("creationTimeString", crate::session_log::creation_time_string(&crate::stamps::local(created)));
+    v.session.insert("autoLogId", p.auto_log_id.to_string());
+    if let Some(path) = log_path {
+        v.session.insert("logFilename", path);
+    }
+    v.session.insert("columns", grid.columns().to_string());
+    v.session.insert("rows", grid.screen_lines().to_string());
+    let mode = s.term().mode();
+    v.session.insert("showingAlternateScreen", if mode.contains(TermMode::ALT_SCREEN) { "1" } else { "0" }.to_string());
+    v.session.insert("applicationKeypad", if mode.contains(TermMode::APP_KEYPAD) { "1" } else { "0" }.to_string());
+    let mouse_mode = match s.mouse_modes().tracking {
+        crate::mouse::Tracking::Off => -1,
+        crate::mouse::Tracking::Click => 0,
+        crate::mouse::Tracking::Drag => 2,
+        crate::mouse::Tracking::Any => 3,
+    };
+    v.session.insert("mouseReportingMode", mouse_mode.to_string());
+    v.session.insert("bellCount", s.bell_count.to_string());
+    v.session.insert("isBroadcastSource", if inputs.is_broadcast_source { "1" } else { "0" }.to_string());
+    if let Some(c) = &s.shell().cwd {
+        v.session.insert("path", c.clone());
+    }
+    if let Some(h) = &s.shell().host {
+        v.session.insert("hostname", h.clone());
+    }
+    // Whether the session is on this computer (no reported host yet counts).
+    let local = super::statusbar_content::is_this_machine(s.shell().host.as_deref(), s.shell().machine_id.as_deref());
+    v.session.insert("isLocalhost", if local { "1" } else { "0" }.to_string());
+    // Ruling I-1: the one detector of the session's shell. The launch program is the
+    // shell's own process once the window has seen it, else the pane's command line.
+    let launch = s.shell().job_root.clone().or_else(|| Some(crate::proctree::argv0_title(&p.command).to_string()).filter(|n| !n.is_empty()));
+    let local_shell = crate::ai_terminal::detected_shell(s.shell().shell.as_deref(), launch.as_deref(), local).unwrap_or_default();
+    // `PS:25624-25660`: the SSH level, and the home directory, shell and uname of the local
+    // computer, none (level 1) or the remote's (level 2, made safe there).
+    let local_home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+    for (name, value) in crate::conductor_framer::session_values(p.conductor.as_deref(), &local_home, &local_shell) {
+        v.session.insert(name, value);
+    }
+    if let Some(u) = &s.shell().user {
+        v.session.insert("username", u.clone());
+    }
+    if p.browser_io().is_some() {
+        v.session.insert("jobName", crate::browser::BROWSER_VALUE.to_string());
+    }
+    if let Some(j) = &s.shell().job {
+        v.session.insert("jobName", j.name.clone());
+        v.session.insert("deepestJob", j.name.clone());
+        v.session.insert("processTitle", j.title.clone());
+        v.session.insert("commandLine", j.cmdline.clone());
+        v.session.insert("jobPid", j.pid.to_string());
+    }
+    v.session.insert("foregroundJobAncestors", s.shell().job_ancestors.join("\n"));
+    if p.gateway {
+        v.session.insert("tmuxRole", "gateway".to_string());
+        if let Some(client) = inputs.tmux_client.filter(|c| !c.is_empty()) {
+            v.session.insert("tmuxClientName", client);
+        }
+    } else if let Some(io) = p.tmux_io() {
+        v.session.insert("tmuxRole", "client".to_string());
+        v.session.insert("tmuxWindowPane", io.pane.to_string());
+        let info = io.info.borrow();
+        v.session.insert("tmuxPaneTitle", info.title.clone());
+        if !info.job.is_empty() && s.shell().job.is_none() {
+            v.session.insert("jobName", info.job.clone());
+        }
+        if !info.cwd.is_empty() && s.shell().cwd.is_none() {
+            v.session.insert("path", info.cwd.clone());
+        }
+        // The tmux status bar's lines of the pane's window (iTermTmuxStatusBarMonitor).
+        let (left, right) = inputs.tmux_status.unwrap_or_default();
+        v.session.insert("tmuxStatusLeft", left);
+        v.session.insert("tmuxStatusRight", right);
+    }
+    if let Some(pid) = p.shell_pid() {
+        v.session.insert("pid", pid.to_string());
+        v.session.insert("effective_root_pid", pid.to_string());
+    }
+    if let Some(c) = s.shell().history.last() {
+        v.session.insert("lastCommand", c.command.clone());
+    }
+    if let Some(sel) = inputs.selection.then(|| s.selection_text()).flatten() {
+        let (capped, length) = capped_selection(&sel, inputs.max_selection);
+        v.session.insert("selectionLength", length.to_string());
+        v.session.insert("selection", capped);
+    }
+    if let Some(pr) = inputs.profile_name {
+        v.session.insert("profileName", pr);
+    }
+    if let Some(status) = &s.tab_status.status {
+        v.session.insert("status", status.clone());
+        if !status.is_empty()
+            && let Some(rgb) = s.tab_status.status_color.as_deref().and_then(crate::tabstatus::xterm_color)
+        {
+            v.session.insert("statusColor", format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b));
+        }
+    }
+    if let Some(detail) = &s.tab_status.detail {
+        v.session.insert("statusDetail", detail.clone());
+    }
+    if !p.session_note.is_empty() {
+        v.session.insert("note", p.session_note.clone());
+    }
+    for (k, val) in &s.shell().vars {
+        v.user.insert(k.clone(), val.clone());
+    }
+    if !inputs.badge.is_empty() {
+        v.session.insert("badge", inputs.badge);
+    }
+    // iTerm2's gitBase on a workgroup's leader (13y1), from the live instance.
+    if let Some(base) = inputs.git_base {
+        v.session.insert("gitBase", base);
+    }
+    // Values the API set win over SetUserVar's until the script sets them null.
+    v.user.extend(inputs.api_user);
+    v
 }
 
 /// iTerm2's `selection` variable: at most `max` characters of the selection, with the whole
