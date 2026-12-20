@@ -459,14 +459,13 @@ pub const SNIPPETS_MENU_TEXT: &str = "Send Snippet\u{2026}";
 pub const TRIGGERS_MENU_TEXT: &str = "Triggers\u{2026}";
 
 /// `statusBarComponentIsEmpty` for the menu components, from how many actions, snippets
-/// and session triggers there are: the Actions Menu with no actions, the Snippets Menu
-/// with no snippets, and the Triggers Menu when there ARE triggers (iTerm2's inverted
-/// test, kept). Every other kind is not empty by this rule (Custom Action never is).
+/// and session triggers there are: each menu is empty when it has none (`iTerm2 be1e24bf2`).
+/// Every other kind is not empty by this rule (Custom Action never is).
 pub fn menu_empty(kind: Kind, actions: usize, snippets: usize, triggers: usize) -> bool {
     match kind {
         Kind::ActionsMenu => actions == 0,
         Kind::SnippetsMenu => snippets == 0,
-        Kind::TriggersMenu => triggers > 0,
+        Kind::TriggersMenu => triggers == 0,
         _ => false,
     }
 }
@@ -930,17 +929,14 @@ mod tests {
         }
     }
 
-    /// `ACT:202-226`, the Snippets Menu's `statusBarComponentIsEmpty`, and the Triggers
-    /// Menu's, which is inverted in iTerm2 (empty when there ARE triggers; kept, the 9c
-    /// ruling); `PTYSession.m:23172-23180` for a trigger's title.
+    /// `ACT:202-226`, the Snippets Menu's `statusBarComponentIsEmpty`, and
+    /// `PTYSession.m:23172-23180` for a trigger's title.
     #[test]
     fn menu_components_follow_iterm2() {
         assert!(menu_empty(Kind::ActionsMenu, 0, 3, 3));
         assert!(!menu_empty(Kind::ActionsMenu, 1, 0, 0));
         assert!(menu_empty(Kind::SnippetsMenu, 3, 0, 3));
         assert!(!menu_empty(Kind::SnippetsMenu, 0, 2, 0));
-        assert!(menu_empty(Kind::TriggersMenu, 0, 0, 2), "iTerm2's bug: empty WITH triggers");
-        assert!(!menu_empty(Kind::TriggersMenu, 3, 3, 0), "iTerm2's bug: shown with none");
         assert!(!menu_empty(Kind::CustomAction, 0, 0, 0), "Custom Action is never empty");
 
         assert_eq!(trigger_menu_title("Highlight Text\u{2026}", "err.*"), "Highlight Text \u{2014} err.*");
@@ -950,5 +946,11 @@ mod tests {
         assert_eq!(ACTIONS_MENU_TEXT, "Perform Action\u{2026}");
         assert_eq!(SNIPPETS_MENU_TEXT, "Send Snippet\u{2026}");
         assert_eq!(TRIGGERS_MENU_TEXT, "Triggers\u{2026}");
+    }
+
+    #[test]
+    fn triggers_menu_shows_when_triggers_exist() {
+        assert!(!menu_empty(Kind::TriggersMenu, 0, 0, 2));
+        assert!(menu_empty(Kind::TriggersMenu, 0, 0, 0));
     }
 }

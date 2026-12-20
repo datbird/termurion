@@ -2721,6 +2721,29 @@ mod tests {
         assert!(sub_items.iter().any(|i| i.separator), "Floating Panes submenu separates movement items");
         assert!(crate::app::seltools_ui::CHECKED.contains(&"toggleFloatingPanesHidden:"));
     }
+
+    #[test]
+    fn triggers_menu_toggles_the_right_trigger_past_a_malformed_one() {
+        let row = |action: &str, regex: &str, disabled: bool| {
+            let mut t = toml::Table::new();
+            t.insert("action".into(), toml::Value::String(action.into()));
+            t.insert("regex".into(), toml::Value::String(regex.into()));
+            if disabled {
+                t.insert("disabled".into(), toml::Value::Boolean(true));
+            }
+            toml::Value::Table(t)
+        };
+        let stored = toml::Value::Array(vec![row("BellTrigger", "ok0", false), row("NoSuchTrigger", "malformed", false), row("BellTrigger", "ok2", true)]);
+        let indexed = crate::triggers::parse_indexed(&stored);
+        let items = super::super::statusbar_content::trigger_items(&indexed);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], (0, "Ring Bell \u{2014} ok0".to_string(), true));
+        assert_eq!(items[1], (2, "Ring Bell \u{2014} ok2".to_string(), false));
+
+        let toggled = crate::triggers::toggle_disabled_at(&stored, items[1].0).expect("toggles ok2 at index 2");
+        let after = super::super::statusbar_content::trigger_items(&crate::triggers::parse_indexed(&toggled));
+        assert_eq!(after, vec![(0, "Ring Bell \u{2014} ok0".to_string(), true), (2, "Ring Bell \u{2014} ok2".to_string(), true)]);
+    }
 }
 
 // Last in the file: tests that read the live source stop at the first test marker.

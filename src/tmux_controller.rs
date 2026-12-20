@@ -1711,8 +1711,9 @@ impl Controller {
     /// Fetches a paste buffer for the clipboard.
     pub fn fetch_buffer(&mut self, name: &str, gw: &mut Gateway) {
         let t = self.tag(Req::ShowBuffer);
-        // psmux has no such buffer to show when its notice names one already deleted.
-        gw.send(&format!("show-buffer -b {name}"), Some(t), Flags { tolerate: self.psmux, ..Default::default() });
+        // Tolerate errors because the buffer may be deleted before tmux runs show-buffer
+        // (e.g. `tmux set-buffer text \; paste-buffer -d`, iTerm2 7e24c5c3c).
+        gw.send(&format!("show-buffer -b {name}"), Some(t), Flags { tolerate: true, ..Default::default() });
     }
 
     /// A pane's foreground and background colors, for tmux to answer OSC 10 and 11. iTerm2
@@ -5056,5 +5057,74 @@ mod tests {
         assert!(!r.ctl.pane_is_in_known_layout(99), "pane of another session on the same server is not in any learned layout");
         r.ctl.session_changed(1, "other", &mut r.gw);
         assert!(!r.ctl.pane_is_in_known_layout(5), "session_changed clears learned layouts from the previous session");
+    }
+
+    #[test]
+    fn a_gone_paste_buffer_keeps_the_connection() {
+        let mut r = opened();
+        r.sent();
+        assert_eq!(r.lines(&["%paste-buffer-changed buffer3"]), vec![Action::PasteBuffer("buffer3".into())]);
+        r.ctl.fetch_buffer("buffer3", &mut r.gw);
+        assert_eq!(r.sent(), "show-buffer -b buffer3\r");
+        let mut events = Vec::new();
+        for l in ["%begin 98 98 1", "no buffer buffer3", "%error 98 98 1"] {
+            events.extend(r.gw.line(l.as_bytes()));
+        }
+        assert!(!events.iter().any(|e| matches!(e, Event::Abort(_))), "show-buffer error must not abort: {events:?}");
+        let mut actions = Vec::new();
+        for e in events {
+            if let Event::Reply { tag, ok, text, data } = e {
+                actions.extend(r.ctl.reply(tag, ok, &text, &data, &mut r.gw).unwrap_or_default());
+            }
+        }
+        assert!(!actions.iter().any(|a| matches!(a, Action::Clipboard(_))), "clipboard unchanged: {actions:?}");
+        r.ctl.fetch_buffer("buffer4", &mut r.gw);
+        assert_eq!(r.sent(), "show-buffer -b buffer4\r");
+        assert_eq!(r.answer(Some("hi")), vec![Action::Clipboard("hi".into())]);
+    }
+
+    #[test]
+    fn layout_subscription_only_with_floating_panes() {
+        // Without JSON layouts (v1 layout), no @* or %* subscription is made on 3.3 or 3.8.
+        for v in [3.3, 3.8] {
+            let mut r = Rig::with_version(v);
+            r.lines(&["%session-changed $0 main"]);
+            r.sent();
+            r.ctl.note_layout_format(0, "b25d,80x24,0,0,0", &mut r.gw);
+            let sent = r.sent();
+            assert!(!sent.contains(":@*:") && !sent.contains(":%*:"), "{v}: {sent}");
+            assert!(!r.ctl.supports_floating_panes);
+        }
+        // Once a JSON layout arrives on 3.8, floating panes are supported and %* is subscribed.
+        let mut r = Rig::with_version(3.8);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        r.ctl.note_layout_format(0, r#"{"width":80,"height":24}"#, &mut r.gw);
+        assert!(r.ctl.supports_floating_panes);
+        let sent = r.sent();
+        assert!(sent.contains(":%*:"), "3.8 JSON layout subscribes to pane-border-lines: {sent}");
+    }
+
+    #[test]
+    fn one_pane_split_tree_is_sent_as_a_leaf() {
+        let leaf = Node::Leaf { w: 80, h: 24, x: 0, y: 0, pane: Some(5) };
+        let one_pane_split = Node::Split { axis: Axis::Row, w: 80, h: 24, x: 0, y: 0, children: vec![leaf] };
+        let out = tmux_layout::layout_string(&one_pane_split).expect("layout string");
+        assert!(out.ends_with(",80x24,0,0,5"), "single session link is a leaf, not a 1-child split: {out}");
+
+        let inner = Node::Split {
+            axis: Axis::Row,
+            w: 71,
+            h: 20,
+            x: 0,
+            y: 0,
+            children: vec![
+                Node::Leaf { w: 30, h: 20, x: 0, y: 0, pane: Some(0) },
+                Node::Leaf { w: 40, h: 20, x: 31, y: 0, pane: Some(1) },
+            ],
+        };
+        let outer = Node::Split { axis: Axis::Column, w: 71, h: 20, x: 0, y: 0, children: vec![inner] };
+        let nested_out = tmux_layout::layout_string(&outer).expect("nested layout string");
+        assert!(nested_out.ends_with(",71x20,0,0{30x20,0,0,0,40x20,31,0,1}"), "single nested split unwraps: {nested_out}");
     }
 }

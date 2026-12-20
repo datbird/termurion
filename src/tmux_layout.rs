@@ -425,6 +425,11 @@ fn layout_text(n: &Node) -> Option<String> {
     })
 }
 
+/// `csum,text` for `n`, with single-child splits unwrapped to their child.
+pub(crate) fn layout_string(n: &Node) -> Option<String> {
+    layout_text(n).map(|t| checksum(&t))
+}
+
 /// The layout for `select-layout` after a divider moved `cells` (plus is right or down): the
 /// cell before it, whose panes are `before`, grows and the one after shrinks; nested splits
 /// beside the divider share the change as the window previewed it. Everything else keeps
