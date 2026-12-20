@@ -1627,11 +1627,10 @@ impl App {
         if self.tabs.len() < 2 || self.tabs.get(at).is_none_or(|t| self.holds_recording(t)) {
             return;
         }
-        let selected = self.tabs.get(self.active).map(|t| t.id);
+        let stay_id = self.show_remaining_tab_instead_of(&[at]);
         let mut tab = self.take_tab(at);
         tab.group = None;
-        self.active = selected.and_then(|s| self.tabs.iter().position(|t| t.id == s)).unwrap_or(self.active.min(self.tabs.len() - 1));
-        self.expand_selected_group();
+        self.active = stay_id.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
         self.pending_windows.push(NewWindow::Tab(tab));
         self.relayout();
         self.redraw();

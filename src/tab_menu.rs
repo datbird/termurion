@@ -301,6 +301,18 @@ pub fn parse_multi(target: &str) -> Option<(u64, Vec<u64>)> {
     Some((clicked, ids))
 }
 
+/// Parses `"<clicked>:<id1>,<id2>,...:<group>"` from `join-multi` action targets.
+pub fn parse_multi_join(target: &str) -> Option<(u64, Vec<u64>, String)> {
+    let (clicked_s, rest) = target.split_once(':')?;
+    let (list_s, group) = rest.split_once(':')?;
+    let clicked = clicked_s.parse::<u64>().ok()?;
+    let ids: Vec<u64> = list_s.split(',').filter_map(|s| s.parse::<u64>().ok()).collect();
+    if ids.is_empty() || group.is_empty() {
+        return None;
+    }
+    Some((clicked, ids, group.to_string()))
+}
+
 pub const TAB_PREFIX: &str = "tab-menu:";
 pub const GROUP_PREFIX: &str = "tab-group-menu:";
 
@@ -423,14 +435,10 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
         menu.push(snooze_submenu(TAB_PREFIX, &c.tab.to_string(), s.snoozed, s.until.as_deref()));
     }
     separate(&mut menu);
-    if multi {
-        let selected_groups: Vec<Option<&str>> = c
-            .multi_selected
-            .iter()
-            .filter_map(|tab_id| c.ids.iter().position(|id| id == tab_id))
-            .map(|pos| c.tab_groups.get(pos).and_then(|g| g.as_deref()).filter(|g| !g.is_empty()))
-            .collect();
-        let mut entries = vec![item(id("new-group-multi"), "New Group\u{2026}", true)];
+    let _ = multi;
+    if multi_active {
+        let selected_groups: Vec<Option<&str>> = selected_indexes.iter().map(|&pos| group_strs[pos]).collect();
+        let mut entries = vec![item(multi_id("new-group-multi"), "New Group\u{2026}", true)];
         if !c.groups.is_empty() {
             entries.push(Entry::Separator);
             for (gid, name, is_subgroup) in &c.groups {
@@ -444,7 +452,12 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
                 } else {
                     Check::Off
                 });
-                entries.push(Entry::Item { id: format!("{TAB_PREFIX}join-multi:{}:{gid}", c.tab), label, enabled: true, checked });
+                entries.push(Entry::Item {
+                    id: format!("{TAB_PREFIX}join-multi:{}:{selected_csv}:{gid}", c.tab),
+                    label,
+                    enabled: true,
+                    checked,
+                });
             }
         }
         menu.push(Entry::Submenu { label: "Add Tabs to Group".into(), entries });
@@ -452,7 +465,7 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
             menu.push(item(id("rename-group"), "Rename Group\u{2026}", true));
         }
         if selected_groups.iter().any(|g| g.is_some()) {
-            menu.push(item(id("remove-group-multi"), "Remove Tabs from Group", true));
+            menu.push(item(multi_id("remove-group-multi"), "Remove Tabs from Group", true));
         }
     } else {
         let mut entries = vec![item(id("new-group"), "New Group\u{2026}", true)];
@@ -788,9 +801,9 @@ mod tests {
 
         let Entry::Submenu { entries, .. } = find(&menu, "Add Tabs to Group") else { panic!() };
         assert_eq!(labels(entries), ["New Group\u{2026}", "-", "Parent", "  Sub", "AllIn"]);
-        assert!(matches!(&entries[0], Entry::Item { id, .. } if id == "tab-menu:new-group-multi:2"));
+        assert!(matches!(&entries[0], Entry::Item { id, .. } if id == "tab-menu:new-group-multi:2:1,2,3"));
         // P has 1 of 3 selected -> Mixed; S has 1 of 3 -> Mixed; Q has 0 of 3 -> Off.
-        assert!(matches!(&entries[2], Entry::Item { checked: Some(Check::Mixed), id, .. } if id == "tab-menu:join-multi:2:P"));
+        assert!(matches!(&entries[2], Entry::Item { checked: Some(Check::Mixed), id, .. } if id == "tab-menu:join-multi:2:1,2,3:P"));
         assert!(matches!(&entries[3], Entry::Item { checked: Some(Check::Mixed), label, .. } if label == "  Sub"));
         assert!(matches!(&entries[4], Entry::Item { checked: Some(Check::Off), .. }));
 
@@ -945,7 +958,59 @@ mod tests {
         let surviving = resolve_surviving_ids(&[10, 20, 30], &open);
         assert_eq!(surviving, vec![10, 30]);
         assert_eq!(parse_multi("30:10,20,30"), Some((30, vec![10, 20, 30])));
+        assert_eq!(parse_multi_join("30:10,20,30:grp-1"), Some((30, vec![10, 20, 30], "grp-1".into())));
         // If all snapshotted tabs closed, nothing survives.
         assert_eq!(resolve_surviving_ids(&[10, 20], &[40]), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn group_multi_menu_actions_snapshot_selected_ids() {
+        let c = TabCtx {
+            tab: 20,
+            labels: vec!["a".into(), "b".into(), "c".into()],
+            ids: vec![10, 20, 30],
+            index: 1,
+            pinned: vec![false; 3],
+            group: Some("G1".into()),
+            groups: vec![("G1".into(), "One".into(), false), ("G2".into(), "Two".into(), false)],
+            tab_groups: vec![Some("G1".into()), Some("G1".into()), None],
+            multi_selected: vec![10, 20],
+            ..ctx()
+        };
+        let menu = tab_menu(&c);
+        let Entry::Submenu { entries, .. } = find(&menu, "Add Tabs to Group") else { panic!() };
+        assert_eq!(entries[0], Entry::Item {
+            id: "tab-menu:new-group-multi:20:10,20".into(),
+            label: "New Group\u{2026}".into(),
+            enabled: true,
+            checked: None,
+        });
+        assert_eq!(entries[3], Entry::Item {
+            id: "tab-menu:join-multi:20:10,20:G2".into(),
+            label: "Two".into(),
+            enabled: true,
+            checked: Some(Check::Off),
+        });
+        assert_eq!(find(&menu, "Remove Tabs from Group"), &Entry::Item {
+            id: "tab-menu:remove-group-multi:20:10,20".into(),
+            label: "Remove Tabs from Group".into(),
+            enabled: true,
+            checked: None,
+        });
+        let Entry::Item { id: new_id, .. } = &entries[0] else { panic!() };
+        let (act, tgt) = parse(new_id).unwrap();
+        assert_eq!(act, "new-group-multi");
+        assert_eq!(parse_multi(&tgt), Some((20, vec![10, 20])));
+        let Entry::Item { id: join_id, .. } = &entries[3] else { panic!() };
+        let (jact, jtgt) = parse(join_id).unwrap();
+        assert_eq!(jact, "join-multi");
+        assert_eq!(parse_multi_join(&jtgt), Some((20, vec![10, 20], "G2".into())));
+
+        // When multi_selected contains stale IDs so only one member exists in c.ids, fall back to single-tab Add Tab to Group.
+        let stale = TabCtx { multi_selected: vec![20, 999], ..c };
+        let sm = tab_menu(&stale);
+        let sl = labels(&sm);
+        assert!(sl.contains(&"Add Tab to Group".to_string()));
+        assert!(!sl.contains(&"Add Tabs to Group".to_string()));
     }
 }

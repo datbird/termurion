@@ -2541,7 +2541,7 @@ pub fn event_toggles_tab_selection(
         return mods.cmd && !mods.shift;
     }
     let logical = shortcut_key.logical(mods);
-    if logical.cmd && !logical.ctrl && !logical.shift {
+    if logical.cmd && !logical.ctrl && !logical.shift && !logical.alt {
         return true;
     }
     mods.ctrl && !mods.shift && !mods.alt && !mods.cmd
@@ -2553,7 +2553,7 @@ pub fn event_extends_tab_selection(
     shortcut_key: crate::shortcut_key::ShortcutKey,
     window_is_key: bool,
 ) -> bool {
-    if event_toggles_tab_selection(mods, shortcut_key, window_is_key) {
+    if !window_is_key || event_toggles_tab_selection(mods, shortcut_key, window_is_key) {
         return false;
     }
     if shortcut_key == crate::shortcut_key::ShortcutKey::Command {
@@ -3935,9 +3935,13 @@ mod tests {
         assert!(event_toggles_tab_selection(Mods { ctrl: true, shift: true, ..Mods::default() }, win_cs, true));
         assert!(!event_toggles_tab_selection(Mods { shift: true, ..Mods::default() }, win_cs, true));
         assert!(!event_toggles_tab_selection(Mods { ctrl: true, shift: true, alt: true, ..Mods::default() }, win_cs, true));
+        assert!(!event_toggles_tab_selection(Mods { shift: true, alt: true, ..Mods::default() }, win_cs, true), "Shift+Alt in CtrlShift mode must not toggle");
         assert!(event_toggles_tab_selection(Mods { ctrl: true, ..Mods::default() }, win_ca, true));
         assert!(event_toggles_tab_selection(Mods { ctrl: true, alt: true, ..Mods::default() }, win_ca, true));
+        assert!(!event_toggles_tab_selection(Mods { ctrl: true, shift: true, ..Mods::default() }, win_ca, true), "Ctrl+Shift in CtrlAlt mode must not toggle");
         assert!(!event_toggles_tab_selection(Mods { ctrl: true, ..Mods::default() }, win_cs, false));
+        assert!(!event_extends_tab_selection(Mods { shift: true, ..Mods::default() }, mac, false), "background window does not extend");
+        assert!(!event_extends_tab_selection(Mods { shift: true, ..Mods::default() }, win_cs, false), "background window does not extend");
 
         // press_selects defers on toggle, extend, or pressing a selected tab.
         assert!(!press_selects(true, false, 1, true, false, false));

@@ -328,7 +328,11 @@ impl App {
             Target::NewWindow => {
                 if let Some(p) = screen {
                     if tab_drag::dragged_selection_is_whole_bar(moving_indices.len(), self.tabs.len()) {
-                        if allow_new_window && let Some(g) = &self.gpu {
+                        if allow_new_window
+                            && crate::caption::window_movable(self.win_style, self.full_screen())
+                            && self.loc_lock.is_none()
+                            && let Some(g) = &self.gpu
+                        {
                             g.window.set_outer_position(winit::dpi::PhysicalPosition::new(p.0, p.1));
                         }
                     } else {
@@ -345,6 +349,9 @@ impl App {
     fn drop_selection_in_own_bar(&mut self, moving_indices: &[usize], surviving_ids: &[u64], slot: usize) {
         let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
         let order = tab_drag::selection_order_zoned(&pinned, moving_indices, slot);
+        if order.iter().enumerate().all(|(k, &i)| k == i) {
+            return;
+        }
         let actions = {
             let groups = self.group_order();
             let parents = self.parent_order();
@@ -416,7 +423,7 @@ impl App {
             surviving_ids.first().copied()
         };
         self.clear_multi_selection();
-        self.show_remaining_tab_instead_of(moving_indices);
+        let stay_id = self.show_remaining_tab_instead_of(moving_indices);
 
         let actions = if join.is_none() {
             let groups = self.group_order();
@@ -451,6 +458,9 @@ impl App {
         }
         if moving.is_empty() {
             return;
+        }
+        if !self.tabs.is_empty() {
+            self.active = stay_id.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
         }
         self.browser_views_follow(&all_panes, dest);
         self.after_tabs_left();
@@ -745,6 +755,7 @@ impl App {
         if self.windows.parked().any(|(k, s)| *k == window && s.locks().forbids(LayoutOp::AddTab)) {
             return;
         }
+        let stay_id = self.show_remaining_tab_instead_of(&[from]);
         let moving = self.take_tab(from);
         let gateway = self.tmux_of(moving.focused()).map(|(gw, _, _)| gw);
         // Its browser views move to `dest` before this window can close (final review I4).
@@ -752,9 +763,7 @@ impl App {
         if self.tabs.is_empty() {
             self.drop_current_window();
         } else {
-            self.active = crate::close_rules::active_after_close(self.active, from, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
-            // The neighbor selected may be hidden in a collapsed group.
-            self.expand_selected_group();
+            self.active = stay_id.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
             self.tmux_reorder();
             self.relayout();
             self.redraw();
@@ -799,12 +808,12 @@ impl App {
             return;
         }
         let Some(source) = self.current_window() else { return };
+        let stay_id = self.show_remaining_tab_instead_of(&[from]);
         let mut tab = self.take_tab(from);
         tab.group = None;
         let gateway = self.tmux_of(tab.focused()).map(|(gw, _, _)| gw);
         if !self.tabs.is_empty() {
-            self.active = crate::close_rules::active_after_close(self.active, from, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
-            self.expand_selected_group();
+            self.active = stay_id.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
         }
         // Opened now, not with the pending windows, so a window whose only tab left closes
         // after its tab has a window (a failed open puts the tab back here).
@@ -893,8 +902,7 @@ impl App {
         if members.is_empty() || members.iter().any(|&i| self.holds_recording(&self.tabs[i])) || !self.layout_allowed_quiet(LayoutOp::MoveTab) {
             return None;
         }
-        let stay = if members.contains(&self.active) { tab_groups::nearest_outside_nested(&self.group_order(), &self.parent_order(), &[], group) } else { Some(self.active) };
-        let stay = stay.and_then(|i| self.tabs.get(i)).map(|t| t.id);
+        let stay = self.show_remaining_tab_instead_of(&members);
         let mut moving = Vec::new();
         for id in self.tab_ids(&members) {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {

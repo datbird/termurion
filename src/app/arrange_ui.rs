@@ -365,15 +365,19 @@ impl App {
     /// state is on the tmux server, and a window of only tmux tabs gives None. `this_window` is
     /// false when the table describes tabs, not this window (Duplicate Window, a tab group): the
     /// window's Lock Location stays out of it.
-    fn snapshot_tabs(&self, contents: Contents, only: Option<&[u64]>, workgroups: bool, no_tmux: bool, this_window: bool) -> Option<Value> {
-        let kept: Vec<(usize, &Tab, crate::layout::Tree<PaneId>)> = self
-            .tabs
+    /// The tabs kept by `snapshot_tabs` (matching `only`, `no_tmux`, and `kept_tree`), in window order.
+    fn kept_tabs(&self, only: Option<&[u64]>, no_tmux: bool) -> Vec<(usize, &Tab, crate::layout::Tree<PaneId>)> {
+        self.tabs
             .iter()
             .enumerate()
             .filter(|(_, t)| only.is_none_or(|ids| ids.contains(&t.id)))
             .filter(|(_, t)| tab_encoded(self.is_tmux_tab(t), no_tmux))
             .filter_map(|(i, t)| self.kept_tree(t).map(|tree| (i, t, tree)))
-            .collect();
+            .collect()
+    }
+
+    fn snapshot_tabs(&self, contents: Contents, only: Option<&[u64]>, workgroups: bool, no_tmux: bool, this_window: bool) -> Option<Value> {
+        let kept = self.kept_tabs(only, no_tmux);
         if kept.is_empty() {
             return None;
         }
@@ -562,7 +566,7 @@ impl App {
                         return Vec::new();
                     }
                     let mut snap = self.snapshot_tabs(contents, Some(&surviving), true, false, false);
-                    let indices: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| surviving.contains(&t.id) && !self.is_tmux_tab(t)).map(|(i, _)| i).collect();
+                    let indices: Vec<usize> = self.kept_tabs(Some(&surviving), false).into_iter().map(|(i, _, _)| i).collect();
                     let groups = self.group_order();
                     let parents = self.parent_order();
                     let actions = crate::tab_menu::group_move_actions(&indices, &groups, &parents);
@@ -1780,5 +1784,21 @@ mod tests {
         assert_eq!(TIMESTAMP_BASELINE_KEY, "Timestamp Baseline");
         let code = include_str!("arrange_ui.rs");
         assert!(code.contains("self.ts_baseline.insert(id, b)") && code.contains("self.ts_baseline.get(&id)"), "saved and restored");
+    }
+
+    #[test]
+    fn selected_tabs_save_shares_kept_tabs_filter() {
+        let code = include_str!("arrange_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let selected_start = code.find("SaveWhat::SelectedTabs(").unwrap();
+        let selected_branch = &code[selected_start..selected_start + code[selected_start..].find("\n        }").unwrap()];
+        assert!(selected_branch.contains("self.snapshot_tabs(contents, Some(&surviving), true, false, false)"));
+        assert!(selected_branch.contains("self.kept_tabs(Some(&surviving), false)"));
+        assert!(!selected_branch.contains("!self.is_tmux_tab(t)"));
+        // Verify group_move_actions alignment logic when a recording tab sits among kept tabs and groups.
+        let groups = [Some("G"), Some("G"), None];
+        let parents = [None, None, None];
+        // Suppose tab 1 is skipped by kept_tree and surviving kept tabs are [0, 2]; tab 0 leaves partial group G.
+        let actions = crate::tab_menu::group_move_actions(&[0, 2], &groups, &parents);
+        assert_eq!(actions, vec![crate::tab_menu::GroupMoveAction::LeaveGroup, crate::tab_menu::GroupMoveAction::NotGrouped]);
     }
 }

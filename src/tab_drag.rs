@@ -827,4 +827,14 @@ mod tests {
         let (slot, new_parent) = group_drop_slot_nested(&[p, p, g, s], &[None, None, None, g], &collapsed, "G", false, &rects, 1, 90.0, 5.0, false);
         assert_eq!((slot, new_parent), (0, None));
     }
+
+    #[test]
+    fn single_tab_and_group_moves_keep_collapsed_neighbor_closed() {
+        // Single active tab at 0 moves out; collapsed neighbor at 1 stays closed by picking tab 2.
+        assert_eq!(remaining_tab_on_move(&[true, false, false], &[false, true, false], 0, false, None), Some(2));
+        // Whole group [0, 1] with active 1 moves out; collapsed group at 2 stays closed by picking 3.
+        assert_eq!(remaining_tab_on_move(&[true, true, false, false], &[false, false, true, false], 1, false, None), Some(3));
+        // When only collapsed tabs stay, fallback selects the nearest collapsed tab.
+        assert_eq!(remaining_tab_on_move(&[true, false, false], &[false, true, true], 0, false, None), Some(1));
+    }
 }

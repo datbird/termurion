@@ -6468,6 +6468,14 @@ impl App {
         self.focus_order.remove(&id);
         self.forget_scrollbar(id);
         self.give_back_pane(id);
+        let captured_order = if self.pre_removal_tab_order.is_none()
+            && self.tabs.iter().any(|t| t.has_pane(id))
+        {
+            self.pre_removal_tab_order = self.capture_pre_removal_tab_order();
+            self.pre_removal_tab_order.is_some()
+        } else {
+            false
+        };
         if let Some(mut p) = self.panes.remove(&id) {
             // Nothing is logged after the person closed the pane (`PS:4728`); a pane kept for Undo
             // Close below logs nothing either while it is paused, and keeps its log (P15).
@@ -6607,6 +6615,9 @@ impl App {
                 // The neighbor selected may be hidden in a collapsed group.
                 self.expand_selected_group();
             }
+        }
+        if captured_order {
+            self.pre_removal_tab_order = None;
         }
         if self.tabs.is_empty() {
             // The last window's last tab closed while sessions are buried: the newest comes

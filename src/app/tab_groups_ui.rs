@@ -133,9 +133,13 @@ impl App {
 
     /// Shows the nearest staying tab if `self.active` is in `moving_indices`, preferring unhidden
     /// tabs (keeping collapsed groups closed) and using display order when sorted.
-    pub(super) fn show_remaining_tab_instead_of(&mut self, moving_indices: &[usize]) {
-        if self.tabs.is_empty() || !moving_indices.contains(&self.active) {
-            return;
+    /// Returns the staying active tab's id so callers can restore `self.active` after `take_tab`.
+    pub(super) fn show_remaining_tab_instead_of(&mut self, moving_indices: &[usize]) -> Option<u64> {
+        if self.tabs.is_empty() {
+            return None;
+        }
+        if !moving_indices.contains(&self.active) {
+            return self.tabs.get(self.active).map(|t| t.id);
         }
         let mut moving = vec![false; self.tabs.len()];
         for &i in moving_indices {
@@ -152,10 +156,10 @@ impl App {
             }
         });
         let prefer_left = self.globals.bool("MoveLeftAfterClosingTab");
-        let next = crate::tab_drag::remaining_tab_on_move(&moving, &hidden, self.active, prefer_left, sorted_order.as_deref());
-        if let Some(i) = next {
-            self.select_tab(i);
-        }
+        let next = crate::tab_drag::remaining_tab_on_move(&moving, &hidden, self.active, prefer_left, sorted_order.as_deref())?;
+        let stay_id = self.tabs.get(next).map(|t| t.id);
+        self.select_tab(next);
+        stay_id
     }
 
     /// Returns surviving selected tab IDs eligible for Move Selected Tabs to New Window.
@@ -231,7 +235,7 @@ impl App {
         let moving_ids: Vec<u64> = plan.indexes.iter().map(|&i| self.tabs[i].id).collect();
         let active_moved_id = moving_ids.get(plan.active_position).copied();
         self.clear_multi_selection();
-        self.show_remaining_tab_instead_of(&plan.indexes);
+        let stay_id = self.show_remaining_tab_instead_of(&plan.indexes);
 
         let first_action = plan.group_actions.first().copied();
         let mut moving: Vec<(Tab, tab_menu::GroupMoveAction)> = Vec::with_capacity(moving_ids.len());
@@ -246,6 +250,9 @@ impl App {
         }
         if moving.is_empty() {
             return;
+        }
+        if !self.tabs.is_empty() {
+            self.active = stay_id.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
         }
         let mut gateways: Vec<PaneId> = moving.iter().filter_map(|(t, _)| self.tmux_of(t.focused()).map(|(gw, _, _)| gw)).collect();
         gateways.sort_unstable();
@@ -1311,9 +1318,25 @@ impl App {
         let Some((action, target)) = tab_menu::parse(id) else { return false };
         if id.starts_with(tab_menu::GROUP_PREFIX) {
             self.group_menu_action(&action, &target, event_loop);
+        } else if action == "join-multi" {
+            if let Some((_, snapshotted, group)) = tab_menu::parse_multi_join(&target) {
+                let open_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+                let surviving = tab_menu::resolve_surviving_ids(&snapshotted, &open_ids);
+                if !surviving.is_empty() {
+                    self.add_tabs_to_group(&surviving, &group);
+                }
+            }
         } else if matches!(
             action.as_str(),
-            "duplicate-multi" | "close-multi" | "close-others-multi" | "move-window-multi" | "pin-multi" | "save-multi" | "color-multi"
+            "duplicate-multi"
+                | "close-multi"
+                | "close-others-multi"
+                | "move-window-multi"
+                | "pin-multi"
+                | "save-multi"
+                | "color-multi"
+                | "new-group-multi"
+                | "remove-group-multi"
         ) {
             if let Some((clicked, snapshotted)) = tab_menu::parse_multi(&target) {
                 self.tab_menu_multi_action(&action, clicked, &snapshotted, event_loop);
@@ -1342,6 +1365,8 @@ impl App {
             "close-others-multi" => self.close_tabs_outside_selection(&surviving),
             "move-window-multi" => self.move_tabs_to_new_window(&surviving, None, event_loop),
             "pin-multi" => self.toggle_selected_tabs_pinned(&surviving, clicked),
+            "new-group-multi" => self.add_tabs_to_new_group(event_loop, &surviving, clicked),
+            "remove-group-multi" => self.remove_tabs_from_groups(&surviving),
             "save-multi" => {
                 if let Some(window) = self.current_window() {
                     self.open_save_arrangement_for(event_loop, arrange_ui::SaveWhat::SelectedTabs(window, surviving));
@@ -1358,26 +1383,6 @@ impl App {
     /// Runs the tab menu's `action` for the tab `tab` (its id; nothing when it has closed
     /// since); `group` is the group a join picked.
     fn tab_menu_action(&mut self, action: &str, tab: u64, group: Option<&str>, event_loop: &ActiveEventLoop) {
-        match action {
-            "new-group-multi" => {
-                let tabs = self.multi_selected_tab_ids();
-                self.add_tabs_to_new_group(event_loop, &tabs, tab);
-                return;
-            }
-            "join-multi" => {
-                if let Some(g) = group {
-                    let tabs = self.multi_selected_tab_ids();
-                    self.add_tabs_to_group(&tabs, g);
-                }
-                return;
-            }
-            "remove-group-multi" => {
-                let tabs = self.multi_selected_tab_ids();
-                self.remove_tabs_from_groups(&tabs);
-                return;
-            }
-            _ => {}
-        }
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
         match action {
             "select" => self.select_tab(at),
