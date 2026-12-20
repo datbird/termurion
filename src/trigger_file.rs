@@ -196,6 +196,34 @@ pub fn add_triggers(existing: Option<&Value>, imported: &[Table]) -> Value {
     Value::Array(list)
 }
 
+/// Merges `imported` into each profile in `store` named by `guids` (skipping unknown guids).
+/// Returns `(changed_guids, max_dropped_by_cap)`.
+pub fn import_to_store(store: &mut crate::store::Store, guids: &[String], imported: &[Table]) -> (Vec<String>, usize) {
+    let mut changed = Vec::new();
+    let mut dropped = 0;
+    for guid in guids {
+        let Some(profile) = store.get_mut(guid) else { continue };
+        let stored = profile.get("Triggers");
+        let merged = add_triggers(stored.as_ref(), imported);
+        if stored.as_ref() != Some(&merged) {
+            profile.set("Triggers", merged.clone());
+            dropped = dropped.max(dropped_by_limit(&merged, profile.get("Triggers").as_ref()));
+            changed.push(guid.clone());
+        }
+    }
+    (changed, dropped)
+}
+
+/// Merges `imported` into the chosen profiles and immediately saves `store` when any profile
+/// changed (`TriggerController.addTriggers:toProfileWithGUID:`).
+pub fn import_and_save(store: &mut crate::store::Store, guids: &[String], imported: &[Table]) -> Result<(Vec<String>, usize), String> {
+    let (changed, dropped) = import_to_store(store, guids, imported);
+    if !changed.is_empty() {
+        store.save()?;
+    }
+    Ok((changed, dropped))
+}
+
 pub const NOT_IMPORTED_HEADING: &str = "Import Incomplete";
 pub const IMPORTED_OFF_HEADING: &str = "Triggers Imported Turned Off";
 
@@ -311,6 +339,15 @@ pub fn action_description(t: &Table) -> String {
             }
             _ => "Set Profile Setting".into(),
         },
+        "iTermSetTabStatusTrigger" => {
+            let (_, _, status) = crate::settings_triggers::split_tab_status(param(t));
+            if status.is_empty() {
+                "Set Tab Status\u{2026}".into()
+            } else {
+                let shown = crate::status_tool::display_status(&status);
+                format!("Set Tab Status to \u{201c}{}\u{201d}", shortened(&shown))
+            }
+        }
         other => crate::triggers::action_info(other).or_else(|| crate::triggers::browser_action_info(other)).map_or_else(|| other.to_string(), |a| a.title.to_string()),
     }
 }
@@ -592,5 +629,29 @@ mod tests {
         assert_eq!(d(json!({"action": "ScriptTrigger", "parameter": "x"})), "Run Command \u{201c}x\u{201d}");
         assert_eq!(d(json!({"action": "StopTrigger"})), "Stop Processing Triggers");
         assert_eq!(d(json!({"action": "iTermSetTabStatusTrigger"})), "Set Tab Status\u{2026}");
+        assert_eq!(d(json!({"action": "iTermSetTabStatusTrigger", "parameter": "#00d75f\u{1}#00d75f\u{1}done"})), "Set Tab Status to \u{201c}Done\u{201d}");
+    }
+
+    #[test]
+    fn imported_triggers_are_saved() {
+        let td = crate::test_tmp::TempDir::new("it2triggers-save");
+        let path = td.file("profiles.toml");
+        let mut store = crate::store::Store::fresh(&path);
+        let guid = store.default_guid.clone();
+        store.save().unwrap();
+        let before = crate::store::Store::load(&path).unwrap();
+        let before_triggers = before.get(&guid).unwrap().get("Triggers").map(|v| crate::triggers::parse_list(&v)).unwrap_or_default();
+        assert!(before_triggers.is_empty());
+
+        let raw = r#"[{"action":"BellTrigger","regex":"^IMP_"}]"#;
+        let imported = parse(raw, "test.it2triggers").unwrap();
+        let (changed, dropped) = import_and_save(&mut store, &[guid.clone()], &imported).unwrap();
+        assert_eq!((changed.len(), dropped), (1, 0));
+
+        let reloaded = crate::store::Store::load(&path).unwrap();
+        let saved = reloaded.get(&guid).unwrap().get("Triggers").expect("triggers persisted to disk");
+        let list = crate::triggers::parse_list(&saved);
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].action.as_str(), list[0].regex.as_str()), ("BellTrigger", "^IMP_"));
     }
 }

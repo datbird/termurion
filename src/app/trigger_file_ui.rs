@@ -40,19 +40,7 @@ pub(super) fn next_step(imported: &[toml::Table], marked: bool) -> Next {
 /// (an unknown guid is skipped, `:719-721`); the guids of the profiles changed. The write goes
 /// through `Profile::set`, the one write point (`triggers::clean`).
 fn import_to(store: &mut Store, guids: &[String], imported: &[toml::Table]) -> (Vec<String>, usize) {
-    let mut changed = Vec::new();
-    let mut dropped = 0;
-    for guid in guids {
-        let Some(profile) = store.get_mut(guid) else { continue };
-        let stored = profile.get("Triggers");
-        let merged = tf::add_triggers(stored.as_ref(), imported);
-        if stored.as_ref() != Some(&merged) {
-            profile.set("Triggers", merged.clone());
-            dropped = dropped.max(tf::dropped_by_limit(&merged, profile.get("Triggers").as_ref()));
-            changed.push(guid.clone());
-        }
-    }
-    (changed, dropped)
+    tf::import_to_store(store, guids, imported)
 }
 
 /// The profiles changed by `import_to` (their number).
@@ -189,6 +177,8 @@ impl App {
                         }
                         self.refresh_profiles_menu();
                         self.apply_edit(Edit::Imported(changed.len()));
+                        // Flush right away so imported triggers survive an immediate quit (iTerm2 815d6472c).
+                        self.save_now();
                     }
                 }
             }
@@ -271,5 +261,15 @@ mod tests {
         assert!(live.contains("LocalPath::judge(&f.path)") && live.contains("read_text(&path)"), "judged again, read through the judge's type");
         assert!(!live.contains("std::fs::read") && !live.contains("fs::read_to_string"));
         assert!(live.contains("f.len > tf::MAX_FILE") && live.contains("f.marked"));
+    }
+
+    #[test]
+    fn imported_triggers_flush_immediately_in_app() {
+        let src = include_str!("trigger_file_ui.rs");
+        let ev = &src[src.find("pub(super) fn trigger_import_event(").unwrap()..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let ok_branch = &ev[ev.find("Some(Outcome::Ok)").unwrap()..];
+        let apply_at = ok_branch.find("self.apply_edit(Edit::Imported(").expect("apply_edit on import");
+        let save_at = ok_branch.find("self.save_now()").expect("immediate save_now on import");
+        assert!(apply_at < save_at);
     }
 }

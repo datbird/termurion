@@ -135,13 +135,8 @@ impl App {
                 super::tab::note_changed(pane);
             }
             TriggerRequest::TabStatus { status, dot, text } => {
-                let word = match status.as_str() {
-                    "work" => "Working",
-                    "wait" => "Waiting",
-                    "idle" => "Idle",
-                    other => other,
-                };
-                let pairs = [("indicator", dot), ("status", word.to_string()), ("status-color", text)].map(|(k, v)| (k.to_string(), v));
+                let word = crate::status_tool::display_status(&status);
+                let pairs = [("indicator", dot), ("status", word), ("status-color", text)].map(|(k, v)| (k.to_string(), v));
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.own_mut().apply_tab_status(&pairs);
                 }

@@ -1238,6 +1238,7 @@ impl Screen {
                 self.requests.push(Request::Trigger(TriggerRequest::Invoke { invocation: value.to_string(), captures, ranges, input: line.text.clone(), line: row }));
                 Flow::More
             }
+            "iTermSetTabStatusTrigger" if !triggers::allows_match_type(info.class, self.triggers.list[i].trigger.match_type) => Flow::Done,
             "iTermSetTabStatusTrigger" => {
                 let mut parts = value.splitn(3, '\u{1}');
                 let (dot, text, status) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));

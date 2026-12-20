@@ -136,7 +136,7 @@ pub struct ActionInfo {
     /// Exit Workgroup's "leader only" check box (`hasLeaderOnlyOption`), stored in the event params.
     pub leader_only_option: bool,
     /// Offered only for a regex and the events that have a live session to act on (every event
-    /// but Session Ended): the two workgroup actions (`allowedMatchTypes`).
+    /// but Session Ended): the two workgroup actions and Set Tab Status (`allowedMatchTypes`).
     pub live_session_only: bool,
 }
 
@@ -147,6 +147,51 @@ const fn act(class: &'static str, title: &'static str, kind: Kind, placeholder: 
 const BOUNCE: &[(&str, i64)] = &[("Bounce Until Activated", 0), ("Bounce Once", 1)];
 const BUFFER: &[(&str, i64)] = &[("Start Buffering Input", 0), ("Stop Buffering Input", 1)];
 const MARK: &[(&str, i64)] = &[("Keep Scrolling", 0), ("Stop Scrolling", 1)];
+
+/// One canonical status choice for Set Tab Status (`SetTabStatusTrigger.canonicalStatuses`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabStatusChoice {
+    pub wire: &'static str,
+    pub display: &'static str,
+    pub dot: &'static str,
+    pub text: &'static str,
+}
+
+/// Canonical Set Tab Status choices in menu order, with their standard OSC 7501 / Claude Code
+/// colors (`SetTabStatusTrigger.swift` and `ProgramStatusController`).
+pub const TAB_STATUS_CHOICES: &[TabStatusChoice] = &[
+    TabStatusChoice { wire: "work", display: "Working", dot: "#ff9500", text: "#ff9500" },
+    TabStatusChoice { wire: "wait", display: "Waiting", dot: "#5f87ff", text: "#5f87ff" },
+    TabStatusChoice { wire: "idle", display: "Idle", dot: "#00d75f", text: "#888888" },
+    TabStatusChoice { wire: "done", display: "Done", dot: "#00d75f", text: "#00d75f" },
+    TabStatusChoice { wire: "error", display: "Error", dot: "#ff3b30", text: "#ff3b30" },
+    TabStatusChoice { wire: "background", display: "Background", dot: "#af5fff", text: "#af5fff" },
+];
+
+/// Standard `(dot, text)` hex colors for a canonical wire status (`SetTabStatusTrigger.standardColors`).
+pub fn tab_status_colors(wire: &str) -> Option<(&'static str, &'static str)> {
+    TAB_STATUS_CHOICES.iter().find(|c| c.wire == wire).map(|c| (c.dot, c.text))
+}
+
+/// Updates a packed `dot\u{1}text\u{1}status` parameter when the user picks or types a status
+/// (`SetTabStatusTrigger.param(byReplacingComboBoxValue:inParam:)`). Picking a canonical status
+/// stores its wire value and fills in its standard colors unless custom colors were chosen.
+pub fn replace_tab_status_choice(param: &str, value: &str) -> String {
+    let mut parts = param.splitn(3, '\u{1}');
+    let mut dot = parts.next().unwrap_or("");
+    let mut text = parts.next().unwrap_or("");
+    let old_status = parts.next().unwrap_or("");
+    let status = TAB_STATUS_CHOICES.iter().find(|c| c.display == value).map_or(value, |c| c.wire);
+    if let Some((std_dot, std_text)) = tab_status_colors(status) {
+        let unset = dot.is_empty() && text.is_empty();
+        let was_standard = tab_status_colors(old_status).is_some_and(|(d, t)| d == dot && t == text);
+        if unset || was_standard {
+            dot = std_dot;
+            text = std_text;
+        }
+    }
+    format!("{dot}\u{1}{text}\u{1}{status}")
+}
 
 /// Every terminal action, in iTerm2's menu order (by title).
 pub const CATALOG: &[ActionInfo] = &[
@@ -176,7 +221,7 @@ pub const CATALOG: &[ActionInfo] = &[
     act("MarkTrigger", "Set Mark", Kind::Popup(MARK), "", true),
     act("iTermSetNamedMarkTrigger", "Set Named Mark", Kind::Text, "Name for this mark", false),
     act("iTermSetProfileBooleanTrigger", "Set Profile Setting\u{2026}", Kind::Setting, "", true),
-    act("iTermSetTabStatusTrigger", "Set Tab Status\u{2026}", Kind::TabStatus, "", true),
+    ActionInfo { live_session_only: true, ..act("iTermSetTabStatusTrigger", "Set Tab Status\u{2026}", Kind::TabStatus, "", true) },
     act("iTermSetTitleTrigger", "Set Title\u{2026}", Kind::Text, "Enter new title", true),
     act("iTermSetUserVariableTrigger", "Set User Variable\u{2026}", Kind::TwoStrings, "Value for variable", false),
     act("AlertTrigger", "Show Alert\u{2026}", Kind::Text, "Enter text to show in alert", false),
@@ -1118,5 +1163,98 @@ mod tests {
         let browser = Trigger::from_table(&table("action = \"ReloadBrowserTrigger\"\nmatchType = 1"));
         assert!(evaluates(&line) && !evaluates(&event) && !evaluates(&browser));
         assert!(is_event(100) && !is_event(99));
+    }
+
+    #[test]
+    fn set_tab_status_offers_done_error_background() {
+        let expected = [
+            ("work", "Working", "#ff9500", "#ff9500"),
+            ("wait", "Waiting", "#5f87ff", "#5f87ff"),
+            ("idle", "Idle", "#00d75f", "#888888"),
+            ("done", "Done", "#00d75f", "#00d75f"),
+            ("error", "Error", "#ff3b30", "#ff3b30"),
+            ("background", "Background", "#af5fff", "#af5fff"),
+        ];
+        assert_eq!(TAB_STATUS_CHOICES.len(), expected.len());
+        for (choice, (wire, display, dot, text)) in TAB_STATUS_CHOICES.iter().zip(expected.iter()) {
+            assert_eq!((choice.wire, choice.display, choice.dot, choice.text), (*wire, *display, *dot, *text));
+            assert_eq!(tab_status_colors(wire), Some((*dot, *text)));
+            assert_eq!(crate::status_tool::display_status(wire), *display);
+        }
+        // Picking a standard status with unset colors fills in standard colors.
+        let working = replace_tab_status_choice("", "Working");
+        assert_eq!(working, "#ff9500\u{1}#ff9500\u{1}work");
+        // Switching to another standard status updates standard colors.
+        let done = replace_tab_status_choice(&working, "Done");
+        assert_eq!(done, "#00d75f\u{1}#00d75f\u{1}done");
+        assert_eq!(replace_tab_status_choice("", "Error"), "#ff3b30\u{1}#ff3b30\u{1}error");
+        assert_eq!(replace_tab_status_choice("", "Background"), "#af5fff\u{1}#af5fff\u{1}background");
+        // Custom colors are preserved when picking a standard status.
+        let custom = "#123456\u{1}#abcdef\u{1}Deploying";
+        assert_eq!(replace_tab_status_choice(custom, "Done"), "#123456\u{1}#abcdef\u{1}done");
+        // Free text leaves colors unset.
+        assert_eq!(replace_tab_status_choice("", "Deploying"), "\u{1}\u{1}Deploying");
+    }
+
+    #[test]
+    fn set_tab_status_fires_from_event_triggers() {
+        use crate::screen::{Request, Screen};
+        use crate::trigger_eval::{TriggerPrefs, TriggerRequest};
+        use crate::trigger_events::EventKind;
+        let class = "iTermSetTabStatusTrigger";
+        let events = allowed_events(class);
+        assert!(!events.contains(&EventKind::SessionEnded), "SessionEnded has no live session");
+        assert_eq!(events.len(), EventKind::ALL.len() - 1);
+        assert!(allows_match_type(class, 0));
+        assert!(allows_match_type(class, EventKind::LongRunningCommand.match_type()));
+        assert!(allows_match_type(class, EventKind::PromptDetected.match_type()));
+        assert!(!allows_match_type(class, EventKind::SessionEnded.match_type()));
+
+        let mk = |kind: EventKind, param: &str| Trigger {
+            regex: String::new(),
+            action: class.into(),
+            parameter: param.into(),
+            instant: false,
+            enabled: true,
+            name: String::new(),
+            job: String::new(),
+            match_type: kind.match_type(),
+            extra: toml::Table::new(),
+        };
+        let mut s = Screen::new(40, 6);
+        s.set_triggers(
+            vec![
+                mk(EventKind::PromptDetected, "#00d75f\u{1}#00d75f\u{1}done"),
+                mk(EventKind::CommandFinished, "#ff3b30\u{1}#ff3b30\u{1}error"),
+                mk(EventKind::SessionEnded, "#af5fff\u{1}#af5fff\u{1}background"),
+            ],
+            TriggerPrefs::default(),
+        );
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07");
+        let fired: Vec<TriggerRequest> = s
+            .take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                Request::Trigger(tr @ TriggerRequest::TabStatus { .. }) => Some(tr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fired,
+            vec![
+                TriggerRequest::TabStatus { status: "done".into(), dot: "#00d75f".into(), text: "#00d75f".into() },
+                TriggerRequest::TabStatus { status: "error".into(), dot: "#ff3b30".into(), text: "#ff3b30".into() },
+            ]
+        );
+        s.fire_event(EventKind::SessionEnded, &Default::default(), &[]);
+        let after_end: Vec<TriggerRequest> = s
+            .take_requests()
+            .into_iter()
+            .filter_map(|r| match r {
+                Request::Trigger(tr @ TriggerRequest::TabStatus { .. }) => Some(tr),
+                _ => None,
+            })
+            .collect();
+        assert!(after_end.is_empty(), "SessionEnded must not set tab status");
     }
 }

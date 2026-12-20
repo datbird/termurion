@@ -421,6 +421,17 @@ pub fn row_with(t: &Trigger, workgroups: &[(String, String)]) -> Row {
         // The stored id is never shown: the label is the workgroup's name, "(unset)" or "(missing)".
         detail.push(' ');
         detail.push_str(&triggers::enter_workgroup_label(&t.parameter, workgroups));
+    } else if t.action == "iTermSetTabStatusTrigger" {
+        let (dot, text, status) = split_tab_status(&t.parameter);
+        let shown = if status.is_empty() { "(no status)".to_string() } else { crate::status_tool::display_status(&status) };
+        detail.push(' ');
+        detail.push_str(&shown);
+        if !dot.is_empty() {
+            detail.push_str(&format!("  Dot: {dot}"));
+        }
+        if !text.is_empty() {
+            detail.push_str(&format!("  Text: {text}"));
+        }
     } else if !t.parameter.is_empty() {
         detail.push(' ');
         detail.push_str(&t.parameter.replace('\u{1}', " "));
@@ -696,29 +707,35 @@ fn parameter(ui: &mut egui::Ui, info: &ActionInfo, value: &mut String, workgroup
             changed
         }
         Kind::TabStatus => {
-            let (dot, text, mut status) = split_tab_status(value);
-            let mut dot = crate::tabstatus::xterm_color(&dot);
-            let mut text = crate::tabstatus::xterm_color(&text);
+            let (dot, text, status) = split_tab_status(value);
+            let mut dot_rgb = crate::tabstatus::xterm_color(&dot);
+            let mut text_rgb = crate::tabstatus::xterm_color(&text);
             let mut changed = false;
+            let selected = if status.is_empty() {
+                "Working".to_string()
+            } else {
+                crate::status_tool::display_status(&status)
+            };
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("trigger-tab-status").selected_text(match status.as_str() {
-                    "wait" => "Waiting",
-                    "idle" => "Idle",
-                    _ => "Working",
-                }).show_ui(ui, |ui| {
-                    for (label, v) in [("Working", "work"), ("Waiting", "wait"), ("Idle", "idle")] {
-                        if ui.selectable_label(status == v, label).clicked() {
-                            status = v.to_string();
+                egui::ComboBox::from_id_salt("trigger-tab-status").selected_text(&selected).show_ui(ui, |ui| {
+                    for choice in triggers::TAB_STATUS_CHOICES {
+                        if ui.selectable_label(status == choice.wire, choice.display).clicked() {
+                            *value = triggers::replace_tab_status_choice(value, choice.display);
                             changed = true;
                         }
                     }
                 });
-                changed |= optional_color(ui, "Dot", &mut dot, Rgb { r: 0, g: 200, b: 0 });
-                changed |= optional_color(ui, "Text", &mut text, Rgb { r: 255, g: 255, b: 255 });
+                let color_changed = optional_color(ui, "Dot", &mut dot_rgb, Rgb { r: 0, g: 200, b: 0 })
+                    | optional_color(ui, "Text", &mut text_rgb, Rgb { r: 255, g: 255, b: 255 });
+                if color_changed {
+                    *value = tab_status(
+                        &dot_rgb.map(hex).unwrap_or_default(),
+                        &text_rgb.map(hex).unwrap_or_default(),
+                        if status.is_empty() { "work" } else { &status },
+                    );
+                    changed = true;
+                }
             });
-            if changed {
-                *value = tab_status(&dot.map(hex).unwrap_or_default(), &text.map(hex).unwrap_or_default(), if status.is_empty() { "work" } else { &status });
-            }
             changed
         }
         Kind::Accounts => {
@@ -1408,5 +1425,13 @@ mod tests {
         event.match_type = 113;
         let list = vec![trig("a", "a", "BounceTrigger", "0"), event, trig("c", "c", "BounceTrigger", "0")];
         assert_eq!((screen_index(&list, 0), screen_index(&list, 1), screen_index(&list, 2)), (Some(0), None, Some(1)));
+    }
+
+    #[test]
+    fn set_tab_status_row_shows_localized_status() {
+        let t = trig("", "done", "iTermSetTabStatusTrigger", "#00d75f\u{1}#00d75f\u{1}done");
+        assert_eq!(row(&t).detail, "/done/ Set Tab Status\u{2026} Done  Dot: #00d75f  Text: #00d75f");
+        let empty = trig("", "x", "iTermSetTabStatusTrigger", "");
+        assert_eq!(row(&empty).detail, "/x/ Set Tab Status\u{2026} (no status)");
     }
 }

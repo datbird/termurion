@@ -231,16 +231,14 @@ pub fn should_notify(text: Option<&str>, patterns: &[Pattern]) -> bool {
     matching_pattern(text, patterns).is_some_and(|p| p.notify)
 }
 
-/// A wire status value's display text: the three canonical values map to their localized,
+/// A wire status value's display text: the six canonical values map to their localized,
 /// capitalized form; anything else (free text, or a different case) passes through unchanged
 /// (`SetTabStatusTrigger.localizedStatusForDisplay`, exact wire values only).
 pub fn display_status(s: &str) -> String {
-    match s {
-        "work" => "Working".to_string(),
-        "wait" => "Waiting".to_string(),
-        "idle" => "Idle".to_string(),
-        other => other.to_string(),
-    }
+    crate::triggers::TAB_STATUS_CHOICES
+        .iter()
+        .find(|c| c.wire == s)
+        .map_or_else(|| s.to_string(), |c| c.display.to_string())
 }
 
 /// One row of the Session Status tool: a pane's status plus what the tool needs to draw and
@@ -626,6 +624,9 @@ mod tests {
         assert_eq!(display_status("work"), "Working");
         assert_eq!(display_status("wait"), "Waiting");
         assert_eq!(display_status("idle"), "Idle");
+        assert_eq!(display_status("done"), "Done");
+        assert_eq!(display_status("error"), "Error");
+        assert_eq!(display_status("background"), "Background");
         assert_eq!(display_status("Work"), "Work", "exact wire values only");
 
         assert_eq!(notify_text("zsh", "done"), ("Session \u{201c}zsh\u{201d}".to_string(), "Status changed to \u{201c}done\u{201d}".to_string()));
