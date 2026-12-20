@@ -25,6 +25,7 @@ pub(super) struct Quickly {
     /// The monitor's work area, pixels, for placing the preview.
     work: Rect,
     images: HashMap<PaneId, (u32, u32, Vec<u8>)>,
+    pub(super) pending_browser: std::collections::HashSet<PaneId>,
     /// The session whose scope the query's invocation runs in, taken when the query was
     /// typed (`scopeForValidInvocation:`, `OQM:950-1003`); None is the app's.
     invocation_pane: Option<PaneId>,
@@ -111,7 +112,17 @@ impl App {
         let Some(g) = self.gpu.as_ref() else { return };
         match OpenQuicklyWindow::open(event_loop, &g.shared(), monitor, &self.quickly_query, dark, duration) {
             Ok(window) => {
-                self.open_quickly = Some(Quickly { window, preview: None, items: Vec::new(), snippet_guids: Vec::new(), actions: Vec::new(), work, images: HashMap::new(), invocation_pane: None });
+                self.open_quickly = Some(Quickly {
+                    window,
+                    preview: None,
+                    items: Vec::new(),
+                    snippet_guids: Vec::new(),
+                    actions: Vec::new(),
+                    work,
+                    images: HashMap::new(),
+                    pending_browser: std::collections::HashSet::new(),
+                    invocation_pane: None,
+                });
                 self.quickly_refresh(event_loop);
             }
             Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
@@ -381,13 +392,22 @@ impl App {
         let title = self.session_title(pane);
         let detail = self.pane_place(pane).map(|(n, t)| ui::preview_detail(n, &t)).unwrap_or_default();
         if !self.open_quickly.as_ref().is_some_and(|q| q.images.contains_key(&pane)) {
-            match self.visible_picture(pane) {
-                Ok(img) => {
-                    if let Some(q) = self.open_quickly.as_mut() {
-                        q.images.insert(pane, img);
-                    }
+            if self.is_browser_pane(pane) {
+                let already = self.open_quickly.as_ref().is_some_and(|q| q.pending_browser.contains(&pane));
+                if !already && self.request_browser_preview_png(pane)
+                    && let Some(q) = self.open_quickly.as_mut()
+                {
+                    q.pending_browser.insert(pane);
                 }
-                Err(e) => self.banners.set("open quickly", format!("Could not draw the preview: {e}")),
+            } else {
+                match self.visible_picture(pane) {
+                    Ok(img) => {
+                        if let Some(q) = self.open_quickly.as_mut() {
+                            q.images.insert(pane, img);
+                        }
+                    }
+                    Err(e) => self.banners.set("open quickly", format!("Could not draw the preview: {e}")),
+                }
             }
         }
         if self.open_quickly.as_ref().is_some_and(|q| q.preview.is_none()) {
@@ -402,6 +422,10 @@ impl App {
                 Err(e) => return self.banners.set("window", format!("Could not open the preview: {e}")),
             }
         }
+        self.apply_quickly_preview_image(pane, &title, &detail);
+    }
+
+    fn apply_quickly_preview_image(&mut self, pane: PaneId, title: &str, detail: &str) {
         let Some(q) = self.open_quickly.as_mut() else { return };
         let image = q.images.get(&pane).map(|(w, h, px)| (*w, *h, px.as_slice()));
         let size = image.map(|(w, h, _)| (w, h));
@@ -413,8 +437,22 @@ impl App {
         let Some(p) = q.preview.as_mut() else { return };
         let pt = |r: Rect| Rect { x: r.x / k, y: r.y / k, w: r.w / k, h: r.h / k };
         let r = ui::preview_rect(pt(parent), pt(work), size);
-        p.set(pane, &title, &detail, image);
+        p.set(pane, title, detail, image);
         p.place(Rect { x: r.x * k, y: r.y * k, w: r.w * k, h: r.h * k });
+    }
+
+    /// Stores a completed browser snapshot and updates the preview if `pane` is still selected.
+    pub(super) fn quickly_browser_snapshot_ready(&mut self, pane: PaneId, img: (u32, u32, Vec<u8>)) {
+        let selected_kind = {
+            let Some(q) = self.open_quickly.as_mut() else { return };
+            q.images.insert(pane, img);
+            q.window.selected().and_then(|row| q.items.get(row)).map(|it| it.kind.clone())
+        };
+        if selected_kind.as_ref().and_then(|k| self.preview_pane(k)) == Some(pane) {
+            let title = self.session_title(pane);
+            let detail = self.pane_place(pane).map(|(n, t)| ui::preview_detail(n, &t)).unwrap_or_default();
+            self.apply_quickly_preview_image(pane, &title, &detail);
+        }
     }
 
     /// A picture of the lines of `pane` on screen now, drawn by its own window.

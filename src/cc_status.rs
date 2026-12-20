@@ -42,6 +42,7 @@ pub struct Update {
     pub turn_open: Option<Option<bool>>,
     pub required_turn_open: Option<bool>,
     pub agent: Option<String>,
+    pub tree_changed: bool,
 }
 
 impl Update {
@@ -76,6 +77,9 @@ impl Update {
         }
         if let Some(agent) = &self.agent {
             args.push(format!("agent: {}", q(agent)));
+        }
+        if self.tree_changed {
+            args.push("tree_changed: true".to_string());
         }
         if self.expires_on_progress_end {
             args.push("expires_on: \"progress-end\"".to_string());
@@ -115,6 +119,17 @@ pub fn session_id(term_session_id: Option<&str>) -> Option<String> {
 
 fn text<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
     event.get(key).and_then(Value::as_str)
+}
+
+/// Whether a hook event is a finished tool call that may have changed files in the working tree.
+pub fn tool_may_have_changed_files(event: &Value) -> bool {
+    if text(event, "hook_event_name") != Some("PostToolUse") {
+        return false;
+    }
+    let Some(tool) = text(event, "tool_name") else {
+        return false;
+    };
+    matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Bash" | "apply_patch") || tool.starts_with("mcp__")
 }
 
 /// Maps a hook event using `(background_tasks, turn_open, current_status)` from `read_state`
@@ -845,18 +860,41 @@ pub fn run_agent_hook(agent: Agent, term_session_id: Option<&str>, zellij: Optio
         }
         _ => (0, None, None),
     };
+    let tree_changed = tool_may_have_changed_files(&event);
     let update = map_with_state(&event, &mut read_state);
     if unreachable {
         return 0;
     }
     if let Some(mut update) = update {
         update.agent = Some(agent.as_str().to_string());
+        update.tree_changed = tree_changed;
         match api.invoke(&session, &update.invocation()) {
             Err(reason) if reason.starts_with(UNREACHABLE) => return 0,
+            Err(reason) if update.tree_changed && reason != DROPPED => {
+                update.tree_changed = false;
+                match api.invoke(&session, &update.invocation()) {
+                    Err(r) if r.starts_with(UNREACHABLE) => return 0,
+                    Err(r) if r != DROPPED => {
+                        let _ = writeln!(err, "cc-status: could not update Termurion for {}: {r}", crate::inert_files::shown_name(&name));
+                    }
+                    _ => {}
+                }
+            }
             Err(reason) if reason != DROPPED => {
                 let _ = writeln!(err, "cc-status: could not update Termurion for {}: {reason}", crate::inert_files::shown_name(&name));
             }
             _ => {}
+        }
+    } else if tree_changed {
+        let tree_only = Update {
+            agent: Some(agent.as_str().to_string()),
+            tree_changed: true,
+            ..Default::default()
+        };
+        if let Err(reason) = api.invoke(&session, &tree_only.invocation())
+            && reason.starts_with(UNREACHABLE)
+        {
+            return 0;
         }
     }
     // A one-off run (`claude -p`, `codex exec`) says nothing either way: it is often started from
@@ -892,11 +930,29 @@ impl Lazy {
     }
 }
 
+static ENV_COOKIE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Api for Lazy {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String> {
-        let (cookie, key) = (self.cookie.as_deref(), self.key.as_deref());
-        let c = self.client.get_or_insert_with(|| crate::api_client::Client::connect(cookie, key, "cc-status", std::time::Duration::from_secs(5)));
-        match c {
+        if self.client.is_none() {
+            let (cookie, key) = if ENV_COOKIE_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                (None, None)
+            } else {
+                (self.cookie.as_deref(), self.key.as_deref())
+            };
+            match crate::api_client::Client::connect_retrying_cookie(cookie, key, "cc-status", std::time::Duration::from_secs(5)) {
+                Ok((client, dropped)) => {
+                    if dropped {
+                        self.cookie = None;
+                        self.key = None;
+                        ENV_COOKIE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.client = Some(Ok(client));
+                }
+                Err(e) => self.client = Some(Err(e)),
+            }
+        }
+        match self.client.as_mut().unwrap() {
             Ok(c) => c.invoke(session, invocation),
             // One failed connect is the answer for the rest of this run: no second wait.
             Err(e) => Err(format!("{UNREACHABLE}{e}")),
@@ -1007,7 +1063,7 @@ mod tests {
     }
 
     fn upd(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
-        Update { status: Some(status.into()), dot_color: Some(dot.into()), text_color: Some(text.into()), detail: detail.map(str::to_string), background_tasks: tasks, expires_on_progress_end: false, turn_open: None, required_turn_open: None, agent: None }
+        Update { status: Some(status.into()), dot_color: Some(dot.into()), text_color: Some(text.into()), detail: detail.map(str::to_string), background_tasks: tasks, expires_on_progress_end: false, turn_open: None, required_turn_open: None, agent: None, tree_changed: false }
     }
 
     fn turn(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
@@ -1596,5 +1652,18 @@ mod tests {
         assert_eq!(w("  c   d  "), ["c", "d"]);
         assert!(w("").is_empty() && w("   ").is_empty());
         assert_eq!(w(r#"c "unclosed one"#), ["c", "unclosed one"]);
+    }
+
+    #[test]
+    fn tree_changed_reports_file_tools_on_post_tool_use_only() {
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "apply_patch", "mcp__fs__write"] {
+            assert!(tool_may_have_changed_files(&serde_json::json!({"hook_event_name": "PostToolUse", "tool_name": tool})), "{tool}");
+            assert!(!tool_may_have_changed_files(&serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": tool})), "{tool}");
+        }
+        for tool in ["Read", "Grep", "Glob", "TodoWrite", "Task", "Agent", "WebFetch"] {
+            assert!(!tool_may_have_changed_files(&serde_json::json!({"hook_event_name": "PostToolUse", "tool_name": tool})), "{tool}");
+        }
+        let u = Update { tree_changed: true, ..Default::default() };
+        assert!(u.invocation().contains("tree_changed: true"));
     }
 }

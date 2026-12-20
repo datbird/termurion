@@ -1633,6 +1633,7 @@ impl App {
             let Some(t) = self.tmux.get_mut(&gw) else { return false };
             t.ctl.switch_tmux_peer(&inst_id, shown_tp, target_tp, &mut t.gw);
             self.tmux_flush(gw);
+            self.peer_did_swap_in(&inst_id, target);
             self.menus_dirty = true;
             self.redraw();
             return true;
@@ -1643,6 +1644,7 @@ impl App {
         if let Some(i) = self.workgroups.map.get_mut(instance) {
             i.active = id.to_string();
         }
+        self.peer_did_swap_in(instance, target);
         self.menus_dirty = true;
         self.redraw();
         true

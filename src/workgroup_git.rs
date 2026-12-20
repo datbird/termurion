@@ -20,32 +20,54 @@ pub const POLL_GRACE_PERIOD: Duration = Duration::from_secs(3);
 pub const POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 /// Poll cadence while a Diff member is waiting for changes (`WorkgroupGitPollPolicy`).
 pub const POLL_AWAITING_CHANGES_INTERVAL: Duration = Duration::from_secs(5);
+/// Poll cadence while the working leader's agent recently reported tool changes (`2d81857ec`).
+pub const POLL_REPORTED_WORKING_INTERVAL: Duration = Duration::from_secs(10);
+/// Window during which a recent leader tool report slows the working poll cadence (`2d81857ec`).
+pub const POLL_REPORTED_WORKING_WINDOW: Duration = Duration::from_secs(60);
 /// Maximum age for workgroup git state to count as fresh (`WorkgroupGitStateFreshness`).
 pub const STATE_FRESH_AGE: Duration = Duration::from_secs(3);
 
-/// Inputs to `WorkgroupGitPollPolicy::should_poll` (`44d968681`).
+/// Inputs to `WorkgroupGitPollPolicy::should_poll` (`44d968681`, `2d81857ec`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkgroupGitPollInputs {
     pub has_visible_member: bool,
     pub awaiting_changes: bool,
     pub has_in_flight_poll: bool,
+    pub leader_working: bool,
     pub now: Instant,
     pub last_poll: Option<Instant>,
     pub last_user_input: Option<Instant>,
     pub last_output: Option<Instant>,
+    pub last_tree_change_report: Option<Instant>,
+    pub leader_last_tree_change_report: Option<Instant>,
 }
 
 /// Decides when a workgroup's git poller should run or stay silent (`WorkgroupGitPollPolicy`).
 pub struct WorkgroupGitPollPolicy;
 
 impl WorkgroupGitPollPolicy {
+    fn leader_reported_recently(inputs: &WorkgroupGitPollInputs) -> bool {
+        inputs.leader_working
+            && inputs
+                .leader_last_tree_change_report
+                .is_some_and(|r| inputs.now.saturating_duration_since(r) < POLL_REPORTED_WORKING_WINDOW)
+    }
+
     pub fn should_poll(inputs: &WorkgroupGitPollInputs) -> bool {
         if !inputs.has_visible_member || inputs.has_in_flight_poll {
             return false;
         }
         let Some(last) = inputs.last_poll else { return true };
-        if inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
-            return inputs.now.saturating_duration_since(last) >= CADENCE;
+        if inputs.last_tree_change_report.is_some_and(|t| t > last) {
+            return true;
+        }
+        if inputs.leader_working || inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
+            let interval = if Self::leader_reported_recently(inputs) {
+                POLL_REPORTED_WORKING_INTERVAL
+            } else {
+                CADENCE
+            };
+            return inputs.now.saturating_duration_since(last) >= interval;
         }
         if inputs.awaiting_changes {
             return inputs.now.saturating_duration_since(last) >= POLL_AWAITING_CHANGES_INTERVAL;
@@ -60,9 +82,17 @@ impl WorkgroupGitPollPolicy {
             return None;
         }
         let Some(last) = inputs.last_poll else { return Some(Duration::ZERO) };
-        if inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
+        if inputs.last_tree_change_report.is_some_and(|t| t > last) {
+            return Some(Duration::ZERO);
+        }
+        if inputs.leader_working || inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
+            let interval = if Self::leader_reported_recently(inputs) {
+                POLL_REPORTED_WORKING_INTERVAL
+            } else {
+                CADENCE
+            };
             let elapsed = inputs.now.saturating_duration_since(last);
-            return Some(CADENCE.saturating_sub(elapsed));
+            return Some(interval.saturating_sub(elapsed));
         }
         if inputs.awaiting_changes {
             let elapsed = inputs.now.saturating_duration_since(last);
@@ -566,10 +596,13 @@ mod tests {
             has_visible_member: visible,
             awaiting_changes: awaiting,
             has_in_flight_poll: in_flight,
+            leader_working: false,
             now,
             last_poll: last,
             last_user_input: input,
             last_output: output,
+            last_tree_change_report: None,
+            leader_last_tree_change_report: None,
         };
 
         // First poll runs when visible, never when offscreen or in-flight.
@@ -615,5 +648,45 @@ mod tests {
         f.poller_did_update(2, 3, false, "ctx1", t0 + Duration::from_secs(1));
         assert!(!f.is_superseded(3, "ctx1"));
         assert!(f.is_fresh(3, true, "ctx1", t0 + Duration::from_secs(2)));
+
+        // Tree-change report polls right away when after last_poll; recent leader report slows working tick to 10s within 60s.
+        let tree_due = WorkgroupGitPollInputs {
+            has_visible_member: true,
+            awaiting_changes: false,
+            has_in_flight_poll: false,
+            leader_working: true,
+            now: t0 + Duration::from_secs(5),
+            last_poll: Some(t0 + Duration::from_secs(3)),
+            last_user_input: None,
+            last_output: None,
+            last_tree_change_report: Some(t0 + Duration::from_secs(4)),
+            leader_last_tree_change_report: Some(t0 + Duration::from_secs(4)),
+        };
+        assert!(WorkgroupGitPollPolicy::should_poll(&tree_due));
+
+        let slow_wait = WorkgroupGitPollInputs {
+            now: t0 + Duration::from_secs(12),
+            last_poll: Some(t0 + Duration::from_secs(5)),
+            last_tree_change_report: Some(t0 + Duration::from_secs(4)),
+            leader_last_tree_change_report: Some(t0 + Duration::from_secs(4)),
+            ..tree_due
+        };
+        assert!(!WorkgroupGitPollPolicy::should_poll(&slow_wait), "7s < 10s while leader reported recently");
+        assert_eq!(WorkgroupGitPollPolicy::next_delay(&slow_wait), Some(Duration::from_secs(3)));
+
+        let slow_due = WorkgroupGitPollInputs {
+            now: t0 + Duration::from_secs(15),
+            ..slow_wait
+        };
+        assert!(WorkgroupGitPollPolicy::should_poll(&slow_due), "10s elapsed");
+
+        let expired_window = WorkgroupGitPollInputs {
+            now: t0 + Duration::from_secs(70),
+            last_poll: Some(t0 + Duration::from_secs(67)),
+            last_tree_change_report: Some(t0 + Duration::from_secs(4)),
+            leader_last_tree_change_report: Some(t0 + Duration::from_secs(4)),
+            ..tree_due
+        };
+        assert!(WorkgroupGitPollPolicy::should_poll(&expired_window), "window expired (>60s), back to 2s CADENCE");
     }
 }

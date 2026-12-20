@@ -418,7 +418,7 @@ fn bind_socket(path: &Path) -> Result<(OwnedFd, (u64, u64)), String> {
     if unsafe { libc::chmod(c.as_ptr(), 0o600) } < 0 {
         return Err(format!("could not set the mode of {}: {}", path.display(), std::io::Error::last_os_error()));
     }
-    if unsafe { libc::listen(fd.as_raw_fd(), 16) } < 0 {
+    if unsafe { libc::listen(fd.as_raw_fd(), libc::SOMAXCONN) } < 0 {
         return Err(format!("listen failed: {}", std::io::Error::last_os_error()));
     }
     // accept must never block while it holds the macOS spawn gate.

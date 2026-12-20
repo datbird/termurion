@@ -756,6 +756,7 @@ impl App {
             // A local page's message and the request for a local page (Task 7): the one route judges
             // the source and the closed set; everything else a page posts is dropped there.
             Event::ScriptDone { token, json, .. } if matches!(*token, crate::web_replay::PROBE_TOKEN | crate::web_replay::CAPTURE_TOKEN) => self.web_replay_script_done(pane, *token, json),
+            Event::ScriptDone { token, json, .. } if *token == PREVIEW_CAPTURE_TOKEN => self.preview_capture_done(pane, json),
             Event::Request { token, url, context, top_url, .. } => self.browser_local_request(pane, *token, url, *context, top_url),
             // The page's right-click menu and a pick from it (Task 3).
             Event::ContextMenu { token, target, .. } => self.browser_context_menu(pane, *token, target.clone()),
@@ -1783,10 +1784,23 @@ impl App {
     /// and is written to the pane's own copy of the profile (`PS:7967-7970`).
     fn browser_zoom(&mut self, pane: PaneId, dir: i32) {
         let Some(current) = self.panes.get(&pane).and_then(|p| p.browser_io()).map(|io| io.zoom as i64) else { return };
-        let saved = self.panes.get(&pane).and_then(|p| self.store.get(&self.store.shared_guid(&p.profile))).map_or(100, |p| p.int("Browser Zoom"));
+        let Some(profile_guid) = self.panes.get(&pane).map(|p| p.profile.clone()) else { return };
+        let saved = self.store.get(&self.store.shared_guid(&profile_guid)).map_or(100, |p| p.int("Browser Zoom"));
         let zoom = browser::zoom_step(current, dir, saved);
         if let Some(own) = self.divorce(pane) {
             self.store.set_session(&own, &[("Browser Zoom".to_string(), Some(toml::Value::Integer(zoom)))]);
+        }
+        if dir != 0
+            && save_browser_zoom_to_profile(
+                &mut self.store,
+                &profile_guid,
+                zoom,
+                self.globals.bool(super::fonts_ui::SIZE_CHANGES_AFFECT_PROFILE),
+            )
+        {
+            self.store.merge_sessions();
+            self.refresh_panes();
+            self.save_due = Some(Instant::now() + SAVE_DELAY);
         }
         if let Some(io) = self.panes.get_mut(&pane).and_then(|p| p.browser_io_mut()) {
             io.zoom = zoom as f64;
@@ -1973,9 +1987,63 @@ pub(super) fn restored_url(session: &toml::Value) -> Option<String> {
     browser::arrangement_url(session.get(browser::URL_KEY)?.as_str()?)
 }
 
+/// Token for asynchronous browser page snapshots used by Open Quickly and Control-Tab previews.
+pub(super) const PREVIEW_CAPTURE_TOKEN: u64 = 0x7E57_0003;
+
+/// Decodes a base64 PNG snapshot from `Event::ScriptDone` into `(width, height, rgba8)`.
+pub(super) fn decode_png_rgba(json: &Result<String, String>) -> Option<(u32, u32, Vec<u8>)> {
+    use base64::Engine as _;
+    let b64 = json.as_ref().ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    (w > 0 && h > 0).then(|| (w, h, img.into_raw()))
+}
+
+impl App {
+    fn preview_capture_done(&mut self, pane: PaneId, json: &Result<String, String>) {
+        self.clear_preview_capture_pending(pane);
+        let Some(img) = decode_png_rgba(json) else { return };
+        self.quickly_browser_snapshot_ready(pane, img.clone());
+        self.tab_switcher_browser_snapshot_ready(pane, img);
+    }
+
+    fn clear_preview_capture_pending(&mut self, pane: PaneId) {
+        if let Some(q) = self.open_quickly.as_mut() {
+            q.pending_browser.remove(&pane);
+        }
+        if let Some(ui) = self.tab_switcher.as_mut() {
+            ui.pending_browser.remove(&pane);
+        }
+    }
+
+    /// Triggers an async PNG snapshot on `pane` when its web view exists.
+    pub(super) fn request_browser_preview_png(&self, pane: PaneId) -> bool {
+        let Some(v) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) else {
+            return false;
+        };
+        v.capture_png(PREVIEW_CAPTURE_TOKEN);
+        true
+    }
+}
+
 /// Clears the check's `about:blank` from navigation history only on engines that run `Check::Reload`.
 pub(super) fn should_reset_history(history: &mut crate::browser_world::HistoryReset, caps: webhost::EngineCaps) -> bool {
     history.loaded() && caps.check_reload
+}
+
+/// Saves `zoom` to the shared browser profile behind `guid` when `SIZE_CHANGES_AFFECT_PROFILE` is on.
+pub(super) fn save_browser_zoom_to_profile(store: &mut crate::store::Store, guid: &str, zoom: i64, affect_profile: bool) -> bool {
+    if !affect_profile {
+        return false;
+    }
+    let shared = store.shared_guid(guid);
+    let Some(p) = store.get_mut(&shared) else { return false };
+    if !crate::browser::is_browser(&p.string(crate::session_profile::TYPE_KEY)) {
+        return false;
+    }
+    p.set("Browser Zoom", toml::Value::Integer(zoom));
+    true
 }
 
 #[cfg(test)]
@@ -2213,5 +2281,32 @@ mod tests {
         let nav = &p[p.find("Event::Navigated { ok, nav, .. } => {").unwrap()..p.find("Event::History { back, forward, .. } =>").unwrap()];
         assert!(nav.contains("should_reset_history(") && nav.contains("reset_navigation_history()"));
         assert!(!nav.contains("browser_devtools") && !nav.contains("RESET_HISTORY"));
+    }
+
+    #[test]
+    fn browser_zoom_saves_to_profile() {
+        let td = crate::test_tmp::TempDir::new("browser-zoom-profile");
+        let mut store = crate::store::Store::fresh(&td.file("profiles.toml"));
+        let mut bp = crate::profile::Profile::new("Web");
+        bp.set("Custom Command", toml::Value::String(crate::browser::BROWSER_VALUE.to_string()));
+        bp.set("Browser Zoom", toml::Value::Integer(100));
+        let shared = bp.guid();
+        store.profiles.push(bp);
+        let session = store.divorce(&shared);
+        // Saving with affect_profile=true updates the shared profile's Browser Zoom.
+        assert!(super::save_browser_zoom_to_profile(&mut store, &session, 125, true));
+        assert_eq!(store.get(&shared).unwrap().int("Browser Zoom"), 125);
+        // Saving with affect_profile=false leaves the shared profile unchanged.
+        assert!(!super::save_browser_zoom_to_profile(&mut store, &session, 150, false));
+        assert_eq!(store.get(&shared).unwrap().int("Browser Zoom"), 125);
+        // Non-browser profiles are untouched.
+        let term = store.default_guid.clone();
+        assert!(!super::save_browser_zoom_to_profile(&mut store, &term, 150, true));
+        // browser_zoom in browser_app.rs must invoke save_browser_zoom_to_profile when dir != 0.
+        let src = include_str!("browser_app.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        let f = &prod[prod.find("fn browser_zoom(").unwrap()..];
+        let f = &f[..f.find("\n    fn ").unwrap_or(f.len())];
+        assert!(f.contains("save_browser_zoom_to_profile") && f.contains("SIZE_CHANGES_AFFECT_PROFILE"));
     }
 }

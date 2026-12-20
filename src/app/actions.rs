@@ -237,8 +237,15 @@ impl App {
         let Some(p) = self.store.get(guid).cloned() else {
             return self.banners.set("action", format!("No profile with Guid {guid}."));
         };
-        // A new profile ends any session copy, as SetProfile does.
+        let own_name = self
+            .panes
+            .get(&id)
+            .and_then(|pane| crate::session_profile::has_name_of_its_own(&self.store, &pane.profile));
+        // A new profile ends any session copy, as SetProfile does, keeping only a custom session name.
         self.remarry(id, &p.guid());
+        if let Some(name) = own_name {
+            self.set_session_values(id, &[(crate::profile::NAME.to_string(), Some(toml::Value::String(name)))]);
+        }
     }
 
     /// Paste... (41) and Paste from Selection... (42) with their configuration, into `id`.
@@ -672,5 +679,35 @@ mod tests {
         assert_eq!(menu_item_parts("Paste\nEdit > Paste", false), ("Paste".to_string(), Some("Edit > Paste".to_string())));
         // Pointer bindings store the identifier first.
         assert_eq!(menu_item_parts("Edit > Paste\nPaste", true), ("Paste".to_string(), Some("Edit > Paste".to_string())));
+    }
+
+    #[test]
+    fn change_profile_renames_session() {
+        let td = crate::test_tmp::TempDir::new("change-profile-renames");
+        let mut store = crate::store::Store::fresh(&td.file("profiles.toml"));
+        let g1 = store.default_guid.clone();
+        let p2 = crate::profile::Profile::new("Work");
+        let _g2 = p2.guid();
+        store.profiles.push(p2);
+
+        // Undivorced session takes the new profile's name (no own name).
+        assert_eq!(crate::session_profile::has_name_of_its_own(&store, &g1), None);
+
+        // Divorced for an unrelated key keeps no name of its own -> renamed to target profile.
+        let div_font = store.divorce(&g1);
+        store.set_session(&div_font, &[("Normal Font".to_string(), Some(toml::Value::String("Monaco 13".into())))]);
+        assert_eq!(crate::session_profile::has_name_of_its_own(&store, &div_font), None);
+
+        // Divorced with a changed Name keeps its own name across profile switches.
+        let div_name = store.divorce(&g1);
+        store.set_session(&div_name, &[("Name".to_string(), Some(toml::Value::String("Custom Title".into())))]);
+        assert_eq!(crate::session_profile::has_name_of_its_own(&store, &div_name).as_deref(), Some("Custom Title"));
+
+        // set_profile_on must check has_name_of_its_own and restore any custom session name after remarry.
+        let src = include_str!("actions.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        let f = &prod[prod.find("pub(super) fn set_profile_on(").unwrap()..];
+        let f = &f[..f.find("\n    fn ").or_else(|| f.find("\n    pub(super) fn ")).unwrap_or(f.len())];
+        assert!(f.contains("has_name_of_its_own"));
     }
 }

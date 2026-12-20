@@ -27,6 +27,18 @@ pub fn divorce(shared: &Profile, new_guid: String) -> SessionProfile {
     SessionProfile { profile, overridden: BTreeSet::new() }
 }
 
+/// If `guid` is a divorced session copy whose Name differs from its original profile's Name,
+/// returns that custom session name.
+pub fn has_name_of_its_own(store: &crate::store::Store, guid: &str) -> Option<String> {
+    let s = store.sessions.iter().find(|s| s.profile.guid() == guid)?;
+    if !s.overridden.contains(crate::profile::NAME) {
+        return None;
+    }
+    let own = s.profile.name();
+    let orig = store.get(&s.original_guid()).map(Profile::name);
+    (orig.as_deref() != Some(own.as_str())).then_some(own)
+}
+
 /// The key that makes a profile a terminal's or a browser's.
 pub const TYPE_KEY: &str = "Custom Command";
 

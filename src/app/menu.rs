@@ -1146,6 +1146,15 @@ impl App {
                 if *selector == "toggleLocationLocked:" && crate::lock_location::refusal(crate::platform::window_place::session()).is_none() {
                     c.set_enabled(self.loc_lock.is_some() || self.location_can_lock());
                 }
+                if *selector == "showHideNotes:" {
+                    let (has_any, any_visible) = self.focused_id().and_then(|id| self.panes.get(&id)).map_or((false, false), |p| {
+                        let notes = &p.own().notes.by_id;
+                        (!notes.is_empty(), notes.values().any(|n| !n.hidden))
+                    });
+                    let (enabled, checked) = super::annotations_ui::show_annotations_state(has_any, any_visible);
+                    c.set_enabled(enabled);
+                    c.set_checked(checked);
+                }
             }
         }
         for item in menus::shown_items().filter(|i| matches!(i.selector.as_str(), "toggleMultiLinePasteWarning:" | "promptToConvertTabsToSpacesWhenPasting:")) {

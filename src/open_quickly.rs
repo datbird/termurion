@@ -74,11 +74,8 @@ pub fn matched(query: &str, doc: &str) -> Option<Vec<usize>> {
             best_len = Some(len);
             best_idxs = idxs.clone();
         }
-        if len == q.len() {
-            // `bestIndexes` (`M`): stops as soon as this candidate's range length equals the
-            // query length. That is one more than a truly compact span (which has length
-            // `q.len() - 1`), so this can and does stop before finding the smallest possible
-            // span; kept verbatim.
+        if len == q.len() - 1 {
+            // Stop only on a contiguous span (no gaps), which no later match can beat.
             break;
         }
         if !advance(&q, &posting, &mut idxs) {
@@ -134,17 +131,20 @@ pub fn quality(indexes: &[usize], doc_len: usize) -> f64 {
     }
     let first = indexes[0];
     let last = *indexes.last().unwrap();
-    if first == 0 && doc_len > 0 && last == doc_len - 1 {
-        1.0
-    } else if first == 0 {
-        0.9
-    } else {
-        let mut runs = 1usize;
-        for w in indexes.windows(2) {
-            if w[1] != w[0] + 1 {
-                runs += 1;
-            }
+    let mut runs = 1usize;
+    for w in indexes.windows(2) {
+        if w[1] != w[0] + 1 {
+            runs += 1;
         }
+    }
+    let gaps = runs - 1;
+    if first == 0 {
+        if gaps == 0 {
+            if doc_len > 0 && last == doc_len - 1 { 1.0 } else { 0.9 }
+        } else {
+            0.5 / (gaps as f64 + 0.5)
+        }
+    } else {
         0.5 / runs as f64
     }
 }
@@ -1191,7 +1191,7 @@ mod tests {
     #[test]
     fn scores_follow_iterm2() {
         assert_eq!(matched("abc", "axbxc"), Some(vec![0, 2, 4]));
-        assert!((quality(&[0, 2, 4], 5) - 1.0).abs() < 1e-9);
+        assert!((quality(&[0, 2, 4], 5) - 0.2).abs() < 1e-9);
 
         let idx = matched("ab", "abx").unwrap();
         assert_eq!(idx, vec![0, 1]);
@@ -1532,11 +1532,10 @@ mod tests {
 
     #[test]
     fn review_fixes_follow_iterm2() {
-        // 1. bestIndexes stops as soon as a candidate's range length equals the query length,
-        // even when a smaller span exists further on (kept verbatim).
+        // 1. bestIndexes finds the tightest (contiguous) match after an earlier gapped span.
         let idx = matched("ab", "axbab").unwrap();
-        assert_eq!(idx, vec![0, 2]);
-        assert!((quality(&idx, 5) - 0.9).abs() < 1e-9);
+        assert_eq!(idx, vec![3, 4]);
+        assert!((quality(&idx, 5) - 0.5).abs() < 1e-9);
 
         // 2. Case folding is one char to one char, so indexes stay valid even when a char's
         // lowercase form is not (e.g. '\u{130}' folds to one char here, not two).
@@ -1574,5 +1573,21 @@ mod tests {
         let mut total = 0.0;
         push_feature(&mut features, "Command", &[String::from("old"), String::from("new")], 0.8, 10.0, "", &mut total);
         assert_eq!(features[0].value, "new");
+    }
+
+    #[test]
+    fn open_quickly_prefers_the_tightest_match() {
+        assert_eq!(matched("ab", "axbab"), Some(vec![3, 4]));
+        assert_eq!(matched("abc", "a_b_c_abc"), Some(vec![6, 7, 8]));
+    }
+
+    #[test]
+    fn open_quickly_has_no_fake_exact_score() {
+        let idx = matched("abc", "axbxc").unwrap();
+        assert_eq!(idx, vec![0, 2, 4]);
+        let q = quality(&idx, 5);
+        assert!(q < 0.5, "scattered match across whole string must not get exact score 1.0, got {q}");
+        assert!((quality(&[0, 1, 2], 3) - 1.0).abs() < 1e-9);
+        assert!((quality(&[0, 1], 4) - 0.9).abs() < 1e-9);
     }
 }

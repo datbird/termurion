@@ -323,6 +323,11 @@ impl App {
     }
 }
 
+/// Enabled and checked state for `View > Show Annotations`.
+pub(super) fn show_annotations_state(has_any: bool, any_visible: bool) -> (bool, bool) {
+    (has_any, has_any && any_visible)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -335,5 +340,16 @@ mod tests {
         let reopen = &src[src.find("fn note_reopen(").unwrap()..];
         let reopen = &reopen[..reopen.find("\n    }\n").unwrap()];
         assert!(reopen.find("if self.gpu.is_none()").unwrap() < reopen.find("self.session_notes.reopen").unwrap());
+    }
+
+    #[test]
+    fn show_annotations_state_follows_annotations() {
+        assert_eq!(super::show_annotations_state(false, false), (false, false));
+        assert_eq!(super::show_annotations_state(true, false), (true, false));
+        assert_eq!(super::show_annotations_state(true, true), (true, true));
+        assert_eq!(super::show_annotations_state(false, true), (false, false));
+
+        let menu = include_str!("menu.rs");
+        assert!(menu.contains("\"showHideNotes:\"") && menu.contains("show_annotations_state"));
     }
 }

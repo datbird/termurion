@@ -292,8 +292,15 @@ impl App {
                     Ok(p) => p,
                     Err(e) => return failed(&e),
                 };
+                let carries_status = !parsed.pairs.is_empty()
+                    || parsed.expires_on.is_some()
+                    || parsed.fallback.is_some()
+                    || parsed.background_tasks.is_some()
+                    || parsed.progress.is_some()
+                    || parsed.turn_open.is_some()
+                    || parsed.required_turn_open.is_some();
                 let mut took_progress = false;
-                if let Some(p) = self.panes.get_mut(&pane) {
+                if carries_status && let Some(p) = self.panes.get_mut(&pane) {
                     let update = crate::tabstatus::Update {
                         pairs: parsed.pairs,
                         expires_on: parsed.expires_on,
@@ -314,8 +321,13 @@ impl App {
                 if took_progress {
                     self.take_requests();
                 }
-                self.tools_changed();
-                self.redraw();
+                if parsed.tree_changed {
+                    self.member_reported_tree_change(pane);
+                }
+                if carries_status {
+                    self.tools_changed();
+                    self.redraw();
+                }
                 HostOutcome::Done(Value::Null)
             }
             "set_agent_conversation" => {

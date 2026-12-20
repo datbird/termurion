@@ -550,4 +550,27 @@ mod tests {
         assert_eq!(preview_text(0x10FFFF, i64::MAX).chars().count(), 1);
         assert_eq!(row_range_text(&entry(0x41, 26, Some(0x10000), "A", None)), "U+10000 to U+10019");
     }
+
+    #[test]
+    fn special_font_sizes_clamp_2_to_200() {
+        let base = Config::with_entries(vec![Entry {
+            start: 0xE000,
+            count: 16,
+            destination: None,
+            font_name: "Consolas".into(),
+            point_size: Some(12.0),
+        }]);
+        let small = base.grown(-100.0);
+        let small_sz = small.entries[0].point_size.unwrap();
+        assert!((2.0..=200.0).contains(&small_sz) && small_sz >= MIN_POINT_SIZE, "got {small_sz}");
+
+        let large = base.grown(500.0);
+        let large_sz = large.entries[0].point_size.unwrap();
+        assert!((2.0..=200.0).contains(&large_sz) && large_sz <= MAX_POINT_SIZE, "got {large_sz}");
+
+        let out_small = Config::parse(&grown_value(&base.string(), -50.0)).unwrap();
+        assert!((2.0..=200.0).contains(&out_small.entries[0].point_size.unwrap()));
+        let out_large = Config::parse(&grown_value(&base.string(), 300.0)).unwrap();
+        assert!((2.0..=200.0).contains(&out_large.entries[0].point_size.unwrap()));
+    }
 }

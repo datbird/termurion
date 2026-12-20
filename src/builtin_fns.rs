@@ -83,8 +83,9 @@ static CATALOG: [Builtin; 40] = [
             ("turn_open", Ty::Num),
             ("if_turn_open", Ty::Num),
             ("agent", Ty::Str),
+            ("tree_changed", Ty::Num),
         ],
-        &["status", "text_color", "dot_color", "detail", "background_tasks", "progress", "expires_on", "then_status", "then_text_color", "then_dot_color", "then_detail", "turn_open", "if_turn_open", "agent"],
+        &["status", "text_color", "dot_color", "detail", "background_tasks", "progress", "expires_on", "then_status", "then_text_color", "then_dot_color", "then_detail", "turn_open", "if_turn_open", "agent", "tree_changed"],
         &[("session_id", "id")],
         Some("[set_status]"),
     ),
@@ -570,6 +571,7 @@ pub struct ParsedSetStatus {
     pub turn_open: Option<Option<bool>>,
     pub required_turn_open: Option<bool>,
     pub agent: Option<String>,
+    pub tree_changed: bool,
 }
 
 fn populate_status_pairs(
@@ -634,7 +636,8 @@ pub fn parse_set_status(args: &BTreeMap<String, Value>) -> Result<ParsedSetStatu
     });
     let required_turn_open = args.get("if_turn_open").and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
     let agent = args.get("agent").and_then(Value::as_str).map(str::to_string);
-    Ok(ParsedSetStatus { pairs, expires_on, fallback, background_tasks, progress, turn_open, required_turn_open, agent })
+    let tree_changed = args.get("tree_changed").is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0)));
+    Ok(ParsedSetStatus { pairs, expires_on, fallback, background_tasks, progress, turn_open, required_turn_open, agent, tree_changed })
 }
 
 pub const WORKGROUP_MEMBER_MISSING_ARGUMENT: &str = "Missing required argument";

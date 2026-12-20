@@ -421,6 +421,9 @@ pub(super) struct TabSwitcherUi {
     preview: Option<PreviewWindow>,
     /// Captured multi-pane tab thumbnails cached by `tab_id` for the lifetime of this switcher session.
     thumbs: HashMap<u64, (u32, u32, Vec<u8>)>,
+    /// Captured browser pane web snapshots cached by `PaneId` for tab compositing.
+    browser_shots: HashMap<PaneId, (u32, u32, Vec<u8>)>,
+    pub(super) pending_browser: std::collections::HashSet<PaneId>,
     /// True while closing a tab from inside the switcher so selecting its neighbor keeps the switcher open.
     removing_tab: bool,
 }
@@ -465,6 +468,8 @@ impl App {
             window: None,
             preview: None,
             thumbs: HashMap::new(),
+            browser_shots: HashMap::new(),
+            pending_browser: std::collections::HashSet::new(),
             removing_tab: false,
         });
         true
@@ -754,12 +759,47 @@ impl App {
         if let Some((w, h, _)) = self.tab_switcher.as_ref().and_then(|ui| ui.thumbs.get(&tab_id)) {
             return Some((*w, *h));
         }
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id).cloned() {
+            for pane in tab.layout.panes() {
+                if self.is_browser_pane(pane) {
+                    let need = self.tab_switcher.as_ref().is_some_and(|ui| {
+                        !ui.browser_shots.contains_key(&pane) && !ui.pending_browser.contains(&pane)
+                    });
+                    if need && self.request_browser_preview_png(pane)
+                        && let Some(ui) = self.tab_switcher.as_mut()
+                    {
+                        ui.pending_browser.insert(pane);
+                    }
+                }
+            }
+        }
         let shot = self.capture_tab_thumbnail(tab_id)?;
         let size = (shot.0, shot.1);
         if let Some(ui) = self.tab_switcher.as_mut() {
             ui.thumbs.insert(tab_id, shot);
         }
         Some(size)
+    }
+
+    pub(super) fn tab_switcher_browser_snapshot_ready(&mut self, pane: PaneId, img: (u32, u32, Vec<u8>)) {
+        let refresh = {
+            let Some(ui) = self.tab_switcher.as_mut() else { return };
+            ui.browser_shots.insert(pane, img);
+            let affected: Vec<u64> = self
+                .tabs
+                .iter()
+                .filter(|t| t.layout.panes().contains(&pane))
+                .map(|t| t.id)
+                .collect();
+            for tid in &affected {
+                ui.thumbs.remove(tid);
+            }
+            ui.switcher.is_visible() && ui.switcher.highlighted_id().is_some_and(|id| affected.contains(&id))
+        };
+        if refresh {
+            self.update_tab_switcher_preview();
+            self.invalidate_for_tab_switcher();
+        }
     }
 
     fn capture_tab_thumbnail(&mut self, tab_id: u64) -> Option<(u32, u32, Vec<u8>)> {
@@ -808,7 +848,15 @@ impl App {
             scene::dividers(&mut frame, &tab.layout.dividers(local_area, self.gap()), self.divider_color());
         }
         let gpu = self.gpu.as_mut()?;
-        let px = gpu.win.capture(&frame, None, w, h).ok()?;
+        let mut px = gpu.win.capture(&frame, None, w, h).ok()?;
+        for (pane_id, raw_rect) in &visible {
+            if self.is_browser_pane(*pane_id)
+                && let Some((sw, sh, srgba)) = self.tab_switcher.as_ref().and_then(|ui| ui.browser_shots.get(pane_id))
+            {
+                let rect = Rect { x: raw_rect.x - area.x, y: raw_rect.y - area.y, ..*raw_rect };
+                blit_rgba_scaled(&mut px, w, h, (*sw, *sh, srgba), rect);
+            }
+        }
         Some((w, h, px))
     }
 
@@ -1041,6 +1089,32 @@ impl App {
     }
 }
 
+fn blit_rgba_scaled(dst: &mut [u8], dst_w: u32, dst_h: u32, src: (u32, u32, &[u8]), rect: Rect) {
+    let (sw, sh, srgba) = src;
+    if sw == 0 || sh == 0 || dst_w == 0 || dst_h == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let rx0 = rect.x.round().max(0.0) as i32;
+    let ry0 = rect.y.round().max(0.0) as i32;
+    let rx1 = (rect.x + rect.w).round().min(dst_w as f32) as i32;
+    let ry1 = (rect.y + rect.h).round().min(dst_h as f32) as i32;
+    let rw = (rect.w.round() as i32).max(1);
+    let rh = (rect.h.round() as i32).max(1);
+    let orig_x = rect.x.round() as i32;
+    let orig_y = rect.y.round() as i32;
+    for dy in ry0..ry1 {
+        let sy = (((dy - orig_y).max(0) as u64 * u64::from(sh)) / rh as u64).min(u64::from(sh - 1)) as usize;
+        for dx in rx0..rx1 {
+            let sx = (((dx - orig_x).max(0) as u64 * u64::from(sw)) / rw as u64).min(u64::from(sw - 1)) as usize;
+            let si = (sy * sw as usize + sx) * 4;
+            let di = (dy as usize * dst_w as usize + dx as usize) * 4;
+            if si + 4 <= srgba.len() && di + 4 <= dst.len() {
+                dst[di..di + 4].copy_from_slice(&srgba[si..si + 4]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1065,5 +1139,22 @@ mod tests {
         let src = include_str!("tab_switcher_ui.rs").split("#[cfg(test)]").next().unwrap();
         assert!(src.contains("g.scene.invalidate()"));
         assert!(include_str!("requests_ui.rs").contains("previewed: self.tab_switcher_previewed_tab() == Some(t.id)"));
+    }
+
+    #[test]
+    fn browser_snapshot_composites_into_tab_preview() {
+        use base64::Engine as _;
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([42, 84, 126, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let (sw, sh, srgba) = super::super::browser_app::decode_png_rgba(&Ok(b64)).unwrap();
+        assert_eq!((sw, sh), (2, 2));
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        super::blit_rgba_scaled(&mut dst, 4, 4, (sw, sh, &srgba), super::Rect { x: 1.0, y: 1.0, w: 2.0, h: 2.0 });
+        assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&dst[(1 * 4 + 1) * 4..(1 * 4 + 1) * 4 + 4], &[42, 84, 126, 255]);
+        assert_eq!(&dst[(2 * 4 + 2) * 4..(2 * 4 + 2) * 4 + 4], &[42, 84, 126, 255]);
+        assert_eq!(&dst[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4], &[0, 0, 0, 0]);
     }
 }

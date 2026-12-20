@@ -8462,4 +8462,40 @@ mod tests {
         let reply = s.feed(b"\x1b[16t");
         assert_eq!(reply, b"\x1b[6;32;16t");
     }
+
+    #[test]
+    fn color_preset_reset_keeps_light_dark_toggle() {
+        let ask = |s: &mut Screen, code: u8| String::from_utf8(s.feed(format!("\x1b]{code};?\x07").as_bytes())).unwrap();
+        let hex = |c: Rgb| format!("rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}", c.r, c.g, c.b);
+        let mut profile = crate::profile::Profile::new("t");
+        profile.set("Use Separate Colors for Light and Dark Mode", toml::Value::Boolean(true));
+        let light_bg = Rgb { r: 240, g: 240, b: 240 };
+        let dark_bg = Rgb { r: 12, g: 14, b: 16 };
+        let rgb_val = |c: Rgb| crate::profile::color_value(c);
+        profile.set("Background Color (Light)", rgb_val(light_bg));
+        profile.set("Background Color (Dark)", rgb_val(dark_bg));
+        let mut s = Screen::new(20, 4);
+        s.set_palette(crate::palette::Palette::from_profile(&profile, true));
+        let (_, preset) = crate::color_presets::built_in().iter().find(|(n, _)| n == "Solarized Light").unwrap();
+        s.apply_escape_preset(preset);
+        s.program_ended();
+        s.set_palette(crate::palette::Palette::from_profile(&profile, true));
+        assert!(profile.bool("Use Separate Colors for Light and Dark Mode"));
+        assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(dark_bg)));
+        // Switching appearance to light reads the Light color without dropping the toggle.
+        s.feed(b"\x1b]11;rgb:2222/3333/4444\x07");
+        s.set_palette(crate::palette::Palette::from_profile(&profile, false));
+        s.feed(b"\x1b]111\x07");
+        assert!(profile.bool("Use Separate Colors for Light and Dark Mode"));
+        assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(light_bg)));
+        // Toggling Use Separate Colors off after a program change stays off on reset.
+        s.feed(b"\x1b]11;rgb:1111/2222/3333\x07");
+        profile.set("Use Separate Colors for Light and Dark Mode", toml::Value::Boolean(false));
+        let single_bg = Rgb { r: 5, g: 6, b: 7 };
+        profile.set("Background Color", rgb_val(single_bg));
+        s.set_palette(crate::palette::Palette::from_profile(&profile, true));
+        s.feed(b"\x1b]111\x07");
+        assert!(!profile.bool("Use Separate Colors for Light and Dark Mode"));
+        assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(single_bg)));
+    }
 }

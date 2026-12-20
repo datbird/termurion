@@ -466,16 +466,24 @@ pub fn state_word(status: Option<&str>) -> &'static str {
     }
 }
 
-/// `WPP:216-230`: the main session went from working to idle, its toggle is on and exactly one review
+/// Whether a status transition is the end of a turn (`working` or `background` -> `done` or `idle`).
+/// Turns ending in `error` or `done` -> `idle` dismissals do not fire.
+pub fn is_finished_turn_edge(prev: Option<&str>, now: &str) -> bool {
+    let prev_active = prev.is_some_and(|p| p.eq_ignore_ascii_case("working") || p.eq_ignore_ascii_case("background"));
+    let now_finished = now.eq_ignore_ascii_case("done") || now.eq_ignore_ascii_case("idle");
+    prev_active && now_finished
+}
+
+/// `WPP:216-230`: the main session finished a turn, its toggle is on and exactly one review
 /// session exists.
 pub fn should_auto_request(prev: Option<&str>, now: &str, toggle: bool, review_sessions: usize) -> bool {
-    prev == Some("working") && now == "idle" && toggle && review_sessions == 1
+    is_finished_turn_edge(prev, now) && toggle && review_sessions == 1
 }
 
 /// `WPP:261-300`: the text to send to the main session, or None. `clippings` are each clipping as it is
 /// sent (`clippings::format`'s form); `separator` is the Vim-syntax clipping separator.
 pub fn clippings_to_send(prev: Option<&str>, now: &str, mode: Mode, toggle: bool, main_busy: bool, clippings: &[String], separator: &str) -> Option<String> {
-    if prev != Some("working") || now != "idle" || mode != Mode::CodeReview || !toggle || main_busy {
+    if !is_finished_turn_edge(prev, now) || mode != Mode::CodeReview || !toggle || main_busy {
         return None;
     }
     let text = clippings.join(&crate::keyaction::expand(separator, crate::keyaction::Escaping::Vim));
@@ -1106,5 +1114,21 @@ mod tests {
         set_default_model_for_new_workgroups(&mut g, "default");
         assert!(g.raw("WorkgroupCodeReviewDefaultModel").is_none(), "clearing back to default removes the stored key");
         assert_eq!(default_model_for_new_workgroups(&g), "default");
+    }
+
+    #[test]
+    fn workgroup_error_stops_auto_review_and_send() {
+        let clips = vec!["review item".to_string()];
+        // Error state never triggers auto-request or auto-send.
+        assert!(!should_auto_request(Some("working"), "error", true, 1));
+        assert_eq!(clippings_to_send(Some("working"), "error", Mode::CodeReview, true, false, &clips, "\\n"), None);
+        // Done -> Idle is a no-op (only active -> finished edge counts).
+        assert!(!should_auto_request(Some("done"), "idle", true, 1));
+        assert_eq!(clippings_to_send(Some("done"), "idle", Mode::CodeReview, true, false, &clips, "\\n"), None);
+        // Active (working/background) -> Finished (done/idle) triggers both.
+        assert!(should_auto_request(Some("working"), "done", true, 1));
+        assert!(should_auto_request(Some("background"), "idle", true, 1));
+        assert_eq!(clippings_to_send(Some("working"), "done", Mode::CodeReview, true, false, &clips, "\\n").as_deref(), Some("review item"));
+        assert_eq!(clippings_to_send(Some("background"), "idle", Mode::CodeReview, true, false, &clips, "\\n").as_deref(), Some("review item"));
     }
 }

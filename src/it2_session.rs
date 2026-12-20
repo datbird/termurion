@@ -751,11 +751,29 @@ struct Lazy {
     client: Option<Result<crate::api_client::Client, String>>,
 }
 
+static ENV_COOKIE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Lazy {
     fn client(&mut self) -> Result<&mut crate::api_client::Client, String> {
-        let (cookie, key) = (self.cookie.as_deref(), self.key.as_deref());
-        let c = self.client.get_or_insert_with(|| crate::api_client::Client::connect(cookie, key, "it2", std::time::Duration::from_secs(5)));
-        c.as_mut().map_err(|e| e.clone())
+        if self.client.is_none() {
+            let (cookie, key) = if ENV_COOKIE_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                (None, None)
+            } else {
+                (self.cookie.as_deref(), self.key.as_deref())
+            };
+            match crate::api_client::Client::connect_retrying_cookie(cookie, key, "it2", std::time::Duration::from_secs(5)) {
+                Ok((client, dropped)) => {
+                    if dropped {
+                        self.cookie = None;
+                        self.key = None;
+                        ENV_COOKIE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.client = Some(Ok(client));
+                }
+                Err(e) => self.client = Some(Err(e)),
+            }
+        }
+        self.client.as_mut().unwrap().as_mut().map_err(|e| e.clone())
     }
 }
 

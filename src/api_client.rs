@@ -60,34 +60,54 @@ pub fn resolve_suite_port() -> Result<u16, String> {
     resolve_suite_port_in(&crate::platform::paths::local_dir(), crate::suite::env_port())
 }
 
+enum ConnectErr {
+    Refused,
+    Other(String),
+}
+
+impl ConnectErr {
+    fn into_message(self) -> String {
+        match self {
+            ConnectErr::Refused => "Termurion did not accept the connection".to_string(),
+            ConnectErr::Other(e) => e,
+        }
+    }
+}
+
 impl Client {
     /// Connects over the platform's private Unix socket when available, falling back to 127.0.0.1
     /// then [::1] on the API port only when the Unix socket is absent or refused (`ENOENT` /
     /// `ECONNREFUSED`). A single deadline bounds the full fallback sequence, and any post-connect
     /// refusal or timeout returns immediately without falling back.
     pub fn connect(cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
+        Self::connect_target(cookie, key, advisory, timeout, false).map(|(c, _)| c)
+    }
+
+    /// Like `connect`, but retries once without cookie/key if the server refuses a presented cookie.
+    /// Returns `(client, refused_cookie)`.
+    pub fn connect_retrying_cookie(cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<(Client, bool), String> {
+        Self::connect_target(cookie, key, advisory, timeout, true)
+    }
+
+    fn connect_target(cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration, retry_refused_cookie: bool) -> Result<(Client, bool), String> {
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
         let unix = crate::platform::ipc::api_socket_path();
         if crate::suite::active().is_some() {
-            let deadline = std::time::Instant::now() + timeout;
-            if let Some(sock) = unix.as_deref() {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    return Err("timed out".to_string());
-                }
-                match crate::platform::ipc::connect_api_unix(sock, left) {
-                    Ok(stream) => return Self::handshake_with_deadline(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline),
-                    Err(crate::platform::ipc::UnixConnectError::Absent(_)) => {}
-                    Err(crate::platform::ipc::UnixConnectError::Failed(e)) => return Err(e),
-                }
-            }
             let port = resolve_suite_port()?;
             let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
-            return Self::connect_with(None, &addrs, cookie, key, advisory, deadline.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(1)));
+            return if retry_refused_cookie {
+                Self::connect_retrying_refused_cookie(unix.as_deref(), &addrs, cookie, key, advisory, timeout)
+            } else {
+                Self::connect_with(unix.as_deref(), &addrs, cookie, key, advisory, timeout).map(|c| (c, false))
+            };
         }
         let port = crate::api_http::PORT;
         let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
-        Self::connect_with(unix.as_deref(), &addrs, cookie, key, advisory, timeout)
+        if retry_refused_cookie {
+            Self::connect_retrying_refused_cookie(unix.as_deref(), &addrs, cookie, key, advisory, timeout)
+        } else {
+            Self::connect_with(unix.as_deref(), &addrs, cookie, key, advisory, timeout).map(|c| (c, false))
+        }
     }
 
     pub fn connect_with(
@@ -98,28 +118,39 @@ impl Client {
         advisory: &str,
         timeout: std::time::Duration,
     ) -> Result<Client, String> {
+        Self::connect_with_inner(unix_path, tcp_addrs, cookie, key, advisory, timeout).map_err(ConnectErr::into_message)
+    }
+
+    fn connect_with_inner(
+        unix_path: Option<&std::path::Path>,
+        tcp_addrs: &[std::net::SocketAddr],
+        cookie: Option<&str>,
+        key: Option<&str>,
+        advisory: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Client, ConnectErr> {
         use crate::platform::ipc::UnixConnectError;
         let deadline = std::time::Instant::now() + timeout;
         let mut last_err: Option<String> = None;
         if let Some(sock) = unix_path {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Err("timed out".to_string());
+                return Err(ConnectErr::Other("timed out".to_string()));
             }
             match crate::platform::ipc::connect_api_unix(sock, left) {
-                Ok(stream) => return Self::handshake_with_deadline(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline),
+                Ok(stream) => return Self::handshake_with_deadline_inner(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline),
                 Err(UnixConnectError::Absent(e)) => last_err = Some(e),
-                Err(UnixConnectError::Failed(e)) => return Err(e),
+                Err(UnixConnectError::Failed(e)) => return Err(ConnectErr::Other(e)),
             }
         }
         for &addr in tcp_addrs {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return Err(last_err.unwrap_or_else(|| "timed out".to_string()));
+                return Err(ConnectErr::Other(last_err.unwrap_or_else(|| "timed out".to_string())));
             }
             match std::net::TcpStream::connect_timeout(&addr, left) {
                 Ok(stream) => {
-                    return Self::handshake_with_deadline(
+                    return Self::handshake_with_deadline_inner(
                         crate::platform::ipc::ApiStream::from(stream),
                         &format!("ws://{addr}/"),
                         cookie,
@@ -132,13 +163,34 @@ impl Client {
                 Err(e) => last_err = Some(format!("could not connect: {e}")),
             }
         }
-        Err(last_err.unwrap_or_else(|| "could not connect".to_string()))
+        Err(ConnectErr::Other(last_err.unwrap_or_else(|| "could not connect".to_string())))
     }
 
     pub fn connect_unix(path: &std::path::Path, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
         let deadline = std::time::Instant::now() + timeout;
         let stream = crate::platform::ipc::connect_api_unix(path, timeout).map_err(crate::platform::ipc::UnixConnectError::into_message)?;
         Self::handshake_with_deadline(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline)
+    }
+
+    /// Connects with `cookie`/`key`, retrying once without cookie/key if the server refuses a presented cookie.
+    /// Returns `(client, drop_env_cookie)`.
+    pub fn connect_retrying_refused_cookie(
+        unix_path: Option<&std::path::Path>,
+        tcp_addrs: &[std::net::SocketAddr],
+        cookie: Option<&str>,
+        key: Option<&str>,
+        advisory: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(Client, bool), String> {
+        match Self::connect_with_inner(unix_path, tcp_addrs, cookie, key, advisory, timeout) {
+            Ok(c) => Ok((c, false)),
+            Err(ConnectErr::Refused) if cookie.is_some() => {
+                let c = Self::connect_with_inner(unix_path, tcp_addrs, None, None, advisory, timeout)
+                    .map_err(ConnectErr::into_message)?;
+                Ok((c, true))
+            }
+            Err(e) => Err(e.into_message()),
+        }
     }
 
     pub fn connect_to(addr: std::net::SocketAddr, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
@@ -156,25 +208,44 @@ impl Client {
         timeout: std::time::Duration,
         deadline: std::time::Instant,
     ) -> Result<Client, String> {
+        Self::handshake_with_deadline_inner(stream, url, cookie, key, advisory, timeout, deadline).map_err(ConnectErr::into_message)
+    }
+
+    fn handshake_with_deadline_inner(
+        stream: crate::platform::ipc::ApiStream,
+        url: &str,
+        cookie: Option<&str>,
+        key: Option<&str>,
+        advisory: &str,
+        timeout: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Client, ConnectErr> {
         use tungstenite::client::IntoClientRequest;
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            return Err("timed out".to_string());
+            return Err(ConnectErr::Other("timed out".to_string()));
         }
-        stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
-        stream.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
-        let mut req = url.into_client_request().map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(left)).map_err(|e| ConnectErr::Other(e.to_string()))?;
+        stream.set_write_timeout(Some(left)).map_err(|e| ConnectErr::Other(e.to_string()))?;
+        let mut req = url.into_client_request().map_err(|e| ConnectErr::Other(e.to_string()))?;
         for (k, v) in request_headers("localhost", cookie, key, advisory) {
-            let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes()).map_err(|e| e.to_string())?;
-            let mut value = tungstenite::http::HeaderValue::from_str(&v).map_err(|_| "a header value is not valid".to_string())?;
+            let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes()).map_err(|e| ConnectErr::Other(e.to_string()))?;
+            let mut value = tungstenite::http::HeaderValue::from_str(&v).map_err(|_| ConnectErr::Other("a header value is not valid".to_string()))?;
             if k == "x-iterm2-cookie" || k == "x-iterm2-key" {
                 value.set_sensitive(true);
             }
             req.headers_mut().insert(name, value);
         }
         // The server answers the upgrade only after the app's verdict; the read timeout bounds that wait.
-        let (ws, _) = tungstenite::client::client(req, stream).map_err(|_| "Termurion did not accept the connection".to_string())?;
-        Ok(Client { ws, timeout, next_id: 1 })
+        match tungstenite::client::client(req, stream) {
+            Ok((ws, _)) => Ok(Client { ws, timeout, next_id: 1 }),
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)))
+                if resp.status() == tungstenite::http::StatusCode::UNAUTHORIZED =>
+            {
+                Err(ConnectErr::Refused)
+            }
+            Err(_) => Err(ConnectErr::Other("Termurion did not accept the connection".to_string())),
+        }
     }
 }
 
@@ -420,5 +491,42 @@ mod tests {
             std::os::unix::fs::symlink(&real, &port_path).unwrap();
             assert!(resolve_suite_port_in(td.path(), None).is_err());
         }
+    }
+
+    #[test]
+    fn it2_retries_without_a_refused_cookie() {
+        let s = server();
+        let addr = s.addrs()[0];
+
+        // 1. Stale cookie is refused on first attempt -> retries without cookie and connects.
+        let h = std::thread::spawn(move || Client::connect_retrying_refused_cookie(None, &[addr], Some("stale"), Some("k"), "it2", Duration::from_secs(3)));
+        match next(&s) {
+            Event::Pending(p) => {
+                assert_eq!(p.upgrade.key, "k");
+                s.verdict(p.conn, false);
+            }
+            e => panic!("expected first Pending, got {e:?}"),
+        }
+        match next(&s) {
+            Event::Pending(p) => {
+                assert_eq!(p.upgrade.cookie, None, "retry must omit the refused cookie");
+                assert_ne!(p.upgrade.key, "k", "retry must omit the refused key");
+                s.verdict(p.conn, true);
+            }
+            e => panic!("expected retry Pending, got {e:?}"),
+        }
+        let (_client, dropped) = h.join().unwrap().unwrap();
+        assert!(dropped, "caller learns the env cookie was refused");
+
+        // 2. Refusal when no cookie was presented must NOT retry.
+        let h2 = std::thread::spawn(move || Client::connect_retrying_refused_cookie(None, &[addr], None, None, "it2", Duration::from_secs(3)).map(|_| ()));
+        match next(&s) {
+            Event::Pending(p) => s.verdict(p.conn, false),
+            e => panic!("expected Pending, got {e:?}"),
+        }
+        assert!(h2.join().unwrap().is_err());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(s.try_event().is_none(), "must not retry when no cookie was sent");
+        s.stop();
     }
 }

@@ -22,6 +22,14 @@ pub enum Format {
     Rtf,
 }
 
+/// Returns the local directory to remember for a save panel path, or None for remote saves.
+pub fn directory_to_remember(local: bool, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !local {
+        return None;
+    }
+    path.parent().map(std::path::Path::to_path_buf)
+}
+
 /// What the person chose.
 #[derive(Debug)]
 pub struct Picked {
@@ -221,5 +229,13 @@ mod tests {
     fn the_check_box_and_its_key_are_iterms() {
         assert_eq!(INCLUDE_TIMESTAMPS, "Include timestamps");
         assert_eq!(TIMESTAMPS_KEY, "NoSyncSaveWithTimestamps");
+    }
+
+    #[test]
+    fn save_panel_remembers_local_folders_only() {
+        let local = std::path::Path::new("/tmp/termurion-save-test/out.txt");
+        let remote = std::path::Path::new("/remote/host/out.txt");
+        assert_eq!(directory_to_remember(true, local), Some(std::path::PathBuf::from("/tmp/termurion-save-test")));
+        assert_eq!(directory_to_remember(false, remote), None);
     }
 }

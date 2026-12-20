@@ -820,7 +820,7 @@ impl App {
         }
         for (pane, before, after) in changes {
             let Some(instance) = self.panes.get(pane).and_then(|p| p.workgroup.clone()) else { continue };
-            let (prev, now) = (before.as_deref().map(|s| cr::state_word(Some(s))), cr::state_word(after.as_deref()));
+            let (prev, now) = (before.as_deref(), after.as_deref().unwrap_or(""));
             let Some(inst) = self.workgroups.get(&instance) else { continue };
             let reviews = inst.workgroup.sessions.iter().filter(|s| s.mode == Mode::CodeReview).count();
             let mode = inst.config_of(*pane).map(str::to_string).or_else(|| inst.non_peers.iter().find(|(_, p)| p == pane).map(|(c, _)| c.clone())).and_then(|c| inst.workgroup.session(&c)).map(|s| s.mode);

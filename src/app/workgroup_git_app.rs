@@ -40,6 +40,12 @@ pub(super) struct GitSide {
     /// The worker's verdict for the directory it polled (the vet and the git): the only thing a launch
     /// takes, so the UI thread never vets or searches. Forgotten when the directory changes.
     pub launch: Option<(String, gs::Launch)>,
+    /// Last time an agent in any member reported a tool call that may have changed files (`2d81857ec`).
+    pub last_tree_change_report: Option<Instant>,
+    /// Last time the leader's own agent reported a tree change while working (`2d81857ec`).
+    pub leader_last_tree_change_report: Option<Instant>,
+    /// Whether the next queued repoll must invalidate the git worker cache first.
+    pub invalidate_next_poll: bool,
 }
 
 impl GitSide {
@@ -59,6 +65,9 @@ impl GitSide {
                 pending: BTreeMap::new(),
                 fresh: false,
                 launch: None,
+                last_tree_change_report: None,
+                leader_last_tree_change_report: None,
+                invalidate_next_poll: false,
             }
         })
     }
@@ -167,16 +176,23 @@ impl App {
         let awaiting_changes = !git.pending.is_empty();
         let has_in_flight_poll = git.poller.has_poll_in_flight(now);
         let leader = inst.leader;
+        let leader_working = self
+            .panes
+            .get(&leader)
+            .is_some_and(|p| crate::session_state::reported_state(&p.own().tab_status) == crate::session_state::State::Working);
         let last_user_input = self.panes.get(&leader).and_then(|p| p.last_newline);
         let last_output = self.activity.get(&leader).and_then(|a| a.last_output());
         WorkgroupGitPollInputs {
             has_visible_member,
             awaiting_changes,
             has_in_flight_poll,
+            leader_working,
             now,
             last_poll: git.poller.last_poll,
             last_user_input,
             last_output,
+            last_tree_change_report: git.last_tree_change_report,
+            leader_last_tree_change_report: git.leader_last_tree_change_report,
         }
     }
 
@@ -274,7 +290,12 @@ impl App {
         }
         self.fire_deferred(id);
         if repoll {
-            self.start_workgroup_poll(id, path.to_string(), base, remote, None, now);
+            let inv = self
+                .workgroups
+                .get_mut(id)
+                .and_then(|i| i.git.as_mut())
+                .and_then(|g| std::mem::take(&mut g.invalidate_next_poll).then(|| path.to_string()));
+            self.start_workgroup_poll(id, path.to_string(), base, remote, inv, now);
         }
         changed
     }
@@ -317,9 +338,13 @@ impl App {
             let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
             let base = Self::base_of(inst);
             let Some(git) = inst.git.as_ref() else { continue };
-            let inputs = self.workgroup_poll_inputs(inst, git, now);
+            let mut inputs = self.workgroup_poll_inputs(inst, git, now);
             let dir_changed = git.poller.directory != dir;
             let Some(git_mut) = self.workgroups.get_mut(&id).and_then(|i| i.git.as_mut()) else { continue };
+            if !inputs.leader_working {
+                git_mut.leader_last_tree_change_report = None;
+                inputs.leader_last_tree_change_report = None;
+            }
             let mut inv = None;
             if dir_changed {
                 let polls = git_mut.poller.set_directory(dir.clone(), &gate, now);
@@ -344,9 +369,59 @@ impl App {
                     due = [due, Some(now + delay)].into_iter().flatten().min();
                 }
             }
-            self.fire_deferred(&id);
+        self.fire_deferred(&id);
         }
         due
+    }
+
+    /// Invalidates cached git state and bumps polling when an agent tool call reports tree changes (`2d81857ec`).
+    pub(super) fn member_reported_tree_change(&mut self, pane: PaneId) {
+        let Some((instance, is_leader)) = self.workgroup_of(pane).map(|i| (i.id.clone(), i.leader == pane)) else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(inst) = self.workgroups.get(&instance) else { return };
+        let has_visible = inst.members().into_iter().any(|p| self.member_visible(p));
+        let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let base = Self::base_of(inst);
+        let Some(git) = self.workgroups.get_mut(&instance).and_then(|i| i.git.as_mut()) else {
+            return;
+        };
+        git.last_tree_change_report = Some(now);
+        if is_leader {
+            git.leader_last_tree_change_report = Some(now);
+        }
+        if !has_visible {
+            return;
+        }
+        if git.poller.has_poll_in_flight(now) {
+            git.poller.note_poll_needed_when_done();
+            git.invalidate_next_poll = true;
+            return;
+        }
+        if let Some(path) = dir {
+            self.start_workgroup_poll(&instance, path.clone(), base, remote, Some(path), now);
+        }
+    }
+
+    /// Fires any deferred Diff launch on swap-in, then polls git right away if on screen (`0170b6983`).
+    pub(super) fn peer_did_swap_in(&mut self, instance: &str, pane: PaneId) {
+        let started_before = self.workgroups.get(instance).and_then(|i| i.git.as_ref()).map_or(0, |g| g.poller.started_poll_count);
+        self.fire_deferred(instance);
+        let now = Instant::now();
+        if !self.member_visible(pane) {
+            return;
+        }
+        let Some(inst) = self.workgroups.get(instance) else { return };
+        let Some(git) = inst.git.as_ref() else { return };
+        if git.poller.started_poll_count != started_before || git.poller.has_poll_in_flight(now) {
+            return;
+        }
+        let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let base = Self::base_of(inst);
+        if let Some(path) = dir {
+            self.start_workgroup_poll(instance, path, base, remote, None, now);
+        }
     }
 
     /// A worker answer: the instance whose directory and base made `key` takes it, its selectors are
