@@ -324,4 +324,24 @@ test data) is left out. Changes:
     `Cell::clear_content_keep_attrs` clears character/payload while preserving SGR attributes for
     DECSERA.
 
+54. `term/cell.rs`, `term/mod.rs`: `Flags::OCCUPIED` (bit 18) marks cells written or filled by
+    DECFRA/DECALN (`Cell::is_unoccupied` treats unwritten and erased cells as unoccupied).
+    DECCARA (`change_rect_attrs`), DECRARA (`reverse_rect_attrs`, with `0` reversing bold,
+    underline, blink, and inverse), and DECSACE (`set_attr_change_extent`) fold attribute lists
+    into bit masks and walk the range in one pass (`rect_attr_walks`), leaving unoccupied cells
+    alone in stream mode (iTerm2 `f7b26c134`, `b49a1fbe6`).
+
+55. `term/mod.rs`: `Term.max_emulation_level` allows DECSCL (`set_conformance_level`) to raise
+    `emulation_level` back up after lowering to VT100 unless the terminal type restricts it
+    (iTerm2 `29a67ae8f`). `resolve_rect` clamps corners to active margins in origin mode
+    (iTerm2 `9bb64a674`), and `fill_rect` treats omitted or `0` character as space (iTerm2
+    `2b2223314`).
+
+56. `term/mod.rs`: pending-wrap fixes at right margin and right edge (iTerm2 `876219284`).
+    `backspace` and `move_backward` spend the first step cancelling `input_needs_wrap`;
+    `linefeed`, `reverse_index`, `move_backward_tabs`, and `restore_cursor_position` clear
+    `input_needs_wrap`; `erase_in_line` `Right` with `input_needs_wrap` erases past a right
+    margin; `input`, `move_forward`, and `wrapline_always` respect left/right margins and clear
+    `WRAPLINE` when margins are narrower than the screen.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

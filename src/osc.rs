@@ -181,6 +181,7 @@ impl Csi {
             ([b'?'], [996], b'n') => Query::ColorScheme,
             ([b'?'], [2031], b'h') => Query::ColorSchemeReports(true),
             ([b'?'], [2031], b'l') => Query::ColorSchemeReports(false),
+            ([b'#'], vals, b'|') => Query::XtReportSgr(vals.to_vec()),
             _ => return None,
         }))
     }

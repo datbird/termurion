@@ -1440,7 +1440,7 @@ impl Screen {
                     && cell.zerowidth().is_none()
                     && cell.image().is_none()
                     && cell.bg == Cell::default().bg
-                    && (cell.flags - Flags::WRAPLINE).is_empty();
+                    && (cell.flags - Flags::WRAPLINE - Flags::OCCUPIED).is_empty();
                 if !null {
                     return false;
                 }
@@ -2790,7 +2790,9 @@ impl Screen {
     }
 
     pub fn set_level(&mut self, level: u16) {
-        self.term.emulation_level = level.clamp(100, 500);
+        let level = level.clamp(100, 500);
+        self.term.emulation_level = level;
+        self.term.max_emulation_level = level;
     }
 
     /// Flips one kitty flag from the menu.
@@ -3684,6 +3686,7 @@ mod tests {
             b"\x1b[?1000h",
             b"\x1b=",
             b"\x1b]1337;RemoteHost=me@host\x07",
+            b"\x1b[62;1\"p",
         ];
         for seq in seqs {
             let mut s = menu_screen();
@@ -3705,8 +3708,6 @@ mod tests {
         }
         // No menu reads a user variable (the audit: workgroup rows follow the pane's workgroup).
         s.feed(b"\x1b]1337;SetUserVar=a=Yg==\x07");
-        // The emulation level changes only from its menu, never from output.
-        s.feed(b"\x1b[62;1\"p");
         assert_eq!(s.menu_epoch(), before);
     }
 
@@ -5510,10 +5511,10 @@ mod tests {
         assert_eq!(rows(&d, 1), ["01345 6789"]);
         d.feed(b"\x1b[1;4H\x1b[9P");
         assert_eq!(rows(&d, 1), ["013   6789"]);
-        // A wrap from right of the margins goes to the first column, not the left margin.
+        // A wrap at the right edge from outside the margins goes to the left margin (iTerm2 876219284).
         let mut w = Screen::new(10, 2);
         w.feed(b"\x1b[?69h\x1b[3;6s\x1b[1;10Hxy");
-        assert_eq!(rows(&w, 2), ["         x", "y"]);
+        assert_eq!(rows(&w, 2), ["         x", "  y"]);
         // DECLRMM off drops the margins.
         s.feed(b"\x1b[?69l\x1b[1;1H0123456789");
         assert_eq!(rows(&s, 1), ["0123456789"]);
@@ -7567,7 +7568,7 @@ mod tests {
     fn decfra_rejects_out_of_range_characters() {
         let mut s = filled_test_screen();
         let before: Vec<String> = (0..15).map(|r| raw_row(&s, r)).collect();
-        for bad in [0u32, 31, 127, 159, 256, 65568, 65601] {
+        for bad in [31u32, 127, 159, 256, 65568, 65601] {
             s.feed(format!("\x1b[{bad};1;1;1;3$x").as_bytes());
             let after: Vec<String> = (0..15).map(|r| raw_row(&s, r)).collect();
             assert_eq!(after, before, "code {bad} must fill nothing");
@@ -8706,5 +8707,321 @@ mod tests {
         // Reset ends DECSCA.
         s.feed(b"\x1b[1\"q\x1b[!p");
         assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
+    }
+
+    #[test]
+    fn deccara_sets_bold_in_rect() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abcde\r\nfghij\r\nklmno");
+        s.feed(b"\x1b[2*x\x1b[1;2;2;4;1$r");
+        assert!(!s.term().grid()[Line(0)][Column(0)].flags.contains(Flags::BOLD));
+        for row in 0..=1 {
+            for col in 1..=3 {
+                assert!(s.term().grid()[Line(row)][Column(col)].flags.contains(Flags::BOLD), "row {row} col {col}");
+            }
+            assert!(!s.term().grid()[Line(row)][Column(4)].flags.contains(Flags::BOLD), "row {row} col 4");
+        }
+        assert!(!s.term().grid()[Line(2)][Column(1)].flags.contains(Flags::BOLD));
+
+        // SGR 22 clears bold in the rectangle.
+        s.feed(b"\x1b[1;2;1;3;22$r");
+        assert!(!s.term().grid()[Line(0)][Column(1)].flags.contains(Flags::BOLD));
+        assert!(!s.term().grid()[Line(0)][Column(2)].flags.contains(Flags::BOLD));
+        assert!(s.term().grid()[Line(0)][Column(3)].flags.contains(Flags::BOLD));
+
+        // Below VT400, DECCARA is ignored.
+        s.set_level(300);
+        s.feed(b"\x1b[1;1;1;5;1$r");
+        assert!(!s.term().grid()[Line(0)][Column(0)].flags.contains(Flags::BOLD));
+    }
+
+    #[test]
+    fn deccara_stream_mode_follows_decsace() {
+        use alacritty_terminal::term::cell::Flags;
+        // Stream mode (default, DECSACE 0/1) leaves unoccupied cells alone.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab");
+        s.feed(b"\x1b[1;1;2;5;4$r");
+        assert!(s.term().grid()[Line(0)][Column(1)].flags.contains(Flags::UNDERLINE));
+        assert!(!s.term().grid()[Line(0)][Column(3)].flags.contains(Flags::UNDERLINE));
+        assert!(!s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::UNDERLINE));
+
+        // Written spaces ARE changed in stream mode.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Ha b");
+        s.feed(b"\x1b[1;1;1;3;4$r");
+        assert!(s.term().grid()[Line(0)][Column(1)].flags.contains(Flags::UNDERLINE));
+
+        // Erased cells are left alone in stream mode.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Habcde\x1b[1;3H\x1b[K");
+        s.feed(b"\x1b[1;1;1;5;4$r");
+        assert!(s.term().grid()[Line(0)][Column(1)].flags.contains(Flags::UNDERLINE));
+        assert!(!s.term().grid()[Line(0)][Column(3)].flags.contains(Flags::UNDERLINE));
+
+        // Stream mode spans across intermediate rows from col 0..width.
+        let mut s = Screen::new(6, 3);
+        s.feed(b"abcdef\r\nghijkl");
+        s.feed(b"\x1b[1;5;2;2;4$r");
+        assert!(!s.term().grid()[Line(0)][Column(3)].flags.contains(Flags::UNDERLINE));
+        assert!(s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::UNDERLINE));
+        assert!(s.term().grid()[Line(0)][Column(5)].flags.contains(Flags::UNDERLINE));
+        assert!(s.term().grid()[Line(1)][Column(0)].flags.contains(Flags::UNDERLINE));
+        assert!(s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::UNDERLINE));
+        assert!(!s.term().grid()[Line(1)][Column(2)].flags.contains(Flags::UNDERLINE));
+
+        // DECSACE 2 enables rectangle mode (changes unoccupied cells), DECSACE 1 restores stream mode.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hab");
+        s.feed(b"\x1b[2*x\x1b[1;1;2;5;4$r\x1b[1*x");
+        assert!(s.term().grid()[Line(0)][Column(1)].flags.contains(Flags::UNDERLINE));
+        assert!(s.term().grid()[Line(0)][Column(3)].flags.contains(Flags::UNDERLINE));
+        assert!(s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::UNDERLINE));
+        assert!(!s.term().grid()[Line(0)][Column(5)].flags.contains(Flags::UNDERLINE));
+
+        // Back in stream mode after DECSACE 1, unoccupied cells are left alone again.
+        s.feed(b"\x1b[2;1Hxy");
+        s.feed(b"\x1b[2;1;3;5;1$r");
+        assert!(s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::BOLD));
+        assert!(!s.term().grid()[Line(1)][Column(3)].flags.contains(Flags::BOLD));
+    }
+
+    #[test]
+    fn decrara_0_reverses_all() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1H\x1b[1;4ma\x1b[0m\x1b[5;7mb\x1b[0m");
+        s.feed(b"\x1b[1;1;1;2;0$t");
+        let a = &s.term().grid()[Line(0)][Column(0)];
+        assert!(!a.flags.intersects(Flags::BOLD | Flags::UNDERLINE));
+        assert!(a.flags.contains(Flags::BLINK | Flags::INVERSE));
+        let b = &s.term().grid()[Line(0)][Column(1)];
+        assert!(b.flags.contains(Flags::BOLD | Flags::UNDERLINE));
+        assert!(!b.flags.intersects(Flags::BLINK | Flags::INVERSE));
+        assert_eq!(s.feed(b"\x1b[1;1;1;1#|"), b"\x1b[0;5;7m");
+        assert_eq!(s.feed(b"\x1b[1;2;1;2#|"), b"\x1b[0;1;4m");
+    }
+
+    #[test]
+    fn decscl_can_raise_level() {
+        let mut s = Screen::new(10, 4);
+        assert_eq!(s.level(), 500);
+        s.feed(b"\x1b[61\"p");
+        assert_eq!(s.level(), 100);
+        assert_eq!(s.feed(b"\x1b[c"), b"\x1b[?1;2c");
+        // Raise back to VT500 after lowering to VT100.
+        s.feed(b"\x1b[65;1\"p");
+        assert_eq!(s.level(), 500);
+        assert_eq!(s.feed(b"\x1b[c"), b"\x1b[?64;1;2;4;6;17;18;21;22;52c");
+
+        // A terminal configured as VT100 ignores DECSCL.
+        let mut vt100 = Screen::new(10, 4);
+        vt100.set_level(100);
+        vt100.feed(b"\x1b[65;1\"p");
+        assert_eq!(vt100.level(), 100);
+    }
+
+    #[test]
+    fn rects_clamp_in_origin_mode() {
+        use alacritty_terminal::term::cell::Flags;
+        let prep = |s: &mut Screen| {
+            for row in 1..=5 {
+                s.feed(format!("\x1b[{row};1Habcdefghij").as_bytes());
+            }
+            s.feed(b"\x1b[?69h\x1b[2;5s\x1b[2;5r\x1b[?6h");
+        };
+        let done = |s: &mut Screen| {
+            s.feed(b"\x1b[?6l\x1b[r\x1b[?69l");
+        };
+
+        // DECFRA past margins clamps to row 5, col 5.
+        let mut s = Screen::new(10, 5);
+        prep(&mut s);
+        s.feed(b"\x1b[37;5;5;8;8$x");
+        done(&mut s);
+        assert_eq!(raw_row(&s, 3), "abcdefghij");
+        assert_eq!(raw_row(&s, 4), "abcd%fghij");
+
+        // DECERA past margins clamps to margins.
+        let mut s = Screen::new(10, 5);
+        prep(&mut s);
+        s.feed(b"\x1b[3;3;9;9$z");
+        done(&mut s);
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert_eq!(raw_row(&s, 3), "abc  fghij");
+        assert_eq!(raw_row(&s, 4), "abc  fghij");
+
+        // DECCARA past margins clamps to row 5, col 5.
+        let mut s = Screen::new(10, 5);
+        prep(&mut s);
+        s.feed(b"\x1b[4;4;9;9;1$r");
+        done(&mut s);
+        assert!(s.term().grid()[Line(4)][Column(4)].flags.contains(Flags::BOLD));
+        assert!(!s.term().grid()[Line(4)][Column(5)].flags.contains(Flags::BOLD));
+        assert!(!s.term().grid()[Line(3)][Column(4)].flags.contains(Flags::BOLD));
+    }
+
+    #[test]
+    fn decfra_omitted_char_is_space() {
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1H1\x1b[1;10H2\x1b[4;1H3\x1b[4;10H4");
+        s.feed(b"\x1b[$x");
+        for r in 0..4 {
+            assert_eq!(raw_row(&s, r), "          ");
+        }
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1H1\x1b[1;10H2\x1b[4;1H3\x1b[4;10H4");
+        s.feed(b"\x1b[0$x");
+        for r in 0..4 {
+            assert_eq!(raw_row(&s, r), "          ");
+        }
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Habcdefghij");
+        s.feed(b"\x1b[;1;3;1;5$x");
+        assert_eq!(raw_row(&s, 0), "ab   fghij");
+
+        // A control character is still ignored.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Habcdefghij");
+        s.feed(b"\x1b[10;1;3;1;5$x");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+    }
+
+    #[test]
+    fn selective_erase_with_wrap_pending() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abcdefghij");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        assert!(!s.term().grid()[Line(0)][Column(9)].flags.contains(Flags::WRAPLINE));
+        s.feed(b"\x1b[?1K");
+        assert_eq!(raw_row(&s, 0), "          ");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        assert!(!s.term().grid()[Line(0)][Column(9)].flags.contains(Flags::WRAPLINE));
+        s.feed(b"\r\n");
+        assert!(!s.term().grid()[Line(0)][Column(9)].flags.contains(Flags::WRAPLINE));
+
+        // Next character wraps when CRLF was not sent.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abcdefghij\x1b[?1KZ");
+        assert_eq!(raw_row(&s, 0), "          ");
+        assert_eq!(raw_row(&s, 1), "Z         ");
+    }
+
+    #[test]
+    fn csi_s_off_alt_screen_when_saving_off() {
+        let look = |alt_scrollback| Look { alt_scrollback, scrollback: 1000, ..Look::default() };
+        let mut s = Screen::with_look(10, 4, Palette::default(), look(false));
+        s.feed(b"main\x1b[?1049h\x1b[1;1HA\r\nB\r\nC\r\nD");
+        assert_eq!(s.term().history_size(), 0);
+        s.feed(b"\x1b[2S");
+        assert_eq!(raw_row(&s, 0), "C         ");
+        assert_eq!(raw_row(&s, 1), "D         ");
+        assert_eq!(s.term().history_size(), 0, "alt screen with saving off discards CSI S lines");
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(s.term().history_size(), 0, "scrolled alt lines do not reach main scrollback");
+
+        let mut on = Screen::with_look(10, 4, Palette::default(), look(true));
+        on.feed(b"main\x1b[?1049h\x1b[1;1HA\r\nB\r\nC\r\nD\x1b[2S");
+        assert_eq!(on.term().history_size(), 2);
+    }
+
+    #[test]
+    fn wrap_pending_at_right_margin() {
+        use alacritty_terminal::term::cell::Flags;
+        let prep = || {
+            let mut s = Screen::new(10, 5);
+            s.feed(b"\x1b[3;1H0123456789\x1b[?69h\x1b[3;6s\x1b[3;3Habcd");
+            assert_eq!(raw_row(&s, 2), "01abcd6789");
+            s
+        };
+
+        // Pending wrap at right margin wraps to left margin on next print.
+        let mut s = prep();
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 2), "01abcd6789");
+        assert_eq!(raw_row(&s, 3), "  Z       ");
+
+        // Moving to column right of right margin prints there instead of wrapping.
+        let mut s = prep();
+        s.feed(b"\x1b[3;7HZ");
+        assert_eq!(raw_row(&s, 2), "01abcdZ789");
+        assert_eq!(raw_row(&s, 3), "          ");
+
+        // CPR reports the right margin column while wrap is pending there.
+        let mut s = prep();
+        assert_eq!(s.feed(b"\x1b[6n"), b"\x1b[3;6R");
+
+        // EL 0 and DECSEL 0 keep the right margin cell and erase past it.
+        let mut s = prep();
+        s.feed(b"\x1b[K");
+        assert_eq!(raw_row(&s, 2), "01abcd    ");
+        let mut s = prep();
+        s.feed(b"\x1b[?K");
+        assert_eq!(raw_row(&s, 2), "01abcd    ");
+
+        // BS and CUB 1 cancel pending wrap and stay on the right margin.
+        let mut s = prep();
+        s.feed(b"\x08Z");
+        assert_eq!(raw_row(&s, 2), "01abcZ6789");
+        let mut s = prep();
+        s.feed(b"\x1b[DZ");
+        assert_eq!(raw_row(&s, 2), "01abcZ6789");
+
+        // LF, RI, and DECRC cancel pending wrap.
+        let mut s = prep();
+        s.feed(b"\nZ");
+        assert_eq!(raw_row(&s, 3), "     Z    ");
+        let mut s = prep();
+        s.feed(b"\x1bMZ");
+        assert_eq!(raw_row(&s, 1), "     Z    ");
+        let mut s = prep();
+        s.feed(b"\x1b7\x1b[1;1H\x1b8Z");
+        assert_eq!(raw_row(&s, 2), "01abcZ6789");
+
+        // CUF stays on the right margin.
+        let mut s = prep();
+        s.feed(b"\x1b[CZ");
+        assert_eq!(raw_row(&s, 2), "01abcZ6789");
+
+        // Text started left of the left margin wraps at the right margin.
+        let mut s = Screen::new(10, 5);
+        s.feed(b"\x1b[?69h\x1b[3;6s\x1b[1;1Habcdefgh");
+        assert_eq!(raw_row(&s, 0), "abcdef    ");
+        assert_eq!(raw_row(&s, 1), "  gh      ");
+
+        // Text right of the right margin wraps at the edge to the left margin with hard line end.
+        let mut s = prep();
+        s.feed(b"\x1b[3;7HWXYZV");
+        assert_eq!(raw_row(&s, 2), "01abcdWXYZ");
+        assert_eq!(raw_row(&s, 3), "  V       ");
+        assert!(!s.term().grid()[Line(2)][Column(9)].flags.contains(Flags::WRAPLINE));
+    }
+
+    #[test]
+    fn deccara_full_screen_is_one_pass() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(300, 100);
+        let line = format!("{}\r\n", "x".repeat(300));
+        for _ in 0..99 {
+            s.feed(line.as_bytes());
+        }
+        s.feed("x".repeat(300).as_bytes());
+        assert_eq!(s.term().rect_attr_walks, 0);
+        s.feed(b"\x1b[1;1;100;300;1;4;5;7$r");
+        assert_eq!(s.term().rect_attr_walks, 1, "DECCARA with multiple attributes takes one grid walk");
+        for row in [0, 50, 99] {
+            for col in [0, 150, 299] {
+                let flags = s.term().grid()[Line(row)][Column(col)].flags;
+                assert!(
+                    flags.contains(Flags::BOLD | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE),
+                    "row {row} col {col}: {flags:?}"
+                );
+            }
+        }
     }
 }

@@ -781,6 +781,18 @@ pub trait Handler {
 
     /// DECSERA - Selectively erase rectangular area.
     fn selective_erase_rect(&mut self, _r: Rect1) {}
+
+    /// DECCARA - Change attributes in rectangular area.
+    fn change_rect_attrs(&mut self, _r: Rect1, _attrs: &[u16]) {}
+
+    /// DECRARA - Reverse attributes in rectangular area.
+    fn reverse_rect_attrs(&mut self, _r: Rect1, _attrs: &[u16]) {}
+
+    /// DECSACE - Select attribute change extent (`true` = stream, `false` = rectangle).
+    fn set_attr_change_extent(&mut self, _stream: bool) {}
+
+    /// DECSCL - Set conformance level (`61..=65`).
+    fn set_conformance_level(&mut self, _level: u16) {}
 }
 
 /// 1-based rectangle parameters before clipping (0 means omitted / default).
@@ -1818,6 +1830,7 @@ where
             ('n', []) => handler.device_status(next_param_or(0) as usize),
             ('P', []) => handler.delete_chars(next_param_or(1) as usize),
             ('p', [b'!']) => handler.soft_reset(),
+            ('p', [b'"']) => handler.set_conformance_level(next_param_or(0)),
             ('p', [b'$']) => {
                 let mode = next_param_or(0);
                 handler.report_mode(Mode::new(mode));
@@ -1870,6 +1883,30 @@ where
                     params_iter.next().map(|param| param[0] as usize).filter(|&param| param != 0);
 
                 handler.set_scrolling_region(top, bottom);
+            },
+            ('r' | 't', [b'$']) => {
+                // DECCARA ($ r) / DECRARA ($ t): CSI Pt;Pl;Pb;Pr;Ps... $ r|t.
+                let top = i64::from(next_param_or(1));
+                let left = i64::from(next_param_or(1));
+                let bottom = i64::from(next_param_or(0));
+                let right = i64::from(next_param_or(0));
+                let mut attrs = [0u16; crate::params::MAX_PARAMS];
+                let mut len = 0;
+                for param in params_iter.map(|param| param[0]) {
+                    if len < attrs.len() {
+                        attrs[len] = param;
+                        len += 1;
+                    }
+                }
+                if len == 0 {
+                    return;
+                }
+                let r = Rect1 { top, left, bottom, right };
+                if action == 'r' {
+                    handler.change_rect_attrs(r, &attrs[..len]);
+                } else {
+                    handler.reverse_rect_attrs(r, &attrs[..len]);
+                }
             },
             ('S', []) => handler.scroll_up(explicit_or(params, &mut params_iter, 1)),
             // Termurion patch 2: DECSLRM or SCOSC, the handler decides by DECLRMM.
@@ -1931,6 +1968,11 @@ where
                     right: i64::from(next_param_or(0)),
                 };
                 handler.fill_rect(ch, r);
+            },
+            ('x', [b'*']) => match next_param_or(0) {
+                0 | 1 => handler.set_attr_change_extent(true),
+                2 => handler.set_attr_change_extent(false),
+                _ => {},
             },
             ('Z', []) => handler.move_backward_tabs(next_param_or(1)),
             ('z', [b'$']) => {
@@ -2795,5 +2837,46 @@ mod tests {
         );
         assert_eq!(handler.decsca_modes, vec![0, 1, 2]);
         assert_eq!(handler.rects, vec![Rect1 { top: 1, left: 2, bottom: 3, right: 4 }]);
+    }
+
+    #[test]
+    fn rect_attr_and_decscl_dispatch() {
+        #[derive(Default)]
+        struct RectAttrHandler {
+            changes: Vec<(Rect1, Vec<u16>)>,
+            reverses: Vec<(Rect1, Vec<u16>)>,
+            extents: Vec<bool>,
+            levels: Vec<u16>,
+        }
+        impl Handler for RectAttrHandler {
+            fn change_rect_attrs(&mut self, r: Rect1, attrs: &[u16]) {
+                self.changes.push((r, attrs.to_vec()));
+            }
+            fn reverse_rect_attrs(&mut self, r: Rect1, attrs: &[u16]) {
+                self.reverses.push((r, attrs.to_vec()));
+            }
+            fn set_attr_change_extent(&mut self, stream: bool) {
+                self.extents.push(stream);
+            }
+            fn set_conformance_level(&mut self, level: u16) {
+                self.levels.push(level);
+            }
+        }
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = RectAttrHandler::default();
+        parser.advance(
+            &mut handler,
+            b"\x1b[1;2;3;4;1;4$r\x1b[2;3;4;5;0$t\x1b[2*x\x1b[*x\x1b[61\"p\x1b[65;1\"p",
+        );
+        assert_eq!(
+            handler.changes,
+            vec![(Rect1 { top: 1, left: 2, bottom: 3, right: 4 }, vec![1, 4])]
+        );
+        assert_eq!(
+            handler.reverses,
+            vec![(Rect1 { top: 2, left: 3, bottom: 4, right: 5 }, vec![0])]
+        );
+        assert_eq!(handler.extents, vec![false, true]);
+        assert_eq!(handler.levels, vec![61, 65]);
     }
 }

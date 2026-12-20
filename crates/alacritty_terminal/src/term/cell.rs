@@ -39,6 +39,8 @@ bitflags! {
         const OVERLINE                  = 0b0000_0001_0000_0000_0000_0000;
         // Termurion patch: DECSCA / SPA character protection.
         const PROTECTED                 = 0b0000_0010_0000_0000_0000_0000;
+        // Termurion patch: cell holds a printed or filled character (DEC STD 070 occupied).
+        const OCCUPIED                  = 0b0000_0100_0000_0000_0000_0000;
         const ALL_UNDERLINES            = Self::UNDERLINE.bits() | Self::DOUBLE_UNDERLINE.bits()
                                         | Self::UNDERCURL.bits() | Self::DOTTED_UNDERLINE.bits()
                                         | Self::DASHED_UNDERLINE.bits();
@@ -215,7 +217,7 @@ impl Cell {
     /// Remove all wide char data from a cell.
     #[inline(never)]
     pub fn clear_wide(&mut self) {
-        self.flags.remove(Flags::WIDE_CHAR);
+        self.flags.remove(Flags::WIDE_CHAR | Flags::OCCUPIED);
         if let Some(extra) = self.extra.as_mut() {
             Arc::make_mut(extra).zerowidth = Vec::new();
         }
@@ -371,6 +373,14 @@ impl Cell {
         Cell { bg: template.bg, extra, ..Cell::default() }
     }
 
+    /// Termurion patch: whether a cell was never written or was erased (DEC STD 070 unoccupied).
+    #[inline]
+    pub fn is_unoccupied(&self) -> bool {
+        !self.flags.contains(Flags::OCCUPIED)
+            && self.c == ' '
+            && self.extra.as_ref().is_none_or(|e| e.zerowidth.is_empty() && e.image.is_none())
+    }
+
     /// Termurion patch: clear the character and non-SGR payload while keeping SGR colors and
     /// flags (used by DECSERA).
     pub fn clear_content_keep_attrs(&mut self) {
@@ -379,7 +389,8 @@ impl Cell {
             Flags::WIDE_CHAR
                 | Flags::WIDE_CHAR_SPACER
                 | Flags::LEADING_WIDE_CHAR_SPACER
-                | Flags::PROTECTED,
+                | Flags::PROTECTED
+                | Flags::OCCUPIED,
         );
         if let Some(extra) = self.extra.as_mut() {
             let e = Arc::make_mut(extra);

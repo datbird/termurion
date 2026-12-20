@@ -393,6 +393,16 @@ pub struct Term<T> {
     /// Termurion: the emulation level (100 to 500) device attributes report.
     pub emulation_level: u16,
 
+    /// Termurion: highest emulation level allowed by the configured terminal type (DECSCL
+    /// changes `emulation_level` without changing this, iTerm2 29a67ae8f).
+    pub max_emulation_level: u16,
+
+    /// Termurion: whether DECSACE is in stream mode (true, default) or rectangle mode (false).
+    attr_stream_mode: bool,
+
+    /// Termurion: count of grid walks performed by DECCARA/DECRARA (tests check single-pass).
+    pub rect_attr_walks: u64,
+
     /// Termurion: whether DA1 claims clipboard access (`52`), as iTerm2's policy decides.
     pub da1_clipboard: bool,
 
@@ -648,6 +658,9 @@ impl<T> Term<T> {
             kitty_whole_replaces: 0,
             scroll_region_sets: 0,
             emulation_level: 500,
+            max_emulation_level: 500,
+            attr_stream_mode: true,
+            rect_attr_walks: 0,
             da1_clipboard: true,
             alternate_scroll_allowed: true,
             tab_width: INITIAL_TABSTOPS,
@@ -1581,7 +1594,20 @@ impl<T> Term<T> {
     }
 
     /// Termurion patch 45: resolve 1-based rectangle parameters to 0-based inclusive bounds.
+    pub fn resolve_rect_bounds(&self, r: Rect1) -> Option<(usize, usize, usize, usize)> {
+        self.resolve_rect(r)
+    }
+
+    /// Termurion patch 45: resolve 1-based rectangle parameters to 0-based inclusive bounds.
     fn resolve_rect(&self, r: Rect1) -> Option<(usize, usize, usize, usize)> {
+        self.resolve_rect_with_mode(r, false)
+    }
+
+    fn resolve_rect_with_mode(
+        &self,
+        r: Rect1,
+        stream: bool,
+    ) -> Option<(usize, usize, usize, usize)> {
         let (min_row, max_row, min_col, max_col) = self.rect_bounds();
         if min_row > max_row || min_col > max_col {
             return None;
@@ -1590,21 +1616,39 @@ impl<T> Term<T> {
         let left1 = if r.left <= 0 { 1 } else { r.left };
         let bottom1 = if r.bottom <= 0 { max_row - min_row + 1 } else { r.bottom };
         let right1 = if r.right <= 0 { max_col - min_col + 1 } else { r.right };
-        if bottom1 < top1 || right1 < left1 {
+        if bottom1 < top1 || ((!stream || bottom1 == top1) && right1 < left1) {
             return None;
         }
         let top = min_row.saturating_add(top1 - 1);
         let left = min_col.saturating_add(left1 - 1);
         let bottom = min_row.saturating_add(bottom1 - 1);
         let right = min_col.saturating_add(right1 - 1);
-        if top > max_row || left > max_col || bottom < min_row || right < min_col {
+        // In origin mode, clamp each corner to the margins as xterm does (iTerm2 9bb64a674).
+        let (top, left, bottom, right) = if self.mode.contains(TermMode::ORIGIN) {
+            (
+                top.clamp(min_row, max_row),
+                left.clamp(min_col, max_col),
+                bottom.clamp(min_row, max_row),
+                right.clamp(min_col, max_col),
+            )
+        } else {
+            if top > max_row || bottom < min_row {
+                return None;
+            }
+            if !stream && (left > max_col || right < min_col) {
+                return None;
+            }
+            if stream && top == bottom && (left > max_col || right < min_col) {
+                return None;
+            }
+            (top.max(min_row), left.max(min_col), bottom.min(max_row), right.min(max_col))
+        };
+        let (top, left, bottom, right) =
+            (top as usize, left as usize, bottom as usize, right as usize);
+        if top > bottom || ((!stream || top == bottom) && left > right) {
             return None;
         }
-        let top = top.max(min_row) as usize;
-        let left = left.max(min_col) as usize;
-        let bottom = bottom.min(max_row) as usize;
-        let right = right.min(max_col) as usize;
-        (top <= bottom && left <= right).then_some((top, left, bottom, right))
+        Some((top, left, bottom, right))
     }
 
     /// Clear wide-character halves split across `[left..=right]` on `line`.
@@ -1871,7 +1915,15 @@ impl<T> Term<T> {
         let point = cursor.point;
 
         let (left, right) = match mode {
-            ansi::LineClearMode::Right if cursor.input_needs_wrap => return,
+            ansi::LineClearMode::Right if cursor.input_needs_wrap => {
+                // While a wrap is pending at a right margin left of the screen edge, EL 0 /
+                // DECSEL 0 keeps the margin column and erases past it (iTerm2 876219284).
+                let next = point.column + 1;
+                if next.0 >= self.columns() {
+                    return;
+                }
+                (next, Column(self.columns()))
+            },
             ansi::LineClearMode::Right => (point.column, Column(self.columns())),
             ansi::LineClearMode::Left => (Column(0), point.column + 1),
             ansi::LineClearMode::All => (Column(0), Column(self.columns())),
@@ -1908,6 +1960,40 @@ impl<T> Term<T> {
         self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
     }
 
+    /// Walk the resolved DECCARA/DECRARA range in a single pass, respecting DECSACE stream vs
+    /// rectangle mode and leaving unoccupied cells alone in stream mode (iTerm2 f7b26c134).
+    fn walk_rect_attrs(&mut self, r: Rect1, mut apply: impl FnMut(&mut Cell)) {
+        let stream = self.attr_stream_mode;
+        let Some((top, left, bottom, right)) = self.resolve_rect_with_mode(r, stream) else {
+            return;
+        };
+        let (_, _, min_col, max_col) = self.rect_bounds();
+        let min_col = min_col as usize;
+        let max_col = max_col as usize;
+        self.rect_attr_walks = self.rect_attr_walks.wrapping_add(1);
+        for row_idx in top..=bottom {
+            let (row_left, row_right) = if stream {
+                (
+                    if row_idx == top { left } else { min_col },
+                    if row_idx == bottom { right } else { max_col },
+                )
+            } else {
+                (left, right)
+            };
+            if row_left > row_right {
+                continue;
+            }
+            let line = Line(row_idx as i32);
+            self.damage.damage_line(row_idx, row_left, row_right);
+            for cell in &mut self.grid[line][Column(row_left)..Column(row_right + 1)] {
+                if stream && cell.is_unoccupied() {
+                    continue;
+                }
+                apply(cell);
+            }
+        }
+    }
+
     /// Insert a linebreak at the current cursor position.
     #[inline]
     fn wrapline(&mut self)
@@ -1929,9 +2015,11 @@ impl<T> Term<T> {
     {
         trace!("Wrapping input");
 
-        self.grid.cursor_cell().flags.insert(Flags::WRAPLINE);
-        // Termurion patch 38: only a wrap from inside the margins returns to the left margin.
-        let left = if self.lr_active() && self.cursor_in_lr() { self.lr_margin.0 } else { 0 };
+        if !self.lr_active() {
+            self.grid.cursor_cell().flags.insert(Flags::WRAPLINE);
+        }
+        // Termurion patch 38 & iTerm2 876219284: with left/right margins, any wrap goes to the left margin.
+        let left = if self.lr_active() { self.lr_margin.0 } else { 0 };
 
         if self.grid.cursor.point.line + 1 >= self.scroll_region.end {
             self.linefeed();
@@ -1985,7 +2073,7 @@ impl<T> Term<T> {
         cursor_cell.c = c;
         cursor_cell.fg = fg;
         cursor_cell.bg = bg;
-        cursor_cell.flags = flags;
+        cursor_cell.flags = flags | Flags::OCCUPIED;
         cursor_cell.extra = extra;
     }
 
@@ -2043,7 +2131,11 @@ impl<T> Term<T> {
     where
         T: EventListener,
     {
-        let columns = self.columns();
+        let columns = if self.lr_active() && self.grid.cursor.point.column.0 <= self.lr_margin.1 {
+            self.lr_margin.1 + 1
+        } else {
+            self.columns()
+        };
         if columns < 2 {
             return;
         }
@@ -2257,8 +2349,12 @@ impl<T: EventListener> Handler for Term<T> {
         }
 
         // If in insert mode, first shift cells to the right.
-        // Termurion patch 38: inside the left and right margins the line ends at the right margin.
-        let columns = if self.lr_active() && self.cursor_in_lr() { self.lr_margin.1 + 1 } else { self.columns() };
+        // Termurion patch 38 & iTerm2 876219284: left of or inside L/R margins wraps at right margin.
+        let columns = if self.lr_active() && self.grid.cursor.point.column.0 <= self.lr_margin.1 {
+            self.lr_margin.1 + 1
+        } else {
+            self.columns()
+        };
         if self.mode.contains(TermMode::INSERT) && self.grid.cursor.point.column + width < columns {
             let line = self.grid.cursor.point.line;
             let col = self.grid.cursor.point.column;
@@ -2372,7 +2468,8 @@ impl<T: EventListener> Handler for Term<T> {
             }
 
             let template = &self.grid.cursor.template;
-            let (fg, bg, flags, extra) = (template.fg, template.bg, template.flags, template.extra.clone());
+            let (fg, bg, flags, extra) =
+                (template.fg, template.bg, template.flags | Flags::OCCUPIED, template.extra.clone());
             let wide = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER;
             let any_wide = self.grid[line][Column(col)..Column(col + n)].iter().any(|cell| cell.flags.intersects(wide));
             if any_wide {
@@ -2420,6 +2517,7 @@ impl<T: EventListener> Handler for Term<T> {
                 let cell = &mut self.grid[line][Column(column)];
                 *cell = Cell::default();
                 cell.c = 'E';
+                cell.flags = Flags::OCCUPIED;
             }
         }
 
@@ -2527,22 +2625,39 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn move_forward(&mut self, cols: usize) {
         trace!("Moving forward: {cols}");
-        let last_column = cmp::min(self.grid.cursor.point.column + cols, self.last_column());
+        self.grid.cursor.input_needs_wrap = false;
+        let max_col = if self.lr_active() && self.grid.cursor.point.column.0 <= self.lr_margin.1 {
+            Column(self.lr_margin.1)
+        } else {
+            self.last_column()
+        };
+        let last_column = cmp::min(self.grid.cursor.point.column + cols, max_col);
 
         let cursor_line = self.grid.cursor.point.line.0 as usize;
         self.damage.damage_line(cursor_line, self.grid.cursor.point.column.0, last_column.0);
 
         self.grid.cursor.point.column = last_column;
-        self.grid.cursor.input_needs_wrap = false;
     }
 
     #[inline]
     fn move_backward(&mut self, cols: usize) {
         trace!("Moving backward: {cols}");
-        let column = self.grid.cursor.point.column.saturating_sub(cols);
+        let start_col = self.grid.cursor.point.column.0;
+        // One step back cancels a pending wrap and stays on that column (iTerm2 876219284).
+        let steps = if self.grid.cursor.input_needs_wrap {
+            cols.saturating_sub(1)
+        } else {
+            cols
+        };
+        let min_col = if self.lr_active() && start_col >= self.lr_margin.0 {
+            self.lr_margin.0
+        } else {
+            0
+        };
+        let column = start_col.saturating_sub(steps).max(min_col);
 
         let cursor_line = self.grid.cursor.point.line.0 as usize;
-        self.damage.damage_line(cursor_line, column, self.grid.cursor.point.column.0);
+        self.damage.damage_line(cursor_line, column, start_col);
 
         self.grid.cursor.point.column = Column(column);
         self.grid.cursor.input_needs_wrap = false;
@@ -2736,11 +2851,15 @@ impl<T: EventListener> Handler for Term<T> {
     fn backspace(&mut self) {
         trace!("Backspace");
 
+        if self.grid.cursor.input_needs_wrap {
+            self.grid.cursor.input_needs_wrap = false;
+            self.damage_cursor();
+            return;
+        }
         if self.grid.cursor.point.column > Column(0) {
             let line = self.grid.cursor.point.line.0 as usize;
             let column = self.grid.cursor.point.column.0;
             self.grid.cursor.point.column -= 1;
-            self.grid.cursor.input_needs_wrap = false;
             self.damage.damage_line(line, column - 1, column);
         }
     }
@@ -2764,6 +2883,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn linefeed(&mut self) {
         trace!("Linefeed");
+        self.grid.cursor.input_needs_wrap = false;
         // Termurion patch: a line feed inside a block keeps the row it leaves (blank lines too).
         if self.block != 0 {
             let line = self.grid.cursor.point.line;
@@ -2984,6 +3104,7 @@ impl<T: EventListener> Handler for Term<T> {
     fn move_backward_tabs(&mut self, count: u16) {
         trace!("Moving backward {count} tabs");
 
+        self.grid.cursor.input_needs_wrap = false;
         let old_col = self.grid.cursor.point.column.0;
         for _ in 0..count {
             let mut col = self.grid.cursor.point.column;
@@ -3047,6 +3168,7 @@ impl<T: EventListener> Handler for Term<T> {
 
         self.damage_cursor();
         self.grid.cursor = self.grid.saved_cursor.clone();
+        self.grid.cursor.input_needs_wrap = false;
         let saved =
             self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))];
         if saved != self.char_protected_mode {
@@ -3228,6 +3350,8 @@ impl<T: EventListener> Handler for Term<T> {
         self.saved_private_modes.clear();
         self.reset_protected_mode();
         self.saved_protected_mode = [ProtectedMode::None; 2];
+        self.attr_stream_mode = true;
+        self.emulation_level = self.max_emulation_level;
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
@@ -3269,6 +3393,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.grid.saved_cursor.input_needs_wrap = false;
         self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
             ProtectedMode::None;
+        self.attr_stream_mode = true;
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
     }
@@ -3307,6 +3432,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn reverse_index(&mut self) {
         trace!("Reversing index");
+        self.grid.cursor.input_needs_wrap = false;
         // If cursor is at the top.
         if self.grid.cursor.point.line == self.scroll_region.start {
             // Termurion patch 38: outside the left and right margins the top row stays put.
@@ -3939,6 +4065,8 @@ impl<T: EventListener> Handler for Term<T> {
         if self.emulation_level < 400 {
             return;
         }
+        // Omitted or 0 fills with space, as in xterm (iTerm2 2b2223314).
+        let ch = if ch == 0 { b' ' as u32 } else { ch };
         // Only printable GL (32..=126) and GR (160..=255) codes fill, checked before narrowing.
         if ch < 32 || (ch > 126 && ch < 160) || ch > 255 {
             return;
@@ -3955,7 +4083,7 @@ impl<T: EventListener> Handler for Term<T> {
             c: mapped,
             fg: template.fg,
             bg: template.bg,
-            flags: template.flags,
+            flags: template.flags | Flags::OCCUPIED,
             extra: template.extra.clone(),
         };
         for row_idx in top..=bottom {
@@ -4041,6 +4169,114 @@ impl<T: EventListener> Handler for Term<T> {
             }
         }
         self.finish_rect_mutation(top, left, bottom, right);
+    }
+
+    #[inline]
+    fn set_conformance_level(&mut self, level: u16) {
+        if self.max_emulation_level < 200 || !(61..=65).contains(&level) {
+            return;
+        }
+        self.soft_reset();
+        self.emulation_level = 100 * (level - 60);
+    }
+
+    #[inline]
+    fn set_attr_change_extent(&mut self, stream: bool) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        self.attr_stream_mode = stream;
+    }
+
+    #[inline]
+    fn change_rect_attrs(&mut self, r: Rect1, attrs: &[u16]) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        let mut clear = Flags::empty();
+        let mut set = Flags::empty();
+        for &attr in attrs {
+            match attr {
+                0 => {
+                    clear |= Flags::BOLD | Flags::ALL_UNDERLINES | Flags::BLINK | Flags::INVERSE;
+                    set.remove(Flags::BOLD | Flags::ALL_UNDERLINES | Flags::BLINK | Flags::INVERSE);
+                },
+                1 => {
+                    clear.remove(Flags::BOLD);
+                    set.insert(Flags::BOLD);
+                },
+                4 => {
+                    clear.remove(Flags::UNDERLINE);
+                    clear |= Flags::ALL_UNDERLINES - Flags::UNDERLINE;
+                    set.remove(Flags::ALL_UNDERLINES);
+                    set.insert(Flags::UNDERLINE);
+                },
+                5 => {
+                    clear.remove(Flags::BLINK);
+                    set.insert(Flags::BLINK);
+                },
+                7 => {
+                    clear.remove(Flags::INVERSE);
+                    set.insert(Flags::INVERSE);
+                },
+                22 => {
+                    set.remove(Flags::BOLD);
+                    clear.insert(Flags::BOLD);
+                },
+                24 => {
+                    set.remove(Flags::ALL_UNDERLINES);
+                    clear.insert(Flags::ALL_UNDERLINES);
+                },
+                25 => {
+                    set.remove(Flags::BLINK);
+                    clear.insert(Flags::BLINK);
+                },
+                27 => {
+                    set.remove(Flags::INVERSE);
+                    clear.insert(Flags::INVERSE);
+                },
+                _ => {},
+            }
+        }
+        if clear.is_empty() && set.is_empty() {
+            return;
+        }
+        self.walk_rect_attrs(r, |cell| {
+            cell.flags = (cell.flags & !clear) | set;
+        });
+    }
+
+    #[inline]
+    fn reverse_rect_attrs(&mut self, r: Rect1, attrs: &[u16]) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        let mut toggle = Flags::empty();
+        for &attr in attrs {
+            match attr {
+                0 => toggle ^= Flags::BOLD | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE,
+                1 => toggle ^= Flags::BOLD,
+                4 => toggle ^= Flags::UNDERLINE,
+                5 => toggle ^= Flags::BLINK,
+                7 => toggle ^= Flags::INVERSE,
+                _ => {},
+            }
+        }
+        if toggle.is_empty() {
+            return;
+        }
+        let simple = toggle - Flags::UNDERLINE;
+        let toggle_underline = toggle.contains(Flags::UNDERLINE);
+        self.walk_rect_attrs(r, |cell| {
+            cell.flags.toggle(simple);
+            if toggle_underline {
+                if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                    cell.flags.remove(Flags::ALL_UNDERLINES);
+                } else {
+                    cell.flags.insert(Flags::UNDERLINE);
+                }
+            }
+        });
     }
 }
 

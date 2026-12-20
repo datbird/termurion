@@ -112,7 +112,7 @@ fn wraps_in(g: &alacritty_terminal::grid::Grid<Cell>, line: i32) -> bool {
 
 /// A cell iTerm2 would hold as empty: a default blank past the text.
 fn empty(c: &Cell) -> bool {
-    c.c == ' ' && c.fg == Color::Named(NamedColor::Foreground) && c.bg == Color::Named(NamedColor::Background) && (c.flags - Flags::WRAPLINE).is_empty() && c.hyperlink().is_none()
+    c.c == ' ' && c.fg == Color::Named(NamedColor::Foreground) && c.bg == Color::Named(NamedColor::Background) && (c.flags - Flags::WRAPLINE - Flags::OCCUPIED).is_empty() && c.hyperlink().is_none()
 }
 
 /// The selection as styled runs, with the pane's colors (bold, dim, reverse, and hidden

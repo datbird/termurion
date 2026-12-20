@@ -36,6 +36,8 @@ pub enum Query {
     ColorScheme,
     /// `CSI ? 2031 h` or `l`: report color scheme changes, or stop.
     ColorSchemeReports(bool),
+    /// `CSI Pt ; Pl ; Pb ; Pr # |`: report SGR attributes shared by a rectangle (XTREPORTSGR).
+    XtReportSgr(Vec<u16>),
 }
 
 /// The color scheme report: `CSI ? 997 ; 1 n` for dark, `; 2 n` for light.
@@ -66,6 +68,7 @@ pub fn answer(screen: &Screen, q: &Query) -> Vec<u8> {
         }
         Query::ColorScheme => return color_scheme(screen.is_dark()),
         Query::ColorSchemeReports(_) => return Vec::new(),
+        Query::XtReportSgr(params) => xtreportsgr(screen, params),
     }
     .into_bytes()
 }
@@ -151,6 +154,112 @@ fn color(c: alacritty_terminal::vte::ansi::Color, base: u16) -> Option<String> {
         Color::Indexed(i) => format!("{};5;{i}", base + 8),
         Color::Spec(rgb) => format!("{};2;{};{};{}", base + 8, rgb.r, rgb.g, rgb.b),
     })
+}
+
+/// XTREPORTSGR (`CSI Pt ; Pl ; Pb ; Pr # |`): report the SGR attributes shared by every cell in
+/// the rectangle, counting unoccupied cells too and leaving the direct-color space empty, as xterm
+/// does (iTerm2 `ac7cb1f9d`, `bcd7c915d`, `b0f8dda90`).
+fn xtreportsgr(screen: &Screen, params: &[u16]) -> String {
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::vte::ansi::Rect1;
+    if !screen.trusted {
+        return String::new();
+    }
+    let term = screen.term();
+    let top = i64::from(params.first().copied().unwrap_or(0));
+    let left = i64::from(params.get(1).copied().unwrap_or(0));
+    let bottom = i64::from(params.get(2).copied().unwrap_or(0));
+    let right = i64::from(params.get(3).copied().unwrap_or(0));
+    let (lines, cols) = (term.screen_lines() as i64, term.columns() as i64);
+    let top1 = if top <= 0 { 1 } else { top };
+    let left1 = if left <= 0 { 1 } else { left };
+    let bottom1 = if bottom <= 0 { lines } else { bottom };
+    let right1 = if right <= 0 { cols } else { right };
+    if bottom1 < top1 || right1 < left1 {
+        return "\x1b[m".to_string();
+    }
+    let Some((r_top, r_left, r_bottom, r_right)) =
+        term.resolve_rect_bounds(Rect1 { top, left, bottom, right })
+    else {
+        return "\x1b[0m".to_string();
+    };
+    let grid = term.grid();
+    let mut shared: Option<Vec<String>> = None;
+    for row in r_top..=r_bottom {
+        let line = &grid[Line(row as i32)];
+        for col in r_left..=r_right {
+            let codes = report_cell_sgr(&line[Column(col)]);
+            match &mut shared {
+                None => shared = Some(codes),
+                Some(cur) => {
+                    cur.retain(|c| codes.contains(c));
+                    if cur.len() <= 1 {
+                        return format!("\x1b[{}m", cur.join(";"));
+                    }
+                },
+            }
+        }
+    }
+    match shared {
+        Some(codes) => format!("\x1b[{}m", codes.join(";")),
+        None => "\x1b[0m".to_string(),
+    }
+}
+
+fn report_cell_sgr(cell: &alacritty_terminal::term::cell::Cell) -> Vec<String> {
+    use alacritty_terminal::term::cell::Flags;
+    use alacritty_terminal::vte::ansi::Color;
+    let mut out = vec!["0".to_string()];
+    let push_color = |out: &mut Vec<String>, c: Color, base: u16, ext: u16| {
+        let push_index = |out: &mut Vec<String>, i: u16| match i {
+            0..=7 => out.push((base + i).to_string()),
+            8..=15 => out.push((base + 60 + i - 8).to_string()),
+            _ => out.push(format!("{ext}:5:{i}")),
+        };
+        match c {
+            Color::Named(n) if (n as usize) < 16 => push_index(out, n as u16),
+            Color::Named(_) => {},
+            Color::Indexed(i) => push_index(out, u16::from(i)),
+            Color::Spec(rgb) => out.push(format!("{ext}:2::{}:{}:{}", rgb.r, rgb.g, rgb.b)),
+        }
+    };
+    push_color(&mut out, cell.fg, 30, 38);
+    if let Some(dark) = cell.dark_fg() {
+        out.extend(crate::styled_copy::dual_color_code(cell.fg, dark, 38));
+    }
+    push_color(&mut out, cell.bg, 40, 48);
+    if let Some(dark) = cell.dark_bg() {
+        out.extend(crate::styled_copy::dual_color_code(cell.bg, dark, 48));
+    }
+    for (flag, code) in [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::UNDERLINE, "4"),
+        (Flags::DOUBLE_UNDERLINE, "4:2"),
+        (Flags::UNDERCURL, "4:3"),
+        (Flags::DOTTED_UNDERLINE, "4:4"),
+        (Flags::DASHED_UNDERLINE, "4:5"),
+        (Flags::BLINK, "5"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+        (Flags::OVERLINE, "53"),
+    ] {
+        if cell.flags.contains(flag) {
+            out.push(code.to_string());
+        }
+    }
+    match cell.underline_color() {
+        Some(Color::Spec(rgb)) => out.push(format!("58:2::{}:{}:{}", rgb.r, rgb.g, rgb.b)),
+        Some(Color::Indexed(i)) => out.push(format!("58:5:{i}")),
+        Some(Color::Named(n)) if (n as usize) < 16 => out.push(format!("58:5:{}", n as usize)),
+        _ => {},
+    }
+    if let (Some(light), Some(dark)) = (cell.underline_color(), cell.dark_underline_color()) {
+        out.extend(crate::styled_copy::dual_color_code(light, dark, 58));
+    }
+    out
 }
 
 /// XTGETTCAP: `key=value` pairs (hex) for every key asked, or None when any is unknown.
@@ -320,5 +429,49 @@ mod tests {
         let reply = ask(&mut s, b"\x1bP+Q\x1b\\\x1b[c");
         assert!(!reply.contains("+R"));
         assert!(reply.contains("\x1b[?64;"));
+    }
+
+    fn report_cell_sgr(sgr: &str) -> String {
+        let mut s = Screen::new(10, 5);
+        s.feed(format!("\x1b[1;1H\x1b[{sgr}mx\x1b[0m").as_bytes());
+        ask(&mut s, b"\x1b[1;1;1;1#|")
+    }
+
+    #[test]
+    fn xtreportsgr_counts_empty_cells() {
+        let mut s = Screen::new(10, 5);
+        assert_eq!(ask(&mut s, b"\x1b[3;3;3;3#|"), "\x1b[0m");
+        s.feed(b"\x1b[3;1H\x1b[44m\x1b[K\x1b[0m");
+        assert_eq!(ask(&mut s, b"\x1b[3;3;3;3#|"), "\x1b[0;44m");
+
+        let mut s = Screen::new(10, 5);
+        s.feed(b"\x1b[2*x\x1b[2;2;3;3;4$r\x1b[*x");
+        assert_eq!(ask(&mut s, b"\x1b[2;2;3;3#|"), "\x1b[0;4m");
+
+        let mut s = Screen::new(10, 5);
+        s.feed(b"\x1b[1;1H\x1b[1;44mab\x1b[0m\x1b[1;3H\x1b[44m\x1b[K\x1b[0m");
+        assert_eq!(ask(&mut s, b"\x1b[1;1;1;5#|"), "\x1b[0;44m");
+
+        assert_eq!(ask(&mut s, b"\x1b[100;1;100;1#|"), "\x1b[0m");
+        assert_eq!(ask(&mut s, b"\x1b[3;1;1;1#|"), "\x1b[m");
+    }
+
+    #[test]
+    fn bright_bg_100_107() {
+        for i in 0..8 {
+            assert_eq!(report_cell_sgr(&format!("{}", 30 + i)), format!("\x1b[0;{}m", 30 + i));
+            assert_eq!(report_cell_sgr(&format!("{}", 90 + i)), format!("\x1b[0;{}m", 90 + i));
+            assert_eq!(report_cell_sgr(&format!("{}", 40 + i)), format!("\x1b[0;{}m", 40 + i));
+            assert_eq!(report_cell_sgr(&format!("{}", 100 + i)), format!("\x1b[0;{}m", 100 + i));
+            assert_eq!(report_cell_sgr(&format!("48:5:{}", 8 + i)), format!("\x1b[0;{}m", 100 + i));
+        }
+    }
+
+    #[test]
+    fn direct_color_colon_form_with_empty_colorspace() {
+        assert_eq!(report_cell_sgr("38:2::1:2:3"), "\x1b[0;38:2::1:2:3m");
+        assert_eq!(report_cell_sgr("48:2::1:2:3"), "\x1b[0;48:2::1:2:3m");
+        assert_eq!(report_cell_sgr("38:2:0:1:2:3"), "\x1b[0;38:2::1:2:3m");
+        assert_eq!(report_cell_sgr("38;2;1;2;3"), "\x1b[0;38:2::1:2:3m");
     }
 }
