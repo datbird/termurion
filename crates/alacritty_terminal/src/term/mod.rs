@@ -3104,6 +3104,9 @@ impl<T: EventListener> Handler for Term<T> {
             Attr::CancelHidden => cursor.template.flags.remove(Flags::HIDDEN),
             Attr::Strike => cursor.template.flags.insert(Flags::STRIKEOUT),
             Attr::CancelStrike => cursor.template.flags.remove(Flags::STRIKEOUT),
+            // Termurion patch: SGR 53 overline, SGR 55 cancels (`Attr::Reset` clears it with the rest).
+            Attr::Overline => cursor.template.flags.insert(Flags::OVERLINE),
+            Attr::CancelOverline => cursor.template.flags.remove(Flags::OVERLINE),
             // Termurion patch: SGR 5 and 6 blink, SGR 25 stops (`Attr::Reset` clears it with the rest).
             Attr::BlinkSlow | Attr::BlinkFast => cursor.template.flags.insert(Flags::BLINK),
             Attr::CancelBlink => cursor.template.flags.remove(Flags::BLINK),

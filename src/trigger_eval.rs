@@ -407,7 +407,7 @@ fn apply_sgr(cell: &mut Cell, param: &str) {
         let mut used = 0;
         match p[0] {
             0 => {
-                cell.flags.remove(Flags::BOLD | Flags::DIM | Flags::ITALIC | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE | Flags::HIDDEN | Flags::STRIKEOUT);
+                cell.flags.remove(Flags::BOLD | Flags::DIM | Flags::ITALIC | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE | Flags::HIDDEN | Flags::STRIKEOUT | Flags::OVERLINE);
                 cell.fg = Color::Named(NamedColor::Foreground);
                 cell.bg = Color::Named(NamedColor::Background);
             }
@@ -426,6 +426,8 @@ fn apply_sgr(cell: &mut Cell, param: &str) {
             27 => cell.flags.remove(Flags::INVERSE),
             28 => cell.flags.remove(Flags::HIDDEN),
             29 => cell.flags.remove(Flags::STRIKEOUT),
+            53 => cell.flags.insert(Flags::OVERLINE),
+            55 => cell.flags.remove(Flags::OVERLINE),
             n @ 30..=37 => cell.fg = Color::Indexed((n - 30) as u8),
             n @ 90..=97 => cell.fg = Color::Indexed((n - 90 + 8) as u8),
             n @ 40..=47 => cell.bg = Color::Indexed((n - 40) as u8),

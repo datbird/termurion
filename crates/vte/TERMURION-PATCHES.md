@@ -39,4 +39,6 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
    `restore_private_modes`, and `CSI ? Pm s` (XTSAVE) / `CSI ? Pm r` (XTRESTORE) dispatch to them
    (iTerm2 `515ec4aec`, `8491ed4ed`).
 
+10. `ansi.rs`: `Attr::{Overline, CancelOverline}` for SGR 53 and SGR 55 (iTerm2 `abda4180e`).
+
 To update vte, copy the new version here and apply these changes again.

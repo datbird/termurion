@@ -513,6 +513,7 @@ pub fn sgr_codes(c: &Cell) -> Vec<String> {
         (Flags::HIDDEN, "8"),
         (Flags::INVERSE, "7"),
         (Flags::STRIKEOUT, "9"),
+        (Flags::OVERLINE, "53"),
     ] {
         if c.flags.contains(flag) {
             out.push(code.to_string());
@@ -811,6 +812,18 @@ mod tests {
         s.feed(b"\x1b[5mab\x1b[25mc");
         select(&mut s, (0, 0), (0, 11));
         assert_eq!(sgr_text(&s), "\x1b[0;5mab\x1b[0mc\x1b[0m");
+    }
+
+    #[test]
+    fn styled_copy_emits_sgr_53() {
+        let mut s = Screen::new(12, 3);
+        s.feed(b"\x1b[53mab\x1b[55mc");
+        select(&mut s, (0, 0), (0, 11));
+        assert_eq!(sgr_text(&s), "\x1b[0;53mab\x1b[0mc\x1b[0m");
+        let mut s2 = Screen::new(12, 3);
+        s2.feed(b"\x1b[1;53;58:5:3mx");
+        select(&mut s2, (0, 0), (0, 11));
+        assert_eq!(sgr_text(&s2), "\x1b[0;1;53;58:5:3mx\x1b[0m");
     }
 
     #[test]

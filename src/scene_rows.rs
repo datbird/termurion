@@ -460,6 +460,7 @@ mod tests {
         vary(&|c| c.bg = Color::Indexed(3));
         vary(&|c| c.flags = Flags::BOLD);
         vary(&|c| c.flags = Flags::UNDERLINE);
+        vary(&|c| c.flags = Flags::OVERLINE);
         vary(&|c| c.push_zerowidth('\u{301}'));
         vary(&|c| c.set_underline_color(Some(Color::Indexed(9))));
         // A cell more or fewer is a different row.

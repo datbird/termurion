@@ -1221,6 +1221,10 @@ pub enum Attr {
     CancelHidden,
     /// Cancel strikeout.
     CancelStrike,
+    /// Termurion patch: overline text (SGR 53).
+    Overline,
+    /// Termurion patch: cancel overline text (SGR 55).
+    CancelOverline,
     /// Set indexed foreground color.
     Foreground(Color),
     /// Set indexed background color.
@@ -1979,6 +1983,8 @@ fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIte
             [27] => Some(Attr::CancelReverse),
             [28] => Some(Attr::CancelHidden),
             [29] => Some(Attr::CancelStrike),
+            [53] => Some(Attr::Overline),
+            [55] => Some(Attr::CancelOverline),
             [30] => Some(Attr::Foreground(Color::Named(NamedColor::Black))),
             [31] => Some(Attr::Foreground(Color::Named(NamedColor::Red))),
             [32] => Some(Attr::Foreground(Color::Named(NamedColor::Green))),
@@ -2669,5 +2675,17 @@ mod tests {
         assert_eq!(handler.restored, vec![vec![], vec![1], vec![1, 1049, 2004]]);
         assert_eq!(handler.lr_margin_calls, 1);
         assert_eq!(handler.scroll_region_calls, 1);
+    }
+
+    #[test]
+    fn sgr_53_and_55_dispatch() {
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = MockHandler::default();
+
+        parser.advance(&mut handler, b"\x1b[53m");
+        assert_eq!(handler.attr.take(), Some(Attr::Overline));
+
+        parser.advance(&mut handler, b"\x1b[55m");
+        assert_eq!(handler.attr.take(), Some(Attr::CancelOverline));
     }
 }

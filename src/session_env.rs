@@ -368,13 +368,13 @@ mod tests {
     fn session_env_follows_iterm2() {
         assert_eq!(session_id(0, 1, 2, "17"), "w0t1p2:17");
         let features = crate::osc1337::capabilities(crate::osc1337::Features { clipboard_writable: false, ambiguous_wide: false, unicode_version: 9 });
-        assert_eq!(features, "T3MSc7UUw9Ts3BFGsSyHSxF");
+        assert_eq!(features, "T3MSc7UUw9Ts3BFGsGoSyHSxF");
         let with = Facts { window: 0, tab: 1, pane: 2, id: "17", profile_name: "Default", cookie: Some("c"), term_features: &features, lc_terminal: true, path: Some("C:\\W;C:\\T\\utilities"), ssh_path: None, ssh_transport: None };
         let tail = [
             "TERM_PROGRAM=iTerm.app",
             "TERM_PROGRAM_VERSION=3.7.0",
             "COLORTERM=truecolor",
-            "TERM_FEATURES=T3MSc7UUw9Ts3BFGsSyHSxF",
+            "TERM_FEATURES=T3MSc7UUw9Ts3BFGsGoSyHSxF",
             "LC_TERMINAL=iTerm2",
             "LC_TERMINAL_VERSION=3.7.0",
             "PATH=C:\\W;C:\\T\\utilities",

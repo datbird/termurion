@@ -210,9 +210,9 @@ pub fn capabilities(f: Features) -> String {
         out += "Aw";
     }
     out += &format!("Uw{}", f.unicode_version);
-    // Title stack and title set, bracketed paste, focus, strikethrough, synchronized
-    // output, hyperlinks, sixel, files. Not yet: DECSLRM, overline, notifications, progress.
-    out += "Ts3BFGsSyHSxF";
+    // Title stack and title set, bracketed paste, focus, strikethrough, overline, synchronized
+    // output, hyperlinks, sixel, files. Not yet: DECSLRM, notifications, progress.
+    out += "Ts3BFGsGoSyHSxF";
     out
 }
 
@@ -648,9 +648,9 @@ mod tests {
     #[test]
     fn capabilities_follow_features() {
         let f = Features { clipboard_writable: true, ambiguous_wide: false, unicode_version: 9 };
-        assert_eq!(capabilities(f), "T3CwMSc7UUw9Ts3BFGsSyHSxF");
+        assert_eq!(capabilities(f), "T3CwMSc7UUw9Ts3BFGsGoSyHSxF");
         let f = Features { clipboard_writable: false, ambiguous_wide: true, unicode_version: 8 };
-        assert_eq!(capabilities(f), "T3MSc7UAwUw8Ts3BFGsSyHSxF");
+        assert_eq!(capabilities(f), "T3MSc7UAwUw8Ts3BFGsGoSyHSxF");
         let mut s = Screen::new(10, 3);
         assert!(String::from_utf8(s.feed(b"\x1b]1337;Capabilities\x07")).unwrap().starts_with("\x1b]1337;Capabilities=T3"));
         // The reply and TERM_FEATURES agree: the profile's version until a sequence sets one.

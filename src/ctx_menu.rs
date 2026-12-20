@@ -649,6 +649,9 @@ pub fn char_description(cell: &Cell) -> Option<String> {
     if let Some(c) = cell.underline_color() {
         ea.push(format!("underline={}", color_name(c)));
     }
+    if f.contains(Flags::OVERLINE) {
+        ea.push("overline".to_string());
+    }
     if cell.hyperlink().is_some() {
         ea.push("URL".to_string());
     }

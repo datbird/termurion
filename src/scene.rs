@@ -716,6 +716,7 @@ const CURSOR_MIN_ALPHA: f32 = 0.001;
 struct Ul {
     style: crate::underline::Style,
     strike: bool,
+    overline: bool,
     sgr: Option<Rgb>,
 }
 
@@ -799,20 +800,21 @@ struct Run {
     last: usize,
     style: crate::underline::Style,
     strike: bool,
+    overline: bool,
     color: Rgb,
 }
 
-/// The row's underline runs: adjacent cells with the same style, strikethrough and final
-/// color merge. A pure function of the row (13m splits runs into visual spans).
+/// The row's underline runs: adjacent cells with the same style, strikethrough, overline and
+/// final color merge. A pure function of the row (13m splits runs into visual spans).
 /// The color is the cell's SGR 58 color, else the profile's, else its final text color.
 fn underline_runs(cells: &[CellLook], profile: Option<Rgb>) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for (col, c) in cells.iter().enumerate() {
-        let Some(ul) = c.ul.filter(|u| u.style != crate::underline::Style::None || u.strike) else { continue };
+        let Some(ul) = c.ul.filter(|u| u.style != crate::underline::Style::None || u.strike || u.overline) else { continue };
         let color = crate::underline::color_for(ul.sgr, profile, c.fg);
         match runs.last_mut() {
-            Some(r) if r.last + 1 == col && r.style == ul.style && r.strike == ul.strike && r.color == color => r.last = col,
-            _ => runs.push(Run { first: col, last: col, style: ul.style, strike: ul.strike, color }),
+            Some(r) if r.last + 1 == col && r.style == ul.style && r.strike == ul.strike && r.overline == ul.overline && r.color == color => r.last = col,
+            _ => runs.push(Run { first: col, last: col, style: ul.style, strike: ul.strike, overline: ul.overline, color }),
         }
     }
     runs
@@ -833,9 +835,13 @@ fn emit_run(frame: &mut Frame, rect: Rect, row: usize, cell: (f32, f32), run: &R
             frame.underlines.push(Quad { rect: Rect { x: rect.x + a, y: s.y, w: b - a, h: s.h }, color: rgba(run.color, 1.0) });
         }
     }
-    // Strikethrough never breaks around ink (iTerm2's mask leaves it whole), so it has its own list.
+    // Strikethrough and overline never break around ink (iTerm2's mask leaves them whole), so they share the strikes list.
     if run.strike {
         let s = crate::underline::snap(crate::underline::Stroke { y: top + crate::underline::strike_y(&m, scale), h: t, on: 0.0, off: 0.0, shift: 0.0 });
+        frame.strikes.push(Quad { rect: Rect { x: rect.x + x0, y: s.y, w: x1 - x0, h: s.h }, color: rgba(run.color, 1.0) });
+    }
+    if run.overline {
+        let s = crate::underline::snap(crate::underline::Stroke { y: top, h: t, on: 0.0, off: 0.0, shift: 0.0 });
         frame.strikes.push(Quad { rect: Rect { x: rect.x + x0, y: s.y, w: x1 - x0, h: s.h }, color: rgba(run.color, 1.0) });
     }
 }
@@ -2065,10 +2071,11 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
         // classifies it (S1: `cell_level`, `cell_mask`, the box-glyph and ligature tests).
         text.normalize(cx.normalization);
         let (style, strike) = crate::underline::style_for(c.flags, !hover && c.hyperlink().is_some(), draw.underline_hyperlinks);
+        let overline = c.flags.contains(Flags::OVERLINE);
         let sgr = palette.underline_of(c).map(|u| {
             if c.flags.contains(Flags::DIM) { blend(palette.cell_of_flags(c, c.flags - Flags::DIM).1, u, palette.faint_alpha) } else { u }
         });
-        let ul = (!hidden && !blink_off && c.image().is_none() && !is_placeholder).then_some(Ul { style, strike, sgr });
+        let ul = (!hidden && !blink_off && c.image().is_none() && !is_placeholder).then_some(Ul { style, strike, overline, sgr });
         let level = cell_level(text.as_str(), draw);
         let mask = cell_mask(text.as_str(), draw, dark(fg, bg));
         looks.push(CellLook {
@@ -11212,6 +11219,19 @@ mod tests {
     }
 
     #[test]
+    fn overline_draws_a_line_at_cell_top() {
+        let s = screen("\x1b[53mab\x1b[0mc\x1b[53;58:2::255:0:0m\u{4e16}\x1b[0m\r\n\x1b[53mx".as_bytes());
+        let mut f = Frame::default();
+        pane(&mut f, &s, RECT, CELL, true, &CursorLook::shown(false));
+        let fg = rgba(s.palette.fg, 1.0);
+        let red = rgba(rgb(255, 0, 0), 1.0);
+        assert!(f.strikes.contains(&Quad { rect: Rect { x: 0.0, y: 0.0, w: 20.0, h: 1.0 }, color: fg }), "{:?}", f.strikes);
+        assert!(f.strikes.iter().all(|q| q.rect.y != 0.0 || q.rect.x < 20.0 || q.rect.x >= 30.0), "plain cell c has no overline: {:?}", f.strikes);
+        assert!(f.strikes.contains(&Quad { rect: Rect { x: 30.0, y: 0.0, w: 20.0, h: 1.0 }, color: red }), "wide char + spacer draws continuous red overline: {:?}", f.strikes);
+        assert!(f.strikes.contains(&Quad { rect: Rect { x: 0.0, y: CELL.1, w: 10.0, h: 1.0 }, color: fg }), "row 1 overline at row top: {:?}", f.strikes);
+    }
+
+    #[test]
     fn underline_colors_follow_iterm2() {
         let mut s = screen(b"\x1b[4;58:2::255:0:0ma\x1b[0;4mb\x1b[0;4;58;5;2mc\x1b[59md");
         let red = rgba(rgb(255, 0, 0), 1.0);
@@ -11229,7 +11249,7 @@ mod tests {
         assert_eq!(find(&f, 0.0), Some(red));
         assert_eq!(find(&f, 10.0), Some(rgba(green, 1.0)));
         // The default color is the cell's final text color: a selected cell's.
-        let runs = underline_runs(&[CellLook { ul: Some(Ul { style: crate::underline::Style::Single, strike: false, sgr: None }), text: "a".into(), fg: rgb(1, 2, 3), bg: rgb(0, 0, 0), bold: false, italic: false, selected: false, level: 0, mask: 0, wide: false, joins: false, table: None }], None);
+        let runs = underline_runs(&[CellLook { ul: Some(Ul { style: crate::underline::Style::Single, strike: false, overline: false, sgr: None }), text: "a".into(), fg: rgb(1, 2, 3), bg: rgb(0, 0, 0), bold: false, italic: false, selected: false, level: 0, mask: 0, wide: false, joins: false, table: None }], None);
         assert_eq!(runs[0].color, rgb(1, 2, 3));
     }
 

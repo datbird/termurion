@@ -118,6 +118,7 @@ fn sgr(cell: &alacritty_terminal::term::cell::Cell) -> String {
         (Flags::INVERSE, "7"),
         (Flags::HIDDEN, "8"),
         (Flags::STRIKEOUT, "9"),
+        (Flags::OVERLINE, "53"),
     ] {
         if cell.flags.contains(flag) {
             out.push(code.to_string());
@@ -255,6 +256,8 @@ mod tests {
         assert_eq!(ask(&mut s, b"\x1bP$qm\x1b\\"), "\x1bP1$r0;38;2;1;2;3m\x1b\\");
         s.feed(b"\x1b[0;5;7m");
         assert_eq!(ask(&mut s, b"\x1bP$qm\x1b\\"), "\x1bP1$r0;5;7m\x1b\\");
+        s.feed(b"\x1b[0;1;53m");
+        assert_eq!(ask(&mut s, b"\x1bP$qm\x1b\\"), "\x1bP1$r0;1;53m\x1b\\");
         s.feed(b"\x1b[5;10r");
         assert_eq!(ask(&mut s, b"\x1bP$qr\x1b\\"), "\x1bP1$r5;10r\x1b\\");
         s.feed(b"\x1b[4 q");

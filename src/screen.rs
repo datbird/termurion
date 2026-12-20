@@ -4761,6 +4761,46 @@ mod tests {
     }
 
     #[test]
+    fn sgr_53_sets_and_55_clears_overline() {
+        use alacritty_terminal::term::cell::Flags;
+        let cell = |s: &Screen, col: usize| {
+            let g = s.term().grid();
+            g[alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(0), alacritty_terminal::index::Column(col))].clone()
+        };
+        let mut s = Screen::new(80, 24);
+        s.feed(b"a\x1b[53mbc\x1b[55md\x1b[53me\x1b[0mf");
+        let got: Vec<bool> = (0..6).map(|c| cell(&s, c).flags.contains(Flags::OVERLINE)).collect();
+        assert_eq!(got, vec![false, true, true, false, true, false]);
+        // Coexists with underline color and clears on RIS.
+        s.feed(b"\r\x1b[53;58:5:3mX\x1b[55mY");
+        assert!(cell(&s, 0).flags.contains(Flags::OVERLINE) && cell(&s, 0).underline_color().is_some());
+        assert!(!cell(&s, 1).flags.contains(Flags::OVERLINE) && cell(&s, 1).underline_color().is_some());
+        s.feed(b"\x1b[53m\x1bc\rZ");
+        assert!(!cell(&s, 0).flags.contains(Flags::OVERLINE));
+    }
+
+    #[test]
+    fn overline_survives_dwl() {
+        use alacritty_terminal::term::cell::Flags;
+        let cell = |s: &Screen, col: usize| {
+            let g = s.term().grid();
+            g[alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(0), alacritty_terminal::index::Column(col))].clone()
+        };
+        let mut s = Screen::new(20, 4);
+        // Double-width CJK character + its WIDE_CHAR_SPACER both carry OVERLINE so the line is continuous.
+        // DECDWL (ESC # 6) is not implemented in Termurion yet, and must not disturb the overline flag.
+        s.feed("\x1b#6\x1b[53m\u{4e16}\x1b[55mA".as_bytes());
+        assert!(cell(&s, 0).flags.contains(Flags::WIDE_CHAR | Flags::OVERLINE));
+        assert!(cell(&s, 1).flags.contains(Flags::WIDE_CHAR_SPACER | Flags::OVERLINE));
+        assert!(!cell(&s, 2).flags.contains(Flags::OVERLINE));
+        s.feed(b"\r\n\x1b[53mab\x1b#6\x1b[55mc");
+        let g = s.term().grid();
+        assert!(g[alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(1), alacritty_terminal::index::Column(0))].flags.contains(Flags::OVERLINE));
+        assert!(g[alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(1), alacritty_terminal::index::Column(1))].flags.contains(Flags::OVERLINE));
+        assert!(!g[alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(1), alacritty_terminal::index::Column(2))].flags.contains(Flags::OVERLINE));
+    }
+
+    #[test]
     fn exfiltrated_follows_iterm2() {
         let mut s = Screen::new(80, 24);
         let p = |k: &str, v: &str| (k.to_string(), v.to_string());

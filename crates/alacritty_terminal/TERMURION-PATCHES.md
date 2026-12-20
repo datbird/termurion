@@ -306,4 +306,9 @@ test data) is left out. Changes:
     queried from `private_mode_state` (shared with `report_private_mode`); `reset_state` clears
     it, and `Term::saved_private_modes_len` exposes its size.
 
+52. `term/cell.rs`, `term/mod.rs`: `Flags` widened from `u16` to `u32` (uses existing padding so
+    `Cell` stays 24 bytes), adding `Flags::OVERLINE` (bit 16). Set by SGR 53 (`Attr::Overline`),
+    cleared by SGR 55 (`Attr::CancelOverline`) and `Attr::Reset`, and treated as non-empty by
+    `GridCell::is_empty` (iTerm2 `abda4180e`).
+
 To update alacritty_terminal, copy the new version here and apply these changes again.
