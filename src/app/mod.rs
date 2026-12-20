@@ -4608,9 +4608,8 @@ impl App {
         }
     }
 
-    /// The wheel over a tab bar that scrolls: a horizontal wheel, or Shift with the vertical
-    /// one, scrolls the tabs and stops keeping the selected tab in view (`PSM scrollWheel:`).
-    /// False when the wheel is not the bar's.
+    /// The wheel over a tab bar that scrolls: a horizontal swipe or vertical wheel scrolls the
+    /// tabs and stops keeping the selected tab in view (`PSM scrollWheel:`). False when not the bar's.
     fn tab_bar_wheel(&mut self, delta: MouseScrollDelta) -> bool {
         let (x, y) = self.cursor;
         if self.tab_bar_hit(x, y).is_none() {
@@ -5471,6 +5470,7 @@ impl App {
                 pane.cookie = cookie;
                 pane.command = cmd;
                 pane.start_dir = Some(cwd);
+                pane.set_cell_px(cell.0.round() as u16, cell.1.round() as u16);
                 if self.start_command_override.is_none() {
                     // Not an ssh session for F27 yet: its hook, vouched by the origin token,
                     // makes it one.
@@ -6727,7 +6727,7 @@ impl App {
                         resize_reports.push((id, report));
                     }
                 }
-                p.set_cell_px(cw as u16, ch as u16);
+                p.set_cell_px(cw.round() as u16, ch.round() as u16);
             }
         }
         for (id, report) in resize_reports {

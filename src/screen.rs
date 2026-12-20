@@ -8453,4 +8453,13 @@ mod tests {
         assert!(!s.marks.entering_command());
         assert_eq!(s.repaint_hold_at, None);
     }
+
+    #[test]
+    fn csi_16t_reports_device_pixels() {
+        let mut s = Screen::new(80, 24);
+        // Points 8x16 at scale 2 = 16x32 device pixels.
+        s.set_cell_px(16, 32);
+        let reply = s.feed(b"\x1b[16t");
+        assert_eq!(reply, b"\x1b[6;32;16t");
+    }
 }

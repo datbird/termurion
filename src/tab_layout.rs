@@ -255,12 +255,12 @@ pub fn scroll_into_view(offset: f32, x: f32, w: f32, viewport: f32, content: f32
 }
 
 /// A notched wheel over the bar (`PSM scrollWheel:`), deltas in lines. None when the event is
-/// not the bar's: the bar does not scroll, or a plain vertical wheel. Else the new offset.
+/// not the bar's: the bar does not scroll, or zero delta. Else the new offset.
 pub fn wheel_scroll(
     offset: f32,
     dx_lines: f32,
     dy_lines: f32,
-    shift: bool,
+    _shift: bool,
     optimum: f32,
     content: f32,
     viewport: f32,
@@ -268,11 +268,11 @@ pub fn wheel_scroll(
     if max_scroll(content, viewport) <= 0.0 {
         return None;
     }
-    // A horizontal delta, or Shift with a vertical one; a plain vertical wheel goes on to
-    // whatever is behind the bar.
+    // A horizontal bar scrolls on a horizontal swipe or on a vertical wheel, so a mouse with
+    // only a vertical wheel can reach tabs past the edge.
     let lines = if dx_lines != 0.0 {
         dx_lines
-    } else if shift && dy_lines != 0.0 {
+    } else if dy_lines != 0.0 {
         dy_lines
     } else {
         return None;
@@ -2678,8 +2678,8 @@ mod tests {
         // A visible tab keeps the offset.
         assert_eq!(scroll_into_view(100.0, 200.0, 120.0, 576.0, 1200.0), 100.0);
 
-        // A plain vertical wheel is not the bar's.
-        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 1200.0, 576.0), None);
+        // A plain vertical wheel scrolls the horizontal tab bar too.
+        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 1200.0, 576.0), Some(175.0));
         // Shift turns it into one optimum width per line.
         assert_eq!(wheel_scroll(0.0, 0.0, -1.0, true, 175.0, 1200.0, 576.0), Some(175.0));
         assert_eq!(wheel_scroll(0.0, -2.0, 0.0, false, 175.0, 1200.0, 576.0), Some(350.0));
@@ -2687,6 +2687,13 @@ mod tests {
         assert_eq!(wheel_scroll(600.0, -2.0, 0.0, false, 175.0, 1200.0, 576.0), Some(624.0));
         // Nothing scrolls.
         assert_eq!(wheel_scroll(0.0, -2.0, 0.0, false, 175.0, 0.0, 576.0), None);
+    }
+
+    #[test]
+    fn vertical_wheel_scrolls_horizontal_tab_bar() {
+        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 1200.0, 576.0), Some(175.0));
+        assert_eq!(wheel_scroll(0.0, 0.0, 0.0, false, 175.0, 1200.0, 576.0), None);
+        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 576.0, 576.0), None);
     }
 
     #[test]

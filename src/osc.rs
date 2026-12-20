@@ -177,6 +177,7 @@ impl Csi {
         Some(Osc::Query(match (self.inters.as_slice(), self.vals.as_slice(), self.fin) {
             ([b'>'], [0], b'q') => Query::XtVersion,
             ([], [1337], b'n') => Query::ITerm2Version,
+            ([], vals, b't') if vals.first() == Some(&16) => Query::CellSizePixels,
             ([b'?'], [996], b'n') => Query::ColorScheme,
             ([b'?'], [2031], b'h') => Query::ColorSchemeReports(true),
             ([b'?'], [2031], b'l') => Query::ColorSchemeReports(false),
@@ -196,6 +197,7 @@ fn dcs_event(hook: &Hook, body: Vec<u8>) -> Option<Osc> {
         ([b'='], [2], b's') if body.is_empty() => Some(Osc::Sync(false)),
         ([b'$'], _, b'q') => Some(Osc::Query(Query::Decrqss(body))),
         ([b'+'], _, b'q') => Some(Osc::Query(Query::XtGetTcap(body))),
+        ([b'+'], _, b'Q') => Some(Osc::Query(Query::XtGetXres(body))),
         ([], _, b'q') => Some(Osc::Sixel(body)),
         _ => None,
     }
@@ -215,7 +217,7 @@ const QUERY_LIMIT: usize = 4096;
 /// How much of a DCS string is kept: a query's few names, or an image.
 fn dcs_limit(hook: &Hook) -> usize {
     match (hook.inters.as_slice(), hook.action) {
-        ([b'$' | b'+'], b'q') => QUERY_LIMIT,
+        ([b'$'], b'q') | ([b'+'], b'q' | b'Q') => QUERY_LIMIT,
         _ => DCS_LIMIT,
     }
 }

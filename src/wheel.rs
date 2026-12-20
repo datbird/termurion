@@ -23,7 +23,7 @@ pub enum AltScroll {
     NoAndInfer,
     /// Send arrow keys.
     Arrows { vertical_only: bool },
-    /// Send nothing and do not scroll (a custom string is set; iTerm2 sends its empty string).
+    /// Send the custom alternate-scroll string without scrolling history.
     Swallow,
     /// Vertical-only alternate scroll owns the wheel, so discard sideways deltas without scrolling
     /// history (tab swiping still gets a chance).
@@ -31,28 +31,28 @@ pub enum AltScroll {
 }
 
 /// Whether alternate scroll is on and whether it is restricted to vertical movement
-/// (`PTYTextView.m:8398-8408`, `PTYSession.m:14945-14950`): the Advanced switch beats the
-/// profile and clears the restriction.
+/// (`PTYTextView.m:8398-8408`, `PTYSession.m:14945-14950`): the Advanced switch turns
+/// alternate scroll on while keeping the profile's vertical-only restriction.
 pub fn alternate_enabled(s: AltSwitches, alt_screen: bool) -> (bool, bool) {
     if s.advanced {
-        return (true, false);
+        return (true, s.profile_vertical_only);
     }
     ((alt_screen && s.profile_auto) || s.term_1007, s.profile_vertical_only)
 }
 
-/// `scrollWheelShouldSendDataForEvent:at:` after its coordinate and wheel checks, including
-/// iTerm2's inverted vertical test (a vertical event with alternate scroll off falls through;
-/// its log says "Horizontal", the condition tests vertical).
+/// `scrollWheelDispositionForEvent:at:` after its coordinate and wheel checks: with alternate
+/// scroll off, a horizontal scroll falls through while a vertical one sends custom strings or
+/// feeds the inferrer.
 pub fn alternate(alt_screen: bool, writable: bool, reporting: bool, alt_held: bool, vertical: bool, s: AltSwitches, strings_set: bool) -> AltScroll {
     if !alt_screen || !writable || reporting || alt_held {
         return AltScroll::No;
     }
     let (enabled, vertical_only) = alternate_enabled(s, alt_screen);
-    if vertical && !enabled {
+    if !vertical && !enabled {
         return AltScroll::No;
     }
     if !vertical && vertical_only {
-        return if enabled { AltScroll::Discard } else { AltScroll::No };
+        return AltScroll::Discard;
     }
     if enabled {
         return AltScroll::Arrows { vertical_only };
@@ -314,16 +314,17 @@ mod tests {
         assert_eq!(alternate(true, false, false, false, true, on, false), AltScroll::No, "not writable");
         assert_eq!(alternate(true, true, true, false, true, on, false), AltScroll::No, "reporting wins");
         assert_eq!(alternate(true, true, false, true, true, on, false), AltScroll::No, "Alt");
-        assert_eq!(alternate(true, true, false, false, true, S0, false), AltScroll::No, "nothing on");
+        assert_eq!(alternate(true, true, false, false, true, S0, false), AltScroll::NoAndInfer, "nothing on");
         assert_eq!(alternate(true, true, false, false, true, on, false), AltScroll::Arrows { vertical_only: false });
         let vo = AltSwitches { term_1007: true, profile_vertical_only: true, ..S0 };
         assert_eq!(alternate(true, true, false, false, true, vo, false), AltScroll::Arrows { vertical_only: true });
         assert_eq!(alternate(true, true, false, false, false, vo, false), AltScroll::Discard);
         let adv = AltSwitches { advanced: true, profile_vertical_only: true, ..S0 };
-        assert_eq!(alternate(true, true, false, false, false, adv, false), AltScroll::Arrows { vertical_only: false });
+        assert_eq!(alternate(true, true, false, false, true, adv, false), AltScroll::Arrows { vertical_only: true });
+        assert_eq!(alternate(true, true, false, false, false, adv, false), AltScroll::Discard);
         let auto = AltSwitches { profile_auto: true, ..S0 };
         assert_eq!(alternate(true, true, false, false, true, auto, false), AltScroll::Arrows { vertical_only: false });
-        assert_eq!(alternate(true, true, false, false, false, S0, false), AltScroll::NoAndInfer);
+        assert_eq!(alternate(true, true, false, false, false, S0, false), AltScroll::No);
         assert_eq!(alternate_enabled(AltSwitches { profile_auto: true, profile_vertical_only: true, ..S0 }, true), (true, true));
         assert_eq!(alternate_enabled(AltSwitches { profile_auto: true, profile_vertical_only: true, ..S0 }, false), (false, true));
         assert_eq!(arrow_count(0.0), 0);
@@ -333,16 +334,15 @@ mod tests {
 
     #[test]
     fn wheel_in_the_alternate_screen_scrolls_by_default() {
-        // R3: with nothing asking for arrows, a vertical wheel in the alternate screen falls
-        // through to the history (route_wheel's scroll branch).
-        assert_eq!(alternate(true, true, false, false, true, S0, false), AltScroll::No);
+        // R3: with nothing asking for arrows, a vertical wheel in the alternate screen feeds the
+        // inferrer and falls through to the history (route_wheel's scroll branch).
+        assert_eq!(alternate(true, true, false, false, true, S0, false), AltScroll::NoAndInfer);
     }
 
     #[test]
     fn custom_strings_follow_iterm2() {
-        // 02:605, 02:606: the strings never reach the program; a horizontal wheel is swallowed.
-        assert_eq!(alternate(true, true, false, false, true, S0, true), AltScroll::No);
-        assert_eq!(alternate(true, true, false, false, false, S0, true), AltScroll::Swallow);
+        assert_eq!(alternate(true, true, false, false, true, S0, true), AltScroll::Swallow);
+        assert_eq!(alternate(true, true, false, false, false, S0, true), AltScroll::No);
         let on = AltSwitches { term_1007: true, ..S0 };
         assert_eq!(alternate(true, true, false, false, true, on, true), AltScroll::Arrows { vertical_only: false });
         assert_eq!(alternate(true, true, false, false, false, on, true), AltScroll::Arrows { vertical_only: false });
@@ -539,5 +539,27 @@ mod tests {
         // When alternate scroll is off, vertical_only alone still lets default handling run.
         let off_vo = AltSwitches { profile_vertical_only: true, ..S0 };
         assert_eq!(alternate(true, true, false, false, false, off_vo, false), AltScroll::No);
+    }
+
+    #[test]
+    fn arrow_offer_fires_again_after_setting_off() {
+        // Vertical scroll in alternate screen with alternate scroll off reaches the inferrer
+        // (and custom scroll strings), while horizontal scroll falls through.
+        assert_eq!(alternate(true, true, false, false, true, S0, false), AltScroll::NoAndInfer);
+        assert_eq!(alternate(true, true, false, false, false, S0, false), AltScroll::No);
+        assert_eq!(alternate(true, true, false, false, true, S0, true), AltScroll::Swallow);
+        assert_eq!(alternate(true, true, false, false, false, S0, true), AltScroll::No);
+
+        let mut inferrer = crate::alt_infer::Inferrer::default();
+        assert_eq!(inferrer.scroll(1.0, 0.0), crate::alt_infer::Change::None);
+        assert_eq!(inferrer.key(Some(true)), crate::alt_infer::Change::Infer(true));
+    }
+
+    #[test]
+    fn arrow_offer_honors_vertical_only_profile() {
+        let adv_vo = AltSwitches { advanced: true, profile_vertical_only: true, ..S0 };
+        assert_eq!(alternate_enabled(adv_vo, true), (true, true));
+        assert_eq!(alternate(true, true, false, false, true, adv_vo, false), AltScroll::Arrows { vertical_only: true });
+        assert_eq!(alternate(true, true, false, false, false, adv_vo, false), AltScroll::Discard);
     }
 }

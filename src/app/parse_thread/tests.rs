@@ -1324,3 +1324,28 @@ fn visible_pane_gets_weighted_fairness_over_hidden_flood() {
     assert!(vis >= hid * 2, "visible pane should get ~4x slices over hidden flood (vis={vis}, hid={hid})");
     assert!(vis <= hid * 8, "hidden pane should still get its ~1/5 share (vis={vis}, hid={hid})");
 }
+
+#[test]
+fn queries_answer_in_unselected_tabs() {
+    let (t, queue, times) = timed_thread(false);
+    // Mark pane 1 as not visible (in an unselected/hidden tab).
+    t.set_visible_panes(&[2]);
+    first_post_taken(&t, &queue, &times);
+    // Send DA1 inside the batching gap: the reply must wake immediately, not wait out TEST_GAP.
+    let pushed = push(&t, &queue, b"\x1b[c");
+    wait_posts(&times, 2);
+    let late = times.lock().unwrap()[1] - pushed;
+    assert!(late < SOON, "hidden tab query waited {late:?}");
+    let parsed = t.take_parsed();
+    assert!(!parsed.results.is_empty());
+    let adopted = t.adopted();
+    let (_, cell) = adopted.into_iter().find(|(id, _)| *id == 1).unwrap();
+    let replies = std::mem::take(&mut cell.lock().replies);
+    assert_eq!(replies, b"\x1b[?64;1;2;4;6;17;18;21;22;52c");
+
+    // Also verify a direct Pane pump answers DA1 within one pump.
+    let mut pane = Pane::chunked_for_test(1, vec![b"\x1b[c".to_vec()]);
+    let r = pane.pump_until(Instant::now() + PARSE_SLICE);
+    assert!(r.changed && !r.more);
+    assert_eq!(pane.waiting_chunks_for_test(), 0);
+}

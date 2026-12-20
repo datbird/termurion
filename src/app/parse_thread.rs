@@ -647,7 +647,7 @@ fn run(s: &Shared) {
         let billed = contended && fairness.limit_enabled;
         let now = Instant::now();
         let slice_dur = if billed { fairness.time_slice } else { PARSE_SLICE };
-        let (r, stopped, signal) = slice(&mut cell.lock_for_parse(), &prep, now + slice_dur, leaving);
+        let (r, stopped, signal, replied) = slice(&mut cell.lock_for_parse(), &prep, now + slice_dur, leaving);
         drop(cell);
         let elapsed_ns = if billed { now.elapsed().as_nanos() as u64 } else { 0 };
         #[cfg(test)]
@@ -657,7 +657,7 @@ fn run(s: &Shared) {
         if let Some(a) = q.find(id) {
             a.owed |= r.more;
             a.stopped |= stopped;
-            let urgent = signal.is_some_and(|v| std::mem::replace(&mut a.signal, v) != v);
+            let urgent = replied || signal.is_some_and(|v| std::mem::replace(&mut a.signal, v) != v);
             q.urgent |= urgent;
             // Every slice is told, bytes or none: a wake that found nothing may carry what the
             // main thread reads off the pane (an exit). A flood's are held to the gap with its output.
@@ -679,16 +679,18 @@ fn run(s: &Shared) {
 const CLOSED: u64 = 1 << 63;
 
 /// One pane's slice, under its cell's guard: reads until `end`, the source is empty, `leaving`
-/// says so (checked after each chunk), or the pane must stop for the main thread (true). The
-/// source's signal, with its end, when it was found empty.
-fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() -> bool) -> (Pump, bool, Option<u64>) {
+/// says so (checked after each chunk), or the pane must stop for the main thread (true). Also
+/// returns the source's signal when found empty and whether any terminal reply was produced so
+/// background tabs do not wait out `POST_GAP`.
+fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() -> bool) -> (Pump, bool, Option<u64>, bool) {
     prep_state(st, prep);
     let mut r = Pump::default();
+    let mut replied = false;
     loop {
         let mut chunk = match st.source.as_ref().map(|s| (s.try_read(), s)) {
             Some((Read::Data(chunk), _)) => chunk,
-            Some((read, s)) => return (r, false, Some(s.signal() | if matches!(read, Read::Closed) { CLOSED } else { 0 })),
-            None => return (r, false, None),
+            Some((read, s)) => return (r, false, Some(s.signal() | if matches!(read, Read::Closed) { CLOSED } else { 0 }), replied),
+            None => return (r, false, None, replied),
         };
         r.changed = true;
         let fresh = chunk.len();
@@ -704,20 +706,23 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
         let read = crate::pane::parse_plain(st, chunk, fresh);
         #[cfg(test)]
         LONGEST_HERE.with(|l| l.set(l.get().max(started.elapsed().as_nanos() as u64)));
-        st.replies.extend_from_slice(&read.reply);
+        if !read.reply.is_empty() {
+            replied = true;
+            st.replies.extend_from_slice(&read.reply);
+        }
         if crate::pane::begins_entry(&read.rest) {
             st.carry = read.rest;
             st.handed_back = true;
-            return (r, true, None);
+            return (r, true, None, replied);
         }
         st.carry = read.rest;
         if st.own().requests[asked..].iter().any(must_act) {
             st.handed_back = true;
-            return (r, true, None);
+            return (r, true, None, replied);
         }
         if Instant::now() >= end || leaving() {
             r.more = true;
-            return (r, false, None);
+            return (r, false, None, replied);
         }
     }
 }

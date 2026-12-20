@@ -28,6 +28,10 @@ pub enum Query {
     Decrqss(Vec<u8>),
     /// `DCS + q Pt ST`.
     XtGetTcap(Vec<u8>),
+    /// `DCS + Q Pt ST` (XTGETXRES).
+    XtGetXres(Vec<u8>),
+    /// `CSI 16 t`: character cell size in device pixels.
+    CellSizePixels,
     /// `CSI ? 996 n`: is the background dark or light?
     ColorScheme,
     /// `CSI ? 2031 h` or `l`: report color scheme changes, or stop.
@@ -52,6 +56,14 @@ pub fn answer(screen: &Screen, q: &Query) -> Vec<u8> {
             Some(p) => format!("\x1bP1+r{p}\x1b\\"),
             None => "\x1bP0+r\x1b\\".to_string(),
         },
+        Query::XtGetXres(names) => match xtgetxres(names) {
+            Some(p) => p,
+            None => return Vec::new(),
+        },
+        Query::CellSizePixels => {
+            let (w, h) = screen.cell_px();
+            format!("\x1b[6;{h};{w}t")
+        }
         Query::ColorScheme => return color_scheme(screen.is_dark()),
         Query::ColorSchemeReports(_) => return Vec::new(),
     }
@@ -157,6 +169,17 @@ fn xtgettcap(keys: &[u8], term_name: &str) -> Option<String> {
         out.push(format!("{}={}", hex(name.as_bytes()), hex(value.as_bytes())));
     }
     Some(out.join(";"))
+}
+
+/// XTGETXRES: Termurion has no X resources, so answer as xterm answers a name it cannot find.
+fn xtgetxres(names: &[u8]) -> Option<String> {
+    let n = names.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if n == 0 {
+        return None;
+    }
+    let hex = std::str::from_utf8(&names[..n]).ok()?;
+    let sep = if names.get(n) == Some(&b';') { ";" } else { "" };
+    Some(format!("\x1bP0+R{hex}{sep}\x1b\\"))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -278,5 +301,17 @@ mod tests {
         long.extend(std::iter::repeat_n(b'1', 100_000));
         long.push(b'n');
         assert_eq!(ask(&mut s, &long), "");
+    }
+
+    #[test]
+    fn xtgetxres_answers_not_found() {
+        let mut s = Screen::new(80, 24);
+        assert_eq!(ask(&mut s, b"\x1bP+Q736176654c696e6573;7465726d4e616d65\x1b\\"), "\x1bP0+R736176654c696e6573;\x1b\\");
+        assert_eq!(ask(&mut s, b"\x1bP+Q6162\x1b\\"), "\x1bP0+R6162\x1b\\");
+        assert_eq!(ask(&mut s, b"\x1bP+Q;6162\x1b\\"), "");
+        assert_eq!(ask(&mut s, b"\x1bP+Qzz\x1b\\"), "");
+        let reply = ask(&mut s, b"\x1bP+Q\x1b\\\x1b[c");
+        assert!(!reply.contains("+R"));
+        assert!(reply.contains("\x1b[?64;"));
     }
 }

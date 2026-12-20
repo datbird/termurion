@@ -623,7 +623,17 @@ impl App {
                 return self.redraw();
             }
             AltScroll::Swallow => {
+                let delta = if vertical { p.wheel.report.take(dy, ev.precise, cell_pt.1, &prefs) } else { 0.0 };
+                if delta == 0.0 {
+                    return;
+                }
+                let key = if delta >= 0.0 { "AlternateMouseScrollStringForUp" } else { "AlternateMouseScrollStringForDown" };
+                let expanded = crate::paste::expand_vim(&self.globals.string(key));
+                let bytes = expanded.as_bytes().repeat(wheel::arrow_count(delta));
                 p.clear_selection();
+                if !bytes.is_empty() {
+                    self.user_write(id, &bytes, crate::broadcast::Write::WheelArrows);
+                }
                 return self.redraw();
             }
             AltScroll::Discard => {
@@ -1504,4 +1514,19 @@ mod ffm_focus {
         assert_eq!(f.query, "abcd");
     }
 }
+
+    #[test]
+    fn arrow_offer_text_names_key_equivalents() {
+        assert_eq!(
+            crate::alt_infer::ASK_TEXT,
+            "Do you want the scroll wheel to move the cursor in interactive programs like this?"
+        );
+        assert_eq!(crate::alt_infer::ASK_ID, "AskAboutAlternateMouseScroll");
+        let key_fn = body(MOD, "key");
+        let infer_at = key_fn.find("self.alt_infer_key(ev);").expect("App::key notifies alt_infer_key");
+        let dispatch_at = key_fn.find("self.dispatch(").expect("App::key dispatches");
+        assert!(infer_at < dispatch_at, "inferrer sees keys before dispatch");
+        let mac_claim = include_str!("../platform/macos/key_claim.rs");
+        assert!(mac_claim.contains("performKeyEquivalent:") && mac_claim.contains("keyDown:"));
+    }
 }
