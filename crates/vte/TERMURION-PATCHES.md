@@ -35,4 +35,8 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
    the handler instead of turning `0` into `1`, while omitted (`CSI S`, `CSI ; S`, `CSI T`) still
    default to `1` (iTerm2 `d7bb3e289`).
 
+9. `ansi.rs`: `PrivateMode::new` is public, `Handler` adds `save_private_modes` and
+   `restore_private_modes`, and `CSI ? Pm s` (XTSAVE) / `CSI ? Pm r` (XTRESTORE) dispatch to them
+   (iTerm2 `515ec4aec`, `8491ed4ed`).
+
 To update vte, copy the new version here and apply these changes again.

@@ -654,6 +654,12 @@ pub trait Handler {
     /// DECRPM - report private mode.
     fn report_private_mode(&mut self, _mode: PrivateMode) {}
 
+    /// Termurion patch 9: XTSAVE - save DEC private modes (`CSI ? Pm s`).
+    fn save_private_modes(&mut self, _modes: &[u16]) {}
+
+    /// Termurion patch 9: XTRESTORE - restore DEC private modes (`CSI ? Pm r`).
+    fn restore_private_modes(&mut self, _modes: &[u16]) {}
+
     /// DECSTBM - Set the terminal scrolling region.
     fn set_scrolling_region(&mut self, _top: usize, _bottom: Option<usize>) {}
 
@@ -932,7 +938,7 @@ pub enum PrivateMode {
 }
 
 impl PrivateMode {
-    fn new(mode: u16) -> Self {
+    pub fn new(mode: u16) -> Self {
         match mode {
             1 => Self::Named(NamedPrivateMode::CursorKeys),
             3 => Self::Named(NamedPrivateMode::ColumnMode),
@@ -1786,6 +1792,25 @@ where
 
                 handler.set_cursor_style(cursor_style);
             },
+            ('r' | 's', [b'?']) => {
+                // Termurion patch 9: XTSAVE (CSI ? Pm s) and XTRESTORE (CSI ? Pm r).
+                let mut modes = [0u16; crate::params::MAX_PARAMS];
+                let mut len = 0;
+                if !(params.len() == 1 && !params.is_explicit(0)) {
+                    for param in params_iter.map(|param| param[0]) {
+                        if len < modes.len() {
+                            modes[len] = param;
+                            len += 1;
+                        }
+                    }
+                }
+                let modes = &modes[..len];
+                if action == 's' {
+                    handler.save_private_modes(modes);
+                } else {
+                    handler.restore_private_modes(modes);
+                }
+            },
             ('r', []) => {
                 let top = next_param_or(1) as usize;
                 let bottom =
@@ -2609,5 +2634,40 @@ mod tests {
         parser.advance(&mut handler, b"\x1b[S\x1b[0S\x1b[;S\x1b[3S\x1b[T\x1b[0T\x1b[;T\x1b[2T");
         assert_eq!(handler.up, vec![1, 0, 1, 3]);
         assert_eq!(handler.down, vec![1, 0, 1, 2]);
+    }
+
+    #[test]
+    fn xtsave_and_xtrestore_dispatch() {
+        #[derive(Default)]
+        struct ModeHandler {
+            saved: Vec<Vec<u16>>,
+            restored: Vec<Vec<u16>>,
+            scroll_region_calls: usize,
+            lr_margin_calls: usize,
+        }
+        impl Handler for ModeHandler {
+            fn save_private_modes(&mut self, modes: &[u16]) {
+                self.saved.push(modes.to_vec());
+            }
+            fn restore_private_modes(&mut self, modes: &[u16]) {
+                self.restored.push(modes.to_vec());
+            }
+            fn set_scrolling_region(&mut self, _top: usize, _bottom: Option<usize>) {
+                self.scroll_region_calls += 1;
+            }
+            fn set_left_right_margins(&mut self, _left: Option<usize>, _right: Option<usize>) {
+                self.lr_margin_calls += 1;
+            }
+        }
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = ModeHandler::default();
+        parser.advance(
+            &mut handler,
+            b"\x1b[?s\x1b[?1s\x1b[?1;1049;2004s\x1b[?r\x1b[?1r\x1b[?1;1049;2004r\x1b[1s\x1b[1;5r",
+        );
+        assert_eq!(handler.saved, vec![vec![], vec![1], vec![1, 1049, 2004]]);
+        assert_eq!(handler.restored, vec![vec![], vec![1], vec![1, 1049, 2004]]);
+        assert_eq!(handler.lr_margin_calls, 1);
+        assert_eq!(handler.scroll_region_calls, 1);
     }
 }

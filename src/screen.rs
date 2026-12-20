@@ -8498,4 +8498,57 @@ mod tests {
         assert!(!profile.bool("Use Separate Colors for Light and Dark Mode"));
         assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(single_bg)));
     }
+
+    #[test]
+    fn xtsave_then_xtrestore_brings_back_mode() {
+        // Save ?7 while on (default), reset ?7, restore ?7: autowrap comes back on.
+        let mut s = Screen::new(10, 4);
+        assert!(s.term().mode().contains(TermMode::LINE_WRAP));
+        s.feed(b"\x1b[?7s\x1b[?7l");
+        assert!(!s.term().mode().contains(TermMode::LINE_WRAP));
+        s.feed(b"\x1b[?7r");
+        assert!(s.term().mode().contains(TermMode::LINE_WRAP));
+        s.feed(b"\x1b[2J\x1b[HXXXXXXXXXX!");
+        assert_eq!(row_text(&s, 0), "XXXXXXXXXX");
+        assert_eq!(row_text(&s, 1), "!");
+
+        // Save ?7 while off, set ?7, restore ?7: autowrap goes back off.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?7r");
+        assert!(!s.term().mode().contains(TermMode::LINE_WRAP));
+        s.feed(b"\x1b[2J\x1b[HXXXXXXXXXX!");
+        assert_eq!(row_text(&s, 0), "XXXXXXXXX!");
+        assert_eq!(row_text(&s, 1), "");
+
+        // A second XTSAVE overwrites the first, and multiple modes in one CSI ? Pm s/r work.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[?7h\x1b[?7;25s\x1b[?7l\x1b[?7s\x1b[?7h\x1b[?25l\x1b[?7;25r");
+        assert!(!s.term().mode().contains(TermMode::LINE_WRAP));
+        assert!(s.term().mode().contains(TermMode::SHOW_CURSOR));
+    }
+
+    #[test]
+    fn xtrestore_without_save_changes_nothing() {
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[?7l\x1b[?7r");
+        assert!(!s.term().mode().contains(TermMode::LINE_WRAP));
+        // CSI ? Pm r is XTRESTORE, not DECSTBM, so the scroll region stays full height.
+        assert_eq!(s.term().scroll_region(), &(Line(0)..Line(4)));
+
+        // Unsupported modes are not saved and restoring them does nothing.
+        s.feed(b"\x1b[?3;9999s\x1b[?3;9999r");
+        assert_eq!(s.term().columns(), 10);
+    }
+
+    #[test]
+    fn xtsave_stack_is_bounded() {
+        let mut s = Screen::new(20, 4);
+        let batch = b"\x1b[?7s".repeat(1000);
+        for _ in 0..100 {
+            s.feed(&batch);
+        }
+        assert_eq!(s.term().saved_private_modes_len(), 1);
+        s.feed(b"\x1b[?7l\x1b[?7r");
+        assert!(s.term().mode().contains(TermMode::LINE_WRAP));
+    }
 }

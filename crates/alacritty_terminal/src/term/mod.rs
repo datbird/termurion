@@ -1,5 +1,6 @@
 //! Exports the `Term` type which is a high-level API for the Grid.
 
+use std::collections::HashMap;
 use std::ops::{Index, IndexMut, Range};
 use std::sync::Arc;
 use std::{cmp, mem, ptr, slice, str};
@@ -335,6 +336,10 @@ pub struct Term<T> {
     /// Mode flags.
     mode: TermMode,
 
+    /// Termurion patch 51: DEC private mode values saved by XTSAVE (`CSI ? Pm s`) for XTRESTORE
+    /// (`CSI ? Pm r`), one slot per mode number.
+    saved_private_modes: HashMap<u16, bool>,
+
     /// Scroll region.
     ///
     /// Range going from top to bottom of the terminal, indexed from the top of the viewport.
@@ -548,6 +553,11 @@ impl<T> Term<T> {
         &self.title_stack
     }
 
+    /// Termurion patch 51: number of DEC private modes currently held by XTSAVE.
+    pub fn saved_private_modes_len(&self) -> usize {
+        self.saved_private_modes.len()
+    }
+
     #[inline]
     pub fn scroll_display(&mut self, scroll: Scroll)
     where
@@ -644,6 +654,7 @@ impl<T> Term<T> {
             selection: Default::default(),
             title: Default::default(),
             mode: Default::default(),
+            saved_private_modes: HashMap::new(),
         }
     }
 
@@ -1409,6 +1420,57 @@ impl<T> Term<T> {
 
     pub fn colors(&self) -> &Colors {
         &self.colors
+    }
+
+    /// Termurion patch 51: DECRQM state for a DEC private mode (shared with XTSAVE).
+    fn private_mode_state(&self, mode: PrivateMode) -> ModeState {
+        match mode {
+            PrivateMode::Named(mode) => match mode {
+                NamedPrivateMode::CursorKeys => self.mode.contains(TermMode::APP_CURSOR).into(),
+                NamedPrivateMode::Origin => self.mode.contains(TermMode::ORIGIN).into(),
+                NamedPrivateMode::LineWrap => self.mode.contains(TermMode::LINE_WRAP).into(),
+                NamedPrivateMode::BlinkingCursor => {
+                    self.cursor_style.unwrap_or(self.config.default_cursor_style).blinking.into()
+                },
+                NamedPrivateMode::ShowCursor => self.mode.contains(TermMode::SHOW_CURSOR).into(),
+                NamedPrivateMode::ReportMouseClicks => {
+                    self.mode.contains(TermMode::MOUSE_REPORT_CLICK).into()
+                },
+                NamedPrivateMode::ReportCellMouseMotion => {
+                    self.mode.contains(TermMode::MOUSE_DRAG).into()
+                },
+                NamedPrivateMode::ReportAllMouseMotion => {
+                    self.mode.contains(TermMode::MOUSE_MOTION).into()
+                },
+                // Termurion patch: a refused mode reads as reset.
+                NamedPrivateMode::ReportFocusInOut => {
+                    (self.focus_reporting_allowed && self.mode.contains(TermMode::FOCUS_IN_OUT))
+                        .into()
+                },
+                NamedPrivateMode::Utf8Mouse => self.mode.contains(TermMode::UTF8_MOUSE).into(),
+                NamedPrivateMode::SgrMouse => self.mode.contains(TermMode::SGR_MOUSE).into(),
+                NamedPrivateMode::AlternateScroll => {
+                    self.mode.contains(TermMode::ALTERNATE_SCROLL).into()
+                },
+                NamedPrivateMode::UrgencyHints => {
+                    self.mode.contains(TermMode::URGENCY_HINTS).into()
+                },
+                NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
+                    self.mode.contains(TermMode::ALT_SCREEN).into()
+                },
+                NamedPrivateMode::BracketedPaste => {
+                    self.mode.contains(TermMode::BRACKETED_PASTE).into()
+                },
+                NamedPrivateMode::SyncUpdate => ModeState::Reset,
+                NamedPrivateMode::ColumnMode => ModeState::NotSupported,
+            },
+            // Termurion patch: DEC mode 2048 answers set or reset.
+            PrivateMode::Unknown(2048) => self.resize_reports.into(),
+            // Termurion patch: DECSET 1036 answers set or reset.
+            PrivateMode::Unknown(1036) => self.mode.contains(TermMode::META_SENDS_ESCAPE).into(),
+            PrivateMode::Unknown(69) => self.lr_mode.into(),
+            PrivateMode::Unknown(_) => ModeState::NotSupported,
+        }
     }
 
     /// Termurion patch 38: left and right margins narrower than the screen are in force.
@@ -2937,6 +2999,7 @@ impl<T: EventListener> Handler for Term<T> {
         // Preserve vi mode across resets.
         self.mode &= TermMode::VI;
         self.mode.insert(TermMode::default());
+        self.saved_private_modes.clear();
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
@@ -3207,60 +3270,46 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn report_private_mode(&mut self, mode: PrivateMode) {
         trace!("Reporting private mode {mode:?}");
-        let state = match mode {
-            PrivateMode::Named(mode) => match mode {
-                NamedPrivateMode::CursorKeys => self.mode.contains(TermMode::APP_CURSOR).into(),
-                NamedPrivateMode::Origin => self.mode.contains(TermMode::ORIGIN).into(),
-                NamedPrivateMode::LineWrap => self.mode.contains(TermMode::LINE_WRAP).into(),
-                NamedPrivateMode::BlinkingCursor => {
-                    let style = self.cursor_style.get_or_insert(self.config.default_cursor_style);
-                    style.blinking.into()
-                },
-                NamedPrivateMode::ShowCursor => self.mode.contains(TermMode::SHOW_CURSOR).into(),
-                NamedPrivateMode::ReportMouseClicks => {
-                    self.mode.contains(TermMode::MOUSE_REPORT_CLICK).into()
-                },
-                NamedPrivateMode::ReportCellMouseMotion => {
-                    self.mode.contains(TermMode::MOUSE_DRAG).into()
-                },
-                NamedPrivateMode::ReportAllMouseMotion => {
-                    self.mode.contains(TermMode::MOUSE_MOTION).into()
-                },
-                // Termurion patch: a refused mode reads as reset.
-                NamedPrivateMode::ReportFocusInOut => {
-                    (self.focus_reporting_allowed && self.mode.contains(TermMode::FOCUS_IN_OUT))
-                        .into()
-                },
-                NamedPrivateMode::Utf8Mouse => self.mode.contains(TermMode::UTF8_MOUSE).into(),
-                NamedPrivateMode::SgrMouse => self.mode.contains(TermMode::SGR_MOUSE).into(),
-                NamedPrivateMode::AlternateScroll => {
-                    self.mode.contains(TermMode::ALTERNATE_SCROLL).into()
-                },
-                NamedPrivateMode::UrgencyHints => {
-                    self.mode.contains(TermMode::URGENCY_HINTS).into()
-                },
-                NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
-                    self.mode.contains(TermMode::ALT_SCREEN).into()
-                },
-                NamedPrivateMode::BracketedPaste => {
-                    self.mode.contains(TermMode::BRACKETED_PASTE).into()
-                },
-                NamedPrivateMode::SyncUpdate => ModeState::Reset,
-                NamedPrivateMode::ColumnMode => ModeState::NotSupported,
-            },
-            // Termurion patch: DEC mode 2048 answers set or reset.
-            PrivateMode::Unknown(2048) => self.resize_reports.into(),
-            // Termurion patch: DECSET 1036 answers set or reset.
-            PrivateMode::Unknown(1036) => self.mode.contains(TermMode::META_SENDS_ESCAPE).into(),
-            PrivateMode::Unknown(69) => self.lr_mode.into(),
-            PrivateMode::Unknown(_) => ModeState::NotSupported,
-        };
+        let state = self.private_mode_state(mode);
 
         self.event_proxy.send_event(Event::PtyWrite(format!(
             "\x1b[?{};{}$y",
             mode.raw(),
             state as u8,
         )));
+    }
+
+    #[inline]
+    fn save_private_modes(&mut self, modes: &[u16]) {
+        for &mode in modes {
+            if mode == 0 {
+                continue;
+            }
+            match self.private_mode_state(PrivateMode::new(mode)) {
+                ModeState::Set => {
+                    self.saved_private_modes.insert(mode, true);
+                },
+                ModeState::Reset => {
+                    self.saved_private_modes.insert(mode, false);
+                },
+                ModeState::NotSupported | ModeState::PermanentlyReset => {},
+            }
+        }
+    }
+
+    #[inline]
+    fn restore_private_modes(&mut self, modes: &[u16]) {
+        for &mode in modes {
+            let Some(&saved) = self.saved_private_modes.get(&mode) else {
+                continue;
+            };
+            let private_mode = PrivateMode::new(mode);
+            if saved {
+                self.set_private_mode(private_mode);
+            } else {
+                self.unset_private_mode(private_mode);
+            }
+        }
     }
 
     #[inline]

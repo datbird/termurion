@@ -300,4 +300,10 @@ test data) is left out. Changes:
     last column untouched while `input_needs_wrap` is set, erasing only `(cursor.line + 1)..` when
     below the cursor's row exists.
 
+51. `term/mod.rs`: XTSAVE (`CSI ? Pm s`) and XTRESTORE (`CSI ? Pm r`) via
+    `Handler::{save_private_modes, restore_private_modes}` (iTerm2 `515ec4aec`, `8491ed4ed`).
+    `Term.saved_private_modes` stores at most one saved bool per supported DEC private mode number,
+    queried from `private_mode_state` (shared with `report_private_mode`); `reset_state` clears
+    it, and `Term::saved_private_modes_len` exposes its size.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.
