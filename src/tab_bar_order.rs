@@ -26,20 +26,24 @@ pub const SEARCH_HIGHLIGHT_BG_SRGB: [f32; 4] = [1.0, 0.9, 0.2, 1.0];
 /// Search match highlight text color (`NSColor.black` in `PSMTabSearchHighlight.swift`).
 pub const SEARCH_HIGHLIGHT_FG: crate::palette::Rgb = crate::palette::rgb(0, 0, 0);
 
-/// Display order of a vertical tab bar (`TabBarOrderMode` in `TabBarOrder.swift`).
+/// How a vertical tab bar groups tabs into sections (`TabBarOrderMode` in `TabBarOrder.swift`,
+/// shown as the Group By menu). 1.1.19 saved this as the whole order, with the same integers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum TabBarOrder {
+pub enum TabGroupBy {
+    /// The window's order, with its tab groups.
     #[default]
-    Manual = 0,
+    None = 0,
     Status = 1,
     Directory = 2,
 }
 
-impl TabBarOrder {
+impl TabGroupBy {
+    pub const ALL: [TabGroupBy; 3] = [Self::None, Self::Status, Self::Directory];
+
     pub fn from_int(v: i64) -> Option<Self> {
         match v {
-            0 => Some(Self::Manual),
+            0 => Some(Self::None),
             1 => Some(Self::Status),
             2 => Some(Self::Directory),
             _ => None,
@@ -50,31 +54,141 @@ impl TabBarOrder {
         self as i64
     }
 
-    /// Exact menu item title (`TabBarSearchController.swift`).
+    /// Exact menu item title (`TabBarGroup.*MenuItem`).
     pub fn label(self) -> &'static str {
         match self {
-            Self::Manual => "Ungrouped",
-            Self::Status => "By Status",
-            Self::Directory => "By Directory",
+            Self::None => "None",
+            Self::Status => "Status",
+            Self::Directory => "Directory",
         }
     }
 
-    /// Exact menu item tooltip (`TabBarSearchController.swift`).
+    /// Exact menu item tooltip (`TabBarGroup.*ToolTip`).
     pub fn menu_tooltip(self) -> &'static str {
         match self {
-            Self::Manual => "Show tabs in the order you arranged them, with their groups",
-            Self::Status => "Sort tabs by status, most urgent first. Snoozed tabs go last.",
+            Self::None => "Don\u{2019}t group tabs. Your own tab groups are still shown.",
+            Self::Status => "Show tabs in a section for each status, most urgent first. Snoozed tabs go last.",
             Self::Directory => "Show tabs in a section for each working directory",
         }
     }
 
-    /// Exact order button tooltip (`TabBarSearchController.swift`).
+    /// Exact group button tooltip (`TabBarGroup.ButtonToolTip.*`).
     pub fn button_tooltip(self) -> &'static str {
         match self {
-            Self::Manual => "Order tabs. Tabs are in the order you arranged them.",
-            Self::Status => "Order tabs. Tabs are sorted by status.",
-            Self::Directory => "Order tabs. Tabs are in a section for each directory.",
+            Self::None => "Group tabs. Tabs aren\u{2019}t grouped, apart from your own tab groups.",
+            Self::Status => "Group tabs. Tabs are in a section for each status.",
+            Self::Directory => "Group tabs. Tabs are in a section for each directory.",
         }
+    }
+
+    /// Sections replace the window's tab groups (`tabBarHidesTabGroups`).
+    pub fn hides_tab_groups(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// How a vertical tab bar sorts tabs within each section (`TabBarSortMode`). The integers are
+/// iTerm2's saved values; 6 was removed upstream before it shipped and is never reused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TabSortBy {
+    #[default]
+    Manual = 0,
+    Name = 1,
+    CreationTime = 2,
+    LastOutput = 3,
+    RecentlyUsed = 4,
+    UnreadFirst = 5,
+}
+
+impl TabSortBy {
+    /// Menu order: Unsorted; Name; Recently Used, Last Output, Creation Time; Unread First.
+    pub const MENU: [TabSortBy; 6] =
+        [Self::Manual, Self::Name, Self::RecentlyUsed, Self::LastOutput, Self::CreationTime, Self::UnreadFirst];
+
+    pub fn from_int(v: i64) -> Option<Self> {
+        match v {
+            0 => Some(Self::Manual),
+            1 => Some(Self::Name),
+            2 => Some(Self::CreationTime),
+            3 => Some(Self::LastOutput),
+            4 => Some(Self::RecentlyUsed),
+            5 => Some(Self::UnreadFirst),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(self) -> i64 {
+        self as i64
+    }
+
+    /// Exact menu item title (`TabBarSort.*MenuItem`).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Unsorted",
+            Self::Name => "Name",
+            Self::RecentlyUsed => "Recently Used",
+            Self::LastOutput => "Last Output",
+            Self::CreationTime => "Creation Time",
+            Self::UnreadFirst => "Unread First",
+        }
+    }
+
+    /// Whether a separator comes before this item in the menu (between kinds).
+    pub fn separator_before(self) -> bool {
+        matches!(self, Self::Name | Self::RecentlyUsed | Self::UnreadFirst)
+    }
+}
+
+/// The two choices a drawn vertical bar needs to know (the direction only changes the order).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OrderMode {
+    pub group: TabGroupBy,
+    pub sort: TabSortBy,
+}
+
+/// Microseconds since the Unix epoch, the clock tab creation times are kept on.
+pub fn now_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Exact sort button tooltip (`TabBarSort.ButtonToolTip`).
+pub const SORT_BUTTON_TOOLTIP: &str = "Sort tabs within each group. Pick the sort that\u{2019}s shown again to reverse it.";
+
+/// What picking `picked` in the Sort By menu does: the sort that is shown again reverses, a new
+/// one starts in its usual direction, and Unsorted never reverses (`sortMenuItemPicked`).
+pub fn pick_sort(sort: TabSortBy, reversed: bool, picked: TabSortBy) -> (TabSortBy, bool) {
+    if picked == sort {
+        (sort, picked != TabSortBy::Manual && !reversed)
+    } else {
+        (picked, false)
+    }
+}
+
+/// The grouping, sort and direction a window saves (`Tab Bar Order`, `Tab Bar Sort`,
+/// `Tab Bar Sort Reversed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedOrder {
+    pub group: TabGroupBy,
+    pub sort: TabSortBy,
+    pub reversed: bool,
+}
+
+impl SavedOrder {
+    /// Reads the saved integers. Old saves have only the order (0, 1, 2); an unknown value is
+    /// the default, and an unknown sort drops its direction too.
+    pub fn from_saved(order: Option<i64>, sort: Option<i64>, reversed: bool) -> Self {
+        let group = order.and_then(TabGroupBy::from_int).unwrap_or_default();
+        match sort.and_then(TabSortBy::from_int) {
+            Some(sort) if sort != TabSortBy::Manual => Self { group, sort, reversed },
+            _ => Self { group, sort: TabSortBy::Manual, reversed: false },
+        }
+    }
+
+    /// `(order, sort, reversed)` as saved; the sort is `None` while unsorted.
+    pub fn to_saved(self) -> (i64, Option<i64>, bool) {
+        let sorted = self.sort != TabSortBy::Manual;
+        (self.group.as_int(), sorted.then(|| self.sort.as_int()), sorted && self.reversed)
     }
 }
 
@@ -284,7 +398,7 @@ pub fn apply_search(query: &str, tabs: &[SearchTab]) -> SearchResult {
 }
 
 /// One tab's metadata for ordering (`TabBarOrderTab` / `TabBarOrderLiveTab`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrderTab {
     pub key: u64,
     pub pinned: bool,
@@ -292,7 +406,32 @@ pub struct OrderTab {
     pub status_priority: usize,
     pub snoozed: bool,
     pub directory: Option<String>,
+    /// The tab's own group id: a move stays inside it, and a run of tabs sharing it sorts together.
     pub group: Option<String>,
+    /// Plain title, for the Name sort.
+    pub title: String,
+    /// When it was created, in microseconds on any clock shared by all tabs.
+    pub created: u64,
+    /// When it last showed output (or was created), on the same clock.
+    pub last_output: u64,
+    /// Higher for a tab used more recently; 0 if it never was.
+    pub last_used: u64,
+    /// Output, a bell, or an end of output not yet seen.
+    pub unread: bool,
+}
+
+impl OrderTab {
+    /// Whether anything that places it, other than whether it is pinned and its group, differs.
+    fn placement_differs(&self, other: &OrderTab) -> bool {
+        self.status_priority != other.status_priority
+            || self.snoozed != other.snoozed
+            || self.directory != other.directory
+            || self.title != other.title
+            || self.created != other.created
+            || self.last_output != other.last_output
+            || self.last_used != other.last_used
+            || self.unread != other.unread
+    }
 }
 
 /// Section heading in a sorted vertical tab bar (`TabBarOrderSection`).
@@ -319,41 +458,118 @@ pub struct OrderResult {
     pub move_keys: Vec<String>,
 }
 
-/// Computes the sorted tab order and section headings (`TabBarOrder.apply`).
+/// How two tabs compare under a sort, before it is reversed (`TabBarOrder.compare`).
+fn compare_tabs(l: &OrderTab, r: &OrderTab, sort: TabSortBy) -> Ordering {
+    match sort {
+        TabSortBy::Manual => Ordering::Equal,
+        TabSortBy::Name => compare_component_natural(&l.title, &r.title),
+        TabSortBy::CreationTime => l.created.cmp(&r.created),
+        // Most recent first.
+        TabSortBy::LastOutput => r.last_output.cmp(&l.last_output),
+        TabSortBy::RecentlyUsed => r.last_used.cmp(&l.last_used),
+        // Unread first.
+        TabSortBy::UnreadFirst => r.unread.cmp(&l.unread),
+    }
+}
+
+/// Computes the sorted tab order and section headings (`TabBarOrder.apply`). `sort` and
+/// `reversed` say how tabs are sorted within a section; ties keep manual order either way round.
 pub fn apply_order(
-    mode: TabBarOrder,
+    mode: TabGroupBy,
     tabs: &[OrderTab],
+    sort: TabSortBy,
+    reversed: bool,
     status_patterns: &[&str],
     home: Option<&str>,
 ) -> OrderResult {
     let n = tabs.len();
     let pinned: Vec<usize> = (0..n).filter(|&i| tabs[i].pinned).collect();
     let unpinned: Vec<usize> = (0..n).filter(|&i| !tabs[i].pinned).collect();
-    let move_key = |i: usize, key: &str| {
-        let prefix = if tabs[i].pinned { "pinned" } else { key };
-        let grp = tabs[i].group.as_deref().unwrap_or("");
-        format!("{prefix}\u{1}{grp}")
+    // Equal for tabs that can trade places: in the same section (or run) and group. A sort would
+    // undo a move past a tab it tells apart, so only tabs it ties trade. Tied tabs are next to
+    // each other once sorted, so comparing neighbors finds them. Pinned tabs are never sorted,
+    // so any two of them can.
+    let move_keys = |order: &[usize], key: &dyn Fn(usize) -> String| -> Vec<String> {
+        let mut tie = vec![0usize; n];
+        let mut current = 0;
+        let mut previous: Option<usize> = None;
+        for &i in order {
+            if previous.is_some_and(|p| compare_tabs(&tabs[p], &tabs[i], sort) != Ordering::Equal) {
+                current += 1;
+            }
+            tie[i] = current;
+            previous = Some(i);
+        }
+        (0..n)
+            .map(|i| {
+                let t = &tabs[i];
+                let (prefix, tie_key) = if t.pinned { ("pinned".to_string(), String::new()) } else { (key(i), tie[i].to_string()) };
+                format!("{prefix}\u{1}{}\u{1}{tie_key}", t.group.as_deref().unwrap_or(""))
+            })
+            .collect()
+    };
+    let precedes = |a: &usize, b: &usize| -> Ordering {
+        let o = compare_tabs(&tabs[*a], &tabs[*b], sort);
+        (if reversed { o.reverse() } else { o }).then(a.cmp(b))
     };
 
     match mode {
-        TabBarOrder::Manual => OrderResult {
-            order: (0..n).collect(),
-            section_identifiers: vec![None; n],
-            sections: Vec::new(),
-            move_keys: (0..n).map(|i| move_key(i, "unpinned")).collect(),
-        },
-        TabBarOrder::Status => {
+        TabGroupBy::None => {
+            if sort == TabSortBy::Manual {
+                let order: Vec<usize> = (0..n).collect();
+                let move_keys = move_keys(&order, &|_| "unpinned".to_string());
+                return OrderResult { order, section_identifiers: vec![None; n], sections: Vec::new(), move_keys };
+            }
+            // The bar shows the window's tab groups, so sort within each run of tabs that share
+            // one. Every run keeps its place and pinned tabs are not sorted. A move stays in its
+            // run: in another, the sort would show it somewhere else.
+            let mut order = Vec::with_capacity(n);
+            let mut runs = vec![0usize; n];
+            let (mut start, mut run) = (0, 0);
+            while start < n {
+                let mut end = start + 1;
+                while end < n && tabs[end].pinned == tabs[start].pinned && tabs[end].group == tabs[start].group {
+                    end += 1;
+                }
+                let mut members: Vec<usize> = (start..end).collect();
+                if !tabs[start].pinned {
+                    members.sort_by(precedes);
+                }
+                for &i in &members {
+                    runs[i] = run;
+                }
+                order.extend(members);
+                run += 1;
+                start = end;
+            }
+            let move_keys = move_keys(&order, &|i| format!("run:{}", runs[i]));
+            OrderResult { order, section_identifiers: vec![None; n], sections: Vec::new(), move_keys }
+        }
+        TabGroupBy::Status => {
             let mut sorted = unpinned;
             sorted.sort_by(|&a, &b| {
                 let (la, lb) = (&tabs[a], &tabs[b]);
-                la.snoozed
-                    .cmp(&lb.snoozed)
-                    .then(la.status_priority.cmp(&lb.status_priority))
-                    .then(a.cmp(&b))
+                la.snoozed.cmp(&lb.snoozed).then_with(|| {
+                    // Snoozed tabs share one section. They keep the order of their status only
+                    // when nothing else sorts them.
+                    if la.status_priority != lb.status_priority && (!la.snoozed || sort == TabSortBy::Manual) {
+                        la.status_priority.cmp(&lb.status_priority)
+                    } else {
+                        precedes(&a, &b)
+                    }
+                })
             });
-            let move_keys = (0..n)
-                .map(|i| move_key(i, &format!("status:{}:{}", tabs[i].snoozed, tabs[i].status_priority)))
-                .collect();
+            let mut order = Vec::with_capacity(n);
+            order.extend(pinned);
+            order.extend(sorted.iter().copied());
+            let keys = move_keys(&order, &|i| {
+                let t = &tabs[i];
+                if t.snoozed && sort != TabSortBy::Manual {
+                    "status:snoozed".to_string()
+                } else {
+                    format!("status:{}:{}", t.snoozed, t.status_priority)
+                }
+            });
             let mut sections: Vec<OrderSection> = Vec::new();
             let mut identifiers = vec![None; n];
             for &i in &sorted {
@@ -363,12 +579,9 @@ pub fn apply_order(
                 }
                 identifiers[i] = Some(sec.identifier);
             }
-            let mut order = Vec::with_capacity(n);
-            order.extend(pinned);
-            order.extend(sorted);
-            OrderResult { order, section_identifiers: identifiers, sections, move_keys }
+            OrderResult { order, section_identifiers: identifiers, sections, move_keys: keys }
         }
-        TabBarOrder::Directory => {
+        TabGroupBy::Directory => {
             let mut section_order: Vec<String> = Vec::new();
             let mut members: HashMap<String, Vec<usize>> = HashMap::new();
             let mut section_map: HashMap<String, OrderSection> = HashMap::new();
@@ -401,13 +614,12 @@ pub fn apply_order(
             let mut order = Vec::with_capacity(n);
             order.extend(pinned);
             for sid in &section_order {
-                if let Some(m) = members.get(sid) {
+                if let Some(m) = members.get_mut(sid) {
+                    m.sort_by(precedes);
                     order.extend(m.iter().copied());
                 }
             }
-            let move_keys = (0..n)
-                .map(|i| move_key(i, identifiers[i].as_deref().unwrap_or("")))
-                .collect();
+            let move_keys = move_keys(&order, &|i| identifiers[i].clone().unwrap_or_default());
             let sections = section_order.iter().filter_map(|sid| section_map.get(sid).cloned()).collect();
             OrderResult { order, section_identifiers: identifiers, sections, move_keys }
         }
@@ -998,7 +1210,7 @@ pub fn display_numbers(live_tab_ids: &[u64], applied_tab_ids: &[u64]) -> Vec<usi
 /// Resolved view of a vertical tab bar combining order, search filtering, and section headings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BarView {
-    pub order: TabBarOrder,
+    pub order: OrderMode,
     pub is_searching: bool,
     pub is_sorted: bool,
     /// Indices into the window's manual tab list in the order the bar shows them.
@@ -1036,7 +1248,13 @@ impl OrderSummary {
 /// Per-window controller state for vertical tab bar search, sort order, and 2s pointer hold.
 #[derive(Clone, Debug, Default)]
 pub struct BarOrderState {
-    pub mode: TabBarOrder,
+    /// Group By.
+    pub mode: TabGroupBy,
+    /// Sort By, and whether it runs the other way.
+    pub sort: TabSortBy,
+    pub reversed: bool,
+    /// Set when a selection holds tabs in their places (`holdForSelection`), until it is released.
+    selection_hold_until: Option<Instant>,
     pub search_query: String,
     snapshot: HashMap<u64, OrderTab>,
     search_text_snapshot: HashMap<u64, (String, String)>,
@@ -1073,11 +1291,53 @@ impl BarOrderState {
         &self.applied_tab_ids
     }
 
-    pub fn set_mode(&mut self, mode: TabBarOrder) -> bool {
+    pub fn set_mode(&mut self, mode: TabGroupBy) -> bool {
         if self.mode == mode {
             return false;
         }
         self.mode = mode;
+        self.reset_applied();
+        true
+    }
+
+    /// Sets Sort By and its direction. True when either changed.
+    pub fn set_sort(&mut self, sort: TabSortBy, reversed: bool) -> bool {
+        let reversed = reversed && sort != TabSortBy::Manual;
+        if self.sort == sort && self.reversed == reversed {
+            return false;
+        }
+        self.sort = sort;
+        self.reversed = reversed;
+        self.reset_applied();
+        true
+    }
+
+    /// What a drawn bar needs to know of the order.
+    pub fn order_mode(&self) -> OrderMode {
+        OrderMode { group: self.mode, sort: self.sort }
+    }
+
+    /// The order can differ from the window's: it groups tabs, or sorts them.
+    pub fn reorders_tabs(&self) -> bool {
+        self.mode != TabGroupBy::None || self.sort != TabSortBy::Manual
+    }
+
+    /// Sections take the place of the window's tab groups (`tabBarHidesTabGroups`).
+    pub fn hides_tab_groups(&self) -> bool {
+        self.mode.hides_tab_groups()
+    }
+
+    /// Whether the order depends on something that changes without telling anyone (a directory,
+    /// a title, output, use), so the window polls it. Status changes and creation times are the
+    /// only inputs that do not need checking.
+    pub fn needs_polling(&self) -> bool {
+        match self.mode {
+            TabGroupBy::Directory => true,
+            TabGroupBy::None | TabGroupBy::Status => self.sort != TabSortBy::Manual && self.sort != TabSortBy::CreationTime,
+        }
+    }
+
+    fn reset_applied(&mut self) {
         self.snapshot.clear();
         self.applied_summary = None;
         self.applied_tab_ids.clear();
@@ -1087,7 +1347,6 @@ impl BarOrderState {
         self.cached_tab_sections.clear();
         self.cached_section_inputs.clear();
         self.cached_search = None;
-        true
     }
 
     pub fn clear_search(&mut self) -> bool {
@@ -1095,7 +1354,7 @@ impl BarOrderState {
         self.search_query.clear();
         self.search_text_snapshot.clear();
         self.cached_search = None;
-        if self.mode == TabBarOrder::Manual {
+        if !self.reorders_tabs() {
             self.held_back = false;
         }
         had
@@ -1104,7 +1363,7 @@ impl BarOrderState {
     pub fn reset_search_snapshot(&mut self) {
         self.search_text_snapshot.clear();
         self.cached_search = None;
-        if !self.is_searching() && self.mode == TabBarOrder::Manual {
+        if !self.is_searching() && !self.reorders_tabs() {
             self.forget_applied();
         }
     }
@@ -1135,12 +1394,40 @@ impl BarOrderState {
             .is_some_and(|t| now.saturating_duration_since(t) < POINTER_HOLD_INTERVAL)
     }
 
+    /// How long after a selection tabs keep their places (`TabBarOrderController.selectionHoldDuration`).
+    pub const SELECTION_HOLD: Duration = Duration::from_secs(1);
+
+    /// A tab was selected: tabs keep their places until selections stop for `SELECTION_HOLD`
+    /// (`holdForSelection`). Selecting can move a tab, as under Recently Used, so stepping
+    /// through tabs would otherwise go back and forth as each selected tab moved.
+    pub fn hold_for_selection(&mut self, now: Instant) {
+        if self.reorders_tabs() {
+            self.selection_hold_until = Some(now + Self::SELECTION_HOLD);
+        }
+    }
+
+    /// Whether a recent selection holds tabs in their places.
+    pub fn is_holding_for_selection(&self, now: Instant) -> bool {
+        self.selection_hold_until.is_some_and(|t| now < t)
+    }
+
+    /// Whether tabs should keep their places: the pointer holds the bar, or a tab was just selected.
+    pub fn is_holding(&self, now: Instant) -> bool {
+        self.is_holding_for_selection(now) || self.pointer_is_holding(now)
+    }
+
     /// Next deadline to wake and unfreeze a held snapshot, or `None` when idle (zero idle wakeups).
     pub fn hold_deadline(&self) -> Option<Instant> {
-        if !self.held_back || !self.pointer_inside_bar || self.pointer_down {
+        if !self.held_back {
             return None;
         }
-        self.last_pointer_activity.map(|t| t + POINTER_HOLD_INTERVAL)
+        let pointer = (self.pointer_inside_bar && !self.pointer_down)
+            .then(|| self.last_pointer_activity.map(|t| t + POINTER_HOLD_INTERVAL))
+            .flatten();
+        match (pointer, self.selection_hold_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Records pointer motion/wheel inside or outside the vertical tab bar.
@@ -1151,7 +1438,7 @@ impl BarOrderState {
             self.last_pointer_activity = Some(now);
             return false;
         }
-        if self.held_back && !self.pointer_down {
+        if self.held_back && !self.pointer_down && !self.is_holding_for_selection(now) {
             self.held_back = false;
             return true;
         }
@@ -1168,7 +1455,7 @@ impl BarOrderState {
             }
             return false;
         }
-        if self.held_back && !self.pointer_is_holding(now) {
+        if self.held_back && !self.is_holding(now) {
             self.held_back = false;
             return true;
         }
@@ -1180,7 +1467,7 @@ impl BarOrderState {
     pub fn on_pointer_left(&mut self) -> bool {
         self.pointer_inside_bar = false;
         self.pointer_down = false;
-        if self.held_back {
+        if self.held_back && !self.is_holding_for_selection(Instant::now()) {
             self.held_back = false;
             return true;
         }
@@ -1193,7 +1480,8 @@ impl BarOrderState {
         if !self.held_back || self.pointer_down {
             return false;
         }
-        if !self.pointer_is_holding(now) {
+        if !self.is_holding(now) {
+            self.selection_hold_until = None;
             self.held_back = false;
             return true;
         }
@@ -1214,20 +1502,10 @@ impl BarOrderState {
         let mut order_tabs = Vec::with_capacity(live_tabs.len());
         for live in live_tabs {
             if use_snapshot && let Some(held) = self.snapshot.get(&live.key) {
-                if held.status_priority != live.status_priority
-                    || held.snoozed != live.snoozed
-                    || held.directory != live.directory
-                {
+                if held.placement_differs(live) {
                     differs_from_snapshot = true;
                 }
-                order_tabs.push(OrderTab {
-                    key: live.key,
-                    pinned: live.pinned,
-                    status_priority: held.status_priority,
-                    snoozed: held.snoozed,
-                    directory: held.directory.clone(),
-                    group: live.group.clone(),
-                });
+                order_tabs.push(OrderTab { pinned: live.pinned, group: live.group.clone(), ..held.clone() });
             } else {
                 if store {
                     self.snapshot.insert(live.key, live.clone());
@@ -1239,9 +1517,9 @@ impl BarOrderState {
             let keys: HashSet<u64> = live_tabs.iter().map(|t| t.key).collect();
             self.snapshot.retain(|k, _| keys.contains(k));
         }
-        let result = apply_order(self.mode, &order_tabs, status_patterns, home);
+        let result = apply_order(self.mode, &order_tabs, self.sort, self.reversed, status_patterns, home);
         if store && differs_from_snapshot && !self.held_back {
-            let live_summary = OrderSummary::of(&apply_order(self.mode, live_tabs, status_patterns, home));
+            let live_summary = OrderSummary::of(&apply_order(self.mode, live_tabs, self.sort, self.reversed, status_patterns, home));
             let shown_summary = OrderSummary::of(&result);
             if live_summary != shown_summary {
                 self.held_back = true;
@@ -1303,9 +1581,10 @@ impl BarOrderState {
         now: Instant,
         store: bool,
     ) -> BarView {
-        let sorted = vertical_active && self.mode != TabBarOrder::Manual;
+        let sorted = vertical_active && self.reorders_tabs();
+        let hides_groups = sorted && self.hides_tab_groups();
         let searching = vertical_active && self.is_searching();
-        let use_snapshot = (sorted || searching) && (self.held_back || self.pointer_is_holding(now));
+        let use_snapshot = (sorted || searching) && (self.held_back || self.is_holding(now));
 
         let texts = if searching {
             self.resolve_search_texts(live_texts, use_snapshot, store)
@@ -1326,7 +1605,7 @@ impl BarOrderState {
                     vec![title.clone()]
                 };
             }
-            if sorted {
+            if hides_groups {
                 copy.group_id = None;
                 copy.parent_group_id = None;
                 copy.hidden = false;
@@ -1364,7 +1643,7 @@ impl BarOrderState {
                 .map(|sid| sid.as_deref().and_then(|s| id_to_idx.get(s).copied()))
                 .collect();
             BarView {
-                order: self.mode,
+                order: OrderMode { group: self.mode, sort: self.sort },
                 is_searching: search_res.is_searching,
                 is_sorted: true,
                 display_order: ord.order,
@@ -1372,8 +1651,8 @@ impl BarOrderState {
                 matches: search_res.matches,
                 sections,
                 tab_section,
-                group_ids: vec![None; live_tabs.len()],
-                parent_group_ids: vec![None; live_tabs.len()],
+                group_ids: if hides_groups { vec![None; live_tabs.len()] } else { search_res.group_ids },
+                parent_group_ids: if hides_groups { vec![None; live_tabs.len()] } else { search_res.parent_group_ids },
             }
         } else {
             if store {
@@ -1385,7 +1664,7 @@ impl BarOrderState {
                 }
             }
             BarView {
-                order: TabBarOrder::Manual,
+                order: OrderMode::default(),
                 is_searching: search_res.is_searching,
                 is_sorted: false,
                 display_order: (0..live_tabs.len()).collect(),
@@ -1441,6 +1720,7 @@ mod tests {
             snoozed,
             directory: directory.map(str::to_string),
             group: None,
+            ..Default::default()
         }
     }
 
@@ -1509,7 +1789,7 @@ mod tests {
             order_tab(10, false, 4, false, None),     // Background
             order_tab(11, false, 5, false, None),     // Idle
         ];
-        let res = apply_order(TabBarOrder::Status, &tabs, &patterns, None);
+        let res = apply_order(TabGroupBy::Status, &tabs, TabSortBy::Manual, false, &patterns, None);
         // Pinned tab (idx 3) first, then wait(5), done(7), error(8), work(1), background(9), idle(10), custom(6), unmatched(4), none(0), snoozed(2).
         assert_eq!(res.order, vec![3, 5, 7, 8, 1, 9, 10, 6, 4, 0, 2]);
         let headings: Vec<&str> = res.sections.iter().map(|s| s.name.as_str()).collect();
@@ -1532,7 +1812,7 @@ mod tests {
             order_tab(6, false, 99, false, Some("/Users/dev/git/alpha/sub")),
             order_tab(7, true, 99, false, Some("/tmp")),
         ];
-        let res = apply_order(TabBarOrder::Directory, &tabs, &[], Some(home));
+        let res = apply_order(TabGroupBy::Directory, &tabs, TabSortBy::Manual, false, &[], Some(home));
         // Pinned tab (idx 6) first; then "/", Home ("/Users/dev"), alpha, alpha/sub, zebra, then Other (idx 0).
         assert_eq!(res.order, vec![6, 2, 3, 4, 5, 1, 0]);
         let names_details: Vec<(&str, Option<&str>)> =
@@ -1554,7 +1834,7 @@ mod tests {
     fn pointer_hold_freezes_order_for_two_seconds_of_activity() {
         let patterns = ["wait", "work", "idle"];
         let mut state = BarOrderState::default();
-        state.set_mode(TabBarOrder::Status);
+        state.set_mode(TabGroupBy::Status);
 
         let t0 = Instant::now();
         let initial = vec![order_tab(1, false, 1, false, None), order_tab(2, false, 2, false, None)];
@@ -1604,7 +1884,7 @@ mod tests {
     fn tab_numbers_follow_display_order_when_sorted() {
         let patterns = ["wait", "work"];
         let mut state = BarOrderState::default();
-        state.set_mode(TabBarOrder::Status);
+        state.set_mode(TabGroupBy::Status);
 
         let tabs = vec![
             order_tab(101, false, 1, false, None), // Work -> 2nd in bar
@@ -1626,17 +1906,17 @@ mod tests {
         assert_eq!(display_numbers(&with_new, state.applied_tab_ids()), vec![2, 1, 3, 4]);
 
         // Returning to Manual clears stale cached_* vectors.
-        assert!(state.set_mode(TabBarOrder::Manual));
+        assert!(state.set_mode(TabGroupBy::None));
         assert!(state.cached_display_order.is_empty());
         assert!(state.cached_tab_sections.is_empty());
         assert!(state.cached_section_inputs.is_empty());
 
         // Switching order via set_mode + build_view updates applied_tab_ids and display_numbers on frame 1.
-        assert!(state.set_mode(TabBarOrder::Directory));
+        assert!(state.set_mode(TabGroupBy::Directory));
         let dir_tabs = vec![
-            OrderTab { key: 101, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/z".into()), group: None },
-            OrderTab { key: 102, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/a".into()), group: None },
-            OrderTab { key: 103, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/m".into()), group: None },
+            OrderTab { key: 101, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/z".into()), group: None, ..Default::default() },
+            OrderTab { key: 102, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/a".into()), group: None, ..Default::default() },
+            OrderTab { key: 103, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/m".into()), group: None, ..Default::default() },
         ];
         let search_empty = vec![
             SearchTab { texts: vec![], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false };
@@ -1701,12 +1981,12 @@ mod tests {
             order_tab(30, false, 2, false, None),
             order_tab(40, false, 1, false, None),
         ];
-        let pre = apply_order(TabBarOrder::Status, &pre_tabs, &patterns, None);
+        let pre = apply_order(TabGroupBy::Status, &pre_tabs, TabSortBy::Manual, false, &patterns, None);
         assert_eq!(pre.order, vec![1, 3, 0, 2]);
         // Clearing tab 3's status before removal would re-sort it to the end [1, 0, 2, 3].
         let mut cleared_tabs = pre_tabs.clone();
         cleared_tabs[3].status_priority = 4;
-        let cleared = apply_order(TabBarOrder::Status, &cleared_tabs, &patterns, None);
+        let cleared = apply_order(TabGroupBy::Status, &cleared_tabs, TabSortBy::Manual, false, &patterns, None);
         assert_eq!(cleared.order, vec![1, 0, 2, 3]);
         // Choosing replacement using the pre-removal display order picks tab 0 (below 3 in the bar),
         // rather than tab 2 (to the left of 3 in the cleared order).
@@ -1719,4 +1999,173 @@ mod tests {
             "closing tab 3 picks tab 0 below it in the pre-removal bar"
         );
     }
+    fn titled(key: u64, title: &str) -> OrderTab {
+        OrderTab { key, title: title.into(), ..Default::default() }
+    }
+
+    fn sorted_keys(tabs: &[OrderTab], group: TabGroupBy, sort: TabSortBy, reversed: bool) -> Vec<u64> {
+        apply_order(group, tabs, sort, reversed, &[], None).order.iter().map(|&i| tabs[i].key).collect()
+    }
+
+    #[test]
+    fn old_vertical_order_ints_still_load() {
+        // 1.1.19 saved one integer: 0 Ungrouped, 1 By Status, 2 By Directory.
+        let load = |n| SavedOrder::from_saved(Some(n), None, false);
+        assert_eq!(load(0), SavedOrder { group: TabGroupBy::None, sort: TabSortBy::Manual, reversed: false });
+        assert_eq!(load(1), SavedOrder { group: TabGroupBy::Status, sort: TabSortBy::Manual, reversed: false });
+        assert_eq!(load(2), SavedOrder { group: TabGroupBy::Directory, sort: TabSortBy::Manual, reversed: false });
+        assert_eq!(load(9), SavedOrder::default());
+        assert_eq!(SavedOrder::from_saved(None, None, false), SavedOrder::default());
+        // The new keys round trip; an unknown sort loads as Unsorted and drops the direction.
+        let saved = SavedOrder { group: TabGroupBy::Status, sort: TabSortBy::RecentlyUsed, reversed: true };
+        assert_eq!(saved.to_saved(), (1, Some(4), true));
+        assert_eq!(SavedOrder::from_saved(Some(1), Some(4), true), saved);
+        assert_eq!(SavedOrder::from_saved(Some(1), Some(6), true).sort, TabSortBy::Manual);
+        assert!(!SavedOrder::from_saved(Some(1), Some(6), true).reversed);
+        assert_eq!(SavedOrder::default().to_saved(), (0, None, false));
+    }
+
+    #[test]
+    fn sort_by_name_reverses_on_second_click() {
+        let (sort, reversed) = pick_sort(TabSortBy::Manual, false, TabSortBy::Name);
+        assert_eq!((sort, reversed), (TabSortBy::Name, false));
+        let (sort, reversed) = pick_sort(sort, reversed, TabSortBy::Name);
+        assert_eq!((sort, reversed), (TabSortBy::Name, true));
+        let (sort, reversed) = pick_sort(sort, reversed, TabSortBy::Name);
+        assert_eq!((sort, reversed), (TabSortBy::Name, false));
+        // A different sort starts in its usual direction; Unsorted never reverses.
+        let (sort, reversed) = pick_sort(TabSortBy::Name, true, TabSortBy::LastOutput);
+        assert_eq!((sort, reversed), (TabSortBy::LastOutput, false));
+        assert_eq!(pick_sort(TabSortBy::Manual, false, TabSortBy::Manual), (TabSortBy::Manual, false));
+
+        let tabs = [titled(1, "beta"), titled(2, "Alpha"), titled(3, "tab 10"), titled(4, "tab 9")];
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::Name, false), vec![2, 1, 4, 3]);
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::Name, true), vec![3, 4, 1, 2]);
+    }
+
+    #[test]
+    fn pinned_tabs_stay_first_in_every_sort() {
+        // The window keeps pinned tabs at the front.
+        let mut tabs = vec![titled(1, "z"), titled(2, "y"), titled(3, "b"), titled(4, "a")];
+        tabs[0].pinned = true;
+        tabs[1].pinned = true;
+        for group in [TabGroupBy::None, TabGroupBy::Status, TabGroupBy::Directory] {
+            for sort in [TabSortBy::Manual, TabSortBy::Name, TabSortBy::RecentlyUsed, TabSortBy::LastOutput, TabSortBy::CreationTime, TabSortBy::UnreadFirst] {
+                for reversed in [false, true] {
+                    let keys = sorted_keys(&tabs, group, sort, reversed);
+                    // Pinned stay unsorted, in the window's order.
+                    assert_eq!(&keys[..2], &[1, 2], "{group:?} {sort:?} {reversed}");
+                }
+            }
+        }
+        // Unpinned tabs sort around them.
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::Name, false), vec![1, 2, 4, 3]);
+    }
+
+    #[test]
+    fn unread_first_sorts_unread_above_read() {
+        let mut tabs = vec![titled(1, "a"), titled(2, "b"), titled(3, "c"), titled(4, "d")];
+        tabs[1].unread = true;
+        tabs[3].unread = true;
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::UnreadFirst, false), vec![2, 4, 1, 3]);
+        // Ties keep manual order, even reversed.
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::UnreadFirst, true), vec![1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn recent_and_output_sorts_put_the_latest_first_and_creation_oldest_first() {
+        let mut tabs = vec![titled(1, "a"), titled(2, "b"), titled(3, "c")];
+        tabs[0].last_used = 5;
+        tabs[1].last_used = 9;
+        tabs[2].last_used = 0;
+        tabs[0].last_output = 10;
+        tabs[1].last_output = 30;
+        tabs[2].last_output = 20;
+        tabs[0].created = 300;
+        tabs[1].created = 100;
+        tabs[2].created = 200;
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::RecentlyUsed, false), vec![2, 1, 3]);
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::LastOutput, false), vec![2, 3, 1]);
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::CreationTime, false), vec![2, 3, 1]);
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::None, TabSortBy::CreationTime, true), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn no_grouping_sorts_within_each_run_of_a_tab_group_and_every_run_keeps_its_place() {
+        let mut tabs = vec![titled(1, "d"), titled(2, "c"), titled(3, "b"), titled(4, "a"), titled(5, "z"), titled(6, "y")];
+        for i in [1, 2] {
+            tabs[i].group = Some("g".into());
+        }
+        let res = apply_order(TabGroupBy::None, &tabs, TabSortBy::Name, false, &[], None);
+        let keys: Vec<u64> = res.order.iter().map(|&i| tabs[i].key).collect();
+        assert_eq!(keys, vec![1, 3, 2, 4, 6, 5]);
+        assert!(res.sections.is_empty());
+        // A move trades only inside a run: tab 2 and 3 are in the same run, 1 is alone before it.
+        assert_eq!(res.move_keys[1].split('\u{1}').next(), res.move_keys[2].split('\u{1}').next());
+        assert_ne!(res.move_keys[0], res.move_keys[1]);
+    }
+
+    #[test]
+    fn move_keys_let_only_tied_tabs_trade_places() {
+        let mut tabs = vec![titled(1, "a"), titled(2, "b"), titled(3, "c"), titled(4, "d")];
+        for t in &mut tabs[..3] {
+            t.unread = true;
+        }
+        let res = apply_order(TabGroupBy::None, &tabs, TabSortBy::UnreadFirst, false, &[], None);
+        // 1, 2 and 3 tie, 4 is apart: 4 cannot trade with them.
+        assert_eq!(res.move_keys[0], res.move_keys[1]);
+        assert_eq!(res.move_keys[1], res.move_keys[2]);
+        assert_ne!(res.move_keys[2], res.move_keys[3]);
+        let visible = [true; 4];
+        assert_eq!(move_order_sorted(&res, &visible, 3, -1), None);
+        assert!(move_order_sorted(&res, &visible, 0, 1).is_some());
+        // Pinned tabs can always trade places.
+        let mut pinned = tabs.clone();
+        pinned[0].pinned = true;
+        pinned[3].pinned = true;
+        let res = apply_order(TabGroupBy::None, &pinned, TabSortBy::UnreadFirst, false, &[], None);
+        assert_eq!(res.move_keys[0].split('\u{1}').next(), res.move_keys[3].split('\u{1}').next());
+    }
+
+    #[test]
+    fn status_snoozed_tabs_keep_status_order_only_when_unsorted() {
+        let mut tabs = vec![titled(1, "b"), titled(2, "a"), titled(3, "c")];
+        tabs[0].snoozed = true;
+        tabs[0].status_priority = 0;
+        tabs[1].snoozed = true;
+        tabs[1].status_priority = 1;
+        tabs[2].status_priority = 0;
+        // Unsorted: the snoozed section follows status priority, then manual order.
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::Status, TabSortBy::Manual, false), vec![3, 1, 2]);
+        // Sorted: the whole Snoozed section is ordered by the sort.
+        tabs[0].status_priority = 1;
+        tabs[1].status_priority = 0;
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::Status, TabSortBy::Name, false), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn directory_sections_sort_their_tabs() {
+        let mut tabs = vec![titled(1, "b"), titled(2, "a"), titled(3, "c")];
+        for t in &mut tabs[..2] {
+            t.directory = Some("/tmp/x".into());
+        }
+        tabs[2].directory = Some("/tmp/a".into());
+        assert_eq!(sorted_keys(&tabs, TabGroupBy::Directory, TabSortBy::Name, false), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn a_held_snapshot_keeps_placement_inputs_until_released() {
+        let mut state = BarOrderState::default();
+        state.set_sort(TabSortBy::UnreadFirst, false);
+        let mut tabs = vec![titled(1, "a"), titled(2, "b")];
+        let first = state.resolve_order(&tabs, &[], None, false, true);
+        assert_eq!(first.order, vec![0, 1]);
+        tabs[1].unread = true;
+        let held = state.resolve_order(&tabs, &[], None, true, true);
+        assert_eq!(held.order, vec![0, 1], "held: nothing moves");
+        assert!(state.is_holding_back());
+        let freed = state.resolve_order(&tabs, &[], None, false, true);
+        assert_eq!(freed.order, vec![1, 0]);
+    }
+
 }

@@ -2787,7 +2787,7 @@ mod tests {
     #[test]
     fn tab_bar_order_is_in_swap_live() {
         let slot = WinSlot::new_empty();
-        assert_eq!(slot.tab_bar_order.mode, crate::tab_bar_order::TabBarOrder::Manual);
+        assert_eq!(slot.tab_bar_order.mode, crate::tab_bar_order::TabGroupBy::None);
         assert!(slot.tab_bar_order.search_query.is_empty());
         assert!(!slot.tab_search_focused);
 

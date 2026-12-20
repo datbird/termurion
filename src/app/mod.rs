@@ -3977,6 +3977,11 @@ impl App {
             prev.last_selected = Some(Instant::now());
         }
         self.active = i;
+        // Selecting can move a tab, as under Recently Used: tabs keep their places while the
+        // user steps through them (`TabBarOrderController.holdForSelection`).
+        if changed && self.tab_bar_is_sorted() {
+            self.tab_bar_order.hold_for_selection(Instant::now());
+        }
         // Another tab's panes may ask for a wide surface, or stop asking.
         if changed {
             self.hdr_settings_changed();
@@ -4246,7 +4251,7 @@ impl App {
             hovered,
             multi_selected: Vec::new(),
             search_query: String::new(),
-            order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+            order_mode: crate::tab_bar_order::OrderMode::default(),
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
@@ -4267,7 +4272,7 @@ impl App {
                 tab_layout::BarProbe {
                     multi_selected: &self.multi_selection.members,
                     search_query: &self.tab_bar_order.search_query,
-                    order_mode: self.tab_bar_order.mode,
+                    order_mode: self.tab_bar_order.order_mode(),
                     display_order: &self.tab_bar_order.cached_display_order,
                     tab_sections: &self.tab_bar_order.cached_tab_sections,
                     sections: &self.tab_bar_order.cached_section_inputs,
@@ -4280,7 +4285,7 @@ impl App {
                 tab_layout::BarProbe {
                     multi_selected: &self.multi_selection.members,
                     search_query: "",
-                    order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+                    order_mode: crate::tab_bar_order::OrderMode::default(),
                     display_order: &[],
                     tab_sections: &[],
                     sections: &[],
@@ -4467,6 +4472,12 @@ impl App {
                 self.set_tab_search_focused(false);
                 self.render();
                 self.show_tab_bar_order_menu();
+                self.redraw();
+            }
+            MouseButton::Left if hit == Hit::SortButton => {
+                self.set_tab_search_focused(false);
+                self.render();
+                self.show_tab_bar_sort_menu();
                 self.redraw();
             }
             MouseButton::Left if hit == Hit::SearchField => {
@@ -8155,7 +8166,7 @@ impl App {
         if let Some(area) = self.tab_bar_rect() {
             self.prepare_rich_tab_lines();
             let vertical = tab_position::vertical(self.tab_position());
-            if vertical && (self.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual || self.tab_bar_order.is_searching()) {
+            if vertical && (self.tab_bar_order.reorders_tabs() || self.tab_bar_order.is_searching()) {
                 self.refresh_tab_bar_view_for_frame();
             }
             let mut looks: Vec<scene::TabLook> = self.tabs.iter().map(|t| self.tab_look(t)).collect();

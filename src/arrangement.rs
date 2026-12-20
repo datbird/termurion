@@ -279,6 +279,22 @@ pub fn tab(root: Value, active: bool, title: Option<&str>, pinned: bool, group: 
     Value::Table(t)
 }
 
+const TAB_ORIGINAL_CREATION_KEY: &str = "Original Creation Date";
+
+/// Saves when a tab was created, in Unix seconds, so Creation Time survives a restart.
+pub fn write_tab_created(tab: &mut Value, created_us: u64) {
+    if let Some(t) = tab.as_table_mut() {
+        t.insert(TAB_ORIGINAL_CREATION_KEY.into(), Value::Float(created_us as f64 / 1e6));
+    }
+}
+
+/// The saved creation time in microseconds since the Unix epoch, if the tab has one.
+pub fn read_tab_created(tab: &Value) -> Option<u64> {
+    let v = tab.get(TAB_ORIGINAL_CREATION_KEY)?;
+    let secs = v.as_float().or_else(|| v.as_integer().map(|i| i as f64))?;
+    (secs.is_finite() && secs > 0.0).then(|| (secs * 1e6) as u64)
+}
+
 pub fn write_tab_floats(tab: &mut Value, floats: Vec<Value>, hidden: bool) {
     if floats.is_empty() {
         return;
@@ -576,21 +592,41 @@ pub fn read_rich_tab_content(w: &Value) -> Option<crate::tab_content::TabContent
     w.as_table().and_then(crate::tab_content::TabContentProfileSnapshot::from_arrangement)
 }
 
-/// Writes a window's tab bar sort order into its arrangement table (omitted for `Manual`).
-pub fn write_tab_bar_order(w: &mut Table, order: crate::tab_bar_order::TabBarOrder) {
-    if order != crate::tab_bar_order::TabBarOrder::Manual {
-        w.insert(TAB_BAR_ORDER_KEY.into(), Value::Integer(order.as_int()));
+pub const TAB_BAR_SORT_KEY: &str = "Tab Bar Sort";
+pub const TAB_BAR_SORT_REVERSED_KEY: &str = "Tab Bar Sort Reversed";
+
+/// Writes a window's tab bar grouping, sort and direction into its arrangement table. Each key is
+/// omitted at its default, as iTerm2 does.
+pub fn write_tab_bar_order(w: &mut Table, order: crate::tab_bar_order::SavedOrder) {
+    let (group, sort, reversed) = order.to_saved();
+    if group != 0 {
+        w.insert(TAB_BAR_ORDER_KEY.into(), Value::Integer(group));
     } else {
         w.remove(TAB_BAR_ORDER_KEY);
     }
+    match sort {
+        Some(sort) => {
+            w.insert(TAB_BAR_SORT_KEY.into(), Value::Integer(sort));
+        }
+        None => {
+            w.remove(TAB_BAR_SORT_KEY);
+        }
+    }
+    if reversed {
+        w.insert(TAB_BAR_SORT_REVERSED_KEY.into(), Value::Boolean(true));
+    } else {
+        w.remove(TAB_BAR_SORT_REVERSED_KEY);
+    }
 }
 
-/// Reads `"Tab Bar Order"` from a saved window arrangement table (`Manual` when absent or unknown).
-pub fn read_tab_bar_order(w: &Value) -> crate::tab_bar_order::TabBarOrder {
-    w.get(TAB_BAR_ORDER_KEY)
-        .and_then(|v| v.as_integer())
-        .and_then(crate::tab_bar_order::TabBarOrder::from_int)
-        .unwrap_or(crate::tab_bar_order::TabBarOrder::Manual)
+/// Reads `"Tab Bar Order"`, `"Tab Bar Sort"` and `"Tab Bar Sort Reversed"` from a saved window
+/// arrangement table. 1.1.19 windows have only the first (0, 1, 2); absent or unknown is the default.
+pub fn read_tab_bar_order(w: &Value) -> crate::tab_bar_order::SavedOrder {
+    crate::tab_bar_order::SavedOrder::from_saved(
+        w.get(TAB_BAR_ORDER_KEY).and_then(|v| v.as_integer()),
+        w.get(TAB_BAR_SORT_KEY).and_then(|v| v.as_integer()),
+        w.get(TAB_BAR_SORT_REVERSED_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
+    )
 }
 
 /// Writes a pane's reference into its session table (session restoration only).
@@ -1702,19 +1738,33 @@ mod tests {
     }
 
     #[test]
+    fn tab_creation_time_round_trips_in_arrangement() {
+        let mut t = tab(Value::Table(Table::new()), false, None, false, None);
+        assert_eq!(read_tab_created(&t), None);
+        write_tab_created(&mut t, 1_700_000_123_456_789);
+        let back = read_tab_created(&t).unwrap();
+        assert!(back.abs_diff(1_700_000_123_456_789) < 1000, "{back}");
+    }
+
+    #[test]
     fn tab_bar_order_round_trips_in_arrangement() {
-        use crate::tab_bar_order::TabBarOrder;
+        use crate::tab_bar_order::{SavedOrder, TabGroupBy, TabSortBy};
         let mut t = Table::new();
-        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), TabBarOrder::Manual);
-        write_tab_bar_order(&mut t, TabBarOrder::Status);
+        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), SavedOrder::default());
+        let status = SavedOrder { group: TabGroupBy::Status, ..SavedOrder::default() };
+        write_tab_bar_order(&mut t, status);
         assert_eq!(t.get(TAB_BAR_ORDER_KEY).and_then(|v| v.as_integer()), Some(1));
-        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), TabBarOrder::Status);
-        write_tab_bar_order(&mut t, TabBarOrder::Directory);
+        assert!(t.get(TAB_BAR_SORT_KEY).is_none() && t.get(TAB_BAR_SORT_REVERSED_KEY).is_none());
+        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), status);
+        let sorted = SavedOrder { group: TabGroupBy::Directory, sort: TabSortBy::Name, reversed: true };
+        write_tab_bar_order(&mut t, sorted);
         assert_eq!(t.get(TAB_BAR_ORDER_KEY).and_then(|v| v.as_integer()), Some(2));
-        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), TabBarOrder::Directory);
-        write_tab_bar_order(&mut t, TabBarOrder::Manual);
-        assert!(!t.contains_key(TAB_BAR_ORDER_KEY));
-        assert_eq!(read_tab_bar_order(&Value::Table(t)), TabBarOrder::Manual);
+        assert_eq!(t.get(TAB_BAR_SORT_KEY).and_then(|v| v.as_integer()), Some(1));
+        assert_eq!(t.get(TAB_BAR_SORT_REVERSED_KEY).and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), sorted);
+        write_tab_bar_order(&mut t, SavedOrder::default());
+        assert!(t.get(TAB_BAR_ORDER_KEY).is_none() && t.get(TAB_BAR_SORT_KEY).is_none() && t.get(TAB_BAR_SORT_REVERSED_KEY).is_none());
+        assert_eq!(read_tab_bar_order(&Value::Table(t)), SavedOrder::default());
     }
 
     #[test]

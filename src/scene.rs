@@ -4784,9 +4784,9 @@ fn draw_section_headings(
 }
 
 /// Draws the 32pt vertical tab bar top accessory band containing the `"Search Tabs"` field and the
-/// order button (`\u{E8CB}`).
+/// group (`\u{E8FD}`) and sort (`\u{E8CB}`) buttons.
 fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area: Rect, scale: f32, font_scale: f32, line: f32, pal: &crate::tab_theme::TabPalette) {
-    let Some((band, search_field, clear_btn, order_btn)) = crate::tab_layout::accessory_rects(bar.width, bar.top_band) else {
+    let Some((band, search_field, clear_btn, order_btn, sort_btn)) = crate::tab_layout::accessory_rects(bar.width, bar.top_band) else {
         return;
     };
     let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
@@ -4799,6 +4799,7 @@ fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area
     let field_px = px(search_field);
     let clear_px = px(clear_btn);
     let order_px = px(order_btn);
+    let sort_px = px(sort_btn);
     let (ink, field_bg) = if pal.dark_controls { (TAB_TEXT, FIELD_BG_DARK) } else { (BELT_TEXT_LIGHT, rgb(0xff, 0xff, 0xff)) };
     let dim_ink = crate::tab_theme::over(pal.bar, pal.text_unselected);
     let placeholder_ink = blend(ink, field_bg, 0.45);
@@ -4852,14 +4853,19 @@ fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area
         frame.rows.push(TextRow { x: cx, y: cy, spans: vec![span("\u{E711}".into(), dim_ink, true)].into(), clip: clear_px, scale: icon_s, face: crate::render::DEFAULT_FACE, gain: 1.0 });
     }
 
-    let sorted = bar.order_mode != crate::tab_bar_order::TabBarOrder::Manual;
-    if sorted {
-        rounded_box(&mut frame.quads, order_px, 4.0 * scale, rgba(LIST_SELECTED, 0.22));
+    let grouped = bar.order_mode.group != crate::tab_bar_order::TabGroupBy::None;
+    let sorted = bar.order_mode.sort != crate::tab_bar_order::TabSortBy::Manual;
+    // A button is tinted while it changes the bar from the usual order. The group button first,
+    // then the sort button (the existing arrows).
+    for (button_px, glyph, on) in [(order_px, "\u{E8FD}", grouped), (sort_px, "\u{E8CB}", sorted)] {
+        if on {
+            rounded_box(&mut frame.quads, button_px, 4.0 * scale, rgba(LIST_SELECTED, 0.22));
+        }
+        let ox = button_px.x + ((button_px.w - icon_em) / 2.0).floor();
+        let oy = button_px.y + ((button_px.h - line * icon_s) / 2.0).floor();
+        let color = if on { LIST_SELECTED } else { dim_ink };
+        frame.rows.push(TextRow { x: ox, y: oy, spans: vec![span(glyph.into(), color, true)].into(), clip: button_px, scale: icon_s, face: crate::render::DEFAULT_FACE, gain: 1.0 });
     }
-    let ox = order_px.x + ((order_px.w - icon_em) / 2.0).floor();
-    let oy = order_px.y + ((order_px.h - line * icon_s) / 2.0).floor();
-    let order_color = if sorted { LIST_SELECTED } else { dim_ink };
-    frame.rows.push(TextRow { x: ox, y: oy, spans: vec![span("\u{E8CB}".into(), order_color, true)].into(), clip: order_px, scale: icon_s, face: crate::render::DEFAULT_FACE, gain: 1.0 });
 }
 
 /// The 1-pixel lines of the Minimal outline notch (`MIN:600-875`) as disjoint rectangles: along
@@ -10818,7 +10824,7 @@ mod tests {
 
     #[test]
     fn vertical_tab_bar_search_and_sections_render() {
-        use crate::tab_bar_order::{OrderSection, SEARCH_HIGHLIGHT_BG_SRGB, SEARCH_HIGHLIGHT_FG, SEARCH_PLACEHOLDER, TabBarOrder};
+        use crate::tab_bar_order::{OrderSection, SEARCH_HIGHLIGHT_BG_SRGB, SEARCH_HIGHLIGHT_FG, SEARCH_PLACEHOLDER, OrderMode, TabGroupBy};
         use crate::tab_layout::{self, TabInput, VerticalOptions};
         let s = tab_layout::Settings::from_globals(&crate::globals::Globals::empty(std::path::Path::new("unused.toml")));
         let six = |t: &str, _pt: f32, _bold: bool| t.chars().count() as f32 * 6.0;
@@ -10837,7 +10843,7 @@ mod tests {
         let empty_opts = VerticalOptions {
             top_band: tab_layout::TOP_ACCESSORY_BAND_HEIGHT,
             search_query: "",
-            order_mode: TabBarOrder::Manual,
+            order_mode: OrderMode::default(),
             display_order: &[0, 1],
             tab_sections: &[],
             sections: &[],
@@ -10847,12 +10853,13 @@ mod tests {
         tab_bar_vertical(&mut f, &looks, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &legacy());
         assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == SEARCH_PLACEHOLDER)));
         assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.icon && sp.text == "\u{E8CB}")));
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.icon && sp.text == "\u{E8FD}")), "the group button beside the sort button");
 
         // Sorted with search highlights draws srgb(1, 0.9, 0.2) + black text + section heading + 12pt guide line.
         let sorted_opts = VerticalOptions {
             top_band: tab_layout::TOP_ACCESSORY_BAND_HEIGHT,
             search_query: "build",
-            order_mode: TabBarOrder::Status,
+            order_mode: OrderMode { group: TabGroupBy::Status, ..OrderMode::default() },
             display_order: &[0, 1],
             tab_sections: &[Some(0), Some(0)],
             sections: &sections,

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::tab_bar_order::{
-    self, OrderResult, OrderTab, SearchTab, TabBarOrder, adjacent_visible_in_manual,
+    self, OrderResult, OrderTab, SearchTab, TabGroupBy, TabSortBy, adjacent_visible_in_manual,
     adjacent_visible_in_order, move_order_searching, move_order_sorted,
     replacement_index_in_manual, replacement_index_in_order, tabs_in_display_order,
 };
@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use winit::keyboard::{Key, NamedKey};
 
 const ORDER_MENU_PREFIX: &str = "tab-bar-order:";
+const SORT_MENU_PREFIX: &str = "tab-bar-sort:";
 static CACHED_HOME_DIR: OnceLock<Option<String>> = OnceLock::new();
 
 fn cached_home_dir() -> Option<&'static str> {
@@ -26,9 +27,15 @@ impl App {
         self.tab_bar_visible() && tab_position::vertical(self.tab_position())
     }
 
-    /// True when the vertical tab bar is currently sorted by Status or Directory.
+    /// True when the vertical tab bar's order can differ from the window's: it groups tabs by
+    /// Status or Directory, or sorts them (`tabBarIsSorted`).
     pub(super) fn tab_bar_is_sorted(&self) -> bool {
-        self.tab_bar_order.mode != TabBarOrder::Manual && self.vertical_tab_bar_available()
+        self.tab_bar_order.reorders_tabs() && self.vertical_tab_bar_available()
+    }
+
+    /// True when sections take the place of the window's tab groups (`tabBarHidesTabGroups`).
+    pub(super) fn tab_bar_hides_groups(&self) -> bool {
+        self.tab_bar_order.hides_tab_groups() && self.vertical_tab_bar_available()
     }
 
     /// True when the vertical tab bar has a non-empty active search query.
@@ -62,11 +69,22 @@ impl App {
     }
 
     /// Sets the window's vertical tab bar order mode and invalidates the tab bar scene.
-    pub(super) fn set_tab_bar_order(&mut self, mode: TabBarOrder) {
+    pub(super) fn set_tab_bar_order(&mut self, mode: TabGroupBy) {
         if self.tab_bar_order.mode == mode {
             return;
         }
         self.tab_bar_order.set_mode(mode);
+        self.tab_keep_selected = true;
+        self.tab_bar_cache = None;
+        self.invalidate_tab_bar_scene();
+        self.redraw();
+    }
+
+    /// Sets how the vertical tab bar sorts tabs within each section, and which way.
+    pub(super) fn set_tab_bar_sort(&mut self, sort: TabSortBy, reversed: bool) {
+        if !self.tab_bar_order.set_sort(sort, reversed) {
+            return;
+        }
         self.tab_keep_selected = true;
         self.tab_bar_cache = None;
         self.invalidate_tab_bar_scene();
@@ -92,7 +110,7 @@ impl App {
     /// Called whenever `self.tab_bar_order.search_query` changes from typing, IME, or paste.
     pub(super) fn on_tab_bar_search_changed(&mut self) {
         self.tab_bar_order.reset_search_snapshot();
-        if !self.tab_bar_order.is_searching() && self.tab_bar_order.mode == TabBarOrder::Manual {
+        if !self.tab_bar_order.is_searching() && !self.tab_bar_order.reorders_tabs() {
             self.tab_bar_order.forget_applied();
         }
         self.tab_keep_selected = true;
@@ -117,12 +135,12 @@ impl App {
         self.redraw();
     }
 
-    /// Pops the order menu (`Ungrouped`, `By Status`, `By Directory`) at the pointer.
+    /// Pops the Group By menu (`None`, `Status`, `Directory`) at the pointer.
     pub(super) fn show_tab_bar_order_menu(&mut self) {
         let Some(hwnd) = self.popup_hwnd() else { return };
         let menu = muda::Menu::new();
         let mut results = Vec::new();
-        for mode in [TabBarOrder::Manual, TabBarOrder::Status, TabBarOrder::Directory] {
+        for mode in TabGroupBy::ALL {
             let item = muda::CheckMenuItem::with_id(
                 format!("{ORDER_MENU_PREFIX}{}", mode.as_int()),
                 mode.label(),
@@ -133,46 +151,108 @@ impl App {
             results.push(menu.append(&item));
         }
         if let Some(Err(e)) = results.into_iter().find(Result::is_err) {
-            self.banners.set("menu", format!("Tab order menu: {e}"));
+            self.banners.set("menu", format!("Tab group menu: {e}"));
         }
         crate::platform::chrome::popup(&menu, hwnd, None);
         self.popup_menu = Some(menu);
     }
 
-    /// Handles a pick from `show_tab_bar_order_menu`.
+    /// Pops the Sort By menu (Unsorted; Name; Recently Used, Last Output, Creation Time; Unread
+    /// First). The chosen sort shows which way it runs: an arrow down for its usual direction,
+    /// up when reversed.
+    pub(super) fn show_tab_bar_sort_menu(&mut self) {
+        let Some(hwnd) = self.popup_hwnd() else { return };
+        let menu = muda::Menu::new();
+        let mut results = Vec::new();
+        for sort in TabSortBy::MENU {
+            if sort.separator_before() {
+                results.push(menu.append(&muda::PredefinedMenuItem::separator()));
+            }
+            let chosen = sort == self.tab_bar_order.sort;
+            let title = match (chosen && sort != TabSortBy::Manual, self.tab_bar_order.reversed) {
+                (true, true) => format!("{}  \u{2191}", sort.label()),
+                (true, false) => format!("{}  \u{2193}", sort.label()),
+                _ => sort.label().to_string(),
+            };
+            let item = muda::CheckMenuItem::with_id(format!("{SORT_MENU_PREFIX}{}", sort.as_int()), title, true, chosen, None);
+            results.push(menu.append(&item));
+        }
+        if let Some(Err(e)) = results.into_iter().find(Result::is_err) {
+            self.banners.set("menu", format!("Tab sort menu: {e}"));
+        }
+        crate::platform::chrome::popup(&menu, hwnd, None);
+        self.popup_menu = Some(menu);
+    }
+
+    /// Handles a pick from `show_tab_bar_order_menu` or `show_tab_bar_sort_menu`.
     pub(super) fn tab_bar_order_picked(&mut self, id: &str) -> bool {
-        let Some(raw) = id.strip_prefix(ORDER_MENU_PREFIX) else {
+        if let Some(raw) = id.strip_prefix(ORDER_MENU_PREFIX) {
+            if let Ok(n) = raw.parse::<i64>() {
+                self.set_tab_bar_order(TabGroupBy::from_int(n).unwrap_or_default());
+            }
+            return true;
+        }
+        let Some(raw) = id.strip_prefix(SORT_MENU_PREFIX) else {
             return false;
         };
-        if let Ok(n) = raw.parse::<i64>() {
-            self.set_tab_bar_order(TabBarOrder::from_int(n).unwrap_or(TabBarOrder::Manual));
+        if let Some(picked) = raw.parse::<i64>().ok().and_then(TabSortBy::from_int) {
+            let (sort, reversed) = tab_bar_order::pick_sort(self.tab_bar_order.sort, self.tab_bar_order.reversed, picked);
+            self.set_tab_bar_sort(sort, reversed);
         }
         true
     }
 
+    /// The window's current Group By, Sort By and direction applied to `tabs`.
+    fn apply_current_order(&self, tabs: &[OrderTab], patterns: &[&str]) -> OrderResult {
+        let o = &self.tab_bar_order;
+        tab_bar_order::apply_order(o.mode, tabs, o.sort, o.reversed, patterns, cached_home_dir())
+    }
+
     /// Collects live ordering metadata and pattern names for the current window's tabs.
-    pub(super) fn tab_order_inputs(&self, by_dir: bool) -> (Vec<OrderTab>, Vec<String>) {
-        let patterns = if by_dir { Vec::new() } else { self.status_patterns() };
+    pub(super) fn tab_order_inputs(&self) -> (Vec<OrderTab>, Vec<String>) {
+        let by_dir = self.tab_bar_order.mode == TabGroupBy::Directory;
+        let by_status = self.tab_bar_order.mode == TabGroupBy::Status;
+        let sort = self.tab_bar_order.sort;
+        let html = self.globals.bool("HTMLTabTitles");
+        let patterns = if by_status { self.status_patterns() } else { Vec::new() };
+        let mru = self.mru.order();
+        let micros = |t: Instant| t.saturating_duration_since(self.started).as_micros() as u64;
         let pattern_names: Vec<String> = patterns.iter().map(|p| p.pattern.clone()).collect();
         let tabs = self
             .tabs
             .iter()
             .map(|t| {
-                let status_priority = if by_dir {
+                let status_priority = if !by_status {
                     0
                 } else {
                     let panes = t.layout.panes();
                     let st = self.resolved_tab_status_with(&panes, t.focused(), &patterns);
                     crate::status_tool::priority(st.as_ref().and_then(|s| s.status.as_deref()), &patterns)
                 };
-                let snoozed = !by_dir && self.is_tab_snoozed(t);
+                let snoozed = by_status && self.is_tab_snoozed(t);
                 let directory = if by_dir {
                     self.panes.get(&t.focused()).and_then(|p| p.own().shell().cwd.clone())
                 } else {
                     None
                 };
-                let group = t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.top_level_id().to_string());
-                OrderTab { key: t.id, pinned: t.pinned, status_priority, snoozed, directory, group }
+                // The tab's own group: a run of tabs that share it sorts together, and a move stays in it.
+                let group = t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.id.clone());
+                let panes = t.layout.panes();
+                let title = if sort == TabSortBy::Name {
+                    let raw = crate::tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()));
+                    tab_layout::plain_title(&raw, html)
+                } else {
+                    String::new()
+                };
+                let last_used = mru.iter().position(|&id| id == t.id).map_or(0, |p| (mru.len() - p) as u64);
+                let last_output = panes
+                    .iter()
+                    .filter_map(|id| self.activity.get(id).and_then(|a| a.last_output()))
+                    .max()
+                    .or_else(|| panes.iter().filter_map(|id| self.panes.get(id).map(|p| p.created_at)).min())
+                    .map_or(0, micros);
+                let unread = panes.iter().any(|id| self.activity.get(id).is_some_and(|a| a.unseen()) || self.bell_icons.contains(id));
+                OrderTab { key: t.id, pinned: t.pinned, status_priority, snoozed, directory, group, title, created: t.created_us, last_output, last_used, unread }
             })
             .collect();
         (tabs, pattern_names)
@@ -261,8 +341,7 @@ impl App {
                     .collect(),
             )
         };
-        let by_dir = self.tab_bar_order.mode == TabBarOrder::Directory;
-        let (order_tabs, pattern_names) = if self.tab_bar_order.mode == TabBarOrder::Manual {
+        let (order_tabs, pattern_names) = if !self.tab_bar_order.reorders_tabs() {
             (
                 self.tabs
                     .iter()
@@ -271,14 +350,13 @@ impl App {
                         pinned: t.pinned,
                         status_priority: 0,
                         snoozed: false,
-                        directory: None,
-                        group: None,
+                        ..Default::default()
                     })
                     .collect(),
                 Vec::new(),
             )
         } else {
-            self.tab_order_inputs(by_dir)
+            self.tab_order_inputs()
         };
         let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
         let _ = self.tab_bar_order.build_view(
@@ -399,10 +477,9 @@ impl App {
         if !applied.is_empty() {
             return Some(applied.to_vec());
         }
-        let by_dir = self.tab_bar_order.mode == TabBarOrder::Directory;
-        let (order_tabs, pattern_names) = self.tab_order_inputs(by_dir);
+        let (order_tabs, pattern_names) = self.tab_order_inputs();
         let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
-        let result = tab_bar_order::apply_order(self.tab_bar_order.mode, &order_tabs, &pattern_refs, cached_home_dir());
+        let result = self.apply_current_order(&order_tabs, &pattern_refs);
         Some(result.order.into_iter().filter_map(|i| self.tabs.get(i).map(|t| t.id)).collect())
     }
 
@@ -431,11 +508,13 @@ impl App {
             return;
         }
         let searching = self.is_searching_tab_bar();
-        let sorted = self.tab_bar_is_sorted();
-        if !searching && !sorted {
+        // Outside a search the tabs go in the window's order, sorted bar or not, so a collapsed
+        // group is entered and opened rather than skipped.
+        if !searching {
             self.select_tab(if forward { (self.active + 1) % n } else { (self.active + n - 1) % n });
             return;
         }
+        let sorted = self.tab_bar_is_sorted();
         let visible = self.visible_flags_for_navigation(searching);
         let offset = if forward { 1 } else { -1 };
         let next = if sorted {
@@ -458,7 +537,7 @@ impl App {
     pub(super) fn close_replacement_display(&self, closing: usize) -> Option<(usize, bool)> {
         let searching = self.is_searching_tab_bar();
         let sorted = self.tab_bar_is_sorted();
-        if (!searching && !sorted) || self.tabs.len() <= 1 || closing >= self.tabs.len() {
+        if !searching || self.tabs.len() <= 1 || closing >= self.tabs.len() {
             return None;
         }
         let visible = self.visible_flags_for_navigation(searching);
@@ -498,10 +577,9 @@ impl App {
         self.clear_multi_selection();
         let visible = self.visible_flags_for_navigation(searching);
         let new_order = if sorted {
-            let by_dir = self.tab_bar_order.mode == TabBarOrder::Directory;
-            let (order_tabs, pattern_names) = self.tab_order_inputs(by_dir);
+            let (order_tabs, pattern_names) = self.tab_order_inputs();
             let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
-            let result: OrderResult = tab_bar_order::apply_order(self.tab_bar_order.mode, &order_tabs, &pattern_refs, cached_home_dir());
+            let result: OrderResult = self.apply_current_order(&order_tabs, &pattern_refs);
             move_order_sorted(&result, &visible, self.active, offset)
         } else {
             let group_keys: Vec<String> = self
@@ -734,15 +812,15 @@ mod tests {
     #[test]
     fn visible_flags_reflect_edited_or_cleared_query_before_next_frame() {
         use super::resolve_nav_visible_flags;
-        use crate::tab_bar_order::{BarOrderState, OrderTab, SearchTab, TabBarOrder};
+        use crate::tab_bar_order::{BarOrderState, OrderTab, SearchTab, TabGroupBy};
         use std::time::{Duration, Instant};
 
         let mut state = BarOrderState::default();
         state.search_query = "alpha".into();
         let t0 = Instant::now();
         let order_tabs = vec![
-            OrderTab { key: 1, pinned: false, status_priority: 0, snoozed: false, directory: None, group: None },
-            OrderTab { key: 2, pinned: false, status_priority: 0, snoozed: false, directory: None, group: None },
+            OrderTab { key: 1, pinned: false, status_priority: 0, snoozed: false, directory: None, group: None, ..Default::default() },
+            OrderTab { key: 2, pinned: false, status_priority: 0, snoozed: false, directory: None, group: None, ..Default::default() },
         ];
         let search_tabs = vec![
             SearchTab { texts: vec!["alpha".into()], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false },
@@ -784,7 +862,7 @@ mod tests {
         state.search_query = "alpha".into();
         let _ = state.build_view(true, &order_tabs, &live1, &search_tabs, &[], None, t0, true);
         assert!(state.cached_search.is_some());
-        assert!(state.set_mode(TabBarOrder::Status));
+        assert!(state.set_mode(TabGroupBy::Status));
         assert!(state.cached_search.is_none());
     }
 }

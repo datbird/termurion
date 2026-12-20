@@ -326,6 +326,10 @@ impl App {
         let tree = tree.clone().map(&mut |id| session_for(id));
         // "Title Override" is the format, unevaluated (`PTYTab.m:3916`).
         let mut tab_val = arrangement::tab(arrangement::node_with_active(&tree, area.w as f64, area.h as f64, active), selected, t.title.as_deref(), t.pinned, t.group.as_ref());
+        // Saved with contents (a file, restoration), not for a duplicate: that counts as new.
+        if contents != Contents::None {
+            arrangement::write_tab_created(&mut tab_val, t.created_us);
+        }
         if !t.floats.is_empty() {
             let pane_area = self.pane_area_for(t);
             let mut float_records = Vec::new();
@@ -421,7 +425,7 @@ impl App {
             crate::toolbelt::write_arrangement(t, &self.toolbelt_arranged());
             crate::lock_location::stamp(t, self.loc_lock.as_ref(), this_window);
             if this_window {
-                arrangement::write_tab_bar_order(t, self.tab_bar_order.mode);
+                arrangement::write_tab_bar_order(t, crate::tab_bar_order::SavedOrder { group: self.tab_bar_order.mode, sort: self.tab_bar_order.sort, reversed: self.tab_bar_order.reversed });
                 arrangement::write_rich_tab_content(t, &self.tab_content_profile);
             }
         }
@@ -1072,6 +1076,9 @@ impl App {
         let mut tab = Tab::new(self.next_tab_id, layout, focused);
         tab.title = t.get("Title Override").and_then(|v| v.as_str()).map(str::to_string);
         (tab.pinned, tab.group) = arrangement::tab_pin_group(t);
+        if let Some(us) = arrangement::read_tab_created(t) {
+            tab.created_us = us;
+        }
         let (float_records, floats_hidden) = arrangement::tab_floats(t);
         let mut active_float = None;
         for rec in float_records {
@@ -1289,7 +1296,9 @@ impl App {
         // The state changed after `apply_window_style` ran the border rule.
         self.apply_border();
         self.restore_toolbelt(&crate::toolbelt::read_arrangement(w));
-        self.set_tab_bar_order(arrangement::read_tab_bar_order(w));
+        let saved = arrangement::read_tab_bar_order(w);
+        self.set_tab_bar_order(saved.group);
+        self.set_tab_bar_sort(saved.sort, saved.reversed);
         if let Some(mut snap) = arrangement::read_rich_tab_content(w) {
             snap.reload_from_store(&self.store);
             self.tab_content_config = snap.to_config();

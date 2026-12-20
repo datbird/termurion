@@ -546,7 +546,7 @@ impl App {
     fn window_bar_point(&self, screen: (i32, i32)) -> Option<(u64, f32, f32)> {
         let under = crate::platform::window::root_at(screen.0, screen.1)?;
         self.windows.parked().find_map(|(k, s)| {
-            if s.tab_bar.vertical && s.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual {
+            if s.tab_bar.vertical && s.tab_bar_order.reorders_tabs() {
                 return None;
             }
             if matches!(self.drag, Drag::Chip { .. }) && s.tab_bar.vertical && s.tab_bar_order.is_searching() {

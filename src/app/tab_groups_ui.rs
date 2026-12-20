@@ -72,7 +72,7 @@ impl App {
     /// Ids of tabs currently drawn in the bar (excluding collapsed and overflow tabs), in bar order.
     fn bar_order_tab_ids(&self) -> Vec<u64> {
         let searching = self.is_searching_tab_bar();
-        let sorted = self.tab_bar_is_sorted();
+        let sorted = self.tab_bar_hides_groups();
         self.tab_bar
             .cells
             .iter()
@@ -984,7 +984,7 @@ impl App {
     /// A click on a group's chip (`PT toggleTabGroupCollapsed:`, `PT:9621-9637`): a collapsed
     /// group expands, an expanded one collapses unless it is the whole window.
     pub(super) fn toggle_group_collapsed(&mut self, group: &str) {
-        if self.is_searching_tab_bar() || self.tab_bar_is_sorted() {
+        if self.is_searching_tab_bar() || self.tab_bar_hides_groups() {
             return;
         }
         let Some(&first) = self.members(group).first() else { return };
@@ -998,7 +998,7 @@ impl App {
     /// Select Next Tab Group (`offset` 1) or Select Previous Tab Group (-1)
     /// (`PT selectTabGroupByOffset:`, `PT:2930-2950`).
     pub(super) fn select_tab_group(&mut self, offset: i32) {
-        if self.tab_bar_is_sorted() {
+        if self.tab_bar_hides_groups() {
             return;
         }
         if let Some(i) = tab_groups::select_by_offset_nested(&self.group_order(), &self.parent_order(), self.active, offset) {

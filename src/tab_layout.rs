@@ -56,21 +56,23 @@ pub fn section_heading_height(font_pt: f32) -> f32 {
 }
 
 /// Rectangles in points inside the vertical tab bar's top accessory band:
-/// `(band, search_field, clear_button, order_button)`. Returns `None` when `top_band <= 0.0`.
-pub fn accessory_rects(bar_width: f32, top_band: f32) -> Option<(Rect, Rect, Rect, Rect)> {
+/// `(band, search_field, clear_button, group_button, sort_button)`, the sort button last and the
+/// group button beside it. Returns `None` when `top_band <= 0.0`.
+pub fn accessory_rects(bar_width: f32, top_band: f32) -> Option<(Rect, Rect, Rect, Rect, Rect)> {
     if top_band <= 0.0 || bar_width <= 0.0 {
         return None;
     }
     let band = Rect { x: 0.0, y: 0.0, w: bar_width, h: top_band };
     let h = ACCESSORY_FIELD_H.min(top_band);
     let y = ((top_band - h) / 2.0).max(0.0);
-    let btn_w = ACCESSORY_ORDER_W.min((bar_width - 2.0 * ACCESSORY_PAD_X).max(0.0));
-    let order_btn = Rect { x: (bar_width - ACCESSORY_PAD_X - btn_w).max(ACCESSORY_PAD_X), y, w: btn_w, h };
+    let btn_w = ACCESSORY_ORDER_W.min(((bar_width - 2.0 * ACCESSORY_PAD_X) / 2.0).max(0.0));
+    let sort_btn = Rect { x: (bar_width - ACCESSORY_PAD_X - btn_w).max(ACCESSORY_PAD_X), y, w: btn_w, h };
+    let order_btn = Rect { x: (sort_btn.x - btn_w).max(ACCESSORY_PAD_X), y, w: btn_w, h };
     let field_w = (order_btn.x - ACCESSORY_GAP - ACCESSORY_PAD_X).max(0.0);
     let search_field = Rect { x: ACCESSORY_PAD_X, y, w: field_w, h };
     let clear_w = ACCESSORY_CLEAR_W.min(field_w);
     let clear_btn = Rect { x: (search_field.x + search_field.w - clear_w - 2.0).max(search_field.x), y, w: clear_w, h };
-    Some((band, search_field, clear_btn, order_btn))
+    Some((band, search_field, clear_btn, order_btn, sort_btn))
 }
 
 /// Titles longer than this many characters are cut (`CT:24`).
@@ -1083,7 +1085,7 @@ pub struct Bar {
     /// Measured width in points of `search_query` for caret placement.
     pub search_text_width: f32,
     /// Order mode on a vertical bar.
-    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub order_mode: crate::tab_bar_order::OrderMode,
     /// Draw state, set by the app: whether the vertical search field has keyboard focus.
     pub search_focused: bool,
     /// Laid-out section headings in display order (Status / Directory).
@@ -1136,7 +1138,7 @@ pub struct Settings {
 pub struct BarProbe<'a> {
     pub multi_selected: &'a [u64],
     pub search_query: &'a str,
-    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub order_mode: crate::tab_bar_order::OrderMode,
     pub display_order: &'a [usize],
     pub tab_sections: &'a [Option<usize>],
     pub sections: &'a [crate::tab_bar_order::OrderSection],
@@ -1150,7 +1152,7 @@ impl BarProbe<'static> {
     pub const EMPTY: Self = Self {
         multi_selected: &[],
         search_query: "",
-        order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+        order_mode: crate::tab_bar_order::OrderMode { group: crate::tab_bar_order::TabGroupBy::None, sort: crate::tab_bar_order::TabSortBy::Manual },
         display_order: &[],
         tab_sections: &[],
         sections: &[],
@@ -1173,7 +1175,7 @@ pub struct BarCacheKey {
     pub hovered: Option<usize>,
     pub multi_selected: Vec<u64>,
     pub search_query: String,
-    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub order_mode: crate::tab_bar_order::OrderMode,
     pub display_order: Vec<usize>,
     pub tab_sections: Vec<Option<usize>>,
     pub sections: Vec<crate::tab_bar_order::OrderSection>,
@@ -2194,7 +2196,7 @@ fn drop_undrawn_chips(bar: &mut Bar) {
 pub struct VerticalOptions<'a> {
     pub top_band: f32,
     pub search_query: &'a str,
-    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub order_mode: crate::tab_bar_order::OrderMode,
     pub display_order: &'a [usize],
     pub tab_sections: &'a [Option<usize>],
     pub sections: &'a [crate::tab_bar_order::OrderSection],
@@ -2250,11 +2252,18 @@ pub fn build_vertical_with_rich(
 ) -> Bar {
     let x = texts(tabs, s, measure, false);
     let mut vslots: Vec<VerticalSlot> = Vec::new();
-    if opts.order_mode == crate::tab_bar_order::TabBarOrder::Manual {
+    if opts.order_mode.group == crate::tab_bar_order::TabGroupBy::None {
+        // A sort inside each run of a tab group only permutes tabs within their run, so the
+        // chips stay where they are and the k-th tab slot shows the k-th tab of the order.
+        let shown: Option<&[usize]> = (opts.display_order.len() == tabs.len()).then_some(opts.display_order);
+        let mut k = 0;
         for sl in slots(tabs, s.minimal, rich, s.font, measure) {
             match sl {
                 Slot::Chip { tab, parent, .. } => vslots.push(VerticalSlot::Chip { tab, parent }),
-                Slot::Tab(i) => vslots.push(VerticalSlot::Tab(i)),
+                Slot::Tab(i) => {
+                    vslots.push(VerticalSlot::Tab(shown.and_then(|d| d.get(k).copied()).unwrap_or(i)));
+                    k += 1;
+                }
             }
         }
     } else {
@@ -2396,7 +2405,7 @@ pub fn build_vertical_with_rich(
             }
             VerticalSlot::Tab(i) if tabs[i].hidden => {}
             VerticalSlot::Tab(i) => {
-                let in_section = opts.order_mode != crate::tab_bar_order::TabBarOrder::Manual
+                let in_section = opts.order_mode.group != crate::tab_bar_order::TabGroupBy::None
                     && opts.tab_sections.get(i).copied().flatten().is_some();
                 let rect = if in_section {
                     if let Some(sec) = bar.section_headings.last_mut() {
@@ -2445,8 +2454,10 @@ pub enum Hit {
     SearchField,
     /// Clear button inside the vertical tab bar search field.
     SearchClear,
-    /// Order button beside the vertical tab bar search field.
+    /// Group By button beside the vertical tab bar search field.
     OrderButton,
+    /// Sort By button, beside the group button.
+    SortButton,
     /// The bar with nothing on it.
     Bar,
 }
@@ -2464,7 +2475,7 @@ pub fn hit(bar: &Bar, offset: f32, x: f32, y: f32) -> Option<Hit> {
         return None;
     }
     if bar.vertical && bar.top_band > 0.0 && y < bar.top_band {
-        if let Some((_, search_field, clear_btn, order_btn)) = accessory_rects(bar.width, bar.top_band) {
+        if let Some((_, search_field, clear_btn, order_btn, sort_btn)) = accessory_rects(bar.width, bar.top_band) {
             if !bar.search_query.is_empty() && search_field.w >= 36.0 && clear_btn.contains(x, y) {
                 return Some(Hit::SearchClear);
             }
@@ -2473,6 +2484,9 @@ pub fn hit(bar: &Bar, offset: f32, x: f32, y: f32) -> Option<Hit> {
             }
             if order_btn.contains(x, y) {
                 return Some(Hit::OrderButton);
+            }
+            if sort_btn.contains(x, y) {
+                return Some(Hit::SortButton);
             }
         }
         return Some(Hit::Bar);
@@ -3600,7 +3614,7 @@ mod tests {
             hovered,
             multi_selected,
             search_query: String::new(),
-            order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+            order_mode: crate::tab_bar_order::OrderMode::default(),
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
@@ -3726,8 +3740,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sort_without_grouping_shows_tabs_in_the_order_given_and_keeps_chips() {
+        use crate::tab_bar_order::{OrderMode, TabSortBy};
+        let s = defaults();
+        let tabs = vec![input("a", 1), input("b", 2), input("c", 3)];
+        let opts = VerticalOptions {
+            top_band: 0.0,
+            order_mode: OrderMode { sort: TabSortBy::Name, ..OrderMode::default() },
+            display_order: &[2, 0, 1],
+            ..VerticalOptions::default()
+        };
+        let bar = build_vertical_with(&tabs, 150.0, 200.0, 0.0, None, &s, &opts, &six_per_char);
+        let shown: Vec<usize> = bar.cells.iter().map(|(i, _, _)| *i).collect();
+        assert_eq!(shown, vec![2, 0, 1]);
+        assert!(bar.section_headings.is_empty());
+        assert!(bar.cells.iter().all(|(_, _, r)| r.x == 0.0), "no section indent without grouping");
+    }
+
+    #[test]
     fn bar_cache_invalidates_on_search_and_order_changes() {
-        use crate::tab_bar_order::{OrderSection, TabBarOrder};
+        use crate::tab_bar_order::{OrderMode, OrderSection, TabGroupBy};
 
         let mut cache = BarCache::default();
         let make_key = || BarCacheKey {
@@ -3740,7 +3772,7 @@ mod tests {
             hovered: None,
             multi_selected: Vec::new(),
             search_query: String::new(),
-            order_mode: TabBarOrder::Manual,
+            order_mode: OrderMode::default(),
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
@@ -3768,7 +3800,7 @@ mod tests {
         let p0 = BarProbe {
             multi_selected: &[],
             search_query: "",
-            order_mode: TabBarOrder::Manual,
+            order_mode: OrderMode::default(),
             display_order: &[],
             tab_sections: &[],
             sections: &[],
@@ -3803,7 +3835,7 @@ mod tests {
         let p_sorted = BarProbe {
             multi_selected: &[],
             search_query: "al",
-            order_mode: TabBarOrder::Status,
+            order_mode: OrderMode { group: TabGroupBy::Status, ..OrderMode::default() },
             display_order: &order,
             tab_sections: &tab_secs,
             sections: &secs,
@@ -3817,7 +3849,7 @@ mod tests {
         // Clicking the 12pt indent strip still hits the indented tab.
         assert_eq!(hit(&b_sorted, 0.0, 4.0, b_sorted.cells[0].2.y + 4.0), Some(Hit::Tab(1)));
         // Clicking inside the top accessory band hits SearchField / OrderButton, never tabs.
-        let (_, sf, _, ob) = accessory_rects(180.0, TOP_ACCESSORY_BAND_HEIGHT).unwrap();
+        let (_, sf, _, ob, _) = accessory_rects(180.0, TOP_ACCESSORY_BAND_HEIGHT).unwrap();
         assert_eq!(hit(&b_sorted, 0.0, sf.x + 4.0, sf.y + 4.0), Some(Hit::SearchField));
         assert_eq!(hit(&b_sorted, 0.0, ob.x + 4.0, ob.y + 4.0), Some(Hit::OrderButton));
     }
@@ -3857,7 +3889,7 @@ mod tests {
             hovered: None,
             multi_selected: Vec::new(),
             search_query: String::new(),
-            order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+            order_mode: crate::tab_bar_order::OrderMode::default(),
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
