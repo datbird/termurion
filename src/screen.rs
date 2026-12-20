@@ -3469,6 +3469,7 @@ impl Screen {
         self.copy = Default::default();
         self.dnd = Default::default();
         self.kitty.pending = None;
+        self.kitty.refused_frame = None;
         let had_status = !self.tab_status.is_empty() || self.tab_status.expires_on.is_some();
         self.tab_status_ctl.program_did_exit(&mut self.tab_status);
         self.agent_overlay.reset();

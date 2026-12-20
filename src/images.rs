@@ -68,10 +68,15 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
 }
 
 pub fn decode_within(bytes: &[u8], budget: usize) -> Result<Decoded, String> {
+    decode_within_max_side(bytes, budget, MAX_SIDE)
+}
+
+/// `decode_within`, capping image width and height at `max_side` pixels.
+pub fn decode_within_max_side(bytes: &[u8], budget: usize, max_side: u32) -> Result<Decoded, String> {
     use image::AnimationDecoder;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
     limits.max_alloc = Some(1 << 30);
     let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
     if format == image::ImageFormat::Gif {
