@@ -187,17 +187,21 @@ pub struct CellGlyph {
     pub clip: Rect,
 }
 
-/// Draw order: `quads`, then `images`, then `rows`, then `underlines` and `strikes`, then `overlay`.
+/// Draw order: `backgrounds`, `quads`, `images_below`, `images`, `rows`/`glyphs`, `images_over`, `underlines`/`strikes`, `overlay`.
 #[derive(Clone, PartialEq)]
 pub struct Frame {
     pub clear: [f32; 4],
     /// Background images, drawn before everything else.
     pub backgrounds: Vec<ImageQuad>,
     pub quads: Vec<Quad>,
+    /// Kitty placements with z-index below `i32::MIN / 2` (under non-default cell backgrounds).
+    pub images_below: Vec<ImageQuad>,
     pub images: Vec<ImageQuad>,
     pub rows: Vec<TextRow>,
     /// Box and block characters Termurion draws itself, drawn with the rows.
     pub glyphs: Vec<CellGlyph>,
+    /// Kitty placements with z-index >= 0 (drawn over text).
+    pub images_over: Vec<ImageQuad>,
     pub overlay: Vec<Quad>,
     /// Underline and strikethrough strokes: drawn after the text, right before `overlay`, so
     /// the dimming and the cursor extras lie over them. Trimmed under popups by `cut_quads`.
@@ -231,15 +235,21 @@ pub struct Frame {
 /// Every field but `pending`, as `derive(Debug)` prints them (the baselines are this text).
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Frame { clear, backgrounds, quads, images, rows, glyphs, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, hdr, pending: _ } = self;
+        let Frame { clear, backgrounds, quads, images_below, images, rows, glyphs, images_over, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, hdr, pending: _ } = self;
         let mut d = f.debug_struct("Frame");
         d.field("clear", clear)
             .field("backgrounds", backgrounds)
-            .field("quads", quads)
-            .field("images", images)
+            .field("quads", quads);
+        if !images_below.is_empty() {
+            d.field("images_below", images_below);
+        }
+        d.field("images", images)
             .field("rows", rows)
-            .field("glyphs", glyphs)
-            .field("overlay", overlay)
+            .field("glyphs", glyphs);
+        if !images_over.is_empty() {
+            d.field("images_over", images_over);
+        }
+        d.field("overlay", overlay)
             .field("underlines", underlines)
             .field("strikes", strikes)
             .field("gap_underlines", gap_underlines)
@@ -324,9 +334,11 @@ impl Default for Frame {
             clear: [0.0; 4],
             backgrounds: Vec::new(),
             quads: Vec::new(),
+            images_below: Vec::new(),
             images: Vec::new(),
             rows: Vec::new(),
             glyphs: Vec::new(),
+            images_over: Vec::new(),
             overlay: Vec::new(),
             underlines: Vec::new(),
             strikes: Vec::new(),
@@ -418,9 +430,12 @@ const KITTY_DIACRITICS: [char; 297] = [
 
 #[derive(Default)]
 struct KittyPlaceholderState {
-    prev_col: Option<u32>,
-    prev_row: Option<u32>,
-    prev_msb: Option<u32>,
+    prev_col: Option<usize>,
+    prev_image_id_low: u32,
+    prev_placement_id: u32,
+    prev_row: u32,
+    prev_src_col: u32,
+    prev_msb: u32,
 }
 
 fn decode_kitty_color(c: alacritty_terminal::vte::ansi::Color, msb: u32) -> Option<u32> {
@@ -451,45 +466,123 @@ fn decode_kitty_color(c: alacritty_terminal::vte::ansi::Color, msb: u32) -> Opti
     Some(((msb & 0xff) << 24) | low)
 }
 
-fn decode_kitty_placeholder(c: &alacritty_terminal::term::cell::Cell, state: &mut KittyPlaceholderState) -> Option<(u32, u32, u32, u32)> {
-    if c.c != '\u{10EEEE}' {
-        *state = KittyPlaceholderState::default();
+fn decode_kitty_placeholder_at(
+    c: &alacritty_terminal::term::cell::Cell,
+    screen_col: usize,
+    state: &mut KittyPlaceholderState,
+) -> Option<(u32, u32, u32, u32)> {
+    if c.c != '\u{10EEEE}' || c.image().is_some() {
+        state.prev_col = None;
         return None;
     }
-    let mut row = None;
-    let mut col = None;
-    let mut msb = None;
+    // Kitty reads combining positions 0=row, 1=col, 2=msb strictly; a non-diacritic consumes its
+    // position and leaves that component absent (`8f2c8bbe3`).
+    let mut row: Option<u32> = None;
+    let mut col: Option<u32> = None;
+    let mut msb: Option<u32> = None;
     if let Some(extra) = c.zerowidth() {
-        for &ch in extra {
-            if let Ok(idx) = KITTY_DIACRITICS.binary_search(&ch) {
-                let idx = idx as u32;
-                if row.is_none() {
-                    row = Some(idx);
-                } else if col.is_none() {
-                    col = Some(idx);
-                } else if msb.is_none() {
-                    msb = Some(idx);
-                    break;
-                }
+        for (pos, &ch) in extra.iter().take(3).enumerate() {
+            let idx = KITTY_DIACRITICS.binary_search(&ch).ok().map(|i| i as u32);
+            match pos {
+                0 => row = idx,
+                1 => col = idx,
+                2 => msb = idx,
+                _ => break,
             }
         }
     }
-    let col = col.or_else(|| state.prev_col.map(|p| p + 1));
-    let row = row.or(state.prev_row);
-    state.prev_col = col;
-    state.prev_row = row;
-    let msb = match (msb, state.prev_msb) {
-        (Some(m), _) => {
-            state.prev_msb = Some(m);
-            m
-        }
-        (None, Some(m)) => m,
-        (None, None) => 0,
+    let Some(image_id_low) = decode_kitty_color(c.fg, 0) else {
+        state.prev_col = None;
+        return None;
     };
-    let (col, row) = (col?, row?);
-    let image_id = decode_kitty_color(c.fg, msb)?;
     let placement_id = c.underline_color().and_then(|u| decode_kitty_color(u, 0)).unwrap_or(0);
-    Some((col, row, image_id, placement_id))
+    let continues = state.prev_col.is_some_and(|p| p + 1 == screen_col)
+        && image_id_low == state.prev_image_id_low
+        && placement_id == state.prev_placement_id
+        && row.is_none_or(|r| r == state.prev_row)
+        && col.is_none_or(|x| x == state.prev_src_col + 1)
+        && msb.is_none_or(|m| m == state.prev_msb);
+    let (src_col, src_row, resolved_msb) = if continues {
+        (state.prev_src_col + 1, state.prev_row, state.prev_msb)
+    } else {
+        (col.unwrap_or(0), row.unwrap_or(0), msb.unwrap_or(0))
+    };
+    state.prev_col = Some(screen_col);
+    state.prev_image_id_low = image_id_low;
+    state.prev_placement_id = placement_id;
+    state.prev_row = src_row;
+    state.prev_src_col = src_col;
+    state.prev_msb = resolved_msb;
+    Some((src_col, src_row, ((resolved_msb & 0xff) << 24) | image_id_low, placement_id))
+}
+
+#[cfg(test)]
+fn decode_kitty_placeholder(c: &alacritty_terminal::term::cell::Cell, state: &mut KittyPlaceholderState) -> Option<(u32, u32, u32, u32)> {
+    let col = state.prev_col.map_or(0, |p| p + 1);
+    decode_kitty_placeholder_at(c, col, state)
+}
+
+/// Returns the topmost visible row and leftmost column `(abs_line, col)` of drawn `U+10EEEE`
+/// placeholders for each `(image_id, placement_id)` virtual placement on `screen` (`85c707f07`).
+pub(crate) fn screen_placeholder_anchors(screen: &Screen) -> std::collections::HashMap<(u32, u32), (i64, i32)> {
+    let mut anchors: std::collections::HashMap<(u32, u32), (i64, i32)> = std::collections::HashMap::new();
+    let term = screen.term();
+    let g = term.grid();
+    let (cw, ch) = screen.cell_px();
+    let cell_rect = Rect { x: 0.0, y: 0.0, w: cw.max(1) as f32, h: ch.max(1) as f32 };
+    let display_offset = g.display_offset() as i32;
+    let history = g.history_size() as i32;
+    let first_visible_abs = g.dropped() as i64 + (history - display_offset) as i64;
+    let rows = Rows::Live(g, display_offset);
+    let cols = alacritty_terminal::grid::Dimensions::columns(g);
+    let lines = alacritty_terminal::grid::Dimensions::screen_lines(g);
+    for row in 0..lines {
+        let cells = rows.row(row);
+        if !cells.iter().any(|c| c.c == '\u{10EEEE}') {
+            continue;
+        }
+        let mut ph_state = KittyPlaceholderState::default();
+        let mut ph_run: Option<(usize, u32, u32, u32, u32, (u32, u32), u32)> = None;
+        let flush_anchor = |ph_run: &mut Option<(usize, u32, u32, u32, u32, (u32, u32), u32)>, anchors: &mut std::collections::HashMap<(u32, u32), (i64, i32)>| {
+            if let Some((dest_col, start_src_col, src_row, image_id, placement_id, (vp_img, vp_pid), span_w)) = ph_run.take()
+                && let Some(q) = placeholder_quad_span(&screen.kitty, cell_rect, image_id, placement_id, start_src_col, src_row, (span_w, 1))
+            {
+                let skipped = (q.rect.x / cell_rect.w.max(1e-6)).max(0.0).floor() as usize;
+                let first_col = (dest_col + skipped) as i32;
+                let abs_line = first_visible_abs + row as i64;
+                anchors
+                    .entry((vp_img, vp_pid))
+                    .and_modify(|e| {
+                        e.0 = e.0.min(abs_line);
+                        e.1 = e.1.min(first_col);
+                    })
+                    .or_insert((abs_line, first_col));
+            }
+        };
+        for col in 0..cols {
+            let c = &cells[col];
+            if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder_at(c, col, &mut ph_state)
+                && let Some(vp) = screen.kitty.virtual_placement(image_id, placement_id)
+            {
+                let vp_key = (vp.image_id, vp.placement_id);
+                if let Some(run) = ph_run.as_mut()
+                    && run.5 == vp_key
+                    && run.2 == src_row
+                    && run.1 + run.6 == src_col
+                    && run.0 + run.6 as usize == col
+                {
+                    run.6 += 1;
+                } else {
+                    flush_anchor(&mut ph_run, &mut anchors);
+                    ph_run = Some((col, src_col, src_row, image_id, placement_id, vp_key, 1));
+                }
+            } else {
+                flush_anchor(&mut ph_run, &mut anchors);
+            }
+        }
+        flush_anchor(&mut ph_run, &mut anchors);
+    }
+    anchors
 }
 
 /// The cropped image quad for a rectangular span `(span_w, span_h)` of `U+10EEEE` Kitty Unicode
@@ -503,7 +596,10 @@ pub fn placeholder_quad_span(kitty: &crate::kitty::Kitty, cell_rect: Rect, image
     }
     let vp = kitty.virtual_placement(image_id, placement_id)?;
     let (img_w, img_h, pixels, uid) = kitty.image_entry(vp.image_id)?;
-    let (p_cols, p_rows) = (vp.cols as f32, vp.rows as f32);
+    let (p_cols, p_rows) = (
+        vp.columns_req.map_or_else(|| (img_w as f32 / cell_rect.w.max(1e-6)).ceil().max(1.0), |c| c as f32),
+        vp.rows_req.map_or_else(|| (img_h as f32 / cell_rect.h.max(1e-6)).ceil().max(1.0), |r| r as f32),
+    );
     let (cw, ch) = (cell_rect.w, cell_rect.h);
     if p_cols <= 0.0 || p_rows <= 0.0 || cw <= 0.0 || ch <= 0.0 || img_w == 0 || img_h == 0 {
         return None;
@@ -1914,7 +2010,7 @@ impl RowCtx<'_> {
 
 /// The looks of one viewport row's cells in display order, into `looks` (emptied first).
 /// Pictures go to `images` and the hovered cells' (visual) columns to `hovered`.
-fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, hovered: &mut Vec<usize>, looks: &mut Vec<CellLook>) {
+fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, anchors: &mut Vec<(u32, u32, usize)>, hovered: &mut Vec<usize>, looks: &mut Vec<CellLook>) {
     let RowCtx { rect, look, draw, highlights, palette, history, display_offset, cols, block_cursor, cursor_at, cursor_text, bg_brightness, .. } = *cx;
     let cells = cx.rows.row(row);
     let (cw, ch) = cx.cell;
@@ -1926,12 +2022,14 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
     looks.reserve(cols);
     let mut ph_state = KittyPlaceholderState::default();
     let mut ph_run: Option<(usize, u32, u32, u32, u32, (u32, u32), u32)> = None;
-    let flush_ph = |ph_run: &mut Option<(usize, u32, u32, u32, u32, (u32, u32), u32)>, images: &mut Vec<ImageQuad>| {
-        if let Some((dest_col, start_src_col, src_row, image_id, placement_id, _, span_w)) = ph_run.take()
+    let flush_ph = |ph_run: &mut Option<(usize, u32, u32, u32, u32, (u32, u32), u32)>, images: &mut Vec<ImageQuad>, anchors: &mut Vec<(u32, u32, usize)>| {
+        if let Some((dest_col, start_src_col, src_row, image_id, placement_id, vp_key, span_w)) = ph_run.take()
             && let Some(kitty) = cx.kitty
         {
             let r = Rect { x: rect.x + dest_col as f32 * cw, y: frac, w: cw, h: ch };
             if let Some(q) = placeholder_quad_span(kitty, r, image_id, placement_id, start_src_col, src_row, (span_w, 1)) {
+                let skipped = ((q.rect.x - r.x) / cw.max(1e-6)).max(0.0).floor() as usize;
+                anchors.push((vp_key.0, vp_key.1, dest_col + skipped));
                 images.push(q);
             }
         }
@@ -2015,7 +2113,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             fg = if look.alpha < 1.0 { blend(fg, cursor_text, look.alpha) } else { cursor_text };
         }
         if let Some(t) = c.image() {
-            flush_ph(&mut ph_run, images);
+            flush_ph(&mut ph_run, images, anchors);
             ph_state = KittyPlaceholderState::default();
             if let Some(img) = cx.images.and_then(|i| i.by_id.get(&t.image)) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -2028,7 +2126,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
                 // Missing image info draws a brown placeholder until the info arrives (`701a31261`).
                 bg = rgb(0x99, 0x66, 0x33);
             }
-        } else if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder(c, &mut ph_state)
+        } else if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder_at(c, col, &mut ph_state)
             && let Some(kitty) = cx.kitty
             && let Some(vp) = kitty.virtual_placement(image_id, placement_id)
         {
@@ -2041,11 +2139,11 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             {
                 run.6 += 1;
             } else {
-                flush_ph(&mut ph_run, images);
+                flush_ph(&mut ph_run, images, anchors);
                 ph_run = Some((col, src_col, src_row, image_id, placement_id, vp_key, 1));
             }
         } else {
-            flush_ph(&mut ph_run, images);
+            flush_ph(&mut ph_run, images, anchors);
         }
         // Blinking text hides in the off phase when the profile allows it
         // (`iTermMetalPerFrameState.m:1691`); the background keeps drawing, and so do the
@@ -2093,7 +2191,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             table: None,
         });
     }
-    flush_ph(&mut ph_run, images);
+    flush_ph(&mut ph_run, images, anchors);
 
     // Right-to-left rows: the whole row of looks moves to its display order once, so the
     // backgrounds, text pieces, colors and selection all follow (P5). Mirrored characters draw
@@ -2139,7 +2237,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
     let mut own = Vec::new();
     let mut shared = cx.scratch.map(|s| s.borrow_mut());
     let cells: &mut Vec<CellLook> = shared.as_deref_mut().unwrap_or(&mut own);
-    row_looks(cx, row, frac, &mut out.images, &mut out.hovered, cells);
+    row_looks(cx, row, frac, &mut out.images, &mut out.placeholder_anchors, &mut out.hovered, cells);
     let cells = &*cells;
     let mut scratch = Frame::default();
     let frame = &mut scratch;
@@ -2444,6 +2542,7 @@ struct Src<'a> {
     term_selection: Option<&'a alacritty_terminal::selection::Selection>,
     blink_allowed: bool,
     normalization: crate::encoding::Form,
+    dropped: u64,
 }
 
 /// Reads what the frame needs from `screen` besides the rows' cells, and fills `orders` with each
@@ -2607,7 +2706,7 @@ pub fn pane_with(
     let mut cache = rows.filter(|_| draw.reuse_rows);
     let mut orders = cache.as_deref_mut().map(|c| std::mem::take(&mut c.orders)).unwrap_or_default();
     let read = read_pane(screen, palette, rect, cell, focused, look, draw, highlights.is_some_and(|h| h.key_cursor), focused || frame.fx.is_none(), &mut orders);
-    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization };
+    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization, dropped: term.grid().dropped() };
     build_pane(frame, &src, &read, &orders, palette, rect, cell, focused, look, draw, highlights, face, cache.as_deref_mut());
     // Hand the orders back, emptied, for the next frame.
     if let Some(c) = cache {
@@ -2632,10 +2731,14 @@ pub fn draw_pane(
 ) {
     screen.recolor_indexed_kitty();
     // A mark, not a length: a cut inside the draw settles rows that move this place.
+    let from_below = frame.mark(List::ImagesBelow);
     let from = frame.mark(List::Images);
+    let from_over = frame.mark(List::ImagesOver);
     pane_with(frame, screen, rect, cell, focused, look, draw, highlights, face, rows);
-    let from = frame.at(from);
+    let (from_below, from, from_over) = (frame.at(from_below), frame.at(from), frame.at(from_over));
+    screen.touch_drawn_kitty(&frame.images_below[from_below..]);
     screen.touch_drawn_kitty(&frame.images[from..]);
+    screen.touch_drawn_kitty(&frame.images_over[from_over..]);
 }
 
 /// Recolors pixels inside the focused block cursor box `box_r` on `cursor_row` (`row_y`) without
@@ -2811,6 +2914,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         orders.iter().enumerate().filter(|(_, o)| o.is_some()).for_each(|(r, _)| mark(r));
     }
     let (rows_mark, glyphs_mark, images_mark) = (frame.mark(List::Rows), frame.mark(List::Glyphs), frame.mark(List::Images));
+    let first_visible_abs_line = src.dropped as i64 + (history - display_offset) as i64;
+    let mut anchors: std::collections::HashMap<(u32, u32), (i64, i32)> = std::collections::HashMap::new();
     for row in 0..lines {
         // Every row is built near y 0 and moved to its place, so a reused row and a new one do
         // the same arithmetic.
@@ -2843,7 +2948,21 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         if let Some(c) = cache.as_deref_mut() {
             c.note_row(row, None);
         }
-        build_row(&cx, row, frac).place(frame, base, rect, row, &mut hovered);
+        let out = build_row(&cx, row, frac);
+        if !out.placeholder_anchors.is_empty() {
+            let abs_line = first_visible_abs_line + row as i64;
+            for &(img_id, pid, first_col) in &out.placeholder_anchors {
+                let first_col = first_col as i32;
+                anchors
+                    .entry((img_id, pid))
+                    .and_modify(|e| {
+                        e.0 = e.0.min(abs_line);
+                        e.1 = e.1.min(first_col);
+                    })
+                    .or_insert((abs_line, first_col));
+            }
+        }
+        out.place(frame, base, rect, row, &mut hovered);
     }
     // The pane's rows carry its HDR gain. Built rows are shared across frames and panes, so
     // it is set here, and only when it is not 1.
@@ -2938,7 +3057,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         // on a light one (`key-light`, `key-dark`), sized to the cell (the icon font's em is
         // about the line height over 1.2).
         let r = Rect { x: rect.x + col as f32 * cw, y: rect.y + row as f32 * ch, w: cw, h: ch };
-        let bg = { let mut v = Vec::new(); row_looks(&cx, row, 0.0, &mut Vec::new(), &mut Vec::new(), &mut v); v }.get(col).map_or(palette.bg, |c| c.bg);
+        let bg = { let mut v = Vec::new(); row_looks(&cx, row, 0.0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut v); v }.get(col).map_or(palette.bg, |c| c.bg);
         let scale = (cw * 1.2 / ch.max(1.0)).min(1.0);
         let span = Span { text: crate::pwm_prompt::KEY_GLYPH.to_string(), color: match_text(bg), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         frame.rows.push(TextRow { x: r.x, y: r.y + (ch - ch * scale) / 2.0, spans: vec![span].into(), clip: r, scale, face, gain: 1.0 });
@@ -3033,6 +3152,14 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     }
     let images_start = frame.at(images_mark);
     merge_vertical_image_quads(&mut frame.images, images_start);
+    if let Some(kitty) = src.kitty {
+        let (below, under, over) = kitty.direct_quads(first_visible_abs_line, rect, cell, &anchors);
+        frame.images_below.extend(below);
+        if !under.is_empty() {
+            frame.images.splice(images_start..images_start, under);
+        }
+        frame.images_over.extend(over);
+    }
     // Hand the looks buffer back, emptied, for the next frame.
     if let (Some(c), Some(buf)) = (cache, scratch) {
         c.scratch = buf.into_inner();
@@ -5741,7 +5868,9 @@ pub fn lay_over(frame: &mut Frame, layer: Frame, area: Rect, alpha: f32, under: 
     frame.underlines.extend(layer.underlines.into_iter().map(faded));
     frame.strikes.extend(layer.strikes.into_iter().map(faded));
     // Pictures keep their full opacity and draw before popups (none in the bar yet).
+    frame.images_below.extend(layer.images_below);
     frame.images.extend(layer.images);
+    frame.images_over.extend(layer.images_over);
     frame.glyphs.extend(layer.glyphs.into_iter().map(|mut g| {
         g.color = blend(under, g.color, alpha);
         g
@@ -5893,7 +6022,9 @@ pub fn lay_float_over(frame: &mut Frame, mut layer: Frame, area: Rect, line_h: f
     cut_quad_list(&mut frame.overlay, area);
     cut_quad_list(&mut frame.popups, area);
     cut_quad_list(&mut frame.quads, area);
+    cut_images(&mut frame.images_below, area);
     cut_images(&mut frame.images, area);
+    cut_images(&mut frame.images_over, area);
     cut_images(&mut frame.backgrounds, area);
 
     // Drop shadow strictly outside `area`, in `overlay` so it shades tiled panes & text underneath.
@@ -5916,10 +6047,12 @@ pub fn lay_float_over(frame: &mut Frame, mut layer: Frame, area: Rect, line_h: f
 
     frame.backgrounds.extend(layer.backgrounds);
     frame.quads.extend(layer.quads);
+    frame.images_below.extend(layer.images_below);
     frame.images.extend(layer.images);
     frame.popups.extend(layer.popups);
     frame.rows.extend(layer.rows);
     frame.glyphs.extend(layer.glyphs);
+    frame.images_over.extend(layer.images_over);
     frame.underlines.extend(layer.underlines);
     frame.strikes.extend(layer.strikes);
     frame.scrollbars.extend(layer.scrollbars);
@@ -14052,6 +14185,123 @@ mod row_reuse_tests {
         let mut f_gap = Frame::default();
         pane_with(&mut f_gap, &s_gap, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
         assert_eq!(f_gap.images.len(), 3, "gap on row 0 must split row 0 into 2 quads plus 1 on row 1");
+    }
+
+    #[test]
+    fn negative_z_draws_under_text() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let px_a: Vec<u8> = [255, 0, 0, 255].repeat(10 * 20);
+        let px_b: Vec<u8> = [0, 255, 0, 255].repeat(10 * 20);
+        let b64_a = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &px_a);
+        let b64_b = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &px_b);
+
+        // Text written before and after a z=-1 image must both survive alongside the image,
+        // and z below -1_073_741_824 lands in images_below.
+        s.feed(b"AB");
+        s.feed(b"\x1b[1;1H");
+        s.kitty(format!("a=T,f=32,s=10,v=20,i=1,z=-1,C=1,q=2;{b64_a}").as_bytes());
+        s.feed(b"\x1b[2;1H");
+        s.kitty(format!("a=T,f=32,s=10,v=20,i=2,z=-1,C=1,q=2;{b64_b}").as_bytes());
+        s.kitty(b"a=p,i=1,p=9,z=-1073741825,C=1,q=2");
+        s.feed(b"CD");
+
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        let text: String = f.rows.iter().flat_map(|r| r.spans.iter().map(|sp| sp.text.as_str())).collect();
+        assert!(text.contains("AB") && text.contains("CD"), "z=-1 images must preserve text on same cells, got {text:?}");
+        assert_eq!(f.images.len(), 2, "negative z=-1 images draw in the under-text image layer");
+        assert_eq!(f.images_below.len(), 1, "z < i32::MIN/2 draws in images_below");
+    }
+
+    #[test]
+    fn z_orders_overlapping_images() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let b64 = |rgba: [u8; 4]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &rgba.repeat(20 * 40));
+        // Transmit in order 10, 5, 20.
+        s.kitty(format!("a=t,f=32,s=20,v=40,i=10,q=2;{}", b64([10, 0, 0, 255])).as_bytes());
+        s.kitty(format!("a=t,f=32,s=20,v=40,i=5,q=2;{}", b64([5, 0, 0, 255])).as_bytes());
+        s.kitty(format!("a=t,f=32,s=20,v=40,i=20,q=2;{}", b64([20, 0, 0, 255])).as_bytes());
+
+        // Overlapping negative-z placements at (0,0): i=20 put before i=10, but i=10 was transmitted first.
+        s.feed(b"\x1b[1;1H");
+        s.kitty(b"a=p,i=20,p=1,c=2,r=2,z=-1,C=1,q=2");
+        s.kitty(b"a=p,i=10,p=1,c=2,r=2,z=-1,C=1,q=2");
+        s.kitty(b"a=p,i=5,p=1,c=2,r=2,z=-2,C=1,q=2");
+
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        let order: Vec<u8> = f.images.iter().map(|q| q.pixels[0]).collect();
+        assert_eq!(order, vec![5, 10, 20], "overlapping images must all draw in (z, image_seq) bottom-to-top order");
+
+        // d=z removes only the matching z-index placements.
+        s.kitty(b"a=d,d=z,z=-2,q=2");
+        let mut f2 = Frame::default();
+        pane_with(&mut f2, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        let order2: Vec<u8> = f2.images.iter().map(|q| q.pixels[0]).collect();
+        assert_eq!(order2, vec![10, 20]);
+    }
+
+    #[test]
+    fn x_y_pixel_offsets_shift_the_image() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[1, 2, 3, 255].repeat(20 * 40));
+        s.kitty(format!("a=t,f=32,s=20,v=40,i=1,q=2;{b64}").as_bytes());
+        s.feed(b"\x1b[2;2H");
+        s.kitty(b"a=p,i=1,p=1,X=4,Y=7,C=1,q=2");
+        // Clamped offset (X=99, Y=99 -> 9, 19) on child placement relative to parent at (1,1).
+        s.kitty(b"a=p,i=1,p=2,P=1,Q=1,H=2,V=1,X=99,Y=99,q=2");
+
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f.images_over.len(), 2);
+        assert_eq!(f.images_over[0].rect, Rect { x: 14.0, y: 27.0, w: 20.0, h: 40.0 });
+        assert_eq!(f.images_over[1].rect, Rect { x: 39.0, y: 59.0, w: 20.0, h: 40.0 });
+    }
+
+    #[test]
+    fn placeholder_diacritics_parse_per_upstream() {
+        use alacritty_terminal::term::cell::Cell;
+        // Pos 0 is non-diacritic U+0301 -> row=None (defaults to 0 on run start);
+        // pos 1 is U+030D -> col=1; pos 2 is U+0305 -> msb=0.
+        let mut c1 = Cell { c: '\u{10EEEE}', fg: alacritty_terminal::vte::ansi::Color::Spec(Rgb { r: 0, g: 0, b: 7 }), ..Cell::default() };
+        c1.push_zerowidth('\u{0301}');
+        c1.push_zerowidth('\u{030D}');
+        c1.push_zerowidth('\u{0305}');
+        let mut state = KittyPlaceholderState::default();
+        assert_eq!(decode_kitty_placeholder(&c1, &mut state), Some((1, 0, 7, 0)));
+
+        // Non-BMP diacritics: U+10A0F = 283, U+1D244 = 296.
+        let mut c2 = Cell { c: '\u{10EEEE}', fg: alacritty_terminal::vte::ansi::Color::Spec(Rgb { r: 0, g: 0, b: 9 }), ..Cell::default() };
+        c2.push_zerowidth('\u{10A0F}');
+        c2.push_zerowidth('\u{1D244}');
+        let mut state2 = KittyPlaceholderState::default();
+        assert_eq!(decode_kitty_placeholder(&c2, &mut state2), Some((296, 283, 9, 0)));
+
+        // Bare U+10EEEE starting a run takes row=0, col=0, msb=0, and adjacent cell continues col=1.
+        let c3 = Cell { c: '\u{10EEEE}', fg: alacritty_terminal::vte::ansi::Color::Spec(Rgb { r: 0, g: 0, b: 3 }), ..Cell::default() };
+        let mut state3 = KittyPlaceholderState::default();
+        assert_eq!(decode_kitty_placeholder_at(&c3, 4, &mut state3), Some((0, 0, 3, 0)));
+        assert_eq!(decode_kitty_placeholder_at(&c3, 5, &mut state3), Some((1, 0, 3, 0)));
+
+        // Relative placement to U=1 draws from visible placeholder anchor, and disappears without it.
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[5, 6, 7, 255].repeat(10 * 20));
+        s.kitty(format!("a=t,f=32,s=10,v=20,i=1,q=2;{b64}").as_bytes());
+        s.kitty(b"a=p,i=1,p=1,U=1,c=1,r=1,q=2");
+        s.kitty(b"a=p,i=1,p=2,P=1,Q=1,H=2,V=1,q=2");
+        let mut f_no_ph = Frame::default();
+        pane_with(&mut f_no_ph, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert!(f_no_ph.images_over.is_empty(), "relative to virtual draws nothing without visible placeholders");
+        s.feed("\x1b[2;3H\x1b[38;2;0;0;1m\u{10EEEE}\x1b[0m".as_bytes());
+        let mut f_with_ph = Frame::default();
+        pane_with(&mut f_with_ph, &s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f_with_ph.images.len(), 1);
+        assert_eq!(f_with_ph.images_over.len(), 1);
+        assert_eq!(f_with_ph.images_over[0].rect, Rect { x: 40.0, y: 40.0, w: 10.0, h: 20.0 });
     }
 
     #[test]

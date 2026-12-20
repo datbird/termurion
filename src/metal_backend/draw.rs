@@ -36,7 +36,7 @@ pub(crate) struct MetalDraw {
     quads: QuadPipeline,
     pub(super) images: ImagePipeline,
     pub(super) text: MetalText,
-    bufs: [Buffer; 6],
+    bufs: [Buffer; 8],
     /// The quad and image shaders' screen size the last frame drew with (tests).
     pub(super) last_uniform: [f32; 4],
     staging: Staging,
@@ -123,7 +123,7 @@ impl MetalDraw {
             quads: QuadPipeline::new(device, format)?,
             images: ImagePipeline::new(device, format)?,
             text: MetalText::new(device, format, text)?,
-            bufs: [buf()?, buf()?, buf()?, buf()?, buf()?, buf()?],
+            bufs: [buf()?, buf()?, buf()?, buf()?, buf()?, buf()?, buf()?, buf()?],
             last_uniform: [0.0; 4],
             staging: Staging::default(),
         })
@@ -133,7 +133,7 @@ impl MetalDraw {
     /// for the fade pass.
     pub fn run(&mut self, device: &ProtocolObject<dyn MTLDevice>, cb: &ProtocolObject<dyn MTLCommandBuffer>, list: &DrawList, up: &Uploads, view: &ProtocolObject<dyn MTLTexture>, raw: Option<&ProtocolObject<dyn MTLTexture>>) -> Result<(), String> {
         self.write_buffers(device, cb, list, up)?;
-        self.images.prepare(device, list.backdrop.iter().chain(&list.picture))?;
+        self.images.prepare(device, list.backdrop.iter().chain(&list.picture_below).chain(&list.picture).chain(&list.picture_over))?;
         self.last_uniform = list.quad_uniform;
         self.text.set_hdr(list.hdr.headroom, list.hdr.output_p3);
 
@@ -151,6 +151,9 @@ impl MetalDraw {
         if !list.backdrop.is_empty() {
             self.draw_images(&enc, QuadBuf::Backdrop, &list.backdrop, list.quad_uniform);
         }
+        if !list.picture_below.is_empty() {
+            self.draw_images(&enc, QuadBuf::PictureBelow, &list.picture_below, list.quad_uniform);
+        }
         if !list.under.is_empty() {
             self.draw_quads(&enc, &self.quads.pipeline, QuadBuf::Under, list.under.clone(), list.quad_uniform);
         }
@@ -163,6 +166,9 @@ impl MetalDraw {
         }
         self.text.draw_rows(&enc, &list.rows, list.size);
         self.text.draw_glyphs(&enc, list.size);
+        if !list.picture_over.is_empty() {
+            self.draw_images(&enc, QuadBuf::PictureOver, &list.picture_over, list.quad_uniform);
+        }
         if !list.over.is_empty() {
             self.draw_quads(&enc, &self.quads.pipeline, QuadBuf::Over, list.over.clone(), list.quad_uniform);
         }

@@ -23,6 +23,7 @@ pub struct Held {
     pub face: u16,
     pub cell: (f32, f32),
     pub quads: Vec<scene::Quad>,
+    pub images_below: Vec<scene::ImageQuad>,
     pub images: Vec<scene::ImageQuad>,
     pub rows: Vec<scene::TextRow>,
     pub overlay: Vec<scene::Quad>,
@@ -31,6 +32,7 @@ pub struct Held {
     pub strikes: Vec<scene::Quad>,
     /// Box and block glyphs (they draw with the text, so a hold must keep them).
     pub glyphs: Vec<scene::CellGlyph>,
+    pub images_over: Vec<scene::ImageQuad>,
 }
 
 /// Where a pane's own part of the frame starts: the place at the end of each list before it
@@ -38,18 +40,30 @@ pub struct Held {
 #[derive(Clone, Copy, Debug)]
 pub struct Marks {
     quads: scene::Mark,
+    images_below: scene::Mark,
     images: scene::Mark,
     rows: scene::Mark,
     overlay: scene::Mark,
     underlines: scene::Mark,
     strikes: scene::Mark,
     glyphs: scene::Mark,
+    images_over: scene::Mark,
 }
 
 impl Marks {
     pub fn of(frame: &scene::Frame) -> Marks {
         use scene::List;
-        Marks { quads: frame.mark(List::Quads), images: frame.mark(List::Images), rows: frame.mark(List::Rows), overlay: frame.mark(List::Overlay), underlines: frame.mark(List::Underlines), strikes: frame.mark(List::Strikes), glyphs: frame.mark(List::Glyphs) }
+        Marks {
+            quads: frame.mark(List::Quads),
+            images_below: frame.mark(List::ImagesBelow),
+            images: frame.mark(List::Images),
+            rows: frame.mark(List::Rows),
+            overlay: frame.mark(List::Overlay),
+            underlines: frame.mark(List::Underlines),
+            strikes: frame.mark(List::Strikes),
+            glyphs: frame.mark(List::Glyphs),
+            images_over: frame.mark(List::ImagesOver),
+        }
     }
 }
 
@@ -96,12 +110,14 @@ impl SliceBounds {
             face: self.face,
             cell: self.cell,
             quads: frame.quads.get(span(self.start.quads, self.end.quads))?.to_vec(),
+            images_below: frame.images_below.get(span(self.start.images_below, self.end.images_below))?.to_vec(),
             images: frame.images.get(span(self.start.images, self.end.images))?.to_vec(),
             rows: frame.rows.get(span(self.start.rows, self.end.rows))?.to_vec(),
             overlay: frame.overlay.get(span(self.start.overlay, self.end.overlay))?.to_vec(),
             underlines: frame.underlines.get(span(self.start.underlines, self.end.underlines))?.to_vec(),
             strikes: frame.strikes.get(span(self.start.strikes, self.end.strikes))?.to_vec(),
             glyphs: frame.glyphs.get(span(self.start.glyphs, self.end.glyphs))?.to_vec(),
+            images_over: frame.images_over.get(span(self.start.images_over, self.end.images_over))?.to_vec(),
         })
     }
 }
@@ -116,12 +132,14 @@ impl Held {
             face,
             cell,
             quads: frame.quads[frame.at(from.quads)..].to_vec(),
+            images_below: frame.images_below[frame.at(from.images_below)..].to_vec(),
             images: frame.images[frame.at(from.images)..].to_vec(),
             rows: frame.rows[frame.at(from.rows)..].to_vec(),
             overlay: frame.overlay[frame.at(from.overlay)..].to_vec(),
             underlines: frame.underlines[frame.at(from.underlines)..].to_vec(),
             strikes: frame.strikes[frame.at(from.strikes)..].to_vec(),
             glyphs: frame.glyphs.get(frame.at(from.glyphs)..).map_or_else(Vec::new, <[_]>::to_vec),
+            images_over: frame.images_over[frame.at(from.images_over)..].to_vec(),
         }
     }
 
@@ -131,12 +149,14 @@ impl Held {
             frame.face_heights.push((self.face, self.cell.1));
         }
         frame.quads.extend(self.quads.iter().copied());
+        frame.images_below.extend(self.images_below.iter().cloned());
         frame.images.extend(self.images.iter().cloned());
         frame.rows.extend(self.rows.iter().cloned());
         frame.overlay.extend(self.overlay.iter().copied());
         frame.underlines.extend(self.underlines.iter().copied());
         frame.strikes.extend(self.strikes.iter().copied());
         frame.glyphs.extend(self.glyphs.iter().cloned());
+        frame.images_over.extend(self.images_over.iter().cloned());
     }
 
     /// Whether this picture may stand in for the pane now: drawn for this rect, screen, face and
@@ -208,7 +228,7 @@ mod tests {
     }
 
     fn held(since: Instant, r: Rect, alt: bool) -> Held {
-        Held { since, rect: r, alt_screen: alt, face: 0, cell: (8.0, 16.0), quads: vec![], images: vec![], rows: vec![], overlay: vec![], underlines: vec![], strikes: vec![], glyphs: vec![] }
+        Held { since, rect: r, alt_screen: alt, face: 0, cell: (8.0, 16.0), quads: vec![], images_below: vec![], images: vec![], rows: vec![], overlay: vec![], underlines: vec![], strikes: vec![], glyphs: vec![], images_over: vec![] }
     }
 
     /// Final review 1: every due hold is released and named, the others stay.

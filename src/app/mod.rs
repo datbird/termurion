@@ -8360,7 +8360,9 @@ impl App {
                     }
                     let marks = crate::flicker::Marks::of(&frame);
                     let (overlay_from, underline_from, strike_from, glyph_from) = (frame.mark(scene::List::Overlay), frame.mark(scene::List::Underlines), frame.mark(scene::List::Strikes), frame.mark(scene::List::Glyphs));
+                    let images_below_from = frame.mark(scene::List::ImagesBelow);
                     let images_from = frame.mark(scene::List::Images);
+                    let images_over_from = frame.mark(scene::List::ImagesOver);
                     // Reduce Flicker or HoldScreenDuringPromptRepaint: while the cursor is hidden,
                     // the pane's last live picture stands in for the one it is drawing.
                     let mut held_existing = p.held.as_ref().filter(|h| hold_at.is_some() && h.usable(rect, alt, face, cell, hold_at));
@@ -8374,8 +8376,10 @@ impl App {
                     match held_existing.take().or(entered.as_ref()) {
                         Some(h) => {
                             h.replay(&mut frame);
-                            let from = frame.at(images_from);
+                            let (from_b, from, from_o) = (frame.at(images_below_from), frame.at(images_from), frame.at(images_over_from));
+                            s.touch_drawn_kitty(&frame.images_below[from_b..]);
                             s.touch_drawn_kitty(&frame.images[from..]);
+                            s.touch_drawn_kitty(&frame.images_over[from_o..]);
                             if let Some(c) = cover {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
@@ -8400,8 +8404,10 @@ impl App {
                                 if let Some(c) = row_cache.as_mut() {
                                     c.end_frame();
                                 }
-                                let from = frame.at(images_from);
+                                let (from_b, from, from_o) = (frame.at(images_below_from), frame.at(images_from), frame.at(images_over_from));
+                                s.touch_drawn_kitty(&frame.images_below[from_b..]);
                                 s.touch_drawn_kitty(&frame.images[from..]);
+                                s.touch_drawn_kitty(&frame.images_over[from_o..]);
                             }
                             if let Some(c) = cover {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
@@ -9083,7 +9089,7 @@ pub(super) fn skip_gpu(s: &Skip) -> bool {
 
 /// Images and backgrounds compare by pixel value, which would cost more than the draw.
 fn worth_comparing(frame: &Frame) -> bool {
-    frame.images.is_empty() && frame.backgrounds.is_empty()
+    frame.images_below.is_empty() && frame.images.is_empty() && frame.images_over.is_empty() && frame.backgrounds.is_empty()
 }
 
 /// A wake nothing explains, or one that left a full pass undone, waits at most this long for one.

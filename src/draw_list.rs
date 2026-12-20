@@ -14,12 +14,23 @@ pub enum QuadBuf {
     Over,
     Pops,
     Picture,
+    PictureBelow,
+    PictureOver,
     Backdrop,
     Cover,
 }
 
 impl QuadBuf {
-    pub const ALL: [QuadBuf; 6] = [QuadBuf::Under, QuadBuf::Over, QuadBuf::Pops, QuadBuf::Picture, QuadBuf::Backdrop, QuadBuf::Cover];
+    pub const ALL: [QuadBuf; 8] = [
+        QuadBuf::Under,
+        QuadBuf::Over,
+        QuadBuf::Pops,
+        QuadBuf::Picture,
+        QuadBuf::PictureBelow,
+        QuadBuf::PictureOver,
+        QuadBuf::Backdrop,
+        QuadBuf::Cover,
+    ];
 
     pub fn index(self) -> usize {
         self as usize
@@ -94,11 +105,13 @@ impl Default for DrawList {
             size: (0, 0),
             quad_uniform: [0.0; 4],
             backdrop: Vec::new(),
+            picture_below: Vec::new(),
             under: 0..0,
             picture: Vec::new(),
             pops: 0..0,
             rows: RowDraws::default(),
             glyphs: GlyphDraws::default(),
+            picture_over: Vec::new(),
             over: 0..0,
             fade: None,
             hdr: crate::hdr::FrameHdr::default(),
@@ -106,9 +119,10 @@ impl Default for DrawList {
     }
 }
 
-/// One frame, in draw order: clear, backdrop images, quads under the pictures, pictures, popup
-/// boxes, text rows and box glyphs, the strokes and overlay, then the fade pass. `rows` also
-/// carries the row buffer writes, applied before anything draws.
+/// One frame, in draw order: clear, backdrop images, images below cell backgrounds, quads under
+/// the pictures, pictures, popup boxes, text rows and box glyphs, images over text, the strokes
+/// and overlay, then the fade pass. `rows` also carries the row buffer writes, applied before
+/// anything draws.
 #[derive(Clone, Debug)]
 pub struct DrawList {
     pub clear: [f32; 4],
@@ -117,12 +131,14 @@ pub struct DrawList {
     /// before), then unused.
     pub quad_uniform: [f32; 4],
     pub backdrop: Vec<ImageDraw>,
+    pub picture_below: Vec<ImageDraw>,
     /// Vertex ranges in the `Under`, `Pops` and `Over` buffers; an empty one draws nothing.
     pub under: Range<u32>,
     pub picture: Vec<ImageDraw>,
     pub pops: Range<u32>,
     pub rows: RowDraws,
     pub glyphs: GlyphDraws,
+    pub picture_over: Vec<ImageDraw>,
     pub over: Range<u32>,
     /// The fade (0 to 1) the whole target is scaled by, drawn with the six `Cover` vertices.
     pub fade: Option<f32>,

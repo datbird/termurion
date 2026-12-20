@@ -45,12 +45,158 @@ struct ImageMeta {
 /// A Kitty Unicode placeholder virtual placement (`U=1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VirtualPlacement {
+    pub ref_id: u32,
     pub image_id: u32,
     pub placement_id: u32,
     /// Source crop in top-left image pixels: (x, y, width, height).
     pub source: (u32, u32, u32, u32),
     pub cols: usize,
     pub rows: usize,
+    pub columns_req: Option<u32>,
+    pub rows_req: Option<u32>,
+    pub z_index: i32,
+}
+
+/// Where a direct kitty placement gets its top-left grid cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlacementOrigin {
+    Absolute { abs_line: i64, col: i32 },
+    Relative { parent_ref_id: u32, dx: i32, dy: i32 },
+}
+
+/// A direct kitty graphics placement (`a=T` or `a=p` without `U=1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectPlacement {
+    pub ref_id: u32,
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub image_seq: u64,
+    pub z_index: i32,
+    /// X and Y pixel offset within the placement's starting cell.
+    pub pixel_offset: (u32, u32),
+    pub clamped_at_put: bool,
+    /// Source crop in top-left image pixels: (x, y, width, height).
+    pub source_rect: (u32, u32, u32, u32),
+    pub columns: Option<u32>,
+    pub rows: Option<u32>,
+    pub covered_cols: u32,
+    pub covered_rows: u32,
+    pub cursor_at_put: (i64, i32),
+    pub origin: PlacementOrigin,
+    pub rows_clipped_at_region_top: usize,
+    pub visible_rows: Option<std::ops::Range<usize>>,
+}
+
+impl DirectPlacement {
+    /// Clamped X and Y offsets in pixels for `cell` (at most one less than the cell's side).
+    pub fn cell_offset(&self, cell: (f32, f32)) -> (f32, f32) {
+        (
+            (self.pixel_offset.0 as f32).min((cell.0 - 1.0).max(0.0)),
+            (self.pixel_offset.1 as f32).min((cell.1 - 1.0).max(0.0)),
+        )
+    }
+
+    /// Drawn size in pixels at `cell`, matching kitty's `grman_update_layers`.
+    pub fn drawn_pixel_size(&self, cell: (f32, f32)) -> (f32, f32) {
+        let (ox, oy) = self.cell_offset(cell);
+        let sw = self.source_rect.2 as f32;
+        let sh = self.source_rect.3 as f32;
+        let (w, h) = if let Some(r) = self.rows {
+            let h = cell.1 * r as f32 - oy;
+            let w = if let Some(c) = self.columns {
+                cell.0 * c as f32 - ox
+            } else if sh > 0.0 {
+                h * sw / sh
+            } else {
+                0.0
+            };
+            (w, h)
+        } else {
+            let w = if let Some(c) = self.columns { cell.0 * c as f32 - ox } else { sw };
+            let h = if sw > 0.0 { w * sh / sw } else { 0.0 };
+            (w, h)
+        };
+        (w.max(0.0), h.max(0.0))
+    }
+
+    /// Covered `(columns, rows)` from the placement's top-left cell (`7aca7c555`).
+    pub fn covered_cells(&self, cell: (f32, f32)) -> (u32, u32) {
+        let cell = (cell.0.max(1.0), cell.1.max(1.0));
+        let (ox, oy) = self.cell_offset(cell);
+        let sw = self.source_rect.2 as f64;
+        let sh = self.source_rect.3 as f64;
+        let (cw, ch) = (cell.0 as f64, cell.1 as f64);
+        let cols = if let Some(c) = self.columns {
+            c as f64
+        } else if let Some(r) = self.rows {
+            if sh > 0.0 { ((ch * r as f64 + oy as f64) * sw / sh / cw).ceil() } else { 0.0 }
+        } else {
+            ((sw + ox as f64).floor() / cw).ceil()
+        };
+        let rows = if let Some(r) = self.rows {
+            r as f64
+        } else if let Some(c) = self.columns {
+            if sw > 0.0 { ((cw * c as f64 + ox as f64) * sh / sw / ch).ceil() } else { 0.0 }
+        } else {
+            ((sh + oy as f64).floor() / ch).ceil()
+        };
+        (cols.clamp(0.0, u32::MAX as f64) as u32, rows.clamp(0.0, u32::MAX as f64) as u32)
+    }
+}
+
+/// kitty adds at most this many blank lines to scrollback for one tall image put.
+const MAX_SCROLLBACK_IMAGE_LINES: usize = 10_000;
+
+/// Cursor movement and scrolling after a kitty image put (`7aca7c555`).
+struct KittyCursorMove {
+    x: usize,
+    y: i32,
+    line_feeds: usize,
+    image_only_lines: usize,
+}
+
+impl KittyCursorMove {
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        cursor_x: isize,
+        cursor_y: isize,
+        dx: isize,
+        dy: isize,
+        width: isize,
+        height: isize,
+        scroll_top: isize,
+        scroll_bottom: isize,
+        origin_mode: bool,
+        lines_go_to_scrollback: bool,
+        scrollback_capacity: usize,
+        has_row_scroll_region: bool,
+    ) -> Self {
+        let mut x = cursor_x.saturating_add(dx);
+        let mut y = cursor_y.saturating_add(dy);
+        let clamps_to_region = origin_mode && scroll_top <= y && y <= scroll_bottom;
+        if x >= width {
+            x = 0;
+            y += 1;
+        }
+        let rows_to_scroll = if y > scroll_bottom { (y - scroll_bottom) as usize } else { 0 };
+        let screenful = rows_to_scroll.min(height.max(0) as usize);
+        let into_scrollback = if lines_go_to_scrollback {
+            (rows_to_scroll - screenful).min(scrollback_capacity).min(MAX_SCROLLBACK_IMAGE_LINES)
+        } else {
+            0
+        };
+        let line_feeds = screenful + into_scrollback;
+        let image_only_lines = if has_row_scroll_region {
+            0
+        } else {
+            (rows_to_scroll - line_feeds).min(i32::MAX as usize / 2)
+        };
+        let top = if clamps_to_region { scroll_top } else { 0 };
+        let bottom = if clamps_to_region { scroll_bottom } else { height - 1 };
+        let x = x.clamp(0, (width - 1).max(0)) as usize;
+        let y = y.clamp(top, bottom.max(top)) as i32;
+        Self { x, y, line_feeds, image_only_lines }
+    }
 }
 
 /// In-flight chunked kitty transfer (`m=1`).
@@ -85,9 +231,11 @@ pub struct Kitty {
     pub images: HashMap<u32, (u32, u32, std::sync::Arc<Vec<u8>>, u64)>,
     /// Image number (I) to the newest id Termurion gave it.
     pub numbers: HashMap<u32, u32>,
-    /// Placements: kitty image id, placement id, and the image store id showing it.
+    /// Placements: kitty image id, placement id, and the placement ref id showing it.
     pub placements: Vec<(u32, u32, u32)>,
-    /// Relative placement parent, as the parent's `store_id`, keyed by the child's `store_id`. A child
+    /// Direct placements (`a=T` / `a=p` without `U=1`) with geometry, z-index and pixel offsets.
+    pub direct_placements: Vec<DirectPlacement>,
+    /// Relative placement parent, as the parent's `ref_id`, keyed by the child's `ref_id`. A child
     /// keeps the placement it was made against, however ids are reused later.
     placement_parents: HashMap<u32, u32>,
     /// Virtual placements (`U=1`) drawn at `U+10EEEE` placeholder cells.
@@ -106,21 +254,14 @@ pub struct Kitty {
     /// Images whose data a transmission under their id deleted when it started: the number and
     /// sequence they keep if the new data loads. A put names them as unable to load.
     unloaded: HashMap<u32, (Option<u32>, u64)>,
-    /// A placement's image id and placement id by its store id; kept for a covered parent too.
+    /// A placement's image id and placement id by its ref id.
     store_pair: HashMap<u32, (u32, u32)>,
-    /// The newest placement (store id) of an image and nonzero placement id.
+    /// The newest placement (ref id) of an image and nonzero placement id.
     by_pair: HashMap<(u32, u32), u32>,
-    /// Placements another image was just drawn over; the next prune tells which lost every tile.
-    covered: std::collections::HashSet<u32>,
-    /// Gone placements kept in `store_pair` only because a living child names them as parent.
-    dead_parents: std::collections::HashSet<u32>,
-    /// The parent of the placement being made: drawing over it must not make it forgotten for good.
-    pinned: Option<u32>,
     /// Images in an indexed color format (`f=8` or `f=16`), kept so palette changes recolor them.
     indexed: HashMap<u32, IndexedPixels>,
-    /// Source crop `(x, y, sw, sh)` of each direct placement `store_id` for indexed recoloring.
-    placement_crops: HashMap<u32, (u32, u32, u32, u32)>,
     next_id: u32,
+    next_ref_id: u32,
     arrivals: u64,
     seq: u64,
     /// Cache/transmission budget (defaults to `BUDGET`; tests may shrink it).
@@ -142,6 +283,7 @@ impl Default for Kitty {
             images: HashMap::new(),
             numbers: HashMap::new(),
             placements: Vec::new(),
+            direct_placements: Vec::new(),
             placement_parents: HashMap::new(),
             virtual_placements: Vec::new(),
             pending: None,
@@ -153,12 +295,9 @@ impl Default for Kitty {
             unloaded: HashMap::new(),
             store_pair: HashMap::new(),
             by_pair: HashMap::new(),
-            covered: Default::default(),
-            dead_parents: Default::default(),
-            pinned: None,
             indexed: HashMap::new(),
-            placement_crops: HashMap::new(),
             next_id: 0,
+            next_ref_id: 0,
             arrivals: 0,
             seq: 0,
             budget: BUDGET,
@@ -167,19 +306,40 @@ impl Default for Kitty {
 }
 
 impl Kitty {
-    /// Records a placement of image `img` shown by bitmap `store`.
-    fn add_placement(&mut self, img: u32, pid: u32, store: u32) {
-        self.placements.push((img, pid, store));
-        *self.placed.entry(img).or_insert(0) += 1;
-        self.idless_free.remove(&img);
-        self.store_pair.insert(store, (img, pid));
-        if pid != 0 {
-            self.by_pair.insert((img, pid), store);
+    fn alloc_ref_id(&mut self) -> u32 {
+        loop {
+            self.next_ref_id = self.next_ref_id.wrapping_add(1).max(1);
+            if !self.store_pair.contains_key(&self.next_ref_id) {
+                return self.next_ref_id;
+            }
         }
     }
 
-    /// Forgets the placements with these store ids. Children keep their parent id; a parent
-    /// that still has a child stays in `store_pair` so cycle checks can walk through it.
+    /// Records a direct placement of image `img`.
+    fn add_direct_placement(&mut self, pl: DirectPlacement) {
+        let (img, pid, ref_id) = (pl.image_id, pl.placement_id, pl.ref_id);
+        self.placements.push((img, pid, ref_id));
+        self.direct_placements.push(pl);
+        *self.placed.entry(img).or_insert(0) += 1;
+        self.idless_free.remove(&img);
+        self.store_pair.insert(ref_id, (img, pid));
+        if pid != 0 {
+            self.by_pair.insert((img, pid), ref_id);
+        }
+    }
+
+    /// Records a virtual placement of image `img`.
+    fn add_virtual_placement(&mut self, vp: VirtualPlacement) {
+        let (img, pid, ref_id) = (vp.image_id, vp.placement_id, vp.ref_id);
+        self.virtual_placements.push(vp);
+        self.idless_free.remove(&img);
+        self.store_pair.insert(ref_id, (img, pid));
+        if pid != 0 {
+            self.by_pair.insert((img, pid), ref_id);
+        }
+    }
+
+    /// Forgets the placements (direct and virtual) with these ref ids.
     fn remove_placements(&mut self, gone: &std::collections::HashSet<u32>) {
         if gone.is_empty() {
             return;
@@ -193,6 +353,8 @@ impl Kitty {
                 true
             }
         });
+        self.direct_placements.retain(|p| !gone.contains(&p.ref_id));
+        self.virtual_placements.retain(|vp| !gone.contains(&vp.ref_id));
         for img in freed {
             if let Some(n) = self.placed.get_mut(&img) {
                 *n -= 1;
@@ -205,41 +367,9 @@ impl Kitty {
             }
         }
         self.placement_parents.retain(|child, _| !gone.contains(child));
-        self.by_pair.retain(|_, store| !gone.contains(store));
-        let mut parents: std::collections::HashSet<u32> = self.placement_parents.values().copied().collect();
-        parents.extend(self.pinned);
-        // A gone parent stays findable while a child names it, and not a moment longer.
-        for store in gone {
-            self.placement_crops.remove(store);
-            if parents.contains(store) {
-                self.dead_parents.insert(*store);
-            } else {
-                self.store_pair.remove(store);
-            }
-        }
-        let store_pair = &mut self.store_pair;
-        self.dead_parents.retain(|store| {
-            let keep = parents.contains(store);
-            if !keep {
-                store_pair.remove(store);
-            }
-            keep
-        });
-        self.covered.retain(|store| !gone.contains(store));
-    }
-
-    /// A gone parent kept only for a put that then failed: no child names it, so it goes now.
-    fn forget_unnamed_dead_parent(&mut self, store: u32) {
-        if self.dead_parents.contains(&store) && !self.placement_parents.values().any(|p| *p == store) {
-            self.dead_parents.remove(&store);
-            self.store_pair.remove(&store);
-        }
-    }
-
-    /// Notes that another image was drawn over the placement shown by bitmap `store`.
-    pub(crate) fn note_covered(&mut self, store: u32) {
-        if self.store_pair.contains_key(&store) {
-            self.covered.insert(store);
+        self.by_pair.retain(|_, ref_id| !gone.contains(ref_id));
+        for ref_id in gone {
+            self.store_pair.remove(ref_id);
         }
     }
 
@@ -266,7 +396,7 @@ impl Kitty {
         if placement_id != 0 {
             self.virtual_placements.iter().rev().find(|vp| vp.image_id == image_id && vp.placement_id == placement_id)
         } else {
-            self.virtual_placements.iter().rev().find(|vp| vp.image_id == image_id && vp.cols > 0 && vp.rows > 0)
+            self.virtual_placements.iter().rev().find(|vp| vp.image_id == image_id)
         }
     }
 
@@ -275,6 +405,184 @@ impl Kitty {
         let img = self.images.get(&id)?;
         let uid = self.meta.get(&id).map_or(0, |m| m.uid);
         Some((img.0, img.1, &img.2, uid))
+    }
+
+    /// Resolves a direct placement's top-left cell `(abs_line, col)`, or `None` when unresolvable
+    /// or anchored to a virtual placement without visible placeholders.
+    fn resolve_direct_cell<'a>(
+        &self,
+        pl: &'a DirectPlacement,
+        by_ref: &HashMap<u32, &'a DirectPlacement>,
+        virt_by_ref: &HashMap<u32, &'a VirtualPlacement>,
+        anchors: Option<&HashMap<(u32, u32), (i64, i32)>>,
+    ) -> Option<(i64, i64)> {
+        let mut cur = pl;
+        let mut dx = 0i64;
+        let mut dy = 0i64;
+        let mut steps = 0usize;
+        while let PlacementOrigin::Relative { parent_ref_id, dx: pdx, dy: pdy } = cur.origin {
+            if steps >= MAX_PARENT_DEPTH {
+                return None;
+            }
+            steps += 1;
+            dx += i64::from(pdx);
+            dy += i64::from(pdy);
+            if let Some(&parent) = by_ref.get(&parent_ref_id) {
+                cur = parent;
+            } else if let Some(&vp) = virt_by_ref.get(&parent_ref_id) {
+                let &(anchor_line, anchor_col) = anchors?.get(&(vp.image_id, vp.placement_id))?;
+                return Some((anchor_line + dy, i64::from(anchor_col) + dx));
+            } else {
+                return None;
+            }
+        }
+        let PlacementOrigin::Absolute { abs_line, col } = cur.origin else {
+            return None;
+        };
+        if steps > 0 {
+            dy += cur.rows_clipped_at_region_top as i64;
+        }
+        Some((abs_line + dy, i64::from(col) + dx))
+    }
+
+    /// Emits `ImageQuad`s for all drawable direct kitty placements in `(below, under, over)` layer
+    /// order, sorted bottom-to-top by `(z_index, image_seq, ref_id)` (`7aca7c555`).
+    pub fn direct_quads(
+        &self,
+        first_visible_abs_line: i64,
+        pane_rect: crate::layout::Rect,
+        cell: (f32, f32),
+        anchors: &HashMap<(u32, u32), (i64, i32)>,
+    ) -> (Vec<crate::scene::ImageQuad>, Vec<crate::scene::ImageQuad>, Vec<crate::scene::ImageQuad>) {
+        if self.direct_placements.is_empty() || cell.0 <= 0.0 || cell.1 <= 0.0 || pane_rect.w <= 0.0 || pane_rect.h <= 0.0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let by_ref: HashMap<u32, &DirectPlacement> = self.direct_placements.iter().map(|p| (p.ref_id, p)).collect();
+        let virt_by_ref: HashMap<u32, &VirtualPlacement> = self.virtual_placements.iter().map(|v| (v.ref_id, v)).collect();
+        let mut sorted: Vec<&DirectPlacement> = self.direct_placements.iter().collect();
+        sorted.sort_unstable_by_key(|p| (p.z_index, p.image_seq, p.ref_id));
+        let (mut below, mut under, mut over) = (Vec::new(), Vec::new(), Vec::new());
+        for pl in sorted {
+            if pl.source_rect.2 == 0 || pl.source_rect.3 == 0 {
+                continue;
+            }
+            let Some((abs_line, col)) = self.resolve_direct_cell(pl, &by_ref, &virt_by_ref, Some(anchors)) else {
+                continue;
+            };
+            let (dw, dh) = pl.drawn_pixel_size(cell);
+            if dw <= 0.0 || dh <= 0.0 {
+                continue;
+            }
+            let Some((img_w, img_h, pixels, uid)) = self.image_entry(pl.image_id) else {
+                continue;
+            };
+            if img_w == 0 || img_h == 0 {
+                continue;
+            }
+            let (ox, oy) = pl.cell_offset(cell);
+            let dest = crate::layout::Rect {
+                x: pane_rect.x + col as f32 * cell.0 + ox,
+                y: pane_rect.y + (abs_line - first_visible_abs_line) as f32 * cell.1 + oy,
+                w: dw,
+                h: dh,
+            };
+            let (sx, sy, sw, sh) = pl.source_rect;
+            let (iw, ih) = (img_w as f32, img_h as f32);
+            let uv = [sx as f32 / iw, sy as f32 / ih, (sx + sw) as f32 / iw, (sy + sh) as f32 / ih];
+            let (clip_x0, mut clip_y0) = (pane_rect.x, pane_rect.y);
+            let (clip_x1, mut clip_y1) = (pane_rect.x + pane_rect.w, pane_rect.y + pane_rect.h);
+            if let Some(vis) = &pl.visible_rows {
+                clip_y0 = clip_y0.max(pane_rect.y + (abs_line + vis.start as i64 - first_visible_abs_line) as f32 * cell.1);
+                clip_y1 = clip_y1.min(pane_rect.y + (abs_line + vis.end as i64 - first_visible_abs_line) as f32 * cell.1);
+            }
+            let x0 = dest.x.max(clip_x0);
+            let y0 = dest.y.max(clip_y0);
+            let x1 = (dest.x + dest.w).min(clip_x1);
+            let y1 = (dest.y + dest.h).min(clip_y1);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let rw = dest.w.max(1e-6);
+            let rh = dest.h.max(1e-6);
+            let clipped_uv = [
+                uv[0] + (x0 - dest.x) / rw * (uv[2] - uv[0]),
+                uv[1] + (y0 - dest.y) / rh * (uv[3] - uv[1]),
+                uv[0] + (x1 - dest.x) / rw * (uv[2] - uv[0]),
+                uv[1] + (y1 - dest.y) / rh * (uv[3] - uv[1]),
+            ];
+            let quad = crate::scene::ImageQuad {
+                rect: crate::layout::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
+                uv: clipped_uv,
+                key: (uid, 0),
+                pixels: pixels.clone(),
+                size: (img_w, img_h),
+                repeat: false,
+            };
+            if pl.z_index < i32::MIN / 2 {
+                below.push(quad);
+            } else if pl.z_index < 0 {
+                under.push(quad);
+            } else {
+                over.push(quad);
+            }
+        }
+        (below, under, over)
+    }
+
+    /// Shifts absolute placements ending at or below `screen_top` by `delta` lines (`85c707f07`).
+    fn shift_placements(&mut self, screen_top: i64, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        for pl in &mut self.direct_placements {
+            if let PlacementOrigin::Absolute { abs_line, .. } = &mut pl.origin {
+                let end_line = *abs_line + pl.covered_rows.saturating_sub(1) as i64;
+                if end_line >= screen_top {
+                    *abs_line += delta;
+                    pl.cursor_at_put.0 += delta;
+                }
+            }
+        }
+    }
+
+    /// Scrolls absolute placements inside `[region_top, region_bottom]` by `by` (negative scrolls up).
+    fn scroll_region(&mut self, region_top: i64, region_bottom: i64, by: i64, clips: bool) -> std::collections::HashSet<u32> {
+        let mut removed = std::collections::HashSet::new();
+        if by == 0 {
+            return removed;
+        }
+        for pl in &mut self.direct_placements {
+            let PlacementOrigin::Absolute { abs_line, .. } = &mut pl.origin else { continue };
+            let vis_start = pl.visible_rows.as_ref().map_or(0, |r| r.start as i64);
+            let vis_end = pl.visible_rows.as_ref().map_or(pl.covered_rows as i64, |r| r.end as i64);
+            if vis_end <= vis_start {
+                continue;
+            }
+            let p_top = *abs_line + vis_start;
+            let p_bot = *abs_line + vis_end - 1;
+            let overlaps = if clips { p_top >= region_top && p_bot <= region_bottom } else { p_bot >= region_top && p_top <= region_bottom };
+            if !overlaps {
+                continue;
+            }
+            let new_abs = *abs_line + by;
+            let new_top = (p_top + by).max(region_top);
+            let new_bot = (p_bot + by).min(region_bottom);
+            if new_top > new_bot {
+                removed.insert(pl.ref_id);
+                continue;
+            }
+            *abs_line = new_abs;
+            pl.cursor_at_put.0 += by;
+            let lo = (new_top - new_abs).max(0) as usize;
+            let hi = (new_bot - new_abs + 1).max(0) as usize;
+            if clips && lo > 0 {
+                pl.rows_clipped_at_region_top = lo;
+            }
+            if lo > 0 || hi < pl.covered_rows as usize {
+                pl.visible_rows = Some(lo..hi);
+            }
+        }
+        removed
     }
 }
 
@@ -287,6 +595,10 @@ pub fn parse(body: &[u8]) -> Result<Command, String> {
         let mut chars = k.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) => {
+                // kitty reads s and v as 32-bit unsigned ints and drops the command on overflow.
+                if matches!(c, 's' | 'v') && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<u32>().is_err() {
+                    return Err(format!("Bad {c} {v:?}"));
+                }
                 cmd.keys.insert(c, v.to_string());
             }
             _ => return Err(format!("Bad key {k:?}")),
@@ -1845,71 +2157,69 @@ impl Screen {
         if gone.is_empty() {
             return false;
         }
-        let had = self.kitty.placements.iter().any(|p| gone.contains(&p.2));
+        let had = !gone.is_empty();
         self.kitty.remove_placements(&gone);
-        self.prune_clearing(Some(gone));
+        self.prune_clearing(None);
         had
     }
 
     /// Removes every placement of these kitty images (direct and virtual), and what hangs off them.
     fn kitty_drop_images(&mut self, ids: &[u32]) {
         let ids: std::collections::HashSet<u32> = ids.iter().copied().collect();
-        self.kitty.virtual_placements.retain(|vp| !ids.contains(&vp.image_id));
-        // Covered parents of these images that only a child kept in the table go with the image.
-        let store_pair = &mut self.kitty.store_pair;
-        self.kitty.dead_parents.retain(|store| {
-            let keep = store_pair.get(store).is_none_or(|p| !ids.contains(&p.0));
-            if !keep {
-                store_pair.remove(store);
-            }
-            keep
-        });
-        let stores: Vec<u32> = self.kitty.placements.iter().filter(|p| ids.contains(&p.0)).map(|p| p.2).collect();
-        self.kitty_drop_stores(stores);
+        let mut refs: Vec<u32> = self.kitty.direct_placements.iter().filter(|p| ids.contains(&p.image_id)).map(|p| p.ref_id).collect();
+        refs.extend(self.kitty.virtual_placements.iter().filter(|v| ids.contains(&v.image_id)).map(|v| v.ref_id));
+        self.kitty_drop_stores(refs);
     }
 
-    /// Forgets placements whose bitmaps are gone: their rows left the scrollback, or another
-    /// image was drawn over them. As in iTerm2, the placements relative to one that scrolled
-    /// out go with it (their tiles are returned for clearing); one that was merely covered
-    /// leaves its children alone, since a child sits on its parent's cells by default.
+    /// Forgets direct placements whose rows left the scrollback, or whose ancestor chain is broken.
     pub(crate) fn kitty_forget_gone_placements(&mut self) -> Option<std::collections::HashSet<u32>> {
-        // Only a placement that lost every tile to the drawing that just happened is covered;
-        // one that is still partly shown is not, and leaves the way a scrolled-out one does.
-        let was_covered = std::mem::take(&mut self.kitty.covered);
-        if self.kitty.placements.is_empty() {
+        if self.kitty.direct_placements.is_empty() {
             return None;
         }
-        let by_id = &self.images.by_id;
-        let dead: Vec<u32> = self.kitty.placements.iter().map(|p| p.2).filter(|sid| !by_id.contains_key(sid)).collect();
-        if dead.is_empty() {
-            return None;
-        }
-        let (covered, scrolled): (Vec<u32>, Vec<u32>) = dead.into_iter().partition(|sid| was_covered.contains(sid));
-        let mut gone = self.kitty_with_dependents(scrolled.iter().copied());
-        gone.extend(covered.iter().copied());
-        // Tiles to clear: relatives of the scrolled-out ones that were still showing.
-        let extra: std::collections::HashSet<u32> =
-            gone.iter().copied().filter(|sid| !covered.contains(sid) && by_id.contains_key(sid)).collect();
-        self.kitty.remove_placements(&gone);
-        (!extra.is_empty()).then_some(extra)
-    }
-
-    fn kitty_placement_origin(&self, store_id: u32) -> Option<(i32, usize)> {
-        use alacritty_terminal::grid::Dimensions;
-        use alacritty_terminal::index::{Column, Line};
-        let g = self.term().grid();
-        let top = -(g.history_size() as i32);
-        for l in top..g.screen_lines() as i32 {
-            for c in 0..g.columns() {
-                if let Some(t) = g[Line(l)][Column(c)].image()
-                    && t.image == store_id
-                    && t.x == 0
-                    && t.y == 0
-                {
-                    return Some((l, c));
+        let oldest_abs = self.term().grid().dropped() as i64;
+        let by_ref: HashMap<u32, &DirectPlacement> = self.kitty.direct_placements.iter().map(|p| (p.ref_id, p)).collect();
+        let virt_by_ref: HashMap<u32, &VirtualPlacement> = self.kitty.virtual_placements.iter().map(|v| (v.ref_id, v)).collect();
+        let mut scrolled_out = Vec::new();
+        for pl in &self.kitty.direct_placements {
+            match pl.origin {
+                PlacementOrigin::Absolute { abs_line, .. } => {
+                    let vis_end = pl.visible_rows.as_ref().map_or(pl.covered_rows.max(1) as i64, |r| r.end as i64);
+                    let bottom_line = abs_line + vis_end - 1;
+                    if bottom_line < oldest_abs {
+                        scrolled_out.push(pl.ref_id);
+                    }
+                }
+                PlacementOrigin::Relative { .. } => {
+                    // Keep if chain resolves to an absolute placement or virtual placement.
+                    let mut cur = pl;
+                    let mut steps = 0usize;
+                    let mut ok = true;
+                    while let PlacementOrigin::Relative { parent_ref_id, .. } = cur.origin {
+                        if steps >= MAX_PARENT_DEPTH {
+                            ok = false;
+                            break;
+                        }
+                        steps += 1;
+                        if let Some(&parent) = by_ref.get(&parent_ref_id) {
+                            cur = parent;
+                        } else if virt_by_ref.contains_key(&parent_ref_id) {
+                            break;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        scrolled_out.push(pl.ref_id);
+                    }
                 }
             }
         }
+        if scrolled_out.is_empty() {
+            return None;
+        }
+        let gone = self.kitty_with_dependents(scrolled_out);
+        self.kitty.remove_placements(&gone);
         None
     }
 
@@ -1918,142 +2228,239 @@ impl Screen {
     /// where it is.
     fn kitty_display(&mut self, id: u32, cmd: &Command) -> Result<(), String> {
         use alacritty_terminal::grid::Dimensions;
-        use crate::images::{Dim, Frame, Image};
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::TermMode;
         self.kitty.touch(id);
-        let (w, h, px, _) = self.kitty.images.get(&id).cloned().ok_or("ENOENT:No such image")?;
-        let x = cmd.num('x').unwrap_or(0).min(w.saturating_sub(1));
-        let y = cmd.num('y').unwrap_or(0).min(h.saturating_sub(1));
-        let sw = cmd.num('w').filter(|v| *v > 0).unwrap_or(w - x).min(w - x);
-        let sh = cmd.num('h').filter(|v| *v > 0).unwrap_or(h - y).min(h - y);
-        let (cols, rows) = (cmd.num('c'), cmd.num('r'));
+        let (w, h, _, _) = self.kitty.images.get(&id).cloned().ok_or("ENOENT:No such image")?;
+        let raw_x = cmd.num('x').unwrap_or(0);
+        let raw_y = cmd.num('y').unwrap_or(0);
+        let sw = cmd.num('w').filter(|v| *v > 0).unwrap_or_else(|| w.saturating_sub(raw_x)).min(w.saturating_sub(raw_x));
+        let sh = cmd.num('h').filter(|v| *v > 0).unwrap_or_else(|| h.saturating_sub(raw_y)).min(h.saturating_sub(raw_y));
+        let source_rect = (raw_x.min(w), raw_y.min(h), sw, sh);
+        let cols_req = cmd.num('c').filter(|&n| n > 0);
+        let rows_req = cmd.num('r').filter(|&n| n > 0);
         let (cw, ch) = self.cell_px();
-        let dim = |v: Option<u32>| v.filter(|n| *n > 0).map_or(Dim::Auto, Dim::Cells);
-        let keep = cols.is_none() || rows.is_none();
+        use alacritty_terminal::vte::ansi::Handler as _;
+        let (cw, ch) = (cw as u32, ch as u32);
+        let z_index = cmd.signed('z').unwrap_or(0);
         let parent_image = cmd.num('P').filter(|&p| p != 0);
+        let is_idless = self.kitty.meta.get(&id).is_some_and(|m| m.idless);
+        let pid = if is_idless { 0 } else { cmd.num('p').unwrap_or(0) };
         if cmd.num('U') == Some(1) {
             if parent_image.is_some() {
                 return Err("EINVAL:Put command creating a virtual placement cannot refer to a parent".into());
             }
-            let grid_w = cols.filter(|&c| c > 0).map_or(self.term().columns(), |c| self.term().columns().max(c as usize));
-            let grid = (grid_w, self.term().screen_lines());
-            let (c, r) = crate::images::size_in_cells((sw, sh), dim(cols), dim(rows), keep, (cw as f32, ch as f32), grid, 0);
-            let is_idless = self.kitty.meta.get(&id).is_some_and(|m| m.idless);
-        let pid = if is_idless { 0 } else { cmd.num('p').unwrap_or(0) };
-            self.kitty.virtual_placements.retain(|vp| !(vp.image_id == id && vp.placement_id == pid));
-            // One placement per image and placement id: a virtual put replaces a direct one.
-            if pid != 0
-                && let Some(&old) = self.kitty.by_pair.get(&(id, pid))
-            {
-                self.kitty_drop_stores([old]);
+            let eff_cw = cw.max(1) as usize;
+            let eff_ch = ch.max(1) as usize;
+            let c = cols_req.map_or_else(|| (w as usize).div_ceil(eff_cw).max(1), |v| v as usize);
+            let r = rows_req.map_or_else(|| (h as usize).div_ceil(eff_ch).max(1), |v| v as usize);
+            let old = if pid != 0 {
+                self.kitty.by_pair.get(&(id, pid)).copied()
+            } else {
+                self.kitty.virtual_placements.iter().rev().find(|vp| vp.image_id == id && vp.placement_id == 0).map(|vp| vp.ref_id)
+            };
+            let new_ref_id = self.kitty.alloc_ref_id();
+            if let Some(old_ref) = old {
+                for parent in self.kitty.placement_parents.values_mut() {
+                    if *parent == old_ref {
+                        *parent = new_ref_id;
+                    }
+                }
+                let gone = std::collections::HashSet::from([old_ref]);
+                self.kitty.remove_placements(&gone);
             }
-            self.kitty.virtual_placements.push(VirtualPlacement { image_id: id, placement_id: pid, source: (x, y, sw, sh), cols: c, rows: r });
+            // Per upstream 85c707f07, virtual placement placeholders show the whole image.
+            self.kitty.add_virtual_placement(VirtualPlacement {
+                ref_id: new_ref_id,
+                image_id: id,
+                placement_id: pid,
+                source: (0, 0, w, h),
+                cols: c,
+                rows: r,
+                columns_req: cols_req,
+                rows_req,
+                z_index,
+            });
             let _ = self.term_mut();
             return Ok(());
         }
-        let is_idless = self.kitty.meta.get(&id).is_some_and(|m| m.idless);
-        let pid = if is_idless { 0 } else { cmd.num('p').unwrap_or(0) };
-        let parent = if let Some(p_img) = parent_image {
+        let parent_ref = if let Some(p_img) = parent_image {
             if !self.kitty.images.contains_key(&p_img) && !self.kitty.unloaded.contains_key(&p_img) {
                 return Err(format!("ENOPARENT:Put command refers to a parent image with id: {p_img} that does not exist"));
             }
-            let Some(newest) = self.kitty.placements.iter().rev().find(|pl| pl.0 == p_img).copied() else {
+            if !self.kitty.direct_placements.iter().any(|pl| pl.image_id == p_img)
+                && !self.kitty.virtual_placements.iter().any(|vp| vp.image_id == p_img)
+            {
                 return Err(format!("ENOPARENT:Put command refers to a parent image with id: {p_img} that has no placements"));
-            };
+            }
             let req_pid = cmd.num('Q').unwrap_or(0);
-            let parent_pl = if req_pid == 0 {
-                newest
+            let (parent_pid, p_ref) = if req_pid == 0 {
+                let newest_direct = self.kitty.direct_placements.iter().rev().find(|pl| pl.image_id == p_img).map(|pl| (pl.placement_id, pl.ref_id));
+                let newest_virt = self.kitty.virtual_placements.iter().rev().find(|vp| vp.image_id == p_img).map(|vp| (vp.placement_id, vp.ref_id));
+                match (newest_direct, newest_virt) {
+                    (Some(d), Some(v)) => {
+                        if d.1 >= v.1 {
+                            d
+                        } else {
+                            v
+                        }
+                    }
+                    (Some(d), None) => d,
+                    (None, Some(v)) => v,
+                    (None, None) => unreachable!(),
+                }
             } else {
-                let Some(matched) = self
-                    .kitty
-                    .by_pair
-                    .get(&(p_img, req_pid))
-                    .and_then(|sid| self.kitty.placements.iter().rev().find(|pl| pl.2 == *sid))
-                    .copied()
-                else {
+                let Some(&p_ref) = self.kitty.by_pair.get(&(p_img, req_pid)) else {
                     return Err(format!(
                         "ENOPARENT:Put command refers to a parent image placement with id: {p_img} and placement id: {req_pid} that does not exist"
                     ));
                 };
-                matched
+                (req_pid, p_ref)
             };
-            if p_img == id && pid != 0 && parent_pl.1 == pid {
+            if p_img == id && pid != 0 && parent_pid == pid {
                 return Err("EINVAL:Put command refers to itself as its own parent".into());
             }
-            if pid != 0 && self.kitty_forms_cycle((id, pid), parent_pl.2) {
+            if pid != 0 && self.kitty_forms_cycle((id, pid), p_ref) {
                 return Err("ECYCLE:This parent reference creates a cycle".into());
             }
-            if self.kitty_ancestors_of_child(parent_pl.2) >= MAX_PARENT_DEPTH {
+            if self.kitty_ancestors_of_child(p_ref) >= MAX_PARENT_DEPTH {
                 return Err("ETOODEEP:Too many levels of parent references".into());
             }
-            Some(parent_pl)
+            Some(p_ref)
         } else {
             None
         };
-        let (pixels, pw, ph) = if (x, y, sw, sh) == (0, 0, w, h) {
-            (px, w, h)
-        } else {
-            let mut out = Vec::with_capacity((sw * sh * 4) as usize);
-            for row in y..y + sh {
-                let start = ((row * w + x) * 4) as usize;
-                out.extend_from_slice(&px[start..start + (sw * 4) as usize]);
-            }
-            (std::sync::Arc::new(out), sw, sh)
-        };
-        let grid = (self.term().columns(), self.term().screen_lines());
-        let saved_cursor = self.term().grid().cursor.point;
-        let col = if let Some(p_pl) = parent
-            && let Some((p_line, p_col)) = self.kitty_placement_origin(p_pl.2)
-        {
-            let target_line = (p_line + cmd.signed('V').unwrap_or(0)).clamp(0, grid.1.saturating_sub(1) as i32);
-            let target_col = (p_col as i32 + cmd.signed('H').unwrap_or(0)).clamp(0, grid.0.saturating_sub(1) as i32) as usize;
-            self.term_mut().grid_mut().cursor.point = alacritty_terminal::index::Point::new(
-                alacritty_terminal::index::Line(target_line),
-                alacritty_terminal::index::Column(target_col),
-            );
-            target_col
-        } else {
-            saved_cursor.column.0
-        };
-        let (c, r) = crate::images::size_in_cells((pw, ph), dim(cols), dim(rows), keep, (cw as f32, ch as f32), grid, col);
-        let image = Image { width_px: pw, height_px: ph, cols: c, rows: r, frames: vec![Frame { rgba: pixels, delay_ms: 0 }], broken: false, keep_aspect: keep, uid: 0, filename: None, paused: None };
-        let move_cursor = parent.is_none() && cmd.num('C') != Some(1);
-        // The placement this one replaces, found before drawing: drawing over it may already
-        // let it go.
-        let old = if pid != 0 { self.kitty.by_pair.get(&(id, pid)).copied() } else { None };
-        self.kitty.pinned = parent.map(|p| p.2);
-        let store_id = self.place_image(image, move_cursor);
-        self.kitty.pinned = None;
-        if parent.is_some() {
-            self.term_mut().grid_mut().cursor.point = saved_cursor;
-        }
-        if store_id == 0 {
-            // Over the memory limit for pictures: nothing was placed, so nothing is recorded, and
-            // a parent the prune took while it was pinned has no child to wait for.
-            if let Some(p_pl) = parent {
-                self.kitty.forget_unnamed_dead_parent(p_pl.2);
-            }
+        let storage_need = (sw as usize).saturating_mul(sh as usize).saturating_mul(4);
+        if self.images.bytes().saturating_add(storage_need) > self.limits.images {
             return Err(DATA_TOO_LARGE.into());
         }
-        // One placement per image and placement id: the new one replaces the old, and the old
-        // one's children follow it.
-        self.kitty.virtual_placements.retain(|vp| !(pid != 0 && vp.image_id == id && vp.placement_id == pid));
-        self.kitty.add_placement(id, pid, store_id);
-        if self.kitty.indexed.contains_key(&id) {
-            self.kitty.placement_crops.insert(store_id, (x, y, sw, sh));
+        let raw_ox = cmd.num('X').unwrap_or(0);
+        let raw_oy = cmd.num('Y').unwrap_or(0);
+        let (pixel_offset, clamped_at_put) = if cw > 0 && ch > 0 {
+            ((raw_ox.min(cw - 1), raw_oy.min(ch - 1)), true)
+        } else {
+            ((raw_ox, raw_oy), false)
+        };
+        let abs_base_before = self.abs_base();
+        let cursor_before = self.term().grid().cursor.point;
+        let cursor_abs_line = abs_base_before + cursor_before.line.0 as i64;
+        let cursor_col = cursor_before.column.0 as i32;
+        let old = if pid != 0 { self.kitty.by_pair.get(&(id, pid)).copied() } else { None };
+        let ref_id = self.kitty.alloc_ref_id();
+        let origin = if let Some(p_ref) = parent_ref {
+            PlacementOrigin::Relative { parent_ref_id: p_ref, dx: cmd.signed('H').unwrap_or(0), dy: cmd.signed('V').unwrap_or(0) }
+        } else {
+            PlacementOrigin::Absolute { abs_line: cursor_abs_line, col: cursor_col }
+        };
+        let mut pl = DirectPlacement {
+            ref_id,
+            image_id: id,
+            placement_id: pid,
+            image_seq: self.kitty.meta.get(&id).map_or(0, |m| m.seq),
+            z_index,
+            pixel_offset,
+            clamped_at_put,
+            source_rect,
+            columns: cols_req,
+            rows: rows_req,
+            covered_cols: 0,
+            covered_rows: 0,
+            cursor_at_put: (cursor_abs_line, cursor_col),
+            origin,
+            rows_clipped_at_region_top: 0,
+            visible_rows: None,
+        };
+        let eff_cell = (cw.max(1) as f32, ch.max(1) as f32);
+        let (cc, cr) = pl.covered_cells(eff_cell);
+        pl.covered_cols = cc;
+        pl.covered_rows = cr;
+        if let Some(p_ref) = parent_ref {
+            self.kitty.placement_parents.insert(ref_id, p_ref);
         }
-        if let Some(p_pl) = parent {
-            self.kitty.placement_parents.insert(store_id, p_pl.2);
-        }
-        if let Some(old) = old {
+        self.kitty.add_direct_placement(pl);
+        // One placement per image and placement id: the new one replaces the old, and children follow it.
+        if let Some(old_ref) = old {
             for parent in self.kitty.placement_parents.values_mut() {
-                if *parent == old {
-                    *parent = store_id;
+                if *parent == old_ref {
+                    *parent = ref_id;
                 }
             }
-            self.kitty.store_pair.remove(&old);
-            let gone = std::collections::HashSet::from([old]);
+            let gone = std::collections::HashSet::from([old_ref]);
             self.kitty.remove_placements(&gone);
-            self.prune_clearing(Some(gone));
+        }
+        // Showing an image counts as drawn output, so a later cursor move above does not save into scrollback.
+        self.term_mut().printed = self.term_mut().printed.wrapping_add(1);
+        let move_cursor = parent_ref.is_none() && cmd.num('C') != Some(1);
+        if move_cursor {
+            let t = self.term();
+            let width = t.columns() as isize;
+            let height = t.screen_lines() as isize;
+            let sr = t.scroll_region();
+            let (scroll_top, scroll_bottom) = (sr.start.0 as isize, sr.end.0 as isize - 1);
+            let cursor_x = if t.grid().cursor.input_needs_wrap { width } else { cursor_before.column.0 as isize };
+            let cursor_y = cursor_before.line.0 as isize;
+            let origin_mode = t.mode().contains(TermMode::ORIGIN);
+            let alt = t.mode().contains(TermMode::ALT_SCREEN);
+            let lines_go_to_scrollback = !alt && scroll_top == 0;
+            let scrollback_capacity = t.grid().max_scroll_limit();
+            let has_row_scroll_region = scroll_top > 0 || scroll_bottom < height - 1;
+            let lr_active = t.lr_active();
+            let dx = cc as isize;
+            let dy = cr.saturating_sub(1) as isize;
+            let mv = KittyCursorMove::compute(
+                cursor_x,
+                cursor_y,
+                dx,
+                dy,
+                width,
+                height,
+                scroll_top,
+                scroll_bottom,
+                origin_mode,
+                lines_go_to_scrollback,
+                scrollback_capacity,
+                has_row_scroll_region,
+            );
+            if mv.line_feeds > 0 {
+                let grid = self.term_mut().grid_mut();
+                grid.cursor.point = alacritty_terminal::index::Point::new(Line(scroll_bottom as i32), Column(mv.x));
+                grid.cursor.input_needs_wrap = false;
+                for _ in 0..mv.line_feeds {
+                    self.term_mut().linefeed();
+                }
+                let abs_delta = self.abs_base() - abs_base_before;
+                let in_place_scrolled = (mv.line_feeds as i64 - abs_delta).max(0);
+                if in_place_scrolled > 0 && !lr_active {
+                    let screen_top = self.abs_base();
+                    let removed = self.kitty.scroll_region(
+                        screen_top + scroll_top as i64,
+                        screen_top + scroll_bottom as i64,
+                        -in_place_scrolled,
+                        has_row_scroll_region,
+                    );
+                    if !removed.is_empty() {
+                        let gone = self.kitty_with_dependents(removed);
+                        self.kitty.remove_placements(&gone);
+                    }
+                }
+            }
+            if mv.image_only_lines > 0 && !lr_active {
+                let screen_top = self.abs_base();
+                if lines_go_to_scrollback {
+                    self.kitty.shift_placements(screen_top, -(mv.image_only_lines as i64));
+                } else {
+                    let removed = self.kitty.scroll_region(screen_top, screen_top + height as i64 - 1, -(mv.image_only_lines as i64), false);
+                    if !removed.is_empty() {
+                        let gone = self.kitty_with_dependents(removed);
+                        self.kitty.remove_placements(&gone);
+                    }
+                }
+            }
+            let grid = self.term_mut().grid_mut();
+            grid.cursor.point = alacritty_terminal::index::Point::new(Line(mv.y), Column(mv.x));
+            grid.cursor.input_needs_wrap = false;
+        } else {
+            self.term_mut().grid_mut().cursor.input_needs_wrap = false;
         }
         Ok(())
     }
@@ -2062,7 +2469,6 @@ impl Screen {
     /// uppercase also frees the stored images; id-less images are freed when no placements remain).
     fn kitty_delete(&mut self, cmd: &Command) {
         use alacritty_terminal::grid::Dimensions;
-        use alacritty_terminal::index::{Column, Line};
         let raw_d = cmd.char('d', 'a');
         if !is_known_delete_letter(raw_d) {
             return;
@@ -2072,32 +2478,57 @@ impl Screen {
         self.kitty.refused_frame = None;
         let which = raw_d.to_ascii_lowercase();
         let free_images = raw_d.is_ascii_uppercase();
-        let placements = self.kitty.placements.clone();
-        let by = |f: &dyn Fn(&(u32, u32, u32)) -> bool| placements.iter().filter(|p| f(p)).map(|p| p.2).collect::<Vec<u32>>();
-        // The store ids showing at a cell (1-based column and row on screen).
-        let at = |s: &Screen, x: u32, y: u32| -> Vec<u32> {
-            let g = s.term().grid();
-            if x == 0 || y == 0 || y as usize > g.screen_lines() || x as usize > g.columns() {
+        let g = self.term().grid();
+        let screen_cols = g.columns() as i64;
+        let screen_lines = g.screen_lines() as i64;
+        let history_lines = g.history_size() as i64;
+        let cursor = g.cursor.point;
+        let abs_base = self.abs_base();
+        let anchors = if self.kitty.virtual_placements.is_empty() {
+            HashMap::new()
+        } else {
+            crate::scene::screen_placeholder_anchors(self)
+        };
+        let by_ref: HashMap<u32, &DirectPlacement> = self.kitty.direct_placements.iter().map(|p| (p.ref_id, p)).collect();
+        let virt_by_ref: HashMap<u32, &VirtualPlacement> = self.kitty.virtual_placements.iter().map(|v| (v.ref_id, v)).collect();
+        // Resolved `(col0, row0, col1, row1)` covered cell bounds for a direct placement.
+        let rect_of = |pl: &DirectPlacement| -> Option<(i64, i64, i64, i64)> {
+            let (abs_line, col) = self.kitty.resolve_direct_cell(pl, &by_ref, &virt_by_ref, Some(&anchors))?;
+            let vis_lo = pl.visible_rows.as_ref().map_or(0, |r| r.start as i64);
+            let vis_hi = pl.visible_rows.as_ref().map_or(pl.covered_rows as i64, |r| r.end as i64);
+            Some((col, abs_line + vis_lo, col + pl.covered_cols as i64, abs_line + vis_hi))
+        };
+        let at = |x: u32, y: u32, filter_z: Option<i32>| -> Vec<u32> {
+            if x == 0 || y == 0 || x as i64 > screen_cols || y as i64 > screen_lines {
                 return Vec::new();
             }
-            let (l, c) = (y as i32 - 1, x as usize);
-            g[Line(l)][Column(c - 1)].image().map(|t| t.image).into_iter().collect()
+            let target_col = x as i64 - 1;
+            let target_line = abs_base + y as i64 - 1;
+            self.kitty
+                .direct_placements
+                .iter()
+                .filter(|pl| {
+                    filter_z.is_none_or(|z| pl.z_index == z)
+                        && rect_of(pl).is_some_and(|(c0, r0, c1, r1)| target_col >= c0 && target_col < c1 && target_line >= r0 && target_line < r1)
+                })
+                .map(|pl| pl.ref_id)
+                .collect()
         };
-        let cursor = self.term().grid().cursor.point;
         let mut candidates: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let gone: Vec<u32> = match which {
-            'a' => {
-                let g = self.term().grid();
-                let mut on_screen = std::collections::HashSet::new();
-                for l in 0..g.screen_lines() as i32 {
-                    for c in 0..g.columns() {
-                        if let Some(t) = g[Line(l)][Column(c)].image() {
-                            on_screen.insert(t.image);
-                        }
-                    }
-                }
-                by(&|pl| on_screen.contains(&pl.2))
-            }
+            'a' => self
+                .kitty
+                .direct_placements
+                .iter()
+                .filter(|pl| {
+                    rect_of(pl).is_some_and(|(c0, r0, c1, r1)| {
+                        let c1 = c1.max(c0 + 1);
+                        let r1 = r1.max(r0 + 1);
+                        c0 < screen_cols && c1 > 0 && r0 < abs_base + screen_lines && r1 > abs_base
+                    })
+                })
+                .map(|pl| pl.ref_id)
+                .collect(),
             'i' => {
                 let Some(id) = nonzero_id(cmd) else { return };
                 let p = cmd.num('p').filter(|&v| v != 0);
@@ -2105,14 +2536,19 @@ impl Screen {
                     self.kitty.unloaded.remove(&id);
                     candidates.insert(id);
                 }
-                let matched = by(&|pl| pl.0 == id && p.is_none_or(|p| p == pl.1));
-                self.kitty.virtual_placements.retain(|vp| {
-                    let drop = vp.image_id == id && p.is_none_or(|p| p == vp.placement_id);
-                    if drop {
+                let mut matched: Vec<u32> = self
+                    .kitty
+                    .direct_placements
+                    .iter()
+                    .filter(|pl| pl.image_id == id && p.is_none_or(|p| p == pl.placement_id))
+                    .map(|pl| pl.ref_id)
+                    .collect();
+                for vp in &self.kitty.virtual_placements {
+                    if vp.image_id == id && p.is_none_or(|p| p == vp.placement_id) {
                         candidates.insert(vp.image_id);
+                        matched.push(vp.ref_id);
                     }
-                    !drop
-                });
+                }
                 matched
             }
             'n' => {
@@ -2129,14 +2565,19 @@ impl Screen {
                         if free_images && p.is_none() {
                             candidates.insert(id);
                         }
-                        let matched = by(&|pl| pl.0 == id && p.is_none_or(|p| p == pl.1));
-                        self.kitty.virtual_placements.retain(|vp| {
-                            let drop = vp.image_id == id && p.is_none_or(|p| p == vp.placement_id);
-                            if drop {
+                        let mut matched: Vec<u32> = self
+                            .kitty
+                            .direct_placements
+                            .iter()
+                            .filter(|pl| pl.image_id == id && p.is_none_or(|p| p == pl.placement_id))
+                            .map(|pl| pl.ref_id)
+                            .collect();
+                        for vp in &self.kitty.virtual_placements {
+                            if vp.image_id == id && p.is_none_or(|p| p == vp.placement_id) {
                                 candidates.insert(vp.image_id);
+                                matched.push(vp.ref_id);
                             }
-                            !drop
-                        });
+                        }
                         matched
                     }
                     None => Vec::new(),
@@ -2155,62 +2596,71 @@ impl Screen {
                         }
                     }
                 }
-                let matched: Vec<u32> = placements
+                let mut matched: Vec<u32> = self
+                    .kitty
+                    .direct_placements
                     .iter()
-                    .filter(|pl| in_range(pl.0, &self.kitty))
-                    .map(|pl| pl.2)
+                    .filter(|pl| in_range(pl.image_id, &self.kitty))
+                    .map(|pl| pl.ref_id)
                     .collect();
-                let kitty = &mut self.kitty;
-                let meta = &kitty.meta;
-                kitty.virtual_placements.retain(|vp| {
-                    let drop = vp.image_id != 0
-                        && !meta.get(&vp.image_id).is_some_and(|m| m.idless)
-                        && (lo..=hi).contains(&vp.image_id);
-                    if drop {
+                for vp in &self.kitty.virtual_placements {
+                    if in_range(vp.image_id, &self.kitty) {
                         candidates.insert(vp.image_id);
-                    }
-                    !drop
-                });
-                matched
-            }
-            'c' => at(self, cursor.column.0 as u32 + 1, cursor.line.0.max(0) as u32 + 1),
-            'p' | 'q' => at(self, cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0)),
-            'x' | 'y' => {
-                let n = if which == 'x' { cmd.num('x') } else { cmd.num('y') }.unwrap_or(0);
-                let g = self.term().grid();
-                let mut ids = Vec::new();
-                let bound = if which == 'x' { g.columns() } else { g.screen_lines() };
-                if n > 0 && n as usize <= bound {
-                    let rows: Box<dyn Iterator<Item = i32>> = if which == 'x' {
-                        Box::new(-(g.history_size() as i32)..g.screen_lines() as i32)
-                    } else {
-                        Box::new(std::iter::once(n as i32 - 1))
-                    };
-                    for l in rows {
-                        if which == 'x' {
-                            if let Some(t) = g[Line(l)][Column(n as usize - 1)].image() {
-                                ids.push(t.image);
-                            }
-                        } else {
-                            for c in 0..g.columns() {
-                                if let Some(t) = g[Line(l)][Column(c)].image() {
-                                    ids.push(t.image);
-                                }
-                            }
-                        }
+                        matched.push(vp.ref_id);
                     }
                 }
-                ids
+                matched
+            }
+            'c' => at(cursor.column.0 as u32 + 1, cursor.line.0.max(0) as u32 + 1, None),
+            'p' => at(cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0), None),
+            'q' => at(cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0), Some(cmd.signed('z').unwrap_or(0))),
+            'x' => {
+                let n = cmd.num('x').unwrap_or(0) as i64;
+                if n > 0 && n <= screen_cols {
+                    let target_col = n - 1;
+                    let top_abs = abs_base - history_lines;
+                    let bot_abs = abs_base + screen_lines;
+                    self.kitty
+                        .direct_placements
+                        .iter()
+                        .filter(|pl| {
+                            rect_of(pl).is_some_and(|(c0, r0, c1, r1)| target_col >= c0 && target_col < c1 && r1 > top_abs && r0 < bot_abs && r1 > r0)
+                        })
+                        .map(|pl| pl.ref_id)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            'y' => {
+                let n = cmd.num('y').unwrap_or(0) as i64;
+                if n > 0 && n <= screen_lines {
+                    let target_line = abs_base + n - 1;
+                    self.kitty
+                        .direct_placements
+                        .iter()
+                        .filter(|pl| rect_of(pl).is_some_and(|(c0, r0, c1, r1)| c1 > c0 && target_line >= r0 && target_line < r1))
+                        .map(|pl| pl.ref_id)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            'z' => {
+                let z = cmd.signed('z').unwrap_or(0);
+                self.kitty.direct_placements.iter().filter(|pl| pl.z_index == z).map(|pl| pl.ref_id).collect()
             }
             _ => Vec::new(),
         };
-        for p in &placements {
-            if gone.contains(&p.2) {
-                candidates.insert(p.0);
-            }
-        }
         if !gone.is_empty() {
-            self.kitty_drop_stores(gone);
+            let all_gone = self.kitty_with_dependents(gone);
+            for rid in &all_gone {
+                if let Some(&(img, _)) = self.kitty.store_pair.get(rid) {
+                    candidates.insert(img);
+                }
+            }
+            self.kitty.remove_placements(&all_gone);
+            let _ = self.term_mut();
         }
         let mut freed = false;
         for cid in candidates {
@@ -2300,7 +2750,7 @@ impl Screen {
             return false;
         }
         let pal = self.kitty_indexed_palette();
-        let mut updated: Vec<(u32, std::sync::Arc<Vec<u8>>, u32, u32)> = Vec::new();
+        let mut changed = false;
         for (&id, idx) in &mut self.kitty.indexed {
             if idx.palette == pal {
                 continue;
@@ -2309,38 +2759,15 @@ impl Screen {
             let rgba = std::sync::Arc::new(indexed_to_rgba(&idx.indices, pixels, idx.has_alpha, &pal));
             idx.palette = pal;
             if let Some(entry) = self.kitty.images.get_mut(&id) {
-                entry.2 = rgba.clone();
+                entry.2 = rgba;
             }
             if let Some(meta) = self.kitty.meta.get_mut(&id) {
                 meta.uid = crate::images::next_uid();
             }
-            updated.push((id, rgba, idx.width, idx.height));
+            changed = true;
         }
-        if updated.is_empty() {
+        if !changed {
             return false;
-        }
-        for &(id, ref rgba, w, h) in &updated {
-            for &(k_id, _, store_id) in &self.kitty.placements {
-                if k_id != id {
-                    continue;
-                }
-                let Some(img) = self.images.by_id.get_mut(&store_id) else { continue };
-                let next_rgba = match self.kitty.placement_crops.get(&store_id).copied() {
-                    Some((x, y, sw, sh)) if (x, y, sw, sh) != (0, 0, w, h) => {
-                        let mut out = Vec::with_capacity((sw * sh * 4) as usize);
-                        for row in y..y + sh {
-                            let start = ((row * w + x) * 4) as usize;
-                            out.extend_from_slice(&rgba[start..start + (sw * 4) as usize]);
-                        }
-                        std::sync::Arc::new(out)
-                    }
-                    _ => rgba.clone(),
-                };
-                if let Some(frame) = img.frames.first_mut() {
-                    frame.rgba = next_rgba;
-                }
-                img.uid = crate::images::next_uid();
-            }
         }
         self.bump_ticks();
         true
@@ -2423,15 +2850,26 @@ mod tests {
         s.set_cell_px(1, 1);
         let reply = send(&mut s, "a=T,f=24,s=2,v=1,i=3", &[255, 0, 0, 0, 0, 255]);
         assert_eq!(reply, "\x1b_Gi=3;OK\x1b\\");
-        assert!(s.term().grid()[Line(0)][Column(0)].image().is_some());
-        assert!(s.term().grid()[Line(0)][Column(1)].image().is_some());
+        assert_eq!(s.kitty.direct_placements.len(), 1);
+        assert_eq!((s.kitty.direct_placements[0].covered_cols, s.kitty.direct_placements[0].covered_rows), (2, 1));
+        let mut f = crate::scene::Frame::default();
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 20.0, h: 6.0 };
+        let look = crate::cursor_look::CursorLook::shown(false);
+        crate::scene::pane_with(&mut f, &s, rect, (1.0, 1.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f.images_over.len(), 1);
+        assert_eq!(f.images_over[0].rect, crate::layout::Rect { x: 0.0, y: 0.0, w: 2.0, h: 1.0 });
         // Transmit only, then show it with a=p.
         let mut t = Screen::new(20, 6);
         t.set_cell_px(1, 1);
         assert_eq!(send(&mut t, "a=t,f=32,s=1,v=1,i=9", &[1, 2, 3, 4]), "\x1b_Gi=9;OK\x1b\\");
-        assert!(t.term().grid()[Line(0)][Column(0)].image().is_none());
+        assert!(t.kitty.direct_placements.is_empty());
         assert_eq!(send(&mut t, "a=p,i=9,c=3,r=2", b""), "\x1b_Gi=9;OK\x1b\\");
-        assert!(t.term().grid()[Line(1)][Column(2)].image().is_some());
+        assert_eq!(t.kitty.direct_placements.len(), 1);
+        assert_eq!((t.kitty.direct_placements[0].covered_cols, t.kitty.direct_placements[0].covered_rows), (3, 2));
+        let mut ft = crate::scene::Frame::default();
+        crate::scene::pane_with(&mut ft, &t, rect, (1.0, 1.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(ft.images_over.len(), 1);
+        assert_eq!(ft.images_over[0].rect, crate::layout::Rect { x: 0.0, y: 0.0, w: 3.0, h: 2.0 });
     }
 
     #[test]
@@ -2453,13 +2891,22 @@ mod tests {
     fn deletes_by_id() {
         let mut s = Screen::new(20, 6);
         s.set_cell_px(1, 1);
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 20.0, h: 6.0 };
+        let look = crate::cursor_look::CursorLook::shown(false);
         send(&mut s, "a=T,f=32,s=1,v=1,i=3,q=2", &[1, 2, 3, 4]);
-        assert!(s.term().grid()[Line(0)][Column(0)].image().is_some());
+        assert_eq!(s.kitty.direct_placements.len(), 1);
         send(&mut s, "a=d,d=i,i=3,q=2", b"");
-        assert!(s.term().grid()[Line(0)][Column(0)].image().is_none());
+        assert!(s.kitty.direct_placements.is_empty());
+        let mut f1 = crate::scene::Frame::default();
+        crate::scene::pane_with(&mut f1, &s, rect, (1.0, 1.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert!(f1.images_over.is_empty());
         send(&mut s, "a=T,f=32,s=1,v=1,i=5,q=2", &[1, 2, 3, 4]);
+        assert_eq!(s.kitty.direct_placements.len(), 1);
         send(&mut s, "a=d,q=2", b"");
-        assert!((0..6).all(|l| (0..20).all(|c| s.term().grid()[Line(l)][Column(c)].image().is_none())));
+        assert!(s.kitty.direct_placements.is_empty());
+        let mut f2 = crate::scene::Frame::default();
+        crate::scene::pane_with(&mut f2, &s, rect, (1.0, 1.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert!(f2.images_over.is_empty());
     }
 
     #[test]
@@ -2787,6 +3234,8 @@ mod tests {
                 rgba.extend_from_slice(&px);
             }
         }
+        // Per upstream 85c707f07, a U=1 virtual placement's placeholders show the whole image
+        // whatever its x/y/w/h crop keys say.
         let reply = send(&mut s, "a=T,U=1,f=32,s=40,v=40,i=1,x=0,y=10,w=40,h=20,c=2,r=2", &rgba);
         assert_eq!(reply, "\x1b_Gi=1;OK\x1b\\");
         assert!(s.kitty.placements.is_empty(), "U=1 must not create a direct placement");
@@ -2798,9 +3247,9 @@ mod tests {
         let look = crate::cursor_look::CursorLook::shown(false);
         crate::scene::pane_with(&mut frame, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
         assert_eq!(frame.images.len(), 1, "2x2 contiguous placeholder cells batch into 1 quad");
-        assert_eq!(frame.images[0].rect, crate::layout::Rect { x: 0.0, y: 15.0, w: 20.0, h: 10.0 });
-        assert!(frame.images[0].uv[1] >= 0.25 - 1e-5 && frame.images[0].uv[3] <= 0.75 + 1e-5, "must sample only rows 10..30 (v in 0.25..0.75), got {:?}", frame.images[0].uv);
-        // A 1x4 tall placement of a 40x20 crop has top and bottom cells entirely in letterbox padding -> skipped; middle two rows merge into 1 quad.
+        assert_eq!(frame.images[0].rect, crate::layout::Rect { x: 0.0, y: 10.0, w: 20.0, h: 20.0 });
+        assert_eq!(frame.images[0].uv, [0.0, 0.0, 1.0, 1.0], "U=1 shows the whole image regardless of x/y/w/h");
+        // A 1x4 tall placement of the 40x40 image centers its 10x10 square at y=35..45 across rows 1..3.
         let mut s2 = Screen::new(20, 6);
         s2.set_cell_px(10, 20);
         send(&mut s2, "a=T,U=1,f=32,s=40,v=40,i=2,x=0,y=10,w=40,h=20,c=1,r=4", &rgba);
@@ -2808,8 +3257,8 @@ mod tests {
         let mut frame2 = crate::scene::Frame::default();
         crate::scene::pane_with(&mut frame2, &s2, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
         assert_eq!(frame2.images.len(), 1, "the middle two intersecting rows merge into 1 quad; outer padding rows are skipped");
-        assert_eq!(frame2.images[0].rect, crate::layout::Rect { x: 0.0, y: 37.5, w: 10.0, h: 5.0 });
-        assert!(frame2.images[0].uv[1] >= 0.25 - 1e-5 && frame2.images[0].uv[3] <= 0.75 + 1e-5, "got {:?}", frame2.images[0].uv);
+        assert_eq!(frame2.images[0].rect, crate::layout::Rect { x: 0.0, y: 35.0, w: 10.0, h: 10.0 });
+        assert_eq!(frame2.images[0].uv, [0.0, 0.0, 1.0, 1.0]);
     }
 
     #[test]
@@ -3284,7 +3733,24 @@ mod tests {
         // 10,000 more placements hang off the root of the chain.
         for k in 0..10_000u32 {
             let store = 1_000_000 + k;
-            s.kitty.add_placement(101, 100 + k, store);
+            s.kitty.add_direct_placement(DirectPlacement {
+                ref_id: store,
+                image_id: 101,
+                placement_id: 100 + k,
+                image_seq: 0,
+                z_index: 0,
+                pixel_offset: (0, 0),
+                clamped_at_put: true,
+                source_rect: (0, 0, 5, 5),
+                columns: None,
+                rows: None,
+                covered_cols: 1,
+                covered_rows: 1,
+                cursor_at_put: (0, 0),
+                origin: PlacementOrigin::Relative { parent_ref_id: root, dx: 0, dy: 0 },
+                rows_clipped_at_region_top: 0,
+                visible_rows: None,
+            });
             s.kitty.placement_parents.insert(store, root);
         }
         let s = on_small_stack(s, |s| {
@@ -3307,8 +3773,26 @@ mod tests {
         chain(&mut s, 9);
         let root = s.kitty.placements[0].2;
         for k in 0..10_000u32 {
-            s.kitty.add_placement(101, 100 + k, 1_000_000 + k);
-            s.kitty.placement_parents.insert(1_000_000 + k, root);
+            let store = 1_000_000 + k;
+            s.kitty.add_direct_placement(DirectPlacement {
+                ref_id: store,
+                image_id: 101,
+                placement_id: 100 + k,
+                image_seq: 0,
+                z_index: 0,
+                pixel_offset: (0, 0),
+                clamped_at_put: true,
+                source_rect: (0, 0, 5, 5),
+                columns: None,
+                rows: None,
+                covered_cols: 1,
+                covered_rows: 1,
+                cursor_at_put: (0, 0),
+                origin: PlacementOrigin::Relative { parent_ref_id: root, dx: 0, dy: 0 },
+                rows_clipped_at_region_top: 0,
+                visible_rows: None,
+            });
+            s.kitty.placement_parents.insert(store, root);
         }
         let s = on_small_stack(s, |s| s.kitty(b"a=d,d=i,i=101,p=1,q=2"));
         assert!(s.kitty.placements.is_empty());
@@ -3370,7 +3854,7 @@ mod tests {
         }
         assert_eq!(s.kitty.images.len(), 83);
         assert_eq!(s.kitty.placements.len(), 83, "an evicted image takes its placements");
-        assert_eq!(s.images.by_id.len(), 83);
+        assert_eq!(s.kitty.direct_placements.len(), 83);
     }
 
     #[test]
@@ -3510,11 +3994,14 @@ mod tests {
         let mut s = Screen::new(20, 6);
         s.set_cell_px(10, 20);
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=1,q=2", &[1u8; 4]), "");
-        assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,q=2", b""), "");
-        s.feed(b"\x1b[H");
-        assert_eq!(send(&mut s, "a=p,i=1,p=2,c=1,r=1,q=2", b""), "");
-        assert_eq!(s.kitty.placements.len(), 1, "the covered one is gone without waiting for a prune");
-        assert_eq!(s.images.by_id.len(), 1);
+        assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,C=1,q=2", b""), "");
+        // Another placement id on the same cell stacks instead of erasing (`7aca7c555`).
+        assert_eq!(send(&mut s, "a=p,i=1,p=2,c=1,r=1,C=1,q=2", b""), "");
+        assert_eq!(s.kitty.direct_placements.len(), 2);
+        // Repeating the same (i, p) replaces the earlier placement at once.
+        assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,C=1,q=2", b""), "");
+        assert_eq!(s.kitty.direct_placements.len(), 2);
+        assert_eq!(s.kitty.placements.len(), 2);
     }
 
     #[test]
@@ -3571,7 +4058,7 @@ mod tests {
         assert_eq!(s.kitty.images.get(&3).map(|i| i.2.len()), Some(4), "cut to the image size");
     }
 
-    /// Task 8 parked: a put whose placement fails lets go of a parent that went while it was pinned.
+    /// A put whose placement fails keeps storage unchanged and removes no parent unless deleted.
     #[test]
     fn a_failed_put_lets_its_gone_parent_go() {
         let mut s = Screen::new(30, 6);
@@ -3579,13 +4066,11 @@ mod tests {
         s.limits.images = 50;
         assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,i=1,p=1,c=1,r=1,q=2", &[1u8; 4]), "");
         assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=2,q=2", &[1u8; 100]), "");
-        // The parent's tile is erased; its placement is still recorded until a prune.
-        s.feed(b"\x1b[H\x1b[2K");
-        assert_eq!(s.kitty.placements.len(), 1, "the parent is still placed");
         let reply = send(&mut s, "a=p,i=2,P=1,Q=1,c=1,r=1", b"");
         assert_eq!(reply, "\x1b_Gi=2;ENOSPC:Image data exceeds the storage quota\x1b\\");
-        assert!(s.kitty.placements.is_empty(), "the prune made room by dropping the unshown parent");
-        assert!(s.kitty.dead_parents.is_empty(), "no child names the gone parent");
+        assert_eq!(s.kitty.placements.len(), 1);
+        assert_eq!(send(&mut s, "a=d,d=i,i=1,p=1,q=2", b""), "");
+        assert!(s.kitty.placements.is_empty());
         assert!(s.kitty.store_pair.is_empty(), "{:?}", s.kitty.store_pair);
     }
 
@@ -3600,14 +4085,10 @@ mod tests {
             s.feed(b"\x1b[H");
             assert_eq!(send(&mut s, "a=p,i=1,p=1,c=1,r=1,q=2", b""), "");
             assert_eq!(send(&mut s, "a=p,i=2,p=1,P=1,Q=1,H=5,c=1,r=1,q=2", b""), "");
-            // Cover the parent, then the child.
-            s.feed(b"\x1b[H");
-            assert_eq!(send(&mut s, "a=p,i=3,c=1,r=1,q=2", b""), "");
-            s.feed(b"\x1b[1;6H");
-            assert_eq!(send(&mut s, "a=p,i=3,c=1,r=1,q=2", b""), "");
+            // Deleting the parent drops its child and keeps store_pair bounded.
+            assert_eq!(send(&mut s, "a=d,d=i,i=1,p=1,q=2", b""), "");
         }
         assert!(s.kitty.store_pair.len() <= s.kitty.placements.len() + 1, "{} entries for {} placements", s.kitty.store_pair.len(), s.kitty.placements.len());
-        assert!(s.kitty.dead_parents.is_empty());
         assert!(s.kitty.placement_parents.is_empty());
     }
 
@@ -4582,15 +5063,22 @@ mod tests {
         .flatten()
         .collect();
         assert_eq!(&*s.kitty.images.get(&9).unwrap().2, &expected);
-        let store_id = s.kitty.placements[0].2;
-        let uid_before = s.images.by_id.get(&store_id).unwrap().uid;
-        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &expected);
+        let draw_once = |sc: &Screen| {
+            let mut f = crate::scene::Frame::default();
+            let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 400.0, h: 200.0 };
+            let look = crate::cursor_look::CursorLook::shown(false);
+            crate::scene::pane_with(&mut f, sc, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+            f.images_over.into_iter().next().unwrap()
+        };
+        let q_before = draw_once(&s);
+        let uid_before = q_before.key.0;
+        assert_eq!(&*q_before.pixels, &expected);
 
         // OSC 4 recolors existing indexed image and bumps texture uid.
         s.feed(b"\x1b]4;2;rgb:99/88/77\x07");
-        let px = &*s.images.by_id.get(&store_id).unwrap().frames[0].rgba;
-        assert_eq!(&px[4..8], &[0x99, 0x88, 0x77, 255]);
-        assert_ne!(s.images.by_id.get(&store_id).unwrap().uid, uid_before);
+        let q_after = draw_once(&s);
+        assert_eq!(&q_after.pixels[4..8], &[0x99, 0x88, 0x77, 255]);
+        assert_ne!(q_after.key.0, uid_before);
     }
 
     #[test]
@@ -4664,15 +5152,24 @@ mod tests {
         // Direct cropped placement (x=1, w=1, h=1) and virtual U=1 placement.
         assert_eq!(send(&mut s, "a=p,i=10,p=1,x=1,y=0,w=1,h=1,c=1,r=1", b""), "\x1b_Gi=10,p=1;OK\x1b\\");
         assert_eq!(send(&mut s, "a=p,i=10,U=1,p=2,c=1,r=1", b""), "\x1b_Gi=10,p=2;OK\x1b\\");
-        let store_id = s.kitty.placements[0].2;
-        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &[40, 50, 60, 255]);
-        let crop_uid = s.images.by_id.get(&store_id).unwrap().uid;
+        let draw_crop = |sc: &Screen| {
+            let mut f = crate::scene::Frame::default();
+            let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+            let look = crate::cursor_look::CursorLook::shown(false);
+            crate::scene::pane_with(&mut f, sc, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+            f.images_over.into_iter().next().unwrap()
+        };
+        let q0 = draw_crop(&s);
+        assert_eq!(q0.uv, [0.5, 0.0, 1.0, 1.0]);
+        assert_eq!(&q0.pixels[4..8], &[40, 50, 60, 255]);
+        let crop_uid = q0.key.0;
         let virt_uid = s.kitty.image_entry(10).unwrap().3;
 
         // OSC 10 changes default fg -> smart_cursor 252 and cropped placement recolor, uid bumps.
         s.feed(b"\x1b]10;#112233\x07");
-        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &[0x11, 0x22, 0x33, 255]);
-        assert_ne!(s.images.by_id.get(&store_id).unwrap().uid, crop_uid);
+        let q1 = draw_crop(&s);
+        assert_eq!(&q1.pixels[4..8], &[0x11, 0x22, 0x33, 255]);
+        assert_ne!(q1.key.0, crop_uid);
         assert_ne!(s.kitty.image_entry(10).unwrap().3, virt_uid);
         assert_eq!(&s.kitty.image_entry(10).unwrap().2[..4], &[10, 20, 30, 255]);
 
@@ -4682,7 +5179,8 @@ mod tests {
 
         // OSC 110 resets fg back to profile palette fg.
         s.feed(b"\x1b]110\x07");
-        assert_eq!(&*s.images.by_id.get(&store_id).unwrap().frames[0].rgba, &[40, 50, 60, 255]);
+        let q2 = draw_crop(&s);
+        assert_eq!(&q2.pixels[4..8], &[40, 50, 60, 255]);
 
         // Turning smart_cursor off and setting selected_text uses cursor & selected_text colors.
         pal.smart_cursor = false;
@@ -4749,5 +5247,48 @@ mod tests {
 
         // Invalid e= key is dropped silently.
         assert_eq!(send(&mut s, "a=q,i=71,e=1", b""), "");
+    }
+
+    #[test]
+    fn cursor_moves_after_image_unless_c1() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let px = vec![0xffu8; 30 * 40 * 4]; // 3x2 cells at 10x20
+        assert_eq!(send(&mut s, "a=t,f=32,s=30,v=40,i=1,q=2", &px), "");
+
+        // Moves right by 3 cols and down by 1 row (rows - 1).
+        s.feed(b"\x1b[1;1H");
+        assert_eq!(send(&mut s, "a=p,i=1,q=2", b""), "");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (1, 3), "3x2 image from (0,0) leaves cursor at (1,3)");
+
+        // C=1 leaves the cursor untouched.
+        s.feed(b"\x1b[2;5H");
+        assert_eq!(send(&mut s, "a=p,i=1,C=1,q=2", b""), "");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (1, 4), "C=1 must not move cursor");
+
+        // Wrapping at the right edge (col 17 + 3 == 20 >= 20 -> wraps to col 0, next row).
+        s.feed(b"\x1b[3;18H");
+        assert_eq!(send(&mut s, "a=p,i=1,q=2", b""), "");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (4, 0), "exact right edge wraps to col 0 next row");
+
+        // Relative placement (P=) and virtual placement (U=1) never move the cursor.
+        s.feed(b"\x1b[1;1H");
+        assert_eq!(send(&mut s, "a=p,i=1,p=9,C=1,q=2", b""), "");
+        s.feed(b"\x1b[4;6H");
+        assert_eq!(send(&mut s, "a=p,i=1,P=1,Q=9,H=1,q=2", b""), "");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (3, 5), "relative placement must not move cursor");
+        assert_eq!(send(&mut s, "a=p,i=1,p=8,U=1,q=2", b""), "");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (3, 5), "virtual placement must not move cursor");
+
+        // Put on the last row scrolls by 1 and leaves cursor on last row at col 3.
+        s.feed(b"\x1b[6;1H");
+        assert_eq!(send(&mut s, "a=p,i=1,q=2", b""), "");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (5, 3), "bottom-row put scrolls and ends at (5,3)");
     }
 }

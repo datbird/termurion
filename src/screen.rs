@@ -3329,7 +3329,7 @@ impl Screen {
     /// The absolute number of grid line 0 (iTerm2's `totalScrollbackOverflow` plus the history
     /// size): it grows by one for every line that scrolls in, even once the history is full, so
     /// the screen reader's cursor line never stands still while output scrolls.
-    fn abs_base(&self) -> i64 {
+    pub(crate) fn abs_base(&self) -> i64 {
         let grid = self.term.grid();
         grid.dropped() as i64 + grid.history_size() as i64
     }

@@ -1538,7 +1538,7 @@ impl<T> Term<T> {
     }
 
     /// Termurion patch 38: left and right margins narrower than the screen are in force.
-    fn lr_active(&self) -> bool {
+    pub fn lr_active(&self) -> bool {
         self.lr_mode && (self.lr_margin.0 > 0 || self.lr_margin.1 + 1 < self.columns())
     }
 

@@ -91,7 +91,7 @@ impl PaneCopy {
     }
 
     fn src(&self) -> Src<'_> {
-        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization }
+        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization, dropped: 0 }
     }
 
     /// The room of every buffer, for the test that the copy allocates nothing once warm.
@@ -111,8 +111,11 @@ impl PaneCopy {
 /// pane is drawn at once.
 pub fn shows_images(screen: &Screen) -> bool {
     // No picture is stored, so no cell can show one (a flood scans nothing).
-    if screen.images.by_id.is_empty() && screen.kitty.virtual_placements.is_empty() {
+    if screen.images.by_id.is_empty() && screen.kitty.virtual_placements.is_empty() && screen.kitty.direct_placements.is_empty() {
         return false;
+    }
+    if !screen.kitty.direct_placements.is_empty() {
+        return true;
     }
     let term = screen.term();
     let rows = Rows::Live(term.grid(), term.grid().display_offset() as i32);
@@ -160,9 +163,11 @@ impl KeptHighlights {
 struct Lens {
     backgrounds: usize,
     quads: usize,
+    images_below: usize,
     images: usize,
     rows: usize,
     glyphs: usize,
+    images_over: usize,
     overlay: usize,
     underlines: usize,
     strikes: usize,
@@ -175,9 +180,11 @@ macro_rules! each_list {
     ($m:ident) => {
         $m!(backgrounds);
         $m!(quads);
+        $m!(images_below);
         $m!(images);
         $m!(rows);
         $m!(glyphs);
+        $m!(images_over);
         $m!(overlay);
         $m!(underlines);
         $m!(strikes);
@@ -191,9 +198,11 @@ macro_rules! each_list {
 pub enum List {
     Backgrounds,
     Quads,
+    ImagesBelow,
     Images,
     Rows,
     Glyphs,
+    ImagesOver,
     Overlay,
     Underlines,
     Strikes,
@@ -226,9 +235,11 @@ impl Lens {
         match list {
             List::Backgrounds => self.backgrounds,
             List::Quads => self.quads,
+            List::ImagesBelow => self.images_below,
             List::Images => self.images,
             List::Rows => self.rows,
             List::Glyphs => self.glyphs,
+            List::ImagesOver => self.images_over,
             List::Overlay => self.overlay,
             List::Underlines => self.underlines,
             List::Strikes => self.strikes,
@@ -742,7 +753,7 @@ mod tests {
     /// settles first, unless nothing it calls can settle.
     #[test]
     fn no_frame_place_is_a_bare_length() {
-        let lists = ["backgrounds", "quads", "images", "rows", "glyphs", "overlay", "underlines", "strikes", "popups", "scrollbars"];
+        let lists = ["backgrounds", "quads", "images_below", "images", "rows", "glyphs", "images_over", "overlay", "underlines", "strikes", "popups", "scrollbars"];
         let mut bad = Vec::new();
         // Every drawer: each source file outside the scene and the renderers (which read a
         // settled frame) that takes a `Frame` to draw into. Any name bound to a frame counts.

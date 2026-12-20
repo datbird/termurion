@@ -26,6 +26,8 @@ pub struct RowOut {
     pub underlines: Vec<Quad>,
     pub strikes: Vec<Quad>,
     pub images: Vec<ImageQuad>,
+    /// Virtual placeholder run starts `(image_id, placement_id, first_visible_col)` in this row.
+    pub placeholder_anchors: Vec<(u32, u32, usize)>,
     /// Columns of the row's hovered cells.
     pub hovered: Vec<usize>,
 }

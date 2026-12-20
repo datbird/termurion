@@ -351,9 +351,9 @@ pub struct Renderer {
     /// None for `cpu_only`: such a renderer measures and prepares but never draws.
     gpu: Option<GpuHalf>,
     /// What each persistent vertex buffer holds, in `QuadBuf` order.
-    shadows: [Shadow; 6],
+    shadows: [Shadow; 8],
     /// This frame's vertex lists, in `QuadBuf` order; kept so a frame does not allocate them.
-    verts: [Vec<f32>; 6],
+    verts: [Vec<f32>; 8],
     /// The last drawn list and uploads, reused by the next `prepare`.
     spare: Option<(DrawList, Uploads)>,
     /// The spare list holds row writes a failed `prepare` made: owed to the GPU, so the next
@@ -1945,11 +1945,13 @@ impl Renderer {
         let underlines = self.gapped_underlines(frame, rows);
         let fade = (frame.fade < 1.0).then(|| frame.fade.clamp(0.0, 1.0));
         let cover = Quad { rect: crate::layout::Rect { x: 0.0, y: 0.0, w: width as f32, h: height as f32 }, color: [0.0; 4] };
-        let [under, over, pops, picture, backdrop, covers] = &mut self.verts;
+        let [under, over, pops, picture, picture_below, picture_over, backdrop, covers] = &mut self.verts;
         quad_vertices(&frame.quads, under);
         quad_vertices(underlines.iter().chain(&frame.strikes).chain(&frame.scrollbars).chain(&frame.overlay), over);
         quad_vertices(&frame.popups, pops);
         image_vertices(&frame.images, picture);
+        image_vertices(&frame.images_below, picture_below);
+        image_vertices(&frame.images_over, picture_over);
         image_vertices(&frame.backgrounds, backdrop);
         quad_vertices(fade.map(|_| &cover), covers);
         for which in QuadBuf::ALL {
@@ -1963,7 +1965,9 @@ impl Renderer {
             out.extend(list.iter().enumerate().map(|(i, q)| ImageDraw { key: q.key, repeat: q.repeat, size: q.size, pixels: q.pixels.clone(), vertices: (i * 6) as u32..(i * 6 + 6) as u32 }));
         };
         images(&mut list.backdrop, &frame.backgrounds);
+        images(&mut list.picture_below, &frame.images_below);
         images(&mut list.picture, &frame.images);
+        images(&mut list.picture_over, &frame.images_over);
         list.clear = frame.clear;
         list.size = (width, height);
         list.quad_uniform = [width as f32, height as f32, crate::draw_list::quad_flags(frame.hdr.output_p3, false), 0.0];
@@ -3024,6 +3028,7 @@ pub(crate) mod tests {
             clear: rgba(rgb(0, 0, 0), 1.0),
             fade: 1.0,
             quads: vec![],
+            images_below: vec![],
             images: vec![],
             rows: vec![TextRow {
                 x: 0.0,
@@ -3035,6 +3040,7 @@ pub(crate) mod tests {
                 gain: 1.0,
             }],
             glyphs: vec![],
+            images_over: vec![],
             overlay: vec![],
             underlines: vec![],
             strikes: vec![],
@@ -3074,6 +3080,7 @@ pub(crate) mod tests {
             clear: rgba(rgb(0, 0, 0), 1.0),
             fade: 1.0,
             quads: vec![],
+            images_below: vec![],
             images: vec![],
             rows: vec![TextRow {
                 x: 0.0,
@@ -3085,6 +3092,7 @@ pub(crate) mod tests {
                 gain: 1.0,
             }],
             glyphs: vec![],
+            images_over: vec![],
             overlay: vec![],
             underlines: vec![],
             strikes: vec![],
@@ -5958,6 +5966,7 @@ pub(crate) mod tests {
             clear: rgba(rgb(0, 0, 0), 1.0),
             fade: 1.0,
             quads: vec![Quad { rect: Rect { x: 0.0, y: 0.0, w: 32.0, h: 32.0 }, color: rgba(rgb(255, 0, 0), 1.0) }],
+            images_below: vec![],
             images: vec![],
             rows: vec![TextRow {
                 x: 36.0,
@@ -5969,6 +5978,7 @@ pub(crate) mod tests {
                 gain: 1.0,
             }],
             glyphs: vec![],
+            images_over: vec![],
             overlay: vec![],
             underlines: vec![],
             strikes: vec![],

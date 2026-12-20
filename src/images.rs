@@ -252,7 +252,6 @@ impl Screen {
         let columns = self.term().columns();
         let mut scrolled = 0i32;
         let mut overwrote = false;
-        let mut covered = Vec::new();
         for y in 0..rows {
             if y > 0 {
                 if stop_before_scroll
@@ -275,9 +274,8 @@ impl Screen {
                     break;
                 }
                 let cell = &mut grid[line][Column(col)];
-                if let Some(t) = cell.image() {
+                if cell.image().is_some() {
                     overwrote = true;
-                    covered.push(t.image);
                 }
                 *cell = Cell::default();
                 cell.set_image(Some(Tile { image: id, x: x as u16, y: y as u16 }));
@@ -292,9 +290,6 @@ impl Screen {
             grid.cursor.point.column = Column(start.column.0.saturating_add(cols).min(columns.saturating_sub(1)));
         } else {
             grid.cursor.point = alacritty_terminal::index::Point::new(Line((start.line.0 - scrolled).max(0)), start.column);
-        }
-        for c in covered {
-            self.kitty.note_covered(c);
         }
         if overwrote {
             self.prune_images();

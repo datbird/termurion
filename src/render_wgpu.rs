@@ -304,7 +304,7 @@ pub struct WgpuDraw {
     pub(crate) uploads: glyphon::UploadBelt,
     /// What the quad uniform holds, so it is written only when it changes.
     quad_uniform: Option<[f32; 4]>,
-    bufs: [GpuVec; 6],
+    bufs: [GpuVec; 8],
     format: wgpu::TextureFormat,
 }
 
@@ -390,7 +390,7 @@ impl WgpuDraw {
         self.viewport.update_hdr(queue, list.hdr.headroom, list.hdr.output_p3);
 
         // Background images and inline images share one texture cache.
-        self.images.prepare(device, queue, list.backdrop.iter().chain(&list.picture));
+        self.images.prepare(device, queue, list.backdrop.iter().chain(&list.picture_below).chain(&list.picture).chain(&list.picture_over));
         // Only the list's own length: a list that shrank leaves its old tail unread.
         let quads = |which: QuadBuf, verts: u32| self.bufs[which.index()].buf.slice(..verts as u64 * QUAD_STRIDE);
         let pictures = |which: QuadBuf, list: &[ImageDraw]| self.bufs[which.index()].buf.slice(..list.len() as u64 * 6 * IMAGE_STRIDE);
@@ -417,6 +417,9 @@ impl WgpuDraw {
             if !list.backdrop.is_empty() {
                 self.images.draw(&mut pass, pictures(QuadBuf::Backdrop, &list.backdrop), &list.backdrop);
             }
+            if !list.picture_below.is_empty() {
+                self.images.draw(&mut pass, pictures(QuadBuf::PictureBelow, &list.picture_below), &list.picture_below);
+            }
             pass.set_pipeline(&self.quads.pipeline);
             pass.set_bind_group(0, &self.quads.bind_group, &[]);
             if !list.under.is_empty() {
@@ -435,6 +438,9 @@ impl WgpuDraw {
             }
             self.rows.render(&self.atlas, &self.viewport, &mut pass, &list.rows).map_err(|e| format!("text render: {e:?}"))?;
             self.text.render(&self.atlas, &self.viewport, &mut pass).map_err(|e| format!("text render: {e:?}"))?;
+            if !list.picture_over.is_empty() {
+                self.images.draw(&mut pass, pictures(QuadBuf::PictureOver, &list.picture_over), &list.picture_over);
+            }
             if !list.over.is_empty() {
                 pass.set_pipeline(&self.quads.pipeline);
                 pass.set_bind_group(0, &self.quads.bind_group, &[]);
