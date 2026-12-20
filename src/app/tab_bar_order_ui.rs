@@ -74,6 +74,8 @@ impl App {
             return;
         }
         self.tab_bar_order.set_mode(mode);
+        // The bar shows groups again: the selected tab is never in a collapsed one.
+        self.expand_selected_group();
         self.tab_keep_selected = true;
         self.tab_bar_cache = None;
         self.invalidate_tab_bar_scene();
@@ -99,6 +101,9 @@ impl App {
         if unfocus {
             self.tab_search_focused = false;
         }
+        if query_was {
+            self.expand_selected_group();
+        }
         if query_was || (unfocus && focus_was) {
             self.tab_keep_selected = true;
             self.tab_bar_cache = None;
@@ -110,6 +115,8 @@ impl App {
     /// Called whenever `self.tab_bar_order.search_query` changes from typing, IME, or paste.
     pub(super) fn on_tab_bar_search_changed(&mut self) {
         self.tab_bar_order.reset_search_snapshot();
+        // A search that just ended opens the selected tab's group (`updateTabGroupsForSearch`).
+        self.expand_selected_group();
         if !self.tab_bar_order.is_searching() && !self.tab_bar_order.reorders_tabs() {
             self.tab_bar_order.forget_applied();
         }
@@ -236,7 +243,7 @@ impl App {
                     None
                 };
                 // The tab's own group: a run of tabs that share it sorts together, and a move stays in it.
-                let group = t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.id.clone());
+                let group = t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| format!("{}/{}", g.parent_id().unwrap_or(""), g.id));
                 let panes = t.layout.panes();
                 let title = if sort == TabSortBy::Name {
                     let raw = crate::tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()));
@@ -251,8 +258,17 @@ impl App {
                     .max()
                     .or_else(|| panes.iter().filter_map(|id| self.panes.get(id).map(|p| p.created_at)).min())
                     .map_or(0, micros);
-                let unread = panes.iter().any(|id| self.activity.get(id).is_some_and(|a| a.unseen()) || self.bell_icons.contains(id));
-                OrderTab { key: t.id, pinned: t.pinned, status_priority, snoozed, directory, group, title, created: t.created_us, last_output, last_used, unread }
+                // The tab was created with its first session.
+                let created = panes
+                    .iter()
+                    .filter_map(|id| self.panes.get(id).map(|p| p.original_creation()))
+                    .min()
+                    .and_then(|c| c.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_micros() as u64);
+                // What colors a background tab's title until it is seen: output, idle, or a bell.
+                let (new_output, idle) = self.activity_icons(&panes);
+                let unread = new_output || idle || panes.iter().any(|id| self.bell_icons.contains(id));
+                OrderTab { key: t.id, pinned: t.pinned, status_priority, snoozed, directory, group, title, created, last_output, last_used, unread }
             })
             .collect();
         (tabs, pattern_names)
@@ -508,13 +524,13 @@ impl App {
             return;
         }
         let searching = self.is_searching_tab_bar();
-        // Outside a search the tabs go in the window's order, sorted bar or not, so a collapsed
-        // group is entered and opened rather than skipped.
-        if !searching {
+        let sorted = self.tab_bar_is_sorted();
+        // Outside a search every tab counts (`TabBarSearchResult.navigable`), a collapsed group's
+        // too: selecting one opens the group. A sorted bar goes in the order it shows.
+        if !searching && !sorted {
             self.select_tab(if forward { (self.active + 1) % n } else { (self.active + n - 1) % n });
             return;
         }
-        let sorted = self.tab_bar_is_sorted();
         let visible = self.visible_flags_for_navigation(searching);
         let offset = if forward { 1 } else { -1 };
         let next = if sorted {
@@ -528,7 +544,18 @@ impl App {
         }
     }
 
-    fn visible_flags_for_navigation(&self, searching: bool) -> Vec<bool> {
+    /// The tab a horizontal swipe reaches from the selected one: among the tabs shown, in the
+    /// order a sorted bar shows them (`PT swipe`), the selected tab included even when a search hides it.
+    pub(super) fn swipe_target(&self, step: crate::swipe_tabs::Step) -> Option<usize> {
+        let searching = self.is_searching_tab_bar();
+        let order: Vec<usize> = if self.tab_bar_is_sorted() { self.tab_indices_in_shortcut_order() } else { (0..self.tabs.len()).collect() };
+        let visible = self.visible_flags_for_navigation(searching);
+        let shown: Vec<usize> = order.into_iter().filter(|&i| visible.get(i).copied().unwrap_or(true) || i == self.active).collect();
+        let at = shown.iter().position(|&i| i == self.active)?;
+        crate::swipe_tabs::target(at, shown.len(), step).map(|p| shown[p])
+    }
+
+    pub(super) fn visible_flags_for_navigation(&self, searching: bool) -> Vec<bool> {
         resolve_nav_visible_flags(&self.tab_bar_order, self.tabs.len(), searching, || self.collect_live_search_inputs().1)
     }
 
@@ -537,7 +564,7 @@ impl App {
     pub(super) fn close_replacement_display(&self, closing: usize) -> Option<(usize, bool)> {
         let searching = self.is_searching_tab_bar();
         let sorted = self.tab_bar_is_sorted();
-        if !searching || self.tabs.len() <= 1 || closing >= self.tabs.len() {
+        if (!searching && !sorted) || self.tabs.len() <= 1 || closing >= self.tabs.len() {
             return None;
         }
         let visible = self.visible_flags_for_navigation(searching);
@@ -566,6 +593,30 @@ impl App {
         }
     }
 
+    /// The window's order after moving the active tab one step in a sorted bar, or `None` when no
+    /// shown tab can trade places with it (`sortedTabBarMoveOrderForTab`).
+    fn sorted_move_order(&self, offset: i32) -> Option<Vec<usize>> {
+        let searching = self.is_searching_tab_bar();
+        let mut visible = self.visible_flags_for_navigation(searching);
+        if !visible.get(self.active).copied().unwrap_or(true) {
+            // Move Tab ends a search that hides the current tab before it moves.
+            visible = vec![true; visible.len()];
+        }
+        let (order_tabs, pattern_names) = self.tab_order_inputs();
+        let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
+        let result: OrderResult = self.apply_current_order(&order_tabs, &pattern_refs);
+        move_order_sorted(&result, &visible, self.active, offset)
+    }
+
+    /// Whether Move Tab Left or Right would move the current tab (`canMoveCurrentTabByOffset:`).
+    /// In a sorted bar it cannot when no shown tab shares its place in the sort.
+    pub(super) fn can_move_current_tab(&self, offset: i32) -> bool {
+        if self.tabs.len() < 2 {
+            return false;
+        }
+        !self.tab_bar_is_sorted() || self.sorted_move_order(offset).is_some()
+    }
+
     /// Reorders the active tab during sorted or search mode (`PT moveTab:inSortedTabBarByOffset:` /
     /// `PT moveTabDuringSearchByOffset:`). Returns `true` if handled.
     pub(super) fn move_active_tab_ordered_or_searching(&mut self, offset: i32) -> bool {
@@ -577,10 +628,7 @@ impl App {
         self.clear_multi_selection();
         let visible = self.visible_flags_for_navigation(searching);
         let new_order = if sorted {
-            let (order_tabs, pattern_names) = self.tab_order_inputs();
-            let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
-            let result: OrderResult = self.apply_current_order(&order_tabs, &pattern_refs);
-            move_order_sorted(&result, &visible, self.active, offset)
+            self.sorted_move_order(offset)
         } else {
             let group_keys: Vec<String> = self
                 .tabs

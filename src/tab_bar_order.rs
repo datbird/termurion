@@ -147,11 +147,6 @@ pub struct OrderMode {
     pub sort: TabSortBy,
 }
 
-/// Microseconds since the Unix epoch, the clock tab creation times are kept on.
-pub fn now_us() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
-}
-
 /// Exact sort button tooltip (`TabBarSort.ButtonToolTip`).
 pub const SORT_BUTTON_TOOLTIP: &str = "Sort tabs within each group. Pick the sort that\u{2019}s shown again to reverse it.";
 
@@ -1325,16 +1320,6 @@ impl BarOrderState {
     /// Sections take the place of the window's tab groups (`tabBarHidesTabGroups`).
     pub fn hides_tab_groups(&self) -> bool {
         self.mode.hides_tab_groups()
-    }
-
-    /// Whether the order depends on something that changes without telling anyone (a directory,
-    /// a title, output, use), so the window polls it. Status changes and creation times are the
-    /// only inputs that do not need checking.
-    pub fn needs_polling(&self) -> bool {
-        match self.mode {
-            TabGroupBy::Directory => true,
-            TabGroupBy::None | TabGroupBy::Status => self.sort != TabSortBy::Manual && self.sort != TabSortBy::CreationTime,
-        }
     }
 
     fn reset_applied(&mut self) {

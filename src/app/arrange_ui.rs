@@ -164,6 +164,10 @@ impl App {
         if let (Some(start), Some(t)) = (arrangement::saved_start(p.start_dir.as_deref(), self.remote_text(id)), v.as_table_mut()) {
             t.insert(arrangement::START_KEY.into(), Value::String(start));
         }
+        // Saved with contents (a file, restoration), not for a duplicate: that counts as new.
+        if contents != Contents::None {
+            arrangement::write_session_created(&mut v, p.original_creation());
+        }
         let saved = match contents {
             Contents::None => None,
             Contents::Plain => Some((arrangement::CONTENTS_KEY, crate::restore_state::cap_lines(&s.restorable_text(), CONTENT_LINES).to_string())),
@@ -326,10 +330,6 @@ impl App {
         let tree = tree.clone().map(&mut |id| session_for(id));
         // "Title Override" is the format, unevaluated (`PTYTab.m:3916`).
         let mut tab_val = arrangement::tab(arrangement::node_with_active(&tree, area.w as f64, area.h as f64, active), selected, t.title.as_deref(), t.pinned, t.group.as_ref());
-        // Saved with contents (a file, restoration), not for a duplicate: that counts as new.
-        if contents != Contents::None {
-            arrangement::write_tab_created(&mut tab_val, t.created_us);
-        }
         if !t.floats.is_empty() {
             let pane_area = self.pane_area_for(t);
             let mut float_records = Vec::new();
@@ -1043,6 +1043,9 @@ impl App {
                     self.restore_inline(id, &session);
                     let notice = if launched { notice } else { FolderNotice::Nothing };
                     self.arrangement_announcements(id, &session, &choice, name, notice, &folder);
+                    if let (Some(at), Some(p)) = (arrangement::read_session_created(&session), self.panes.get_mut(&id)) {
+                        p.restored_created = Some(at);
+                    }
                     started.push(id);
                     Ok(id)
                 })()
@@ -1076,9 +1079,6 @@ impl App {
         let mut tab = Tab::new(self.next_tab_id, layout, focused);
         tab.title = t.get("Title Override").and_then(|v| v.as_str()).map(str::to_string);
         (tab.pinned, tab.group) = arrangement::tab_pin_group(t);
-        if let Some(us) = arrangement::read_tab_created(t) {
-            tab.created_us = us;
-        }
         let (float_records, floats_hidden) = arrangement::tab_floats(t);
         let mut active_float = None;
         for rec in float_records {

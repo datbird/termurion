@@ -13,7 +13,7 @@ impl App {
     /// A horizontal wheel event no program took: a swipe between tabs.
     pub(super) fn swipe_tabs(&mut self, dx: f64, precise: bool) {
         let Some(step) = self.swipe.feed(clock(), dx, precise) else { return };
-        if let Some(i) = st::target(self.active, self.tabs.len(), step) {
+        if let Some(i) = self.swipe_target(step) {
             self.select_tab(i);
         }
     }

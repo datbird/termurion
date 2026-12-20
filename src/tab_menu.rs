@@ -65,6 +65,8 @@ pub struct TabCtx {
     pub searching: bool,
     /// Vertical tab bar is ordered by Status or Directory (`PT tabBarIsSorted`).
     pub sorted: bool,
+    /// Sections replace the window's tab groups (Group By Status or Directory).
+    pub hides_groups: bool,
 }
 
 /// Snooze menu state for a tab or Session Status row (`SnoozeMenu.swift`).
@@ -421,14 +423,14 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
                 (false, 1) => "Unpin 1 Tab".to_string(),
                 (false, _) => format!("Unpin {k} Tabs"),
             };
-            menu.push(item(multi_id("pin-multi"), &label, !c.searching && !c.sorted));
+            menu.push(item(multi_id("pin-multi"), &label, !c.searching && !c.hides_groups));
         }
     } else {
         if c.labels.len() > 1 && !pinned {
             menu.push(item(id("move-window"), "Move to New Window", free));
         }
         if !c.tmux {
-            menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, !c.searching && !c.sorted));
+            menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, !c.searching && !c.hides_groups));
         }
     }
     if let Some(s) = &c.snooze {
@@ -605,6 +607,7 @@ mod tests {
             snooze: None,
             searching: false,
             sorted: false,
+            hides_groups: false,
         }
     }
 
@@ -890,10 +893,15 @@ mod tests {
 
     #[test]
     fn search_and_sort_disable_mutating_menu_items() {
+        // A sort alone shows the window's groups: pinning works, Close Tabs Below does not.
         let sorted = tab_menu(&TabCtx { sorted: true, vertical: true, ..ctx() });
-        assert!(matches!(find(&sorted, "Pin Tab"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&sorted, "Pin Tab"), Entry::Item { enabled: true, .. }));
         assert!(matches!(find(&sorted, "Close Tabs Below"), Entry::Item { enabled: false, .. }));
         assert!(matches!(find(&sorted, "Close Other Tabs"), Entry::Item { enabled: true, .. }));
+        // Sections replace the groups: no pinning.
+        let sectioned = tab_menu(&TabCtx { sorted: true, hides_groups: true, vertical: true, ..ctx() });
+        assert!(matches!(find(&sectioned, "Pin Tab"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&sectioned, "Close Tabs Below"), Entry::Item { enabled: false, .. }));
 
         let searching = tab_menu(&TabCtx { searching: true, vertical: true, ..ctx() });
         assert!(matches!(find(&searching, "Pin Tab"), Entry::Item { enabled: false, .. }));

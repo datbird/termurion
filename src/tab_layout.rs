@@ -3852,6 +3852,10 @@ mod tests {
         let (_, sf, _, ob, _) = accessory_rects(180.0, TOP_ACCESSORY_BAND_HEIGHT).unwrap();
         assert_eq!(hit(&b_sorted, 0.0, sf.x + 4.0, sf.y + 4.0), Some(Hit::SearchField));
         assert_eq!(hit(&b_sorted, 0.0, ob.x + 4.0, ob.y + 4.0), Some(Hit::OrderButton));
+        // The sort button sits right of the group button, at the bar's edge.
+        let (_, _, _, group_btn, sort_btn) = accessory_rects(180.0, TOP_ACCESSORY_BAND_HEIGHT).unwrap();
+        assert!(sort_btn.x >= group_btn.x + group_btn.w && sort_btn.x + sort_btn.w <= 180.0 - ACCESSORY_PAD_X + 0.01);
+        assert_eq!(hit(&b_sorted, 0.0, sort_btn.x + 4.0, sort_btn.y + 4.0), Some(Hit::SortButton));
     }
 
     #[test]

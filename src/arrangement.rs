@@ -279,20 +279,24 @@ pub fn tab(root: Value, active: bool, title: Option<&str>, pinned: bool, group: 
     Value::Table(t)
 }
 
-const TAB_ORIGINAL_CREATION_KEY: &str = "Original Creation Date";
+const ORIGINAL_CREATION_KEY: &str = "Original Creation Date";
+/// Seconds from the Unix epoch to NSDate's reference date, 2001-01-01.
+const REFERENCE_DATE_UNIX_SECS: f64 = 978_307_200.0;
 
-/// Saves when a tab was created, in Unix seconds, so Creation Time survives a restart.
-pub fn write_tab_created(tab: &mut Value, created_us: u64) {
-    if let Some(t) = tab.as_table_mut() {
-        t.insert(TAB_ORIGINAL_CREATION_KEY.into(), Value::Float(created_us as f64 / 1e6));
+/// Saves when a session was first created, as iTerm2 does: seconds since the reference date
+/// (2001-01-01), so an `.itermarrangement` keeps it both ways.
+pub fn write_session_created(session: &mut Value, created: std::time::SystemTime) {
+    let unix = created.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    if let Some(t) = session.as_table_mut() {
+        t.insert(ORIGINAL_CREATION_KEY.into(), Value::Float(unix - REFERENCE_DATE_UNIX_SECS));
     }
 }
 
-/// The saved creation time in microseconds since the Unix epoch, if the tab has one.
-pub fn read_tab_created(tab: &Value) -> Option<u64> {
-    let v = tab.get(TAB_ORIGINAL_CREATION_KEY)?;
-    let secs = v.as_float().or_else(|| v.as_integer().map(|i| i as f64))?;
-    (secs.is_finite() && secs > 0.0).then(|| (secs * 1e6) as u64)
+/// The saved creation time of a session, if it has one.
+pub fn read_session_created(session: &Value) -> Option<std::time::SystemTime> {
+    let v = session.get(ORIGINAL_CREATION_KEY)?;
+    let unix = v.as_float().or_else(|| v.as_integer().map(|i| i as f64))? + REFERENCE_DATE_UNIX_SECS;
+    (unix.is_finite() && unix > 0.0 && unix < 1e11).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(unix))
 }
 
 pub fn write_tab_floats(tab: &mut Value, floats: Vec<Value>, hidden: bool) {
@@ -1738,12 +1742,19 @@ mod tests {
     }
 
     #[test]
-    fn tab_creation_time_round_trips_in_arrangement() {
-        let mut t = tab(Value::Table(Table::new()), false, None, false, None);
-        assert_eq!(read_tab_created(&t), None);
-        write_tab_created(&mut t, 1_700_000_123_456_789);
-        let back = read_tab_created(&t).unwrap();
-        assert!(back.abs_diff(1_700_000_123_456_789) < 1000, "{back}");
+    fn session_creation_time_is_seconds_since_the_reference_date() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let mut sess = Value::Table(Table::new());
+        assert_eq!(read_session_created(&sess), None);
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        write_session_created(&mut sess, when);
+        // 2001-01-01 is 978307200 s after the Unix epoch.
+        assert_eq!(sess.get("Original Creation Date").and_then(|v| v.as_float()), Some(1_700_000_123.0 - 978_307_200.0));
+        assert_eq!(read_session_created(&sess), Some(when));
+        // An iTerm2 file's value reads the same way.
+        let mut theirs = Table::new();
+        theirs.insert("Original Creation Date".into(), Value::Float(700_000_000.0));
+        assert_eq!(read_session_created(&Value::Table(theirs)), Some(UNIX_EPOCH + Duration::from_secs(1_678_307_200)));
     }
 
     #[test]

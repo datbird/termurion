@@ -134,9 +134,6 @@ pub(in crate::app) struct Tab {
     /// A tmux tab's window layout as tmux last sent it: what the tab draws at when it is smaller
     /// than the area (the filler fills the rest, 13u Task 10).
     pub(super) tmux_node: Option<crate::tmux_layout::Node>,
-    /// When it was created, in microseconds since the Unix epoch, carried across restorations
-    /// (`originalCreationDate`); a duplicated tab counts as new.
-    pub(super) created_us: u64,
     /// When this tab was last the selected tab, for the Control-Tab switcher's "Last seen" text.
     pub(super) last_selected: Option<std::time::Instant>,
     /// Floating panes above the tiled layout (empty for normal tabs).
@@ -160,7 +157,6 @@ impl Tab {
             pinned: false,
             group: None,
             tmux_node: None,
-            created_us: crate::tab_bar_order::now_us(),
             last_selected: None,
             floats: crate::floating::Floats::default(),
             last_float_area: None,

@@ -148,7 +148,7 @@ impl App {
             }
         }
         let hidden: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.hidden())).collect();
-        let sorted_order = self.tab_bar_is_sorted().then(|| {
+        let sorted_order = self.tab_bar_hides_groups().then(|| {
             if self.tab_bar_order.cached_display_order.len() == self.tabs.len() {
                 self.tab_bar_order.cached_display_order.clone()
             } else {
@@ -405,7 +405,7 @@ impl App {
 
     /// Pins or unpins `tab_ids` (each with its whole top-level group), deciding polarity from `clicked`.
     pub(super) fn toggle_selected_tabs_pinned(&mut self, tab_ids: &[u64], clicked: u64) {
-        if self.is_searching_tab_bar() || self.tab_bar_is_sorted() || !self.layout_allowed(LayoutOp::ReorderTab) {
+        if self.is_searching_tab_bar() || self.tab_bar_hides_groups() || !self.layout_allowed(LayoutOp::ReorderTab) {
             return;
         }
         let open_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
@@ -467,7 +467,7 @@ impl App {
     /// member is a tmux tab, so the group never straddles the pinned boundary (`tab_groups::apply_pin`,
     /// `PTS:372-392`).
     pub(super) fn toggle_pin(&mut self, tab: u64) {
-        if self.is_searching_tab_bar() || self.tab_bar_is_sorted() {
+        if self.is_searching_tab_bar() || self.tab_bar_hides_groups() {
             return;
         }
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
@@ -629,6 +629,10 @@ impl App {
 
     /// The selected tab's group (and any collapsed parent) expands so it never hides.
     pub(super) fn expand_selected_group(&mut self) {
+        // Selecting during a search, or in a bar with sections, opens nothing; the end of either does.
+        if self.is_searching_tab_bar() || self.tab_bar_hides_groups() {
+            return;
+        }
         if expand_selected(&mut self.tabs, self.active) {
             self.invalidate_tab_bar_scene();
             self.relayout();
@@ -929,6 +933,10 @@ impl App {
     /// leaves the group, then every member (or nested child of a parent) hides in the bar.
     /// Refused silently for a group that is the whole window.
     pub(super) fn collapse_group(&mut self, group: &str) {
+        // A bar with sections shows no groups: collapsing would not show, but would move the selection.
+        if self.tab_bar_hides_groups() {
+            return;
+        }
         let members = self.members(group);
         if members.is_empty() || members.len() == self.tabs.len() {
             return;
@@ -999,10 +1007,21 @@ impl App {
     /// (`PT selectTabGroupByOffset:`, `PT:2930-2950`).
     pub(super) fn select_tab_group(&mut self, offset: i32) {
         if self.tab_bar_hides_groups() {
+            // A bar with sections shows no groups: step among the tabs shown.
+            self.step_tab(offset > 0);
             return;
         }
-        if let Some(i) = tab_groups::select_by_offset_nested(&self.group_order(), &self.parent_order(), self.active, offset) {
-            self.select_tab(i);
+        // A sorted bar steps in the order it shows (groups stay together, so a group is crossed
+        // the same way); a search steps among the tabs shown, starting from the selected one.
+        let order: Vec<usize> = if self.tab_bar_is_sorted() { self.tab_indices_in_shortcut_order() } else { (0..self.tabs.len()).collect() };
+        let visible = self.visible_flags_for_navigation(self.is_searching_tab_bar());
+        let order: Vec<usize> = order.into_iter().filter(|&i| visible.get(i).copied().unwrap_or(true) || i == self.active).collect();
+        let Some(at) = order.iter().position(|&i| i == self.active) else { return };
+        let (groups, parents) = (self.group_order(), self.parent_order());
+        let g: Vec<Option<&str>> = order.iter().map(|&i| groups[i]).collect();
+        let p: Vec<Option<&str>> = order.iter().map(|&i| parents[i]).collect();
+        if let Some(pos) = tab_groups::select_by_offset_nested(&g, &p, at, offset) {
+            self.select_tab(order[pos]);
         }
     }
 
@@ -1296,6 +1315,7 @@ impl App {
             snooze,
             searching: self.is_searching_tab_bar(),
             sorted: self.tab_bar_is_sorted(),
+            hides_groups: self.tab_bar_hides_groups(),
         };
         self.show_entries(&tab_menu::tab_menu(&ctx), "Tab menu");
     }
