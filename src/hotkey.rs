@@ -188,19 +188,17 @@ pub fn restored_unreachable(registered: bool, guid: &str, reachable: &[String]) 
     registered && unreachable_window(guid, reachable)
 }
 
-/// Profiles whose hotkeys toggle together with `guid`'s: the same shortcuts, or the same
+/// Profiles whose hotkeys toggle together with `guid`'s: any shortcut in common, or the same
 /// double-tap key (iTerm2's siblings). `guid` itself is not in the list.
 pub fn siblings(guid: &str, all: &[(String, Prefs)]) -> Vec<String> {
     let Some((_, me)) = all.iter().find(|(g, _)| g == guid) else { return Vec::new() };
-    let keys = |p: &Prefs| {
-        let mut v: Vec<(u16, u64)> = p.shortcuts().iter().map(|s| (s.keycode, s.flags)).collect();
-        v.sort();
-        v
-    };
-    let mine = keys(me);
+    if !me.active() {
+        return Vec::new();
+    }
+    let mine: std::collections::HashSet<(u16, u64)> = me.shortcuts().iter().map(|s| (s.keycode, s.flags)).collect();
     all.iter()
         .filter(|(g, p)| g != guid && p.active())
-        .filter(|(_, p)| (!mine.is_empty() && keys(p) == mine) || (me.double_tap.is_some() && p.double_tap == me.double_tap))
+        .filter(|(_, p)| p.shortcuts().iter().any(|s| mine.contains(&(s.keycode, s.flags))) || (me.double_tap.is_some() && p.double_tap == me.double_tap))
         .map(|(g, _)| g.clone())
         .collect()
 }
@@ -584,6 +582,53 @@ mod tests {
         assert_eq!(conflicts("d", &d, &all), (false, true));
         let off = vec![("x".to_string(), Prefs { has_hotkey: false, ..a.clone() })];
         assert_eq!(conflicts("a", &a, &off), (false, false), "a profile with its hotkey off does not count");
+    }
+
+    #[test]
+    fn profiles_sharing_one_key_become_siblings() {
+        let f1 = short(0x7A, 0, "\u{f704}");
+        let f2 = short(0x78, 0, "\u{f705}");
+        let f3 = short(0x63, 0, "\u{f706}");
+        let a = Prefs { primary: Some(f1.clone()), alternates: vec![f2.clone()], ..prefs() };
+        let b = Prefs { primary: Some(f2.clone()), ..prefs() };
+        let c = Prefs { primary: Some(f3), ..prefs() };
+        let d = Prefs { primary: Some(f2), alternates: vec![f1], ..prefs() };
+        let all = vec![("a".to_string(), a), ("b".into(), b), ("c".into(), c), ("d".into(), d)];
+        assert_eq!(siblings("a", &all), vec!["b".to_string(), "d".to_string()]);
+        assert_eq!(siblings("b", &all), vec!["a".to_string(), "d".to_string()]);
+        assert!(siblings("c", &all).is_empty());
+    }
+
+    #[test]
+    fn empty_key_lists_never_match() {
+        let empty_a = prefs();
+        let empty_b = prefs();
+        let tap_ctrl = Prefs { double_tap: Some(0), ..prefs() };
+        let all = vec![("a".to_string(), empty_a), ("b".into(), empty_b), ("c".into(), tap_ctrl)];
+        assert!(siblings("a", &all).is_empty());
+        assert!(siblings("b", &all).is_empty());
+        assert!(siblings("c", &all).is_empty());
+    }
+
+    #[test]
+    fn different_double_taps_never_match() {
+        let ctrl = Prefs { double_tap: Some(0), ..prefs() };
+        let shift = Prefs { double_tap: Some(1), ..prefs() };
+        let alt = Prefs { double_tap: Some(2), ..prefs() };
+        let all = vec![("ctrl".to_string(), ctrl), ("shift".into(), shift), ("alt".into(), alt)];
+        assert!(siblings("ctrl", &all).is_empty());
+        assert!(siblings("shift", &all).is_empty());
+        assert!(siblings("alt", &all).is_empty());
+    }
+
+    #[test]
+    fn conflict_warns_on_another_profiles_additional_hotkey() {
+        let f1 = short(0x7A, 0, "\u{f704}");
+        let f2 = short(0x78, 0, "\u{f705}");
+        let a = Prefs { primary: Some(f2.clone()), ..prefs() };
+        let b = Prefs { primary: Some(f1), alternates: vec![f2], ..prefs() };
+        let all = vec![("a".to_string(), a.clone()), ("b".into(), b)];
+        assert_eq!(conflicts("a", &a, &all), (true, false));
     }
 
     #[test]
