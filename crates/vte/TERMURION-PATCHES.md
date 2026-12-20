@@ -46,9 +46,9 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
     DECSEL (`CSI ? Ps K` -> `selective_clear_line`), DECSERA (`CSI Pt;Pl;Pb;Pr $ {` ->
     `selective_erase_rect`), and DECSTR (`CSI ! p` -> `soft_reset`) (iTerm2 `d6e14191b`, `1945353fd`).
 
-12. `ansi.rs`: DECCARA (`CSI Pt;Pl;Pb;Pr;Ps... $ r` -> `change_rect_attrs`), DECRARA
-    (`CSI Pt;Pl;Pb;Pr;Ps... $ t` -> `reverse_rect_attrs`), DECSACE (`CSI Ps * x` ->
-    `set_attr_change_extent`), and DECSCL (`CSI Pl;Pc " p` -> `set_conformance_level`)
-    (iTerm2 `f7b26c134`, `b49a1fbe6`, `29a67ae8f`).
+12. `ansi.rs`: DECCARA (`CSI Pt;Pl;Pb;Pr;Ps... $ r` -> `change_rect_attrs`, omitted `Ps` defaults
+    to `0`), DECRARA (`CSI Pt;Pl;Pb;Pr;Ps... $ t` -> `reverse_rect_attrs`, omitted `Ps` defaults to
+    `0`), DECSACE (`CSI Ps * x` -> `set_attr_change_extent`), and DECSCL (`CSI Pl;Pc " p` ->
+    `set_conformance_level`) (iTerm2 `f7b26c134`, `b49a1fbe6`, `29a67ae8f`).
 
 To update vte, copy the new version here and apply these changes again.

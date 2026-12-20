@@ -332,10 +332,10 @@ test data) is left out. Changes:
     alone in stream mode (iTerm2 `f7b26c134`, `b49a1fbe6`).
 
 55. `term/mod.rs`: `Term.max_emulation_level` allows DECSCL (`set_conformance_level`) to raise
-    `emulation_level` back up after lowering to VT100 unless the terminal type restricts it
-    (iTerm2 `29a67ae8f`). `resolve_rect` clamps corners to active margins in origin mode
-    (iTerm2 `9bb64a674`), and `fill_rect` treats omitted or `0` character as space (iTerm2
-    `2b2223314`).
+    `emulation_level` back up after lowering to VT100 (clamped to `max_emulation_level`) unless the
+    terminal type restricts it (iTerm2 `29a67ae8f`). `resolve_rect` clamps corners to active margins
+    in origin mode (iTerm2 `9bb64a674`), and `fill_rect` treats omitted or `0` character as space
+    (iTerm2 `2b2223314`).
 
 56. `term/mod.rs`: pending-wrap fixes at right margin and right edge (iTerm2 `876219284`).
     `backspace` and `move_backward` spend the first step cancelling `input_needs_wrap`;

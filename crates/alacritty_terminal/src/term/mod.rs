@@ -4177,7 +4177,7 @@ impl<T: EventListener> Handler for Term<T> {
             return;
         }
         self.soft_reset();
-        self.emulation_level = 100 * (level - 60);
+        self.emulation_level = (100 * (level - 60)).min(self.max_emulation_level);
     }
 
     #[inline]

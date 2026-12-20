@@ -8804,6 +8804,22 @@ mod tests {
     }
 
     #[test]
+    fn deccara_and_decrara_omitted_ps_defaults_to_zero() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1H\x1b[1;4;5;7ma\x1b[0mb");
+        // Omitted Ps on DECCARA clears bold, underline, blink, and inverse.
+        s.feed(b"\x1b[1;1;1;2$r");
+        let a = &s.term().grid()[Line(0)][Column(0)];
+        assert!(!a.flags.intersects(Flags::BOLD | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE));
+
+        // Omitted Ps on DECRARA reverses all four VT attributes.
+        s.feed(b"\x1b[1;1;1;2$t");
+        let a = &s.term().grid()[Line(0)][Column(0)];
+        assert!(a.flags.contains(Flags::BOLD | Flags::UNDERLINE | Flags::BLINK | Flags::INVERSE));
+    }
+
+    #[test]
     fn decscl_can_raise_level() {
         let mut s = Screen::new(10, 4);
         assert_eq!(s.level(), 500);
@@ -8820,6 +8836,25 @@ mod tests {
         vt100.set_level(100);
         vt100.feed(b"\x1b[65;1\"p");
         assert_eq!(vt100.level(), 100);
+    }
+
+    #[test]
+    fn decscl_clamps_to_max_emulation_level() {
+        let mut s = Screen::new(10, 4);
+        s.set_level(300);
+        assert_eq!(s.level(), 300);
+
+        // DECSCL requesting VT500 must clamp to max_emulation_level (300).
+        s.feed(b"\x1b[65;1\"p");
+        assert_eq!(s.level(), 300);
+
+        // Lowering to VT100 and raising to VT200 works within max_emulation_level.
+        s.feed(b"\x1b[61;1\"p");
+        assert_eq!(s.level(), 100);
+        s.feed(b"\x1b[62;1\"p");
+        assert_eq!(s.level(), 200);
+        s.feed(b"\x1b[64;1\"p");
+        assert_eq!(s.level(), 300);
     }
 
     #[test]

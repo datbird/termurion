@@ -1899,7 +1899,8 @@ where
                     }
                 }
                 if len == 0 {
-                    return;
+                    attrs[0] = 0;
+                    len = 1;
                 }
                 let r = Rect1 { top, left, bottom, right };
                 if action == 'r' {
@@ -2878,5 +2879,33 @@ mod tests {
         );
         assert_eq!(handler.extents, vec![false, true]);
         assert_eq!(handler.levels, vec![61, 65]);
+    }
+
+    #[test]
+    fn rect_attr_omitted_ps_defaults_to_zero() {
+        #[derive(Default)]
+        struct OmittedPsHandler {
+            changes: Vec<(Rect1, Vec<u16>)>,
+            reverses: Vec<(Rect1, Vec<u16>)>,
+        }
+        impl Handler for OmittedPsHandler {
+            fn change_rect_attrs(&mut self, r: Rect1, attrs: &[u16]) {
+                self.changes.push((r, attrs.to_vec()));
+            }
+            fn reverse_rect_attrs(&mut self, r: Rect1, attrs: &[u16]) {
+                self.reverses.push((r, attrs.to_vec()));
+            }
+        }
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = OmittedPsHandler::default();
+        parser.advance(&mut handler, b"\x1b[1;1;2;2$r\x1b[$t");
+        assert_eq!(
+            handler.changes,
+            vec![(Rect1 { top: 1, left: 1, bottom: 2, right: 2 }, vec![0])]
+        );
+        assert_eq!(
+            handler.reverses,
+            vec![(Rect1 { top: 1, left: 1, bottom: 0, right: 0 }, vec![0])]
+        );
     }
 }
