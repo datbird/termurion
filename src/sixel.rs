@@ -162,18 +162,32 @@ fn hls(h: u32, l: u32, s: u32) -> [u8; 3] {
 
 impl crate::screen::Screen {
     /// A sixel image lands at the cursor; afterwards the cursor keeps the last row and
-    /// goes back to its column (iTerm2 with DECSDM off).
+    /// goes back to its column (DECSDM off). With DECSDM on (`CSI ? 80 h`), it lands at
+    /// `(0, 0)`, stops before scrolling, and restores the cursor.
     pub fn sixel(&mut self, data: &[u8]) {
         use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line, Point};
+        use alacritty_terminal::term::TermMode;
         let Ok((w, h, px)) = decode(data) else { return };
+        let decsdm = self.term().mode().contains(TermMode::SIXEL_DISPLAY_MODE);
+        let saved = self.term().grid().cursor.point;
+        if decsdm {
+            let grid = self.term_mut().grid_mut();
+            grid.cursor.point = Point::new(Line(0), Column(0));
+            grid.cursor.input_needs_wrap = false;
+        }
         let (cw, ch) = self.cell_px();
         let grid = (self.term().columns(), self.term().screen_lines());
         let col = self.term().grid().cursor.point.column;
         let (cols, rows) = crate::images::size_in_cells((w, h), crate::images::Dim::Auto, crate::images::Dim::Auto, true, (cw as f32, ch as f32), grid, col.0);
         let frame = crate::images::Frame { rgba: std::sync::Arc::new(px), delay_ms: 0 };
         let image = crate::images::Image { width_px: w, height_px: h, cols, rows, frames: vec![frame], broken: false, keep_aspect: true, uid: 0, filename: None, paused: None };
-        self.place_image(image, true);
-        self.term_mut().grid_mut().cursor.point.column = col;
+        self.place_image_with(image, !decsdm, decsdm);
+        if decsdm {
+            self.term_mut().grid_mut().cursor.point = saved;
+        } else {
+            self.term_mut().grid_mut().cursor.point.column = saved.column;
+        }
     }
 }
 
@@ -230,5 +244,57 @@ mod tests {
         assert!(s.term().grid()[Line(0)][Column(2)].image().is_some());
         assert!(s.term().grid()[Line(1)][Column(3)].image().is_some());
         assert_eq!(s.term().grid().cursor.point.column.0, 2, "the cursor column comes back");
+    }
+
+    #[test]
+    fn decsdm_on_places_sixel_at_top_left_without_scrolling() {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        let mut s = crate::screen::Screen::with_scrollback(20, 4, 100);
+        s.set_cell_px(2, 3);
+        s.feed(b"row0\r\nrow1\r\nrow2\r\nxy");
+        assert_eq!(s.term().grid().cursor.point, alacritty_terminal::index::Point::new(Line(3), Column(2)));
+        assert_eq!(s.term().grid().history_size(), 0);
+
+        // DECSDM on: sixel starts at (0, 0), stops before scrolling, and restores the cursor.
+        s.feed(b"\x1b[?80h");
+        s.feed(b"\x1bPq#1;2;100;0;0#1~~~~-~~~~-~~~~-~~~~-~~~~\x1b\\");
+        assert_eq!(s.term().grid().history_size(), 0, "DECSDM on must not scroll");
+        for row in 0..4 {
+            assert!(s.term().grid()[Line(row)][Column(0)].image().is_some(), "row {row} col 0");
+            assert!(s.term().grid()[Line(row)][Column(1)].image().is_some(), "row {row} col 1");
+        }
+        assert_eq!(
+            s.term().grid().cursor.point,
+            alacritty_terminal::index::Point::new(Line(3), Column(2)),
+            "DECSDM on restores the cursor"
+        );
+
+        // Respects scroll region bottom: stops before scrolling the region and restores cursor.
+        let mut s = crate::screen::Screen::with_scrollback(20, 4, 100);
+        s.set_cell_px(2, 3);
+        s.feed(b"\x1b[1;2r\x1b[3;6H\x1b[?80h");
+        s.feed(b"\x1bPq#1;2;100;0;0#1~~~~-~~~~-~~~~-~~~~\x1b\\");
+        assert_eq!(s.term().grid().history_size(), 0);
+        assert!(s.term().grid()[Line(0)][Column(0)].image().is_some());
+        assert!(s.term().grid()[Line(1)][Column(0)].image().is_some());
+        assert!(s.term().grid()[Line(2)][Column(0)].image().is_none());
+        assert_eq!(s.term().grid().cursor.point, alacritty_terminal::index::Point::new(Line(2), Column(5)));
+    }
+
+    #[test]
+    fn decsdm_off_scrolls_as_today() {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        let mut s = crate::screen::Screen::with_scrollback(20, 4, 100);
+        s.set_cell_px(2, 3);
+        s.feed(b"row0\r\nrow1\r\nrow2\r\nxy");
+        // Enable then disable DECSDM to verify turning it off restores scrolling from cursor.
+        s.feed(b"\x1b[?80h\x1b[?80l");
+        // 4x18 pixels -> 2x6 cells at 2x3 px/cell: starts at (Line(3), Column(2)) and scrolls.
+        s.feed(b"\x1bPq#1;2;100;0;0#1~~~~-~~~~-~~~~\x1b\\");
+        assert!(s.term().grid().history_size() > 0, "DECSDM off scrolls into history");
+        assert!(s.term().grid()[Line(3)][Column(2)].image().is_some());
+        assert_eq!(s.term().grid().cursor.point.column.0, 2);
     }
 }

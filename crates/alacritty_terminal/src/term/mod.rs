@@ -85,6 +85,8 @@ bitflags! {
         const REPORT_ASSOCIATED_TEXT  = 1 << 22;
         // Termurion patch: DECSET 1036 (a program asks Alt to send Esc+).
         const META_SENDS_ESCAPE       = 1 << 23;
+        // Termurion patch: DEC mode 80 (DECSDM, sixel display mode).
+        const SIXEL_DISPLAY_MODE      = 1 << 24;
         const MOUSE_MODE              = Self::MOUSE_REPORT_CLICK.bits() | Self::MOUSE_MOTION.bits() | Self::MOUSE_DRAG.bits();
         const KITTY_KEYBOARD_PROTOCOL = Self::DISAMBIGUATE_ESC_CODES.bits()
                                       | Self::REPORT_EVENT_TYPES.bits()
@@ -1523,6 +1525,14 @@ impl<T> Term<T> {
             // Termurion patch: DECSET 1036 answers set or reset.
             PrivateMode::Unknown(1036) => self.mode.contains(TermMode::META_SENDS_ESCAPE).into(),
             PrivateMode::Unknown(69) => self.lr_mode.into(),
+            // Termurion patch: DECSDM (DEC mode 80), reported for VT300+ as in iTerm2.
+            PrivateMode::Unknown(80) => {
+                if self.emulation_level >= 300 {
+                    self.mode.contains(TermMode::SIXEL_DISPLAY_MODE).into()
+                } else {
+                    ModeState::NotSupported
+                }
+            },
             PrivateMode::Unknown(_) => ModeState::NotSupported,
         }
     }
@@ -3374,7 +3384,8 @@ impl<T: EventListener> Handler for Term<T> {
                 | TermMode::UTF8_MOUSE
                 | TermMode::SGR_MOUSE
                 | TermMode::FOCUS_IN_OUT
-                | TermMode::BRACKETED_PASTE,
+                | TermMode::BRACKETED_PASTE
+                | TermMode::SIXEL_DISPLAY_MODE,
         );
         self.cursor_style = None;
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
@@ -3557,6 +3568,11 @@ impl<T: EventListener> Handler for Term<T> {
                 self.lr_mode = true;
                 return;
             },
+            PrivateMode::Unknown(80) => {
+                // Termurion patch: DECSDM, sixel display mode.
+                self.mode.insert(TermMode::SIXEL_DISPLAY_MODE);
+                return;
+            },
             PrivateMode::Unknown(mode) => {
                 debug!("Ignoring unknown mode {mode} in set_private_mode");
                 return;
@@ -3646,6 +3662,11 @@ impl<T: EventListener> Handler for Term<T> {
                 // Termurion patch 38: DECLRMM off also drops the margins.
                 self.lr_mode = false;
                 self.lr_margin = (0, self.columns().saturating_sub(1));
+                return;
+            },
+            PrivateMode::Unknown(80) => {
+                // Termurion patch: DECSDM, sixel display mode.
+                self.mode.remove(TermMode::SIXEL_DISPLAY_MODE);
                 return;
             },
             PrivateMode::Unknown(mode) => {

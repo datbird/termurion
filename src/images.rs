@@ -222,6 +222,12 @@ impl Screen {
     /// cursor on the image's last row, moved right by its width; with `move_cursor` off it
     /// goes back where it was.
     pub fn place_image(&mut self, image: Image, move_cursor: bool) -> u32 {
+        self.place_image_with(image, move_cursor, false)
+    }
+
+    /// `place_image` with optional `stop_before_scroll` (DECSDM on clips at the scroll region
+    /// bottom instead of scrolling).
+    pub(crate) fn place_image_with(&mut self, image: Image, move_cursor: bool, stop_before_scroll: bool) -> u32 {
         use alacritty_terminal::grid::Dimensions;
         use alacritty_terminal::index::{Column, Line};
         use alacritty_terminal::term::cell::Cell;
@@ -244,6 +250,11 @@ impl Screen {
         let mut covered = Vec::new();
         for y in 0..rows {
             if y > 0 {
+                if stop_before_scroll
+                    && self.term().grid().cursor.point.line + 1 >= self.term().scroll_region().end
+                {
+                    break;
+                }
                 let before = self.term().grid().cursor.point.line;
                 self.term_mut().linefeed();
                 if self.term().grid().cursor.point.line == before {
@@ -267,7 +278,11 @@ impl Screen {
                 cell.set_image(Some(Tile { image: id, x: x as u16, y: y as u16 }));
             }
         }
-        let grid = self.term_mut().grid_mut();
+        // Showing an image counts as drawn output, so a later cursor move above the command's
+        // start does not save the screen into scrollback (iTerm2 60cedbc00).
+        let term = self.term_mut();
+        term.printed = term.printed.wrapping_add(1);
+        let grid = term.grid_mut();
         grid.cursor.input_needs_wrap = false;
         if move_cursor {
             grid.cursor.point.column = Column(start.column.0.saturating_add(cols).min(columns.saturating_sub(1)));

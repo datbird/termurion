@@ -3410,7 +3410,7 @@ impl Screen {
         self.print_capture = None;
         self.pointer = None;
         const DECSTR: &[u8] = b"\x1b[?25h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\
-            \x1b[?2004l\x1b[?1004l\x1b[?1007l\x1b[4l\x1b[0m\x1b[r\x1b[?6l\x1b[?7h\x1b[?2048l\x1b[?1036l\x1b(B";
+            \x1b[?2004l\x1b[?1004l\x1b[?1007l\x1b[4l\x1b[0m\x1b[r\x1b[?6l\x1b[?7h\x1b[?2048l\x1b[?1036l\x1b[?80l\x1b(B";
         // Straight to the parser: Literal Controls would print the sequence instead.
         // DECSTBM (the `r`) homes the cursor; a soft reset leaves it where it was.
         let c = self.term.grid().cursor.point;
@@ -9058,5 +9058,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decrqm_80_reports_state() {
+        let mut s = Screen::new(20, 4);
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y");
+        assert_eq!(s.feed(b"\x1b[?80h"), b"");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;1$y");
+        s.feed(b"\x1b[?80l");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y");
+
+        // Parameter list, RIS, DECSTR, XTSAVE/XTRESTORE, and VT level < 300.
+        s.feed(b"\x1b[?1;80h");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;1$y");
+        s.feed(b"\x1bc");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y", "RIS clears DECSDM");
+
+        s.feed(b"\x1b[?80h\x1b[!p");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y", "CSI ! p clears DECSDM");
+
+        s.feed(b"\x1b[?80h");
+        s.soft_reset();
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y", "Screen::soft_reset clears DECSDM");
+
+        s.feed(b"\x1b[?80h\x1b[?80s\x1b[?80l");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y");
+        s.feed(b"\x1b[?80r");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;1$y", "XTRESTORE brings DECSDM back");
+
+        s.feed(b"\x1b[62;0\"p");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;0$y", "VT200 does not report DECSDM");
+        s.feed(b"\x1b[63;0\"p");
+        assert_eq!(s.feed(b"\x1b[?80$p"), b"\x1b[?80;2$y", "VT300 reports DECSDM");
+    }
+
+    #[test]
+    fn inline_file_counts_as_drawn_before_cursor_up_save() {
+        use base64::Engine;
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+
+        let look = Look { scrollback: 100, ..Look::default() };
+        let start = || {
+            let mut s = Screen::with_look(10, 6, Palette::default(), look);
+            s.set_cell_px(4, 4);
+            s.feed(b"old1\r\nold2\r\n\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07");
+            s
+        };
+
+        // Control: moving the cursor above the command's start with nothing drawn saves the screen.
+        let mut s = start();
+        s.feed(b"\x1b[1;1H");
+        assert_eq!(history_texts(s.term().grid()), ["old1", "old2"]);
+
+        // OSC 1337 File=inline=1 counts as drawn, so a later CUP above it does not save.
+        let mut s = start();
+        let seq = format!("\x1b]1337;File=inline=1;width=2;height=2;preserveAspectRatio=0:{png_b64}\x07");
+        s.feed(seq.as_bytes());
+        s.inline_answered(true);
+        assert!(s.term().grid()[Line(2)][Column(0)].image().is_some(), "precondition: inline image placed");
+        s.feed(b"\x1b[1;1H");
+        assert_eq!(s.term().grid().history_size(), 0, "inline image prevents scrollback save");
+        assert_eq!(shown_row(&s, 0), "old1");
+        assert!(s.term().grid()[Line(2)][Column(0)].image().is_some());
+
+        // Same when the CUP arrives in the same feed right after File=inline=1.
+        let mut s = start();
+        let combined = format!("{seq}\x1b[1;1H");
+        s.feed(combined.as_bytes());
+        s.inline_answered(true);
+        assert_eq!(s.term().grid().history_size(), 0, "held CUP after inline image must not save");
+        assert!(s.term().grid()[Line(2)][Column(0)].image().is_some());
+
+        // Denied inline image draws nothing, so the held CUP still saves the screen.
+        let mut s = start();
+        s.feed(combined.as_bytes());
+        s.inline_answered(false);
+        assert_eq!(history_texts(s.term().grid()), ["old1", "old2"]);
+
+        // Sixel image as first output counts as drawn, both in the same feed and across feeds.
+        let mut s = start();
+        s.feed(b"\x1bPq#0;2;100;0;0#0~~~~~~-~~~~~~\x1b\\\x1b[1;1H");
+        assert_eq!(s.term().grid().history_size(), 0, "sixel image prevents scrollback save");
+        assert_eq!(shown_row(&s, 0), "old1");
+        assert!(s.term().grid()[Line(2)][Column(0)].image().is_some());
+
+        let mut s = start();
+        s.feed(b"\x1bPq#0;2;100;0;0#0~~~~~~-~~~~~~\x1b\\");
+        assert!(s.term().grid()[Line(2)][Column(0)].image().is_some(), "precondition: sixel placed");
+        s.feed(b"\x1b[1;1H");
+        assert_eq!(s.term().grid().history_size(), 0);
     }
 }

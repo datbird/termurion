@@ -344,4 +344,9 @@ test data) is left out. Changes:
     margin; `input`, `move_forward`, and `wrapline_always` respect left/right margins and clear
     `WRAPLINE` when margins are narrower than the screen.
 
+57. `term/mod.rs`: `TermMode::SIXEL_DISPLAY_MODE` (bit 24) for DECSDM (`DEC` mode 80).
+    `set_private_mode` and `unset_private_mode` set and clear it; `private_mode_state`
+    reports it for `emulation_level >= 300` (for DECRQM and XTSAVE/XTRESTORE); `soft_reset`
+    and `reset_state` clear it.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.
