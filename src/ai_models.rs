@@ -870,12 +870,13 @@ const fn gateway(name: &'static str, url: &'static str, api: Api, thinking: bool
     ProviderPreset { name, url, api, context: 128_000, response: 16_384, function_calling: true, streaming: true, thinking, dynamic, vision: false, placeholder }
 }
 
-/// iTerm2's provider presets (`AITerm/AIProviderPreset.swift:73-125`).
-pub const PROVIDER_PRESETS: [ProviderPreset; 7] = [
+/// iTerm2's provider presets (`AITerm/AIProviderPreset.swift:73-129`).
+pub const PROVIDER_PRESETS: [ProviderPreset; 8] = [
     gateway("Ollama (auto-discover)", "http://localhost:11434/api/chat", Api::Llama, true, true, "qwen3.5"),
     gateway("Ollama (native)", "http://localhost:11434/api/chat", Api::Llama, true, false, "qwen3.5"),
     gateway("Local OpenAI-compatible (LM Studio, vLLM, \u{2026})", "http://localhost:1234/v1/chat/completions", Api::ChatCompletions, false, false, "qwen2.5-7b-instruct"),
     gateway("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, false, false, "openai/gpt-4o"),
+    gateway("AI/ML API", "https://api.aimlapi.com/v1/chat/completions", Api::ChatCompletions, false, false, "openai/gpt-4.1-mini"),
     gateway("z.ai (GLM)", "https://api.z.ai/api/paas/v4/chat/completions", Api::ChatCompletions, false, false, "glm-4.6"),
     gateway("Qwen (DashScope)", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions", Api::ChatCompletions, false, false, "qwen-plus"),
     gateway("MiniMax", "https://api.minimax.io/v1/text/chatcompletion_v2", Api::ChatCompletions, false, false, "MiniMax-Text-01"),
@@ -1752,6 +1753,7 @@ mod tests {
             ("Ollama (native)", "http://localhost:11434/api/chat", "qwen3.5"),
             ("Local OpenAI-compatible (LM Studio, vLLM, \u{2026})", "http://localhost:1234/v1/chat/completions", "qwen2.5-7b-instruct"),
             ("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-4o"),
+            ("AI/ML API", "https://api.aimlapi.com/v1/chat/completions", "openai/gpt-4.1-mini"),
             ("z.ai (GLM)", "https://api.z.ai/api/paas/v4/chat/completions", "glm-4.6"),
             ("Qwen (DashScope)", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions", "qwen-plus"),
             ("MiniMax", "https://api.minimax.io/v1/text/chatcompletion_v2", "MiniMax-Text-01"),
@@ -1813,6 +1815,18 @@ mod tests {
         let f = EditorForm::from_model(&model("unknown", "u", 99), cat);
         assert!(f.temperature && !f.thinking, "unknown names support temperature, not thinking");
         assert_eq!(f.api, Api::ChatCompletions.raw(), "an API the popup does not offer reads Chat Completions");
+    }
+
+    #[test]
+    fn aiml_preset_matches_upstream() {
+        assert_eq!(PROVIDER_PRESETS.len(), 8);
+        let aiml = PROVIDER_PRESETS.iter().find(|p| p.name == "AI/ML API").expect("AI/ML API preset");
+        assert_eq!(aiml.url, "https://api.aimlapi.com/v1/chat/completions");
+        assert_eq!(aiml.api, Api::ChatCompletions);
+        assert_eq!(aiml.placeholder, "openai/gpt-4.1-mini");
+        assert_eq!((aiml.context, aiml.response), (128_000, 16_384));
+        assert!(aiml.function_calling && aiml.streaming);
+        assert!(!aiml.thinking && !aiml.dynamic && !aiml.vision);
     }
 
     #[test]

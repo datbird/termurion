@@ -310,7 +310,9 @@ impl App {
         let searching = !query.is_empty() || !tags.is_empty();
         let tree = tt::snippet_tree(list, &filtered);
         let expanded = self.belt.tools.get(&ToolId::Snippets).map(|t| t.expanded.clone()).unwrap_or_default();
-        let rows = tt::snippet_rows(list, &tree, &expanded, searching);
+        let show_tags = tt::snippets_show_tags(&self.globals);
+        let show_content = tt::snippets_show_content(&self.globals);
+        let rows = tt::snippet_rows_with(list, &tree, &expanded, searching, show_tags, show_content);
         // A folder row's path: the folders above it at each shallower depth, then its name.
         let paths = tt::snippet_row_keys(&rows).into_iter().map(|(path, snippet)| snippet.is_none().then_some(path)).collect();
         Shown::Snippets { rows, paths, filtered }
@@ -344,7 +346,7 @@ impl App {
                     p.screen().live_named_marks().hash(&mut h);
                 }
             }
-            ToolId::Snippets => self.snippets_filter().hash(&mut h),
+            ToolId::Snippets => (self.snippets_filter(), tt::snippets_show_tags(&self.globals), tt::snippets_show_content(&self.globals)).hash(&mut h),
             ToolId::CapturedOutput => self.captured_extra(&mut h),
             ToolId::SessionStatus => self.status_extra(&mut h),
             ToolId::Jobs => self.jobs_extra(&mut h),
@@ -740,6 +742,7 @@ impl App {
                 }
             }
             (ListHit::Row(i), MouseButton::Right) => self.tool_row_menu(tool, i),
+            (ListHit::Empty, MouseButton::Right) if tool == ToolId::Snippets => self.snippets_context_menu(),
             (ListHit::Empty, MouseButton::Left) => {
                 self.belt_take_focus(tool, Focus::List);
                 self.tool_state(tool).selection.rows.clear();
@@ -992,11 +995,31 @@ impl App {
         self.show_menu_at(menu, MenuAt { x: r.x, y: r.y + r.h, above: false });
     }
 
+    /// Snippets' context menu (`iTermToolSnippetsDisplayOptions.swift`): Show Tags and Show
+    /// Snippet Content, each checked when its global default is on.
+    fn snippets_context_menu(&mut self) {
+        let show_tags = tt::snippets_show_tags(&self.globals);
+        let show_content = tt::snippets_show_content(&self.globals);
+        let menu = muda::Menu::new();
+        let items: [&dyn muda::IsMenuItem; 2] = [
+            &muda::CheckMenuItem::with_id(format!("{CTX_ID}snippets-show-tags"), tt::SNIPPETS_SHOW_TAGS_LABEL, true, show_tags, None),
+            &muda::CheckMenuItem::with_id(format!("{CTX_ID}snippets-show-content"), tt::SNIPPETS_SHOW_CONTENT_LABEL, true, show_content, None),
+        ];
+        if let Err(e) = menu.append_items(&items) {
+            self.banners.set("menu", format!("Toolbelt menu: {e}"));
+        }
+        let (x, y) = self.cursor;
+        self.show_menu_at(menu, MenuAt { x, y, above: false });
+    }
+
     /// A row's menu: Paste History's Copy and Open in Advanced Paste
     /// (`ToolPasteHistory.m:96-144`), Recent Directories' Toggle Star, on the clicked row.
     fn tool_row_menu(&mut self, tool: ToolId, row: usize) {
         if tool == ToolId::Jobs {
             return self.job_row_menu(row);
+        }
+        if tool == ToolId::Snippets {
+            return self.snippets_context_menu();
         }
         let shown = self.tool_shown(tool);
         // Session Status' Snooze submenu, shared with the tab context menu (`SnoozeMenu.swift`).
@@ -1099,6 +1122,14 @@ impl App {
                     self.save_shell_history();
                     self.tools_changed();
                 }
+            }
+            "snippets-show-tags" | "snippets-show-content" => {
+                let key = if what == "snippets-show-tags" { tt::SNIPPETS_SHOW_TAGS_KEY } else { tt::SNIPPETS_SHOW_CONTENT_KEY };
+                let next = !self.globals.bool(key);
+                self.globals.set(key, toml::Value::Boolean(next));
+                self.save_globals();
+                self.tools_changed();
+                self.redraw_all();
             }
             _ => {}
         }
@@ -1740,6 +1771,24 @@ mod tests {
         assert_eq!(drop_slot(&actions, &rects[..2], 16.0), Some(2));
         assert_eq!(drop_slot(&actions, &rects[..2], 14.0), Some(1));
         assert_eq!(drop_slot(&Shown::Marks(Vec::new()), &rects, 1.0), None);
+    }
+
+    #[test]
+    fn snippets_tool_row_heights_collapse_when_tags_hidden() {
+        use tt::{SnippetRow, SnippetRowKind as K};
+        let m = ListMetrics { text_scale: 1.0, row_h: 20.0, line: 16.0, second_h: 14.0, second_scale: 0.85 };
+        let with_tags = Shown::Snippets {
+            rows: vec![SnippetRow { depth: 0, kind: K::Snippet(0), text: "t".into(), tags: vec!["work".into()] }],
+            paths: vec![None],
+            filtered: vec![0],
+        };
+        let without_tags = Shown::Snippets {
+            rows: vec![SnippetRow { depth: 0, kind: K::Snippet(0), text: "t".into(), tags: Vec::new() }],
+            paths: vec![None],
+            filtered: vec![0],
+        };
+        assert_eq!(App::row_heights(&with_tags, m), vec![20.0 * TAGGED_ROW]);
+        assert_eq!(App::row_heights(&without_tags, m), vec![20.0]);
     }
 
     #[test]

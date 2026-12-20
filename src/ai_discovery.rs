@@ -382,13 +382,18 @@ pub fn models_request(r: &ListRequest) -> Result<HttpRequest, String> {
     Ok(HttpRequest { method: "GET", url, headers: ai_policy::merged_headers(&base, &r.headers), body: Vec::new(), stream: false })
 }
 
-/// Model ids from a `/models` body, in server order; empty for a body that is not the expected
-/// shape, so the caller reports "no models" rather than failing on it. One malformed element does
-/// not fail the list.
+/// Model ids from a `/models` body, in server order keeping only the first occurrence of each
+/// id; empty for a body that is not the expected shape, so the caller reports "no models" rather
+/// than failing on it. One malformed element does not fail the list.
 pub fn model_ids(body: &[u8]) -> Vec<String> {
     let Ok(Value::Object(mut o)) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
     let Some(Value::Array(data)) = o.remove("data") else { return Vec::new() };
-    data.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).filter(|id| !id.is_empty()).map(str::to_string).collect()
+    let mut seen = HashSet::new();
+    data.iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The key a chat request for this editor configuration would send, without prompting for one
@@ -1291,6 +1296,16 @@ mod tests {
         assert_eq!(display_url("http://[::1]:8000/v1/models"), "http://[::1]:8000/v1/models");
         assert_eq!(display_url("http://user:secret@127.0.0.1:8765/v1/models/{{MODEL}}:generate?token=abc"), "http://127.0.0.1:8765/v1/models/{{MODEL}}:generate");
         assert_eq!(display_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn fetch_models_lists_each_model_once() {
+        let body = br#"{"data":[{"id":"b"},{"id":"a"},{"id":"b"},{"id":"c"},{"id":"a"},{"id":"b"}]}"#;
+        assert_eq!(model_ids(body), ["b", "a", "c"]);
+
+        let rec = Recorded::new(vec![Reply::ok(&[body])]);
+        let mut l = ModelList::start(&list("https://api.aimlapi.com/v1/chat/completions", Api::ChatCompletions, Some("sk-key"), &[]), &Proxy::System, &rec, noop());
+        assert_eq!(l.poll(), Some(Ok(vec!["b".to_string(), "a".to_string(), "c".to_string()])));
     }
 
     /// The Fetch Models button's request end to end over a recorded transport, with iTerm2's errors.

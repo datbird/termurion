@@ -6266,3 +6266,21 @@ label = "Custom snooze duration (minutes)"
 type = "int"
 default = 90
 help = "The last custom snooze duration entered, offered next time."
+
+[[setting]]
+key = "NoSyncSnippetsToolShowTags"
+tab = "Stored"
+section = "Toolbelt"
+label = "Show Tags"
+type = "bool"
+default = true
+help = "Context menu option in the Snippets toolbelt tool that toggles whether each snippet's tags are shown below it."
+
+[[setting]]
+key = "NoSyncSnippetsToolShowCommandPreviews"
+tab = "Stored"
+section = "Toolbelt"
+label = "Show Snippet Content"
+type = "bool"
+default = true
+help = "Context menu option in the Snippets toolbelt tool that toggles whether a titled snippet's content is shown after its title."

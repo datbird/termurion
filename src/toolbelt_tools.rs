@@ -247,9 +247,30 @@ fn move_items<T: Clone>(list: &[T], rows: &[usize], to: usize) -> Vec<T> {
 /// the attributed-string path always trims the value to 40 before deciding whether to show the
 /// title). Trimming (`snippets::ellipsize`) turns newlines into `\u{21A9}` and ends a cut string
 /// with `\u{2026}`.
-pub fn snippet_text(s: &Snippet, searching: bool) -> String {
+/// Global keys and context menu labels for the Snippets tool's display options
+/// (`iTermToolSnippetsDisplayOptions.swift`). Both default to `true`.
+pub const SNIPPETS_SHOW_TAGS_KEY: &str = "NoSyncSnippetsToolShowTags";
+pub const SNIPPETS_SHOW_CONTENT_KEY: &str = "NoSyncSnippetsToolShowCommandPreviews";
+pub const SNIPPETS_SHOW_TAGS_LABEL: &str = "Show Tags";
+pub const SNIPPETS_SHOW_CONTENT_LABEL: &str = "Show Snippet Content";
+
+pub fn snippets_show_tags(g: &crate::globals::Globals) -> bool {
+    g.bool(SNIPPETS_SHOW_TAGS_KEY)
+}
+
+pub fn snippets_show_content(g: &crate::globals::Globals) -> bool {
+    g.bool(SNIPPETS_SHOW_CONTENT_KEY)
+}
+
+/// A snippet row's text (`TS:692-720`, `-attributedStringForSnippet:`): with `show_content`
+/// off, a titled snippet shows only its title (`trimmedTitle:256`); otherwise title and value
+/// joined by `\u{2014}` (truncated when searching or untitled).
+pub fn snippet_text_with(s: &Snippet, searching: bool, show_content: bool) -> String {
     let value40 = snippets::ellipsize(&s.value, 40);
     let title256 = snippets::ellipsize(&s.title, 256);
+    if !show_content && !title256.is_empty() {
+        return title256;
+    }
     if title256.is_empty() || snippets::ellipsize(&s.title, 40) == value40 {
         return value40;
     }
@@ -258,6 +279,10 @@ pub fn snippet_text(s: &Snippet, searching: bool) -> String {
     } else {
         format!("{title256} \u{2014} {}", snippets::ellipsize(&s.value, 256))
     }
+}
+
+pub fn snippet_text(s: &Snippet, searching: bool) -> String {
+    snippet_text_with(s, searching, true)
 }
 
 /// A node in the Snippets tool's tree: a snippet (by index into the shown list's source slice)
@@ -340,28 +365,57 @@ pub struct SnippetRow {
     pub tags: Vec<String>,
 }
 
-/// The tree flattened to displayed rows: a collapsed folder (its path not in `expanded`) hides
-/// its children (folders start collapsed, a 9j ruling; state is per window, not saved).
-pub fn snippet_rows(snippets: &[Snippet], tree: &[SnippetNode], expanded: &BTreeSet<String>, searching: bool) -> Vec<SnippetRow> {
-    fn walk(nodes: &[SnippetNode], snippets: &[Snippet], expanded: &BTreeSet<String>, searching: bool, depth: usize, out: &mut Vec<SnippetRow>) {
+/// The tree flattened to displayed rows with display options applied: a collapsed folder
+/// hides its children, `show_tags` false drops row tags so tagged rows take one line, and
+/// `show_content` false shows only a titled snippet's title.
+pub fn snippet_rows_with(
+    snippets: &[Snippet],
+    tree: &[SnippetNode],
+    expanded: &BTreeSet<String>,
+    searching: bool,
+    show_tags: bool,
+    show_content: bool,
+) -> Vec<SnippetRow> {
+    fn walk(
+        nodes: &[SnippetNode],
+        snippets: &[Snippet],
+        expanded: &BTreeSet<String>,
+        searching: bool,
+        show_tags: bool,
+        show_content: bool,
+        depth: usize,
+        out: &mut Vec<SnippetRow>,
+    ) {
         for n in nodes {
             match n {
                 SnippetNode::Snippet(i) => {
                     let s = &snippets[*i];
-                    out.push(SnippetRow { depth, kind: SnippetRowKind::Snippet(*i), text: snippet_text(s, searching), tags: s.tags.clone() });
+                    let tags = if show_tags { s.tags.clone() } else { Vec::new() };
+                    out.push(SnippetRow {
+                        depth,
+                        kind: SnippetRowKind::Snippet(*i),
+                        text: snippet_text_with(s, searching, show_content),
+                        tags,
+                    });
                 }
                 SnippetNode::Folder { name, path, children } => {
                     out.push(SnippetRow { depth, kind: SnippetRowKind::Folder(name.clone()), text: name.clone(), tags: Vec::new() });
                     if expanded.contains(path) {
-                        walk(children, snippets, expanded, searching, depth + 1, out);
+                        walk(children, snippets, expanded, searching, show_tags, show_content, depth + 1, out);
                     }
                 }
             }
         }
     }
     let mut out = Vec::new();
-    walk(tree, snippets, expanded, searching, 0, &mut out);
+    walk(tree, snippets, expanded, searching, show_tags, show_content, 0, &mut out);
     out
+}
+
+/// The tree flattened to displayed rows: a collapsed folder (its path not in `expanded`) hides
+/// its children (folders start collapsed, a 9j ruling; state is per window, not saved).
+pub fn snippet_rows(snippets: &[Snippet], tree: &[SnippetNode], expanded: &BTreeSet<String>, searching: bool) -> Vec<SnippetRow> {
+    snippet_rows_with(snippets, tree, expanded, searching, true, true)
 }
 
 /// Each row's identity across a rebuild, so a selection follows its items when a folder opens
@@ -851,6 +905,59 @@ mod tests {
         let m2 = Mark::new(2, Kind::Manual);
         let rows = mark_rows(&[(10, m1), (5, m2)]);
         assert_eq!(rows, vec![(1, "checkpoint".to_string()), (2, "(Unnamed)".to_string())], "buffer order kept, not sorted by line");
+    }
+
+    #[test]
+    fn snippets_tool_hides_tags_when_off() {
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("snippets-tags-test.toml"));
+        let key_row = crate::schema::find_global(SNIPPETS_SHOW_TAGS_KEY).expect("NoSyncSnippetsToolShowTags in schema");
+        assert_eq!(key_row.default, Some(toml::Value::Boolean(true)));
+        assert!(snippets_show_tags(&g));
+
+        g.set(SNIPPETS_SHOW_TAGS_KEY, toml::Value::Boolean(false));
+        assert!(!snippets_show_tags(&g));
+
+        let snips = vec![snip("t", "echo hi", &["work"])];
+        let tree = snippet_tree(&snips, &[0]);
+        let mut expanded = BTreeSet::new();
+        expanded.insert("work".to_string());
+
+        let shown = snippet_rows_with(&snips, &tree, &expanded, false, true, true);
+        assert_eq!(shown[1].tags, vec!["work".to_string()]);
+
+        let hidden = snippet_rows_with(&snips, &tree, &expanded, false, snippets_show_tags(&g), true);
+        assert_eq!(hidden.len(), 2, "folder stays in tree when tags are hidden on rows");
+        assert!(matches!(hidden[0].kind, SnippetRowKind::Folder(ref n) if n == "work"));
+        assert!(matches!(hidden[1].kind, SnippetRowKind::Snippet(0)));
+        assert!(hidden[1].tags.is_empty(), "tagged snippet row drops tags when Show Tags is off");
+    }
+
+    #[test]
+    fn snippets_tool_shows_content_when_on() {
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("snippets-content-test.toml"));
+        let key_row = crate::schema::find_global(SNIPPETS_SHOW_CONTENT_KEY).expect("NoSyncSnippetsToolShowCommandPreviews in schema");
+        assert_eq!(key_row.default, Some(toml::Value::Boolean(true)));
+        assert!(snippets_show_content(&g));
+
+        let titled = snip("Greet", "echo hello", &[]);
+        let untitled = snip("", "echo hello", &[]);
+        assert_eq!(snippet_text_with(&titled, false, true), "Greet \u{2014} echo hello");
+        assert_eq!(snippet_text_with(&titled, true, true), "Greet \u{2014} echo hello");
+
+        g.set(SNIPPETS_SHOW_CONTENT_KEY, toml::Value::Boolean(false));
+        assert!(!snippets_show_content(&g));
+        assert_eq!(snippet_text_with(&titled, false, false), "Greet");
+        assert_eq!(snippet_text_with(&titled, true, false), "Greet");
+        assert_eq!(snippet_text_with(&untitled, false, false), "echo hello");
+
+        let snips = vec![titled, untitled];
+        let tree = snippet_tree(&snips, &[0, 1]);
+        let expanded = BTreeSet::new();
+        let rows_on = snippet_rows_with(&snips, &tree, &expanded, false, true, true);
+        assert_eq!(rows_on[0].text, "Greet \u{2014} echo hello");
+        let rows_off = snippet_rows_with(&snips, &tree, &expanded, false, true, snippets_show_content(&g));
+        assert_eq!(rows_off[0].text, "Greet");
+        assert_eq!(rows_off[1].text, "echo hello");
     }
 
     #[test]

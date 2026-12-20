@@ -2453,7 +2453,8 @@ mod tests {
         assert_eq!(preset_title(crate::ai_models::CUSTOM_PRESET, cat), "Custom");
         assert_eq!(preset_title(0, cat), crate::ai_models::catalog_presets(cat)[0].name);
         assert_eq!(preset_title(crate::ai_models::PROVIDER_PRESET_BASE + 3, cat), "OpenRouter");
-        assert_eq!(preset_title(crate::ai_models::PROVIDER_PRESET_BASE + 7, cat), "Custom");
+        assert_eq!(preset_title(crate::ai_models::PROVIDER_PRESET_BASE + 4, cat), "AI/ML API");
+        assert_eq!(preset_title(crate::ai_models::PROVIDER_PRESET_BASE + crate::ai_models::PROVIDER_PRESETS.len() as i64, cat), "Custom");
         assert_eq!(preset_title(999, cat), "Custom");
     }
 
