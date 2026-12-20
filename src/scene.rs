@@ -526,6 +526,8 @@ fn decode_kitty_placeholder(c: &alacritty_terminal::term::cell::Cell, state: &mu
 /// placeholders for each `(image_id, placement_id)` virtual placement on `screen` (`85c707f07`).
 pub(crate) fn screen_placeholder_anchors(screen: &Screen) -> std::collections::HashMap<(u32, u32), (i64, i32)> {
     let mut anchors: std::collections::HashMap<(u32, u32), (i64, i32)> = std::collections::HashMap::new();
+    let alt_now = screen.alt_screen();
+    let active_kitty = screen.active_kitty();
     let term = screen.term();
     let g = term.grid();
     let (cw, ch) = screen.cell_px();
@@ -537,6 +539,9 @@ pub(crate) fn screen_placeholder_anchors(screen: &Screen) -> std::collections::H
     let cols = alacritty_terminal::grid::Dimensions::columns(g);
     let lines = alacritty_terminal::grid::Dimensions::screen_lines(g);
     for row in 0..lines {
+        if !alt_now && rows.row_is_alt(row) {
+            continue;
+        }
         let cells = rows.row(row);
         if !cells.iter().any(|c| c.c == '\u{10EEEE}') {
             continue;
@@ -545,7 +550,7 @@ pub(crate) fn screen_placeholder_anchors(screen: &Screen) -> std::collections::H
         let mut ph_run: Option<(usize, u32, u32, u32, u32, (u32, u32), u32)> = None;
         let flush_anchor = |ph_run: &mut Option<(usize, u32, u32, u32, u32, (u32, u32), u32)>, anchors: &mut std::collections::HashMap<(u32, u32), (i64, i32)>| {
             if let Some((dest_col, start_src_col, src_row, image_id, placement_id, (vp_img, vp_pid), span_w)) = ph_run.take()
-                && let Some(q) = placeholder_quad_span(&screen.kitty, cell_rect, image_id, placement_id, start_src_col, src_row, (span_w, 1))
+                && let Some(q) = placeholder_quad_span(active_kitty, cell_rect, image_id, placement_id, start_src_col, src_row, (span_w, 1))
             {
                 let skipped = (q.rect.x / cell_rect.w.max(1e-6)).max(0.0).floor() as usize;
                 let first_col = (dest_col + skipped) as i32;
@@ -562,7 +567,7 @@ pub(crate) fn screen_placeholder_anchors(screen: &Screen) -> std::collections::H
         for col in 0..cols {
             let c = &cells[col];
             if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder_at(c, col, &mut ph_state)
-                && let Some(vp) = screen.kitty.virtual_placement(image_id, placement_id)
+                && let Some(vp) = active_kitty.virtual_placement(image_id, placement_id)
             {
                 let vp_key = (vp.image_id, vp.placement_id);
                 if let Some(run) = ph_run.as_mut()
@@ -1963,6 +1968,8 @@ struct RowCtx<'a> {
     rows: Rows<'a>,
     images: Option<&'a crate::images::Store>,
     kitty: Option<&'a crate::kitty::Kitty>,
+    alt_kitty: Option<&'a crate::kitty::Kitty>,
+    alt_screen: bool,
     /// alacritty's selection (a visual selection's runs).
     term_selection: Option<&'a alacritty_terminal::selection::Selection>,
     blink_allowed: bool,
@@ -2020,16 +2027,21 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, an
     let blank = || CellLook { ul: None, text: " ".into(), fg: palette.fg, bg: palette.bg, bold: false, italic: false, selected: false, level: cell_level(" ", draw), mask: cell_mask(" ", draw, dark(palette.fg, palette.bg)), wide: false, joins: false, table: None };
     looks.clear();
     looks.reserve(cols);
+    let row_is_alt = cx.rows.row_is_alt(row);
+    let kitty_for_row = if cx.alt_screen || row_is_alt { cx.alt_kitty } else { cx.kitty };
+    let record_anchor = cx.alt_screen || !row_is_alt;
     let mut ph_state = KittyPlaceholderState::default();
     let mut ph_run: Option<(usize, u32, u32, u32, u32, (u32, u32), u32)> = None;
     let flush_ph = |ph_run: &mut Option<(usize, u32, u32, u32, u32, (u32, u32), u32)>, images: &mut Vec<ImageQuad>, anchors: &mut Vec<(u32, u32, usize)>| {
         if let Some((dest_col, start_src_col, src_row, image_id, placement_id, vp_key, span_w)) = ph_run.take()
-            && let Some(kitty) = cx.kitty
+            && let Some(kitty) = kitty_for_row
         {
             let r = Rect { x: rect.x + dest_col as f32 * cw, y: frac, w: cw, h: ch };
             if let Some(q) = placeholder_quad_span(kitty, r, image_id, placement_id, start_src_col, src_row, (span_w, 1)) {
-                let skipped = ((q.rect.x - r.x) / cw.max(1e-6)).max(0.0).floor() as usize;
-                anchors.push((vp_key.0, vp_key.1, dest_col + skipped));
+                if record_anchor {
+                    let skipped = ((q.rect.x - r.x) / cw.max(1e-6)).max(0.0).floor() as usize;
+                    anchors.push((vp_key.0, vp_key.1, dest_col + skipped));
+                }
                 images.push(q);
             }
         }
@@ -2127,7 +2139,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, an
                 bg = rgb(0x99, 0x66, 0x33);
             }
         } else if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder_at(c, col, &mut ph_state)
-            && let Some(kitty) = cx.kitty
+            && let Some(kitty) = kitty_for_row
             && let Some(vp) = kitty.virtual_placement(image_id, placement_id)
         {
             let vp_key = (vp.image_id, vp.placement_id);
@@ -2529,6 +2541,13 @@ impl<'a> Rows<'a> {
             Rows::Copy(rows) => &rows[row],
         }
     }
+
+    fn row_is_alt(self, row: usize) -> bool {
+        match self {
+            Rows::Live(grid, offset) => grid[alacritty_terminal::index::Line(row as i32 - offset)].alt(),
+            Rows::Copy(_) => false,
+        }
+    }
 }
 
 /// What the rows read from the screen besides their cells.
@@ -2536,13 +2555,16 @@ struct Src<'a> {
     rows: Rows<'a>,
     /// Inline images by id; a copy has none (a pane showing one is never copied).
     images: Option<&'a crate::images::Store>,
-    /// Kitty images and virtual placements; a copy has none.
+    /// Primary-screen kitty images and virtual placements; a copy has none.
     kitty: Option<&'a crate::kitty::Kitty>,
+    /// Alternate-screen and alternate-history kitty images; a copy has none.
+    alt_kitty: Option<&'a crate::kitty::Kitty>,
     /// alacritty's selection, for a visual selection's runs.
     term_selection: Option<&'a alacritty_terminal::selection::Selection>,
     blink_allowed: bool,
     normalization: crate::encoding::Form,
     dropped: u64,
+    primary_abs_base: i64,
     alt_screen: bool,
 }
 
@@ -2707,7 +2729,7 @@ pub fn pane_with(
     let mut cache = rows.filter(|_| draw.reuse_rows);
     let mut orders = cache.as_deref_mut().map(|c| std::mem::take(&mut c.orders)).unwrap_or_default();
     let read = read_pane(screen, palette, rect, cell, focused, look, draw, highlights.is_some_and(|h| h.key_cursor), focused || frame.fx.is_none(), &mut orders);
-    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization, dropped: term.grid().dropped(), alt_screen: screen.alt_screen() };
+    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), alt_kitty: Some(&screen.alt_kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization, dropped: term.grid().dropped(), primary_abs_base: term.grid().dropped() as i64 + read.history as i64, alt_screen: screen.alt_screen() };
     build_pane(frame, &src, &read, &orders, palette, rect, cell, focused, look, draw, highlights, face, cache.as_deref_mut());
     // Hand the orders back, emptied, for the next frame.
     if let Some(c) = cache {
@@ -2887,7 +2909,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         .filter(|_| crate::hdr::cursor_on(true, bg_dark, draw.hdr.headroom))
         .filter(|_| crate::hdr::cursor_forces_white(matches!(shape, CursorShape::Block | CursorShape::HollowBlock), focused))
         .map(|want| crate::hdr::cursor_linear(want, draw.hdr.headroom));
-    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, split_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref(), text_gain, cursor_white };
+    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, alt_kitty: src.alt_kitty, alt_screen: src.alt_screen, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, split_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref(), text_gain, cursor_white };
     // These rows are always built: the
     // cursor's, the ones beside it when Smart Cursor Color looks at its neighbors, the ones under
     // the IME popup and any in a display order.
@@ -3153,8 +3175,25 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     }
     let images_start = frame.at(images_mark);
     merge_vertical_image_quads(&mut frame.images, images_start);
-    if let Some(kitty) = src.kitty {
-        let (below, under, over) = kitty.direct_quads(src.alt_screen, first_visible_abs_line, rect, cell, &anchors);
+    if !src.alt_screen {
+        if let Some(alt_kitty) = src.alt_kitty {
+            let (below, under, over) = alt_kitty.history_direct_quads(src.primary_abs_base, first_visible_abs_line, rect, cell);
+            frame.images_below.extend(below);
+            if !under.is_empty() {
+                frame.images.splice(images_start..images_start, under);
+            }
+            frame.images_over.extend(over);
+        }
+        if let Some(kitty) = src.kitty {
+            let (below, under, over) = kitty.direct_quads(false, first_visible_abs_line, rect, cell, &anchors);
+            frame.images_below.extend(below);
+            if !under.is_empty() {
+                frame.images.splice(images_start..images_start, under);
+            }
+            frame.images_over.extend(over);
+        }
+    } else if let Some(alt_kitty) = src.alt_kitty {
+        let (below, under, over) = alt_kitty.direct_quads(true, first_visible_abs_line, rect, cell, &anchors);
         frame.images_below.extend(below);
         if !under.is_empty() {
             frame.images.splice(images_start..images_start, under);

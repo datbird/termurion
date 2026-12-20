@@ -301,6 +301,50 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+/// Termurion patch 58: screen-level events recorded in stream order for kitty graphics stores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KittyScreenOp {
+    EnteredAlt {
+        alt_abs_base: i64,
+    },
+    ExitedAlt {
+        primary_abs_base_before_resize: i64,
+        primary_abs_base_after_resize: i64,
+        primary_dropped_after: u64,
+        alt_dropped_before: u64,
+        alt_abs_base_before: i64,
+        spliced_rows: usize,
+        primary_width_changed: bool,
+    },
+    EraseDisplayAll {
+        alt_screen: bool,
+        abs_base_before: i64,
+        abs_base_after: i64,
+    },
+    EraseDisplayHomeOnAlt {
+        abs_base_before: i64,
+        abs_base_after: i64,
+    },
+    ClearSaved {
+        alt_screen: bool,
+        abs_base_before: i64,
+        history_before: i64,
+    },
+    Reset,
+    ScrollRegion {
+        alt_screen: bool,
+        region_top: i64,
+        region_bottom: i64,
+        by: i64,
+        clips: bool,
+    },
+    ShiftEndingAtOrBelow {
+        alt_screen: bool,
+        threshold_abs: i64,
+        delta: i64,
+    },
+}
+
 pub struct Term<T> {
     /// Terminal focus controlling the cursor shape.
     pub is_focused: bool,
@@ -508,6 +552,15 @@ pub struct Term<T> {
     /// Termurion patch: predicate for strong RTL letters (`crate::bidi::is_rtl_letter`).
     pub is_rtl: Option<fn(char) -> bool>,
 
+    /// Termurion patch 58: screen-level events recorded in stream order for kitty graphics.
+    kitty_ops: Vec<KittyScreenOp>,
+    /// Termurion patch 58: true while either kitty store holds direct placements.
+    pub kitty_watching: bool,
+    /// Termurion patch 58: deepest on-screen primary direct placement abs line (-1 when none).
+    pub kitty_primary_bottom_abs: i64,
+    /// Termurion patch 58: internal guard so IL/DL/screen-saves skip ScrollRegion emissions.
+    suppress_kitty_scroll: bool,
+
     /// Currently inactive keyboard mode stack.
     inactive_keyboard_mode_stack: Vec<KeyboardModes>,
 
@@ -697,6 +750,10 @@ impl<T> Term<T> {
             honor_bdsm: true,
             bidi_enabled: true,
             is_rtl: None,
+            kitty_ops: Vec::new(),
+            kitty_watching: false,
+            kitty_primary_bottom_abs: -1,
+            suppress_kitty_scroll: false,
             active_charset: Default::default(),
             vi_mode_cursor: Default::default(),
             cursor_style: Default::default(),
@@ -995,16 +1052,25 @@ impl<T> Term<T> {
     /// one scroll up off the screen into the history of the grid shown, whatever the scroll
     /// region; the cursor stays where it is.
     pub fn scroll_screen_into_history(&mut self) {
+        self.scroll_screen_into_history_with_min(0);
+    }
+
+    /// Termurion patch 58: `scroll_screen_into_history` scrolling at least `min_rows` (up to
+    /// `screen_lines`) so direct kitty placements move whole into history.
+    pub fn scroll_screen_into_history_with_min(&mut self, min_rows: usize) {
         let lines = self.screen_lines();
         let rows = (0..lines)
             .rev()
             .find(|&l| (0..self.columns()).any(|c| !self.grid[Line(l as i32)][Column(c)].is_empty()))
-            .map_or(0, |l| l + 1);
+            .map_or(0, |l| l + 1)
+            .max(min_rows.min(lines));
         if rows == 0 {
             return;
         }
         let region = mem::replace(&mut self.scroll_region, Line(0)..Line(lines as i32));
+        self.suppress_kitty_scroll = true;
         self.scroll_up_relative(Line(0), rows);
+        self.suppress_kitty_scroll = false;
         self.scroll_region = region;
     }
 
@@ -1043,7 +1109,9 @@ impl<T> Term<T> {
             return 0;
         }
         let region = mem::replace(&mut self.scroll_region, Line(0)..Line(rows as i32));
+        self.suppress_kitty_scroll = true;
         self.scroll_up_relative(Line(0), lines);
+        self.suppress_kitty_scroll = false;
         self.scroll_region = region;
         self.grid.cursor.point.line = Line((self.grid.cursor.point.line.0 - lines as i32).max(0));
         lines
@@ -1064,6 +1132,11 @@ impl<T> Term<T> {
     /// numbers (`scrolled_off` plus a line) below `.0` move down by `.1`.
     pub fn take_history_splices(&mut self) -> Vec<(u64, usize)> {
         mem::take(&mut self.history_splices)
+    }
+
+    /// Termurion patch 58: screen-level kitty graphics operations recorded since the last call.
+    pub fn take_kitty_ops(&mut self) -> Vec<KittyScreenOp> {
+        mem::take(&mut self.kitty_ops)
     }
 
     /// Termurion patch: the main screen's grid, also while the alternate screen is up.
@@ -1178,6 +1251,9 @@ impl<T> Term<T> {
 
     pub fn swap_alt(&mut self) {
         if !self.mode.contains(TermMode::ALT_SCREEN) {
+            let alt_abs_base = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
+            self.kitty_ops.push(KittyScreenOp::EnteredAlt { alt_abs_base });
+
             // Set alt screen cursor to the current primary screen cursor.
             self.inactive_grid.cursor = self.grid.cursor.clone();
 
@@ -1189,8 +1265,14 @@ impl<T> Term<T> {
             // Termurion patch: and its history, from the last time.
             self.inactive_grid.clear_history();
         } else {
+            let primary_abs_base_before_resize = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
+            let old_primary_cols = self.inactive_grid.columns();
             // Termurion patch 35: the main screen takes the size that came while it was away.
             self.resize_main_to_current();
+            let primary_abs_base_after_resize = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
+            let primary_width_changed = self.inactive_grid.columns() != old_primary_cols;
+            let alt_dropped_before = self.grid.dropped();
+            let alt_abs_base_before = alt_dropped_before as i64 + self.grid.history_size() as i64;
             // Termurion patch: the alternate screen's history goes above the main history.
             let mut rows = self.grid.take_history();
             // Termurion patch 36: each row says it came from the alternate screen.
@@ -1217,6 +1299,16 @@ impl<T> Term<T> {
                 }
             }
             self.inactive_grid.append_history(rows);
+            let primary_dropped_after = self.inactive_grid.dropped();
+            self.kitty_ops.push(KittyScreenOp::ExitedAlt {
+                primary_abs_base_before_resize,
+                primary_abs_base_after_resize,
+                primary_dropped_after,
+                alt_dropped_before,
+                alt_abs_base_before,
+                spliced_rows: by,
+                primary_width_changed,
+            });
         }
 
         mem::swap(&mut self.keyboard_mode_stack, &mut self.inactive_keyboard_mode_stack);
@@ -1263,6 +1355,19 @@ impl<T> Term<T> {
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
+        if !self.suppress_kitty_scroll && self.kitty_watching && !self.lr_active() && lines > 0 {
+            let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
+            let abs_base = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+            let screen_lines = self.grid.screen_lines() as i32;
+            let has_row_region = region.start.0 > 0 || region.end.0 < screen_lines;
+            self.kitty_ops.push(KittyScreenOp::ScrollRegion {
+                alt_screen,
+                region_top: abs_base + region.start.0 as i64,
+                region_bottom: abs_base + region.end.0 as i64 - 1,
+                by: lines as i64,
+                clips: has_row_region,
+            });
+        }
         self.mark_fully_damaged();
     }
 
@@ -1275,6 +1380,7 @@ impl<T> Term<T> {
         trace!("Scrolling up relative: origin={origin}, lines={lines}");
 
         lines = cmp::min(lines, (self.scroll_region.end - self.scroll_region.start).0 as usize);
+        lines = cmp::min(lines, (self.scroll_region.end - origin).0 as usize);
 
         let region = origin..self.scroll_region.end;
 
@@ -1293,10 +1399,36 @@ impl<T> Term<T> {
                 s.rotate(self, &region, lines as i32)
             }
         });
+        let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
+        let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+        let screen_lines = self.grid.screen_lines() as i32;
+        let into_history = !keep && region.start == 0 && (!alt_screen || self.alt_scrollback);
         if keep {
             self.grid.scroll_up_in_place(&region, lines);
         } else {
             self.grid.scroll_up(&region, lines);
+        }
+        let abs_base_after = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+        if !self.suppress_kitty_scroll && self.kitty_watching && !self.lr_active() && lines > 0 {
+            if into_history {
+                let delta = abs_base_after - abs_base_before;
+                if delta > 0 && region.end.0 < screen_lines {
+                    self.kitty_ops.push(KittyScreenOp::ShiftEndingAtOrBelow {
+                        alt_screen,
+                        threshold_abs: abs_base_before + region.end.0 as i64,
+                        delta,
+                    });
+                }
+            } else {
+                let has_row_region = region.start.0 > 0 || region.end.0 < screen_lines;
+                self.kitty_ops.push(KittyScreenOp::ScrollRegion {
+                    alt_screen,
+                    region_top: abs_base_before + region.start.0 as i64,
+                    region_bottom: abs_base_before + region.end.0 as i64 - 1,
+                    by: -(lines as i64),
+                    clips: has_row_region,
+                });
+            }
         }
 
         // Termurion patch: the scroll may have pushed the oldest history line out (a full
@@ -1842,7 +1974,15 @@ impl<T> Term<T> {
                         && self.alt_scrollback
                         && self.mode.contains(TermMode::ALT_SCREEN)
                     {
+                        let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
                         self.scroll_screen_into_history();
+                        let abs_base_after = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+                        if abs_base_after > abs_base_before {
+                            self.kitty_ops.push(KittyScreenOp::EraseDisplayHomeOnAlt {
+                                abs_base_before,
+                                abs_base_after,
+                            });
+                        }
                     }
                     for cell in &mut self.grid[cursor.line][cursor.column..] {
                         *cell = blank.clone();
@@ -1864,6 +2004,8 @@ impl<T> Term<T> {
                 if !dec {
                     self.erases += 1;
                 }
+                let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
+                let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
                 if should_honor_protected {
                     let last_line = Line(screen_lines as i32 - 1);
                     let last_col = Column(self.columns().saturating_sub(1));
@@ -1877,7 +2019,12 @@ impl<T> Term<T> {
                     if !found && self.char_protected_mode == ProtectedMode::None {
                         self.screen_protected_mode = ProtectedMode::None;
                     }
-                } else if self.mode.contains(TermMode::ALT_SCREEN) {
+                    self.kitty_ops.push(KittyScreenOp::EraseDisplayAll {
+                        alt_screen,
+                        abs_base_before,
+                        abs_base_after: abs_base_before,
+                    });
+                } else if alt_screen {
                     // Termurion patch: iTerm2 always scrolls the alternate screen into its history
                     // before a full clear (`VT100ScreenMutableState.m:1712-1720`).
                     if self.alt_scrollback {
@@ -1885,10 +2032,26 @@ impl<T> Term<T> {
                     }
                     self.grid.reset_region(..);
                     self.alt_epoch += 1;
+                    self.kitty_ops.push(KittyScreenOp::EraseDisplayAll {
+                        alt_screen: true,
+                        abs_base_before,
+                        abs_base_after: abs_base_before,
+                    });
                 } else {
                     let old_offset = self.grid.display_offset();
+                    let min_rows = if self.kitty_primary_bottom_abs >= abs_base_before {
+                        (self.kitty_primary_bottom_abs - abs_base_before + 1).clamp(0, screen_lines as i64) as usize
+                    } else {
+                        0
+                    };
 
-                    self.grid.clear_viewport();
+                    self.grid.clear_viewport_min_rows(min_rows);
+                    let abs_base_after = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+                    self.kitty_ops.push(KittyScreenOp::EraseDisplayAll {
+                        alt_screen: false,
+                        abs_base_before,
+                        abs_base_after,
+                    });
 
                     // Compute number of lines scrolled by clearing the viewport.
                     let lines = self.grid.display_offset().saturating_sub(old_offset);
@@ -1901,8 +2064,16 @@ impl<T> Term<T> {
             },
             ansi::ClearMode::Saved if !dec && self.history_size() > 0 => {
                 self.erases += 1;
+                let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
+                let history_before = self.grid.history_size() as i64;
+                let abs_base_before = self.grid.dropped() as i64 + history_before;
                 self.grid.clear_history();
                 self.history_clears += 1;
+                self.kitty_ops.push(KittyScreenOp::ClearSaved {
+                    alt_screen,
+                    abs_base_before,
+                    history_before,
+                });
 
                 self.vi_mode_cursor.point.line =
                     self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
@@ -3009,7 +3180,9 @@ impl<T: EventListener> Handler for Term<T> {
         }
         // Termurion patch 50: IL moves cursor to column 0 and cancels pending wrap (iTerm2 d7bb3e289).
         if lines > 0 && self.scroll_region.contains(&origin) {
+            self.suppress_kitty_scroll = true;
             self.scroll_down_relative(origin, lines);
+            self.suppress_kitty_scroll = false;
             self.grid.cursor.point.column = Column(0);
             self.grid.cursor.input_needs_wrap = false;
         }
@@ -3033,7 +3206,19 @@ impl<T: EventListener> Handler for Term<T> {
         }
         // Termurion patch 50: DL moves cursor to column 0 and cancels pending wrap (iTerm2 d7bb3e289).
         if lines > 0 && self.scroll_region.contains(&origin) {
+            let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
+            let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+            self.suppress_kitty_scroll = true;
             self.scroll_up_relative(origin, lines);
+            self.suppress_kitty_scroll = false;
+            let abs_base_after = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+            if self.kitty_watching && abs_base_after > abs_base_before {
+                self.kitty_ops.push(KittyScreenOp::ShiftEndingAtOrBelow {
+                    alt_screen,
+                    threshold_abs: abs_base_before,
+                    delta: abs_base_after - abs_base_before,
+                });
+            }
             self.grid.cursor.point.column = Column(0);
             self.grid.cursor.input_needs_wrap = false;
         }
@@ -3355,6 +3540,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.bidi_explicit = false;
         self.bidi_dir = 0;
         self.resets += 1;
+        self.kitty_ops.push(KittyScreenOp::Reset);
         self.selection = None;
         self.vi_mode_cursor = Default::default();
         self.keyboard_mode_stack = Default::default();

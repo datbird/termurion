@@ -635,6 +635,32 @@ impl Screen {
         self.feed_message(format!("\x1b[38;2;{r};{g};{b}m\x1b[49m{line}\x1b[39;49m\r\n").as_bytes());
     }
 
+    /// Stages restored kitty graphics so `feed_restored` installs them before the banner.
+    pub fn stage_kitty(&mut self, saved: Option<crate::kitty::SavedGraphics>) {
+        self.staged_kitty = saved;
+    }
+
+    fn restore_staged_kitty(&mut self) {
+        let Some(saved) = self.staged_kitty.take() else { return };
+        let cell_px = self.cell_px();
+        let pal = self.kitty_indexed_palette();
+        let primary_budget = self.kitty.budget;
+        let alt_budget = self.alt_kitty.budget;
+        if let Some(p) = saved.primary {
+            let mut k = crate::kitty::Kitty::restore_store(p, 0, cell_px, &pal);
+            k.budget = primary_budget;
+            self.kitty = k;
+        }
+        if let Some(a) = saved.alternate {
+            let mut k = crate::kitty::Kitty::restore_store(a, 0, cell_px, &pal);
+            k.budget = alt_budget;
+            self.alt_kitty = k;
+        }
+        self.kitty_forget_gone_placements();
+        self.sync_kitty_term_flags();
+        self.bump_ticks();
+    }
+
     /// Session restoration's contents (SGR-safe styled text) and the optional banner
     /// (text, (background gray, text gray)): real cells, a full-width bar on its own line.
     /// `feed_restored` for text saved at `saved` (columns, rows): the grid takes that size while
@@ -682,6 +708,7 @@ impl Screen {
         }
         self.feed_quiet(bytes.as_bytes());
         self.restore_captured();
+        self.restore_staged_kitty();
         if let Some((line, (bg, fg))) = banner {
             let mut b = String::new();
             if self.term.grid().cursor.point.column.0 != 0 {

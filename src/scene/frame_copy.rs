@@ -91,7 +91,7 @@ impl PaneCopy {
     }
 
     fn src(&self) -> Src<'_> {
-        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization, dropped: 0, alt_screen: false }
+        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, alt_kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization, dropped: 0, primary_abs_base: 0, alt_screen: false }
     }
 
     /// The room of every buffer, for the test that the copy allocates nothing once warm.
@@ -111,10 +111,17 @@ impl PaneCopy {
 /// pane is drawn at once.
 pub fn shows_images(screen: &Screen) -> bool {
     // No picture is stored, so no cell can show one (a flood scans nothing).
-    if screen.images.by_id.is_empty() && screen.kitty.virtual_placements.is_empty() && screen.kitty.direct_placements.is_empty() {
+    if screen.images.by_id.is_empty()
+        && screen.kitty.virtual_placements.is_empty()
+        && screen.kitty.direct_placements.is_empty()
+        && screen.alt_kitty.virtual_placements.is_empty()
+        && screen.alt_kitty.direct_placements.is_empty()
+    {
         return false;
     }
-    if !screen.kitty.direct_placements.is_empty() {
+    if !screen.active_kitty().direct_placements.is_empty()
+        || (!screen.alt_screen() && screen.alt_kitty.direct_placements.iter().any(|p| p.in_primary_history))
+    {
         return true;
     }
     let term = screen.term();

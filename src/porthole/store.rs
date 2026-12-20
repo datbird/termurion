@@ -242,7 +242,10 @@ impl Screen {
         for r in rows.iter_mut() {
             r.set_block(block);
         }
-        p.saved = self.splice_rows(first, last, rows);
+        p.saved = self.splice_rows_inner(first, last, rows, true).0;
+        if let Some(held) = self.last_splice_kitty.take() {
+            self.porthole_kitty.insert(id, held);
+        }
         self.portholes.insert(id, p);
         Some(id)
     }
@@ -301,7 +304,10 @@ impl Screen {
         }
         let Some((first, last)) = self.porthole_rows(id) else { return false };
         let Some(p) = self.portholes.remove(&id) else { return false };
-        self.splice_rows(first, last, p.saved);
+        let (_, at_line) = self.splice_rows_inner(first, last, p.saved, false);
+        if let Some(held) = self.porthole_kitty.remove(&id) {
+            self.kitty_restore_held(held, at_line);
+        }
         true
     }
 
@@ -312,7 +318,10 @@ impl Screen {
         }
         let Some((first, last)) = self.porthole_rows(id) else { return false };
         let rows = blank_rows(self.term.columns(), n, id);
-        self.splice_rows(first, last, rows);
+        let (_, at_line) = self.splice_rows_inner(first, last, rows, false);
+        if let Some(&held) = self.porthole_kitty.get(&id) {
+            self.kitty_reanchor_held(held, at_line);
+        }
         if let Some(p) = self.portholes.get_mut(&id) {
             p.rows = n.max(1);
         }
@@ -325,7 +334,13 @@ impl Screen {
         let top = -(g.history_size() as i32);
         let mut live: HashSet<u32> = (top..g.screen_lines() as i32).map(|l| g[Line(l)].porthole()).collect();
         live.extend(self.folded_rows().map(|r| r.porthole()));
+        let gone: Vec<u32> = self.portholes.keys().copied().filter(|id| !live.contains(id)).collect();
         self.portholes.retain(|id, _| live.contains(id));
+        for id in gone {
+            if let Some(held) = self.porthole_kitty.remove(&id) {
+                self.kitty_release_held(held);
+            }
+        }
     }
 }
 

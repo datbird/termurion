@@ -561,6 +561,325 @@ pub fn load_foreground_ancestors(session: &Value) -> Vec<String> {
     session.get(FOREGROUND_ANCESTORS_KEY).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(64).collect()).unwrap_or_default()
 }
 
+/// Saved Kitty graphics images and placements (`Kitty Graphics`).
+pub const KITTY_GRAPHICS_KEY: &str = "Kitty Graphics";
+
+fn encode_saved_store(store: &crate::kitty::SavedStore) -> toml::Table {
+    use base64::Engine;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let images: Vec<Value> = store
+        .images
+        .iter()
+        .map(|img| {
+            let mut t = toml::Table::new();
+            t.insert("Id".into(), Value::Integer(i64::from(img.id)));
+            if let Some(n) = img.number {
+                t.insert("Number".into(), Value::Integer(i64::from(n)));
+            }
+            t.insert("Seq".into(), Value::Integer(img.seq as i64));
+            t.insert("Idless".into(), Value::Boolean(img.idless));
+            t.insert("Width".into(), Value::Integer(i64::from(img.width)));
+            t.insert("Height".into(), Value::Integer(i64::from(img.height)));
+            if let Some((ref z, has_alpha)) = img.indexed {
+                t.insert("Indexed".into(), Value::String(b64(z)));
+                t.insert("Has Alpha".into(), Value::Boolean(has_alpha));
+            } else {
+                t.insert("Pixels".into(), Value::String(b64(&img.pixels_zlib)));
+            }
+            Value::Table(t)
+        })
+        .collect();
+    let direct: Vec<Value> = store
+        .direct_placements
+        .iter()
+        .map(|pl| {
+            let mut t = toml::Table::new();
+            t.insert("Ref Id".into(), Value::Integer(i64::from(pl.ref_id)));
+            t.insert("Image Id".into(), Value::Integer(i64::from(pl.image_id)));
+            t.insert("Placement Id".into(), Value::Integer(i64::from(pl.placement_id)));
+            t.insert("Image Seq".into(), Value::Integer(pl.image_seq as i64));
+            t.insert("Z".into(), Value::Integer(i64::from(pl.z_index)));
+            t.insert(
+                "Pixel Offset".into(),
+                Value::Array(vec![Value::Integer(i64::from(pl.pixel_offset.0)), Value::Integer(i64::from(pl.pixel_offset.1))]),
+            );
+            t.insert("Clamped".into(), Value::Boolean(pl.clamped_at_put));
+            t.insert(
+                "Source".into(),
+                Value::Array(vec![
+                    Value::Integer(i64::from(pl.source_rect.0)),
+                    Value::Integer(i64::from(pl.source_rect.1)),
+                    Value::Integer(i64::from(pl.source_rect.2)),
+                    Value::Integer(i64::from(pl.source_rect.3)),
+                ]),
+            );
+            if let Some(c) = pl.columns {
+                t.insert("Cols".into(), Value::Integer(i64::from(c)));
+            }
+            if let Some(r) = pl.rows {
+                t.insert("Rows".into(), Value::Integer(i64::from(r)));
+            }
+            t.insert(
+                "Covered".into(),
+                Value::Array(vec![Value::Integer(i64::from(pl.covered_cols)), Value::Integer(i64::from(pl.covered_rows))]),
+            );
+            t.insert(
+                "Cursor At Put".into(),
+                Value::Array(vec![Value::Integer(pl.cursor_at_put.0), Value::Integer(i64::from(pl.cursor_at_put.1))]),
+            );
+            match pl.origin {
+                crate::kitty::PlacementOrigin::Absolute { abs_line, col } => {
+                    t.insert("Origin".into(), Value::String("abs".into()));
+                    t.insert("Abs Line".into(), Value::Integer(abs_line));
+                    t.insert("Col".into(), Value::Integer(i64::from(col)));
+                }
+                crate::kitty::PlacementOrigin::Relative { parent_ref_id, dx, dy } => {
+                    t.insert("Origin".into(), Value::String("rel".into()));
+                    t.insert("Parent Ref Id".into(), Value::Integer(i64::from(parent_ref_id)));
+                    t.insert("Dx".into(), Value::Integer(i64::from(dx)));
+                    t.insert("Dy".into(), Value::Integer(i64::from(dy)));
+                }
+            }
+            t.insert("Rows Clipped Top".into(), Value::Integer(pl.rows_clipped_at_region_top as i64));
+            if let Some(vis) = &pl.visible_rows {
+                t.insert(
+                    "Visible Rows".into(),
+                    Value::Array(vec![Value::Integer(vis.start as i64), Value::Integer(vis.end as i64)]),
+                );
+            }
+            t.insert("Alt Screen".into(), Value::Boolean(pl.alt_screen));
+            t.insert("Alt Epoch".into(), Value::Integer(pl.alt_epoch as i64));
+            t.insert("In Primary History".into(), Value::Boolean(pl.in_primary_history));
+            Value::Table(t)
+        })
+        .collect();
+    let virtuals: Vec<Value> = store
+        .virtual_placements
+        .iter()
+        .map(|vp| {
+            let mut t = toml::Table::new();
+            t.insert("Ref Id".into(), Value::Integer(i64::from(vp.ref_id)));
+            t.insert("Image Id".into(), Value::Integer(i64::from(vp.image_id)));
+            t.insert("Placement Id".into(), Value::Integer(i64::from(vp.placement_id)));
+            t.insert(
+                "Source".into(),
+                Value::Array(vec![
+                    Value::Integer(i64::from(vp.source.0)),
+                    Value::Integer(i64::from(vp.source.1)),
+                    Value::Integer(i64::from(vp.source.2)),
+                    Value::Integer(i64::from(vp.source.3)),
+                ]),
+            );
+            t.insert("Cols".into(), Value::Integer(vp.cols as i64));
+            t.insert("Rows".into(), Value::Integer(vp.rows as i64));
+            if let Some(c) = vp.columns_req {
+                t.insert("Cols Req".into(), Value::Integer(i64::from(c)));
+            }
+            if let Some(r) = vp.rows_req {
+                t.insert("Rows Req".into(), Value::Integer(i64::from(r)));
+            }
+            t.insert("Z".into(), Value::Integer(i64::from(vp.z_index)));
+            Value::Table(t)
+        })
+        .collect();
+    let mut t = toml::Table::new();
+    t.insert("Images".into(), Value::Array(images));
+    t.insert("Direct Placements".into(), Value::Array(direct));
+    t.insert("Virtual Placements".into(), Value::Array(virtuals));
+    t.insert("Next Id".into(), Value::Integer(i64::from(store.next_id)));
+    t.insert("Next Ref Id".into(), Value::Integer(i64::from(store.next_ref_id)));
+    t.insert("Next Seq".into(), Value::Integer(store.next_seq as i64));
+    t
+}
+
+fn decode_saved_store(v: &Value) -> Option<crate::kitty::SavedStore> {
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).ok();
+    let u32_of = |v: &Value| u32::try_from(v.as_integer()?).ok();
+    let usize_of = |v: &Value| usize::try_from(v.as_integer()?).ok();
+    let i32_of = |v: &Value| i32::try_from(v.as_integer()?).ok();
+    let u64_of = |v: &Value| u64::try_from(v.as_integer()?).ok();
+
+    let mut images = Vec::new();
+    for entry in v.get("Images").and_then(Value::as_array)? {
+        let id = entry.get("Id").and_then(u32_of)?;
+        let number = entry.get("Number").and_then(u32_of);
+        let seq = entry.get("Seq").and_then(u64_of).unwrap_or(0);
+        let idless = entry.get("Idless").and_then(Value::as_bool).unwrap_or(false);
+        let width = entry.get("Width").and_then(u32_of)?;
+        let height = entry.get("Height").and_then(u32_of)?;
+        let (pixels_zlib, indexed) = if let Some(s) = entry.get("Indexed").and_then(Value::as_str) {
+            let Some(z) = b64(s) else { continue };
+            let has_alpha = entry.get("Has Alpha").and_then(Value::as_bool).unwrap_or(false);
+            (Vec::new(), Some((z, has_alpha)))
+        } else if let Some(s) = entry.get("Pixels").and_then(Value::as_str) {
+            let Some(z) = b64(s) else { continue };
+            (z, None)
+        } else {
+            continue;
+        };
+        images.push(crate::kitty::SavedImage { id, number, seq, idless, width, height, pixels_zlib, indexed });
+    }
+
+    let mut direct_placements = Vec::new();
+    if let Some(arr) = v.get("Direct Placements").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(ref_id) = entry.get("Ref Id").and_then(u32_of) else { continue };
+            let Some(image_id) = entry.get("Image Id").and_then(u32_of) else { continue };
+            let placement_id = entry.get("Placement Id").and_then(u32_of).unwrap_or(0);
+            let image_seq = entry.get("Image Seq").and_then(u64_of).unwrap_or(0);
+            let z_index = entry.get("Z").and_then(i32_of).unwrap_or(0);
+            let po = entry.get("Pixel Offset").and_then(Value::as_array);
+            let pixel_offset = match po.and_then(|a| Some((a.first().and_then(u32_of)?, a.get(1).and_then(u32_of)?))) {
+                Some(p) => p,
+                None => (0, 0),
+            };
+            let clamped_at_put = entry.get("Clamped").and_then(Value::as_bool).unwrap_or(true);
+            let Some(src) = entry.get("Source").and_then(Value::as_array) else { continue };
+            let Some(source_rect) = (|| {
+                Some((
+                    src.first().and_then(u32_of)?,
+                    src.get(1).and_then(u32_of)?,
+                    src.get(2).and_then(u32_of)?,
+                    src.get(3).and_then(u32_of)?,
+                ))
+            })() else {
+                continue;
+            };
+            let columns = entry.get("Cols").and_then(u32_of);
+            let rows = entry.get("Rows").and_then(u32_of);
+            let cov = entry.get("Covered").and_then(Value::as_array);
+            let (covered_cols, covered_rows) = cov
+                .and_then(|a| Some((a.first().and_then(u32_of)?, a.get(1).and_then(u32_of)?)))
+                .unwrap_or((1, 1));
+            let cur = entry.get("Cursor At Put").and_then(Value::as_array);
+            let cursor_at_put = cur
+                .and_then(|a| Some((a.first().and_then(Value::as_integer)?, a.get(1).and_then(i32_of)?)))
+                .unwrap_or((0, 0));
+            let origin = match entry.get("Origin").and_then(Value::as_str)? {
+                "abs" => crate::kitty::PlacementOrigin::Absolute {
+                    abs_line: entry.get("Abs Line").and_then(Value::as_integer)?,
+                    col: entry.get("Col").and_then(i32_of)?,
+                },
+                "rel" => crate::kitty::PlacementOrigin::Relative {
+                    parent_ref_id: entry.get("Parent Ref Id").and_then(u32_of)?,
+                    dx: entry.get("Dx").and_then(i32_of).unwrap_or(0),
+                    dy: entry.get("Dy").and_then(i32_of).unwrap_or(0),
+                },
+                _ => continue,
+            };
+            let rows_clipped_at_region_top = entry.get("Rows Clipped Top").and_then(usize_of).unwrap_or(0);
+            let visible_rows = entry
+                .get("Visible Rows")
+                .and_then(Value::as_array)
+                .and_then(|a| Some(a.first().and_then(usize_of)?..a.get(1).and_then(usize_of)?));
+            let alt_screen = entry.get("Alt Screen").and_then(Value::as_bool).unwrap_or(false);
+            let alt_epoch = entry.get("Alt Epoch").and_then(u64_of).unwrap_or(0);
+            let in_primary_history = entry.get("In Primary History").and_then(Value::as_bool).unwrap_or(false);
+            direct_placements.push(crate::kitty::DirectPlacement {
+                ref_id,
+                image_id,
+                placement_id,
+                image_seq,
+                z_index,
+                pixel_offset,
+                clamped_at_put,
+                source_rect,
+                columns,
+                rows,
+                covered_cols,
+                covered_rows,
+                cursor_at_put,
+                origin,
+                rows_clipped_at_region_top,
+                visible_rows,
+                alt_screen,
+                alt_epoch,
+                in_primary_history,
+            });
+        }
+    }
+
+    let mut virtual_placements = Vec::new();
+    if let Some(arr) = v.get("Virtual Placements").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(ref_id) = entry.get("Ref Id").and_then(u32_of) else { continue };
+            let Some(image_id) = entry.get("Image Id").and_then(u32_of) else { continue };
+            let placement_id = entry.get("Placement Id").and_then(u32_of).unwrap_or(0);
+            let Some(src) = entry.get("Source").and_then(Value::as_array) else { continue };
+            let Some(source) = (|| {
+                Some((
+                    src.first().and_then(u32_of)?,
+                    src.get(1).and_then(u32_of)?,
+                    src.get(2).and_then(u32_of)?,
+                    src.get(3).and_then(u32_of)?,
+                ))
+            })() else {
+                continue;
+            };
+            let cols = entry.get("Cols").and_then(usize_of).unwrap_or(1);
+            let rows = entry.get("Rows").and_then(usize_of).unwrap_or(1);
+            let columns_req = entry.get("Cols Req").and_then(u32_of);
+            let rows_req = entry.get("Rows Req").and_then(u32_of);
+            let z_index = entry.get("Z").and_then(i32_of).unwrap_or(0);
+            virtual_placements.push(crate::kitty::VirtualPlacement {
+                ref_id,
+                image_id,
+                placement_id,
+                source,
+                cols,
+                rows,
+                columns_req,
+                rows_req,
+                z_index,
+            });
+        }
+    }
+
+    Some(crate::kitty::SavedStore {
+        images,
+        direct_placements,
+        virtual_placements,
+        next_id: v.get("Next Id").and_then(u32_of).unwrap_or(1 << 31),
+        next_ref_id: v.get("Next Ref Id").and_then(u32_of).unwrap_or(0),
+        next_seq: v.get("Next Seq").and_then(u64_of).unwrap_or(0),
+    })
+}
+
+/// Saves both screens' kitty graphics images and placements into `session`.
+pub fn save_kitty(
+    session: &mut toml::Table,
+    primary: &crate::kitty::Kitty,
+    alternate: &crate::kitty::Kitty,
+    line_offset: i64,
+    keeps_unplaced_with_ids: bool,
+) {
+    let p = primary.encode_store(line_offset, keeps_unplaced_with_ids);
+    let a = alternate.encode_store(line_offset, keeps_unplaced_with_ids);
+    if p.is_none() && a.is_none() {
+        return;
+    }
+    let mut t = toml::Table::new();
+    if let Some(p) = p {
+        t.insert("Primary".into(), Value::Table(encode_saved_store(&p)));
+    }
+    if let Some(a) = a {
+        t.insert("Alternate".into(), Value::Table(encode_saved_store(&a)));
+    }
+    session.insert(KITTY_GRAPHICS_KEY.into(), Value::Table(t));
+}
+
+/// Loads saved kitty graphics from `session` if present.
+pub fn load_kitty(session: &Value) -> Option<crate::kitty::SavedGraphics> {
+    let v = session.get(KITTY_GRAPHICS_KEY)?;
+    let primary = v.get("Primary").and_then(decode_saved_store);
+    let alternate = v.get("Alternate").and_then(decode_saved_store);
+    if primary.is_none() && alternate.is_none() {
+        return None;
+    }
+    Some(crate::kitty::SavedGraphics { primary, alternate })
+}
+
 /// The banner's (background, text) grays from the profile's background: iTerm2's system
 /// message colors, lighter on a dark background and darker on a light one.
 pub fn banner_grays(bg: Rgb) -> (u8, u8) {
@@ -857,5 +1176,67 @@ mod tests {
         assert!(!expired.is_snoozed(2, 201));
         assert!(expired.restore_from_arrangement(1, 101, indef_val, t0 + Duration::from_secs(3600), w0 + Duration::from_secs(3600)));
         assert!(expired.is_snoozed(1, 101));
+    }
+
+    #[test]
+    fn kitty_images_restore_with_session() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| Engine::encode(&base64::engine::general_purpose::STANDARD, b);
+        let draw_over = |sc: &crate::screen::Screen| {
+            let mut f = crate::scene::Frame::default();
+            let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 160.0 };
+            let look = crate::cursor_look::CursorLook::shown(false);
+            crate::scene::pane_with(&mut f, sc, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+            f.images_over
+        };
+
+        let mut s = crate::screen::Screen::new(20, 8);
+        s.set_cell_px(10, 20);
+        let px_main = [10u8, 20, 30, 255].repeat(10 * 20);
+        let px_child = [40u8, 50, 60, 255].repeat(10 * 20);
+        let px_idless = [70u8, 80, 90, 255].repeat(10 * 20);
+        s.feed(b"row0\r\nrow1\r\n");
+        s.feed(format!("\x1b_Ga=T,f=32,s=10,v=20,i=1,p=1,C=1,q=2;{}\x1b\\", b64(&px_main)).as_bytes());
+        s.feed(format!("\x1b_Ga=T,f=32,s=10,v=20,i=3,p=1,P=1,Q=1,H=2,V=1,z=1,q=2;{}\x1b\\", b64(&px_child)).as_bytes());
+        // Indexed f=8 image and idless image and unplaced image i=7.
+        s.feed(b"\x1b[5;1H");
+        s.feed(format!("\x1b_Ga=T,f=8,s=2,v=2,i=2,C=1,q=2;{}\x1b\\", b64(&[1, 2, 3, 4])).as_bytes());
+        s.feed(b"\x1b[6;1H");
+        s.feed(format!("\x1b_Ga=T,f=32,s=10,v=20,C=1,q=2;{}\x1b\\", b64(&px_idless)).as_bytes());
+        s.feed(format!("\x1b_Ga=t,f=32,s=10,v=20,i=7,q=2;{}\x1b\\", b64(&px_main)).as_bytes());
+
+        let before = draw_over(&s);
+        assert_eq!(before.len(), 4);
+
+        let (text, cursor) = crate::styled_copy::sgr_restorable(&s);
+        let mut session = toml::Table::new();
+        save_kitty(&mut session, &s.kitty, &s.alt_kitty, s.term().primary_grid().dropped() as i64, true);
+        assert!(session.contains_key(KITTY_GRAPHICS_KEY));
+
+        let state = State {
+            host: None,
+            undo_archives: Vec::new(),
+            windows: vec![Value::Table([("Session".into(), Value::Table(session))].into_iter().collect())],
+        };
+        let back = decode(&encode(&state).unwrap()).unwrap();
+        let loaded = load_kitty(&back.windows[0]["Session"]).expect("saved kitty graphics must decode");
+
+        let mut restored = crate::screen::Screen::new(20, 8);
+        restored.set_cell_px(10, 20);
+        restored.stage_kitty(Some(loaded));
+        restored.feed_restored_sized(&text, Some(cursor), None, Some((20, 8)));
+
+        let after = draw_over(&restored);
+        assert_eq!(after.len(), 4, "all 4 placements must restore");
+        for (a, b) in after.iter().zip(before.iter()) {
+            assert_eq!(a.rect, b.rect);
+            assert_eq!(a.pixels.as_slice(), b.pixels.as_slice());
+        }
+        // Unplaced i=7 survives when keeps_unplaced_with_ids = true.
+        assert_eq!(String::from_utf8(restored.feed(b"\x1b_Ga=p,i=7,C=1;\x1b\\")).unwrap(), "\x1b_Gi=7;OK\x1b\\");
+        // Relative child follows parent if parent is moved.
+        restored.feed(b"\x1b[1;1H\x1b_Ga=p,i=1,p=1,C=1,q=2;\x1b\\");
+        let moved = draw_over(&restored);
+        assert!(moved.iter().any(|q| q.pixels[0] == 40 && q.rect.x == 20.0 && q.rect.y == 20.0));
     }
 }

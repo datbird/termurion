@@ -534,6 +534,7 @@ impl Screen {
                 grid.cursor.point,
             )
         };
+        let old_abs_base = self.abs_base();
         let requested_line = line.max(top);
 
         let row_wrapped = |grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>, r: i32| {
@@ -659,6 +660,7 @@ impl Screen {
             r.output_abs = Some(abs + delta);
         }
 
+        self.kitty_clear_from(old_abs_base + i64::from(line));
         self.prune_marks();
         self.composer_rows_moved();
     }
@@ -1351,7 +1353,7 @@ impl Screen {
             return;
         }
         self.bump_ticks();
-        self.term.scroll_screen_into_history();
+        self.kitty_cursor_above_output();
     }
 
     /// The output of the last finished command (Select Output of Last Command), or of the

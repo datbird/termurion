@@ -319,8 +319,18 @@ pub struct Screen {
     /// How many inline files have waited: each one's number, so a late answer to a dropped
     /// one never answers the next.
     pub(crate) inline_holds: u64,
-    /// Kitty graphics images and transfers.
+    /// Kitty graphics images and transfers (primary screen).
     pub kitty: crate::kitty::Kitty,
+    /// Kitty graphics images and placements for the alternate screen and alternate history.
+    pub alt_kitty: crate::kitty::Kitty,
+    /// Tokens for kitty placements held inside folded blocks, by fold id.
+    pub(crate) fold_kitty: std::collections::HashMap<u32, (Option<u64>, Option<u64>)>,
+    /// Tokens for kitty placements held inside collapsed portholes, by porthole id.
+    pub(crate) porthole_kitty: std::collections::HashMap<u32, (Option<u64>, Option<u64>)>,
+    /// Kitty state staged during session restore, applied after `feed_restored`.
+    pub(crate) staged_kitty: Option<crate::kitty::SavedGraphics>,
+    /// Held kitty tokens from the most recent `splice_rows_inner`.
+    pub(crate) last_splice_kitty: Option<(Option<u64>, Option<u64>)>,
     /// Answers the terminal owes the program (kitty graphics), sent with `feed`'s reply.
     pub replies: Vec<u8>,
     /// Caps on what output may make Termurion keep.
@@ -990,6 +1000,11 @@ impl Screen {
             held_output: Vec::new(),
             inline_holds: 0,
             kitty: crate::kitty::Kitty::default(),
+            alt_kitty: crate::kitty::Kitty::default(),
+            fold_kitty: std::collections::HashMap::new(),
+            porthole_kitty: std::collections::HashMap::new(),
+            staged_kitty: None,
+            last_splice_kitty: None,
             replies: Vec::new(),
             limits: Limits::default(),
             notes: crate::annotations::Notes::default(),
@@ -1348,7 +1363,12 @@ impl Screen {
         // same or its prompt sits on another row than the one ConPTY addresses.
         self.term.set_grow_keeps_rows(self.pty_backed);
         self.cut_bar_tail(cols);
+        let alt_before = self.alt_screen();
+        let old_cols = self.term.columns();
+        let old_abs_base = self.abs_base();
         self.term.resize(GridSize { cols, rows });
+        let new_abs_base = self.abs_base();
+        self.kitty_resize(alt_before, old_cols, cols, old_abs_base, new_abs_base);
         self.shift_unanchored_prompt_range(unanchored_prompt_cursor_y);
         self.note_own_vars();
         self.restore_fit_after_resize(cols, rows);
@@ -1804,7 +1824,14 @@ impl Screen {
     }
 
     pub fn set_cell_px(&mut self, w: u16, h: u16) {
-        self.cell_px = (w, h);
+        if self.cell_px != (w, h) {
+            self.cell_px = (w, h);
+            if w > 0 && h > 0 {
+                self.kitty.recompute_cell_px((w, h));
+                self.alt_kitty.recompute_cell_px((w, h));
+                self.bump_ticks();
+            }
+        }
     }
 
     /// Set Title (a trigger), or a title another session of the window set: the session's
@@ -2854,17 +2881,33 @@ impl Screen {
     /// Replaces the main screen's rows `first..=last` (grid lines) with `with`, returning
     /// the removed rows, top first. Rows above slide down when fewer come back.
     pub fn splice_rows(&mut self, first: i32, last: i32, with: Vec<Row<Cell>>) -> Vec<Row<Cell>> {
+        self.splice_rows_inner(first, last, with, false).0
+    }
+
+    pub(crate) fn splice_rows_inner(&mut self, first: i32, last: i32, with: Vec<Row<Cell>>, hold: bool) -> (Vec<Row<Cell>>, i64) {
         // Edits go to the main screen, whose rows a full-screen app's screen hides.
         if self.alt_screen() {
-            return Vec::new();
+            self.last_splice_kitty = None;
+            return (Vec::new(), 0);
         }
         self.bump_ticks();
         self.clear_selection();
-        let removed = self.edit_primary_grid().splice(Line(first), Line(last), with);
+        let (abs_base_before, lines, history_before) = {
+            let g = self.term.primary_grid();
+            (g.dropped() as i64 + g.history_size() as i64, g.screen_lines() as i64, g.history_size() as i64)
+        };
+        let (removed, added) = self.edit_primary_grid().splice_counted(Line(first), Line(last), with);
+        let taken = removed.len() as i64;
+        let first_clamped = (first as i64).clamp(-history_before, lines - 1);
+        let start_abs = abs_base_before + first_clamped;
+        let end_abs = start_abs + taken;
+        let pad = (lines - (history_before + lines - taken + added as i64)).max(0);
+        let held = self.kitty_splice_rows(start_abs, end_abs, added as i64, pad, hold);
+        self.last_splice_kitty = if hold && (held.0.is_some() || held.1.is_some()) { Some(held) } else { None };
         // Rows moved: triggers go on from the cursor.
         self.triggers_from_cursor();
         self.composer_rows_moved();
-        removed
+        (removed, start_abs + pad)
     }
 
     /// Rows holding `lines` as plain text; a line longer than the width wraps onto more rows.
@@ -2936,7 +2979,10 @@ impl Screen {
         self.next_fold += 1;
         let id = self.next_fold;
         row.set_fold(id);
-        let removed = self.splice_rows(first, last, vec![row]);
+        let (removed, _) = self.splice_rows_inner(first, last, vec![row], true);
+        if let Some(held) = self.last_splice_kitty.take() {
+            self.fold_kitty.insert(id, held);
+        }
         self.folds.insert(id, removed);
         Some(id)
     }
@@ -2956,7 +3002,10 @@ impl Screen {
             last += 1;
         }
         let Some(rows) = self.folds.remove(&id) else { return false };
-        self.splice_rows(line, last, rows);
+        let (_, at_line) = self.splice_rows_inner(line, last, rows, false);
+        if let Some(held) = self.fold_kitty.remove(&id) {
+            self.kitty_restore_held(held, at_line);
+        }
         true
     }
 
@@ -2984,6 +3033,12 @@ impl Screen {
             notes.insert(row.note());
         }
         self.folds.retain(|id, _| folds.contains(id));
+        let gone_fold_kitty: Vec<u32> = self.fold_kitty.keys().copied().filter(|id| !folds.contains(id)).collect();
+        for id in gone_fold_kitty {
+            if let Some(held) = self.fold_kitty.remove(&id) {
+                self.kitty_release_held(held);
+            }
+        }
         self.notes.by_id.retain(|_, n| notes.contains(&n.row_key));
         self.prune_portholes();
         self.prune_images();
@@ -3056,6 +3111,7 @@ impl Screen {
         self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
         self.term.bidi_enabled = self.bidi_rules.enabled;
         self.parser.advance(&mut self.term, bytes);
+        self.apply_kitty_ops();
         self.recolor_indexed_kitty();
         if self.term.kitty_whole_replaces != self.kitty_replaces_seen {
             self.kitty_replaces_seen = self.term.kitty_whole_replaces;
@@ -3132,7 +3188,14 @@ impl Screen {
         // Now and then, forget folds and notes whose rows scrolled out of the buffer.
         self.feeds = self.feeds.wrapping_add(1);
         self.fed = true;
-        if self.feeds.is_multiple_of(256) && (!self.folds.is_empty() || !self.notes.by_id.is_empty() || !self.images.by_id.is_empty() || !self.kitty.direct_placements.is_empty() || !self.portholes.is_empty()) {
+        if self.feeds.is_multiple_of(256)
+            && (!self.folds.is_empty()
+                || !self.notes.by_id.is_empty()
+                || !self.images.by_id.is_empty()
+                || !self.kitty.direct_placements.is_empty()
+                || !self.alt_kitty.direct_placements.is_empty()
+                || !self.portholes.is_empty())
+        {
             self.prune_tags();
         }
         self.sync_selection();
@@ -3420,6 +3483,12 @@ impl Screen {
             self.term.goto(0, cursor.column.0);
         }
         self.term.clear_screen(ClearMode::Saved);
+        self.apply_kitty_ops();
+        if !scrollback_only {
+            let row1 = self.abs_base() + 1;
+            self.active_kitty_mut().remove_placements_ending_at_or_below(row1);
+            self.sync_kitty_term_flags();
+        }
         self.history_clears_seen = self.term.history_clears;
         self.on_scrollback_cleared();
         self.sync_selection();
@@ -3481,6 +3550,8 @@ impl Screen {
         self.dnd = Default::default();
         self.kitty.pending = None;
         self.kitty.refused_frame = None;
+        self.alt_kitty.pending = None;
+        self.alt_kitty.refused_frame = None;
         let had_status = !self.tab_status.is_empty() || self.tab_status.expires_on.is_some();
         self.tab_status_ctl.program_did_exit(&mut self.tab_status);
         self.agent_overlay.reset();

@@ -167,6 +167,8 @@ impl App {
             Contents::Styled(_) | Contents::Archive => {
                 let n = if let Contents::Styled(n) = contents { n } else { ARCHIVE_LINES };
                 let (text, (row, col)) = crate::styled_copy::sgr_restorable(&s);
+                let capped = crate::restore_state::cap_lines(&text, n);
+                let skipped_lines = text[..text.len() - capped.len()].bytes().filter(|&b| b == b'\n').count() as i64;
                 if let Some(t) = v.as_table_mut() {
                     let mut c = toml::Table::new();
                     c.insert("Row".into(), Value::Integer(row as i64));
@@ -181,8 +183,11 @@ impl App {
                     {
                         t.insert(arrangement::SCROLL_REGION_KEY.into(), r);
                     }
+                    let line_offset = term.primary_grid().dropped() as i64 + skipped_lines;
+                    let keeps_unplaced = contents.restoring() && self.globals.bool("RunJobsInServers");
+                    crate::restore_state::save_kitty(t, &s.kitty, &s.alt_kitty, line_offset, keeps_unplaced);
                 }
-                Some((arrangement::STYLED_KEY, crate::restore_state::cap_lines(&text, n).to_string()))
+                Some((arrangement::STYLED_KEY, capped.to_string()))
             }
             Contents::KeysOnly => None,
         };
@@ -958,12 +963,14 @@ impl App {
                         }
                         if archive {
                             // The saved text, then the banner, whatever the text holds (`MS:6580-6581`).
+                            p.screen().stage_kitty(crate::restore_state::load_kitty(&session));
                             let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
                             let text = crate::restore_state::cap_lines(arrangement::styled_contents(&session).unwrap_or(""), crate::archive::MAX_TEXT_LINES);
                             p.screen().feed_restored_sized(text, arrangement::saved_cursor(&session), Some((crate::archive::RESTORED_BANNER, grays)), arrangement::saved_grid(&session));
                         } else if let Some(text) = arrangement::styled_contents(&session) {
                             // Session restoration: styled text, then the banner when no job came back.
                             let banner = session.get(arrangement::BANNER_KEY).and_then(|b| b.as_str());
+                            p.screen().stage_kitty(crate::restore_state::load_kitty(&session));
                             p.screen().stage_captured(crate::restore_state::load_captured(&session));
                             let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
                             p.screen().feed_restored_sized(text, arrangement::saved_cursor(&session), banner.map(|b| (b, grays)), arrangement::saved_grid(&session));

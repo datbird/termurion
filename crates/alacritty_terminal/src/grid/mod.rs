@@ -378,6 +378,16 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
+        self.clear_viewport_min_rows(0);
+    }
+
+    /// Termurion patch: `clear_viewport` scrolling at least `min_rows` (up to `self.lines`) so
+    /// direct kitty placements on otherwise blank rows move into history with their rows.
+    pub fn clear_viewport_min_rows<D>(&mut self, min_rows: usize)
+    where
+        T: ResetDiscriminant<D>,
+        D: PartialEq,
+    {
         // Determine how many lines to scroll up by.
         let end = Point::new(Line(self.lines as i32 - 1), Column(self.columns()));
         let mut iter = self.iter_from(end);
@@ -391,6 +401,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 break;
             }
         }
+        positions = positions.max(min_rows.min(self.lines));
         let region = Line(0)..Line(self.lines as i32);
 
         // Clear the viewport.

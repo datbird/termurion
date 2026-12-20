@@ -138,6 +138,11 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
     /// come back, and up into history when more come back; a cursor below the range keeps
     /// its row, and one above it moves with its row.
     pub fn splice(&mut self, first: Line, last: Line, with: Vec<Row<T>>) -> Vec<Row<T>> {
+        self.splice_counted(first, last, with).0
+    }
+
+    /// Termurion patch: `splice` returning `(removed_rows, added_fitted_row_count)`.
+    pub fn splice_counted(&mut self, first: Line, last: Line, with: Vec<Row<T>>) -> (Vec<Row<T>>, usize) {
         let (lines, columns) = (self.lines, self.columns);
         // Raw storage is bottom first: the bottom screen row is index 0.
         let mut rows = self.raw.take_all();
@@ -187,7 +192,7 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
         rows.truncate(self.max_scroll_limit + lines);
         self.raw.replace_inner(rows);
         self.display_offset = min(self.display_offset, self.history_size());
-        removed
+        (removed, added)
     }
 
     /// Grow number of columns in each row, reflowing if necessary.
