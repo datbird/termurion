@@ -59,15 +59,10 @@ pub fn visible(llm_allowed: bool) -> Vec<Tip> {
     all().iter().filter(|t| llm_allowed || !crate::ai_gate::AI_TIP_KEYS.contains(&t.key.as_str())).cloned().collect()
 }
 
-/// The last of `keys` (sorted) that sorts before `key`; `key` need not be one of them, as an AI tip
+/// `tipKeyBefore:` (`:207-214`): the last of `keys` (sorted) that sorts before `key`; `key` need not be one of them, as an AI tip
 /// can be showing when the setting turns off.
 pub fn key_before(key: &str, keys: &[String]) -> Option<String> {
     keys.iter().rev().find(|k| k.as_str() < key).cloned()
-}
-
-/// The last of `seen` that is one of `available`: any tip that may show beats showing none.
-pub fn last_seen_key(seen: &[String], available: &[String]) -> Option<String> {
-    seen.iter().rev().find(|k| available.contains(k)).cloned()
 }
 
 /// `tipKeyAfter:respectUnshowable:` (`iTermTipController.m:188-205`): the first tip, in key order,
@@ -77,14 +72,6 @@ pub fn next_key(all: &[Tip], after: Option<&str>, unshowable: &[String]) -> Opti
         .filter(|t| !unshowable.contains(&t.key))
         .find(|t| after.is_none_or(|a| t.key.as_bytes() > a.as_bytes()))
         .map(|t| t.key.clone())
-}
-
-/// `tipKeyBefore:` (`:207-214`): the tip before `of`, None for the first or an unknown key.
-pub fn prev_key(all: &[Tip], of: &str) -> Option<String> {
-    match all.iter().position(|t| t.key == of) {
-        Some(i) if i > 0 => Some(all[i - 1].key.clone()),
-        _ => None,
-    }
 }
 
 /// The tip the menu item shows (`showTip`, `:162-176`): the last one seen, else the first unseen.
@@ -295,9 +282,11 @@ mod tests {
         assert_eq!(next_key(&all, None, &keys(&["a"])).as_deref(), Some("b"));
         assert_eq!(next_key(&all, Some("c"), &[]), None);
         assert_eq!(next_key(&all, None, &keys(&["a", "b", "c"])), None);
-        assert_eq!(prev_key(&all, "b").as_deref(), Some("a"));
-        assert_eq!(prev_key(&all, "a"), None);
-        assert_eq!(prev_key(&all, "zzz"), None);
+        let ks = keys(&["a", "b", "c"]);
+        assert_eq!(key_before("b", &ks).as_deref(), Some("a"));
+        assert_eq!(key_before("a", &ks), None);
+        // A key the list lacks (an AI tip showing when the setting turned off) still has a place.
+        assert_eq!(key_before("zzz", &ks).as_deref(), Some("c"));
         assert_eq!(menu_key(&all, &[]).as_deref(), Some("a"));
         assert_eq!(menu_key(&all, &keys(&["b", "a"])).as_deref(), Some("a"));
         // A seen key the data no longer has is not shown.
@@ -551,7 +540,8 @@ mod tests {
         // A tip showing when the setting turned off still has a place: the one before it.
         let keys: Vec<String> = off.iter().map(|t| t.key.clone()).collect();
         assert!(key_before("0086", &keys).unwrap() < "0086".to_string());
-        assert_eq!(last_seen_key(&["0003".to_string(), "0086".to_string()], &keys).as_deref(), Some("0003"));
-        assert_eq!(last_seen_key(&["0086".to_string()], &keys), None);
+        // The menu item shows the last seen tip that may show, else the first.
+        assert_eq!(menu_key(&off, &["0003".to_string(), "0086".to_string()]).as_deref(), Some("0003"));
+        assert_ne!(menu_key(&off, &["0086".to_string()]).as_deref(), Some("0086"));
     }
 }

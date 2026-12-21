@@ -187,21 +187,36 @@ impl App {
         if self.llm_seen.is_none() {
             return;
         }
-        let Some(change) = crate::ai_gate::llm_change(self.llm_seen, crate::ai_gate::llm_allowed(&self.globals)) else {
-            return;
-        };
-        self.llm_seen = Some(change == crate::ai_gate::LlmChange::Show);
-        if change.closes_chats() && self.chat_window.is_some() {
-            self.close_chat_window();
-        }
-        if change.withdraws_offers() {
-            for bars in self.bars.values_mut() {
-                bars.retain(|b| b.id != crate::claude_code::WATCHER_BAR);
+        let now = crate::ai_gate::llm_allowed(&self.globals);
+        if let Some(change) = crate::ai_gate::llm_change(self.llm_seen, now) {
+            self.llm_seen = Some(now);
+            if change.closes_chats() {
+                if self.chat_window.is_some() {
+                    self.close_chat_window();
+                }
+                self.cancel_ai_key_prompts();
+                // Inline chats stop listening and streaming and give the keyboard back; their bindings stay.
+                let panes: Vec<PaneId> = self.inline.keys().copied().collect();
+                for pane in panes {
+                    self.inline_detach(pane);
+                    if let Some(s) = self.inline.get_mut(&pane) {
+                        s.keys = false;
+                    }
+                }
             }
+            if change.withdraws_offers() {
+                for bars in self.bars.values_mut() {
+                    bars.retain(|b| b.id != crate::claude_code::WATCHER_BAR);
+                }
+            }
+            self.relayout();
+            self.redraw();
         }
-        self.install_menus();
-        self.relayout();
-        self.redraw();
+        // Each window's bar is built for what was allowed then: the current one is rebuilt, and a
+        // parked one when it becomes current.
+        if self.menu_bar.as_ref().is_some_and(|b| b.llm != now) {
+            self.install_menus();
+        }
     }
 
     /// The Explain item follows the selection as it changes (`PTA:172-174`): checked every pass

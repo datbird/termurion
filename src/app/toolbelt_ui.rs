@@ -421,7 +421,11 @@ impl App {
     /// Every tool's name as the Toolbelt menu lists them: the built-in and dynamic tools
     /// sorted by name (`TBV:227-254`).
     fn toolbelt_menu_names(&self) -> Vec<String> {
-        toolbelt::all_tool_names(&toolbelt::dynamic_tools(self.globals.get(toolbelt::DYNAMIC_TOOLS_KEY).as_ref()))
+        let llm = crate::ai_gate::llm_allowed(&self.globals);
+        let mut names = toolbelt::all_tool_names(&toolbelt::dynamic_tools(self.globals.get(toolbelt::DYNAMIC_TOOLS_KEY).as_ref()));
+        // Codecierge is not offered while LLM APIs are disallowed (iTerm2 98339d24f).
+        names.retain(|n| crate::ai_gate::tool_allowed(n, llm));
+        names
     }
 
     /// The tools as check items, sorted by name, checked when configured (`TBV:227-254`).

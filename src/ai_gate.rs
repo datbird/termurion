@@ -391,6 +391,29 @@ mod tests {
         assert_eq!(llm_change(Some(false), true), Some(LlmChange::Show));
         assert!(LlmChange::Hide.closes_chats() && LlmChange::Hide.withdraws_offers());
         assert!(!LlmChange::Show.closes_chats() && !LlmChange::Show.withdraws_offers());
+        // What the app does on Hide (iTerm2 98339d24f): key prompts cancelled, inline chats detached and
+        // off the keyboard, offers withdrawn, each window's own bar rebuilt.
+        let src = include_str!("app/ai_explain_app.rs");
+        let follows = &src[src.find("fn llm_follows").unwrap()..src.find("/// The Explain item follows").unwrap()];
+        for needle in ["close_chat_window()", "cancel_ai_key_prompts()", "inline_detach(pane)", "s.keys = false", "WATCHER_BAR", "b.llm != now", "install_menus()"] {
+            assert!(follows.contains(needle), "llm_follows lacks {needle}");
+        }
+        let app = include_str!("app/ai_app.rs");
+        let cancel = &app[app.find("fn cancel_ai_key_prompts").unwrap()..app.find("fn open_ai_key_window").unwrap()];
+        assert!(cancel.contains("ai_key_window.take()") && cancel.contains("ai_key_asks.pop_front()"));
+        // The Claude health and repair checks wait for LLM APIs too, and Uninstall keeps its enabled state.
+        let cc = include_str!("app/claude_code_app.rs");
+        assert!(cc.contains("!self.claude_health_done && crate::ai_gate::llm_allowed(&self.globals)"));
+        let remote = &cc[cc.find("fn check_remote_claude_jobs").unwrap()..];
+        assert!(remote[..400].contains("llm_allowed"), "the remote checks are gated first");
+        let menu = &cc[cc.find("fn refresh_claude_menu").unwrap()..];
+        assert!(menu[..500].contains("if let Some(item) = item"), "Uninstall follows alone");
+        // Codecierge is left out of View > Toolbelt and the hamburger menu, and browser peers are searched.
+        let belt = include_str!("app/toolbelt_ui.rs");
+        let names = &belt[belt.find("fn toolbelt_menu_names").unwrap()..];
+        assert!(names[..600].contains("tool_allowed"));
+        let find = include_str!("app/browser_find_app.rs");
+        assert!(find.contains("self.global_rows()") && find.contains("fn pane_searchable"));
     }
 
     fn needs(provider: &str, host: &str) -> Check {

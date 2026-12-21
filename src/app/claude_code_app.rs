@@ -172,8 +172,9 @@ impl App {
     pub(super) fn refresh_claude_menu(&mut self) {
         let enabled = cc::menu_enabled(self.claude_known());
         for bar in self.menu_bars_mut() {
-            if let Some(items) = &bar.claude_items {
-                for (item, on) in items.iter().zip(enabled) {
+            // Install and Reinstall are not in the bar while LLM APIs are disallowed; Uninstall still follows.
+            for (item, on) in bar.claude_items.iter().zip(enabled) {
+                if let Some(item) = item {
                     item.set_enabled(on);
                 }
             }
@@ -696,7 +697,7 @@ impl App {
             let offered = self.claude_decide(&claude);
             // The health monitor: once per launch, on the first Claude pane, while the integration
             // is recorded as installed and no other question is up (it waits for the next change).
-            if !self.claude_health_done && self.globals.bool(cc::COMPLETED_KEY) && !self.claude_alert_busy() {
+            if !self.claude_health_done && crate::ai_gate::llm_allowed(&self.globals) && self.globals.bool(cc::COMPLETED_KEY) && !self.claude_alert_busy() {
                 self.claude_health_done = true;
                 if let Ok((_, file)) = self.claude_paths() {
                     let text = cc::read_settings(crate::localfs::judge_io(&file).and_then(|f| crate::localfs::read(&f)), &file).ok().flatten();
@@ -724,6 +725,11 @@ impl App {
     /// Triggers one-time remote Claude hook health + `it2` reachability checks when a remote
     /// framing pane starts running an interactive Claude Code job.
     fn check_remote_claude_jobs(&mut self) {
+        // Nothing about Claude Code is offered or repaired while LLM APIs are disallowed; the check is
+        // not used up, so it runs when they are allowed again (iTerm2 98339d24f).
+        if !crate::ai_gate::llm_allowed(&self.globals) {
+            return;
+        }
         let mut to_check: Vec<(PaneId, String, String, String, Option<String>, Option<u32>)> = Vec::new();
         for (&pane, p) in &self.panes {
             if p.exited.is_some() || p.tmux_io().is_some() {

@@ -163,6 +163,17 @@ impl App {
         self.ai_key_asks.push_back((vendor, then));
     }
 
+    /// Cancels the showing key prompt and every queued one, as a Cancel click does (iTerm2
+    /// `cancelRegistrationSheets`): what asked continues with no key.
+    pub(super) fn cancel_ai_key_prompts(&mut self) {
+        if let Some((_, _, then)) = self.ai_key_window.take() {
+            self.ai_key_given(then, None);
+        }
+        while let Some((_, then)) = self.ai_key_asks.pop_front() {
+            self.ai_key_given(then, None);
+        }
+    }
+
     /// Opens the next queued key prompt when none shows (one at a time).
     pub(super) fn open_ai_key_window(&mut self, event_loop: &ActiveEventLoop) {
         if self.ai_key_window.is_some() || self.ai_key_asks.is_empty() {

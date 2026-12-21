@@ -323,7 +323,7 @@ impl App {
     pub(super) fn browser_global_start(&mut self, query: &str) {
         let generation = self.global_generation;
         let mode = self.global_mode();
-        let panes: Vec<PaneId> = self.all_tab_panes().into_iter().flat_map(|(_, _, p)| p).filter(|p| self.is_browser_pane(*p) && self.client_open(*p)).collect();
+        let panes: Vec<PaneId> = self.global_rows().into_iter().flat_map(|(_, _, p)| p).filter(|p| self.is_browser_pane(*p) && self.client_open(*p)).collect();
         for pane in panes {
             let query = query.to_string();
             self.browser_js_call(
@@ -334,8 +334,8 @@ impl App {
                     if generation != app.global_generation || !global_script_present(&answer) {
                         return;
                     }
-                    // A peer hidden while the probe ran is in no layout: it gets no find state (S4).
-                    if !app.pane_in_a_layout(pane) {
+                    // A pane that left every layout and is no workgroup peer while the probe ran gets no find state.
+                    if !app.pane_searchable(pane) {
                         return;
                     }
                     let Some(bv) = app.browser_views.get_mut(&pane) else { return };
@@ -385,14 +385,19 @@ impl App {
         self.all_tab_panes().iter().any(|(_, _, panes)| panes.contains(&pane))
     }
 
+    /// Whether Find Globally may search `pane`: it is in a layout, or it is a hidden peer of a group.
+    fn pane_searchable(&self, pane: PaneId) -> bool {
+        self.pane_in_a_layout(pane) || self.hidden_peer_panes().iter().any(|(_, _, p)| *p == pane)
+    }
+
     /// A picked browser match: the page shows its global results when the last search was the
     /// bar's, then reveals the match (`FM:438-450`).
     pub(super) fn browser_global_reveal(&mut self, pane: PaneId, identifier: &Value) {
         if !self.is_browser_pane(pane) || !self.client_open(pane) {
             return;
         }
-        // A workgroup peer hidden since the search (13y1 seam S4) is in no layout: it gets no find
-        // state, as `browser_global_start` never searched it.
+        // A workgroup peer hidden since the search (13y1 seam S4) is in no layout: a pick shows it
+        // first (`global_focus_pane`), so one still hidden here gets no find state.
         if !self.pane_in_a_layout(pane) {
             return;
         }
@@ -880,7 +885,7 @@ mod tests {
         let me = prod(include_str!("browser_find_app.rs"));
         let start = between(me, "pub(super) fn browser_global_start", "pub(super) fn browser_global_results");
         let cb = start.find("Box::new(move |app, pane, answer|").expect("the callback");
-        let guard = start[cb..].find("app.pane_in_a_layout(pane)").expect("the callback checks the layout");
+        let guard = start[cb..].find("app.pane_searchable(pane)").expect("the callback checks the pane may be searched");
         assert!(guard < start[cb..].find("global_commands(").unwrap(), "before any find state");
         assert!(start[cb..].find("bv.global_gen = generation").unwrap() > guard, "and before the pane joins the search");
     }
@@ -898,7 +903,7 @@ mod tests {
     fn hidden_peers_get_no_find_state() {
         let me = prod(include_str!("browser_find_app.rs"));
         let start = between(me, "pub(super) fn browser_global_start", "pub(super) fn browser_global_results");
-        assert!(start.contains("self.all_tab_panes()"), "the search reaches the layouts only");
+        assert!(start.contains("self.global_rows()"), "the search reaches the layouts and the hidden peers");
         let reveal = between(me, "pub(super) fn browser_global_reveal", "pub(super) fn browser_find_command");
         let guard = reveal.find("self.pane_in_a_layout(pane)").expect("layout guard");
         assert!(guard < reveal.find("reveal_commands(").unwrap(), "the guard comes before any find state");

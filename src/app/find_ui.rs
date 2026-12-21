@@ -1167,12 +1167,7 @@ impl App {
         // Every window's sessions, window by window. A browser pane has no screen: its
         // page answers below (`browser_global_start`).
         let windows = self.registry.order().len();
-        // Only the shown member of a workgroup peer group is in a tab: the others stand under it.
-        let mut rows = self.all_tab_panes();
-        for (win, n, id) in self.hidden_peer_panes() {
-            rows.push((win, n, vec![id]));
-        }
-        'panes: for (win, n, panes) in rows {
+        'panes: for (win, n, panes) in self.global_rows() {
             for id in panes {
                 if hits.len() > crate::global_find_ui::MAX_HITS {
                     break 'panes;
@@ -1200,6 +1195,18 @@ impl App {
         self.browser_global_start(q);
     }
 
+    /// Every tab's panes with each hidden peer right after the tab that shows its group, the order
+    /// iTerm2 lists them in.
+    pub(super) fn global_rows(&self) -> Vec<(usize, usize, Vec<PaneId>)> {
+        let hidden = self.hidden_peer_panes();
+        let mut rows = Vec::new();
+        for (win, n, panes) in self.all_tab_panes() {
+            rows.push((win, n, panes));
+            rows.extend(hidden.iter().filter(|(w, t, _)| (*w, *t) == (win, n)).map(|(w, t, p)| (*w, *t, vec![*p])));
+        }
+        rows
+    }
+
     /// The workgroup peers no tab shows, each with the window and tab that show its group
     /// (iTerm2 3095d1d69).
     pub(super) fn hidden_peer_panes(&self) -> Vec<(usize, usize, PaneId)> {
@@ -1210,7 +1217,9 @@ impl App {
     /// The row title of pane `pane` in Find Globally, as the terminal rows have it.
     pub(super) fn global_title(&self, pane: PaneId) -> Option<String> {
         let windows = self.registry.order().len();
-        let (win, n, _) = self.all_tab_panes().into_iter().chain(self.hidden_peer_panes().into_iter().map(|(w, n, p)| (w, n, vec![p]))).find(|(_, _, panes)| panes.contains(&pane))?;
+        let in_tabs = self.all_tab_panes().into_iter().find(|(_, _, panes)| panes.contains(&pane));
+        // Hidden peers are looked up only for a pane no tab shows.
+        let (win, n, _) = in_tabs.or_else(|| self.hidden_peer_panes().into_iter().find(|(_, _, p)| *p == pane).map(|(w, n, p)| (w, n, vec![p])))?;
         Some(global_row_title(windows, win, n, self.panes.get(&pane)?.own().title().unwrap_or("Shell")))
     }
 

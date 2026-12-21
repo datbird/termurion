@@ -454,14 +454,12 @@ impl App {
     /// session's own copy is copied as it is, changes included (iTerm2 `SameProfileLaunch`).
     pub(super) fn api_session_copy(&mut self, base: &Start, values: &[(String, Option<toml::Value>)]) -> String {
         let new_guid = match base {
-            Start::SessionCopy(g) => self.store.copy_session(g).unwrap_or_else(|| self.store.divorce(&self.store.default_profile().guid())),
-            Start::Saved(g) => {
-                let shared = self.store.get(g).cloned().unwrap_or_else(|| self.store.default_profile().clone());
-                let copy = crate::session_profile::divorce(&shared, uuid::Uuid::new_v4().to_string().to_uppercase());
-                let new_guid = copy.profile.guid();
-                self.store.sessions.push(copy);
-                new_guid
-            }
+            Start::SessionCopy(g) => self.store.copy_session(g).unwrap_or_else(|| {
+                // The copy went away since the request was read: say so, and start from the default profile.
+                self.banners.set("api", "A session profile copy was gone: the new session uses the default profile.");
+                self.store.divorce(&self.store.default_profile().guid())
+            }),
+            Start::Saved(g) => self.store.divorce(g),
         };
         if !values.is_empty() {
             self.store.set_session(&new_guid, values);
