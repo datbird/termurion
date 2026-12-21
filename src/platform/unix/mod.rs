@@ -28,7 +28,6 @@ pub mod keys;
 pub mod locale;
 pub mod mdns;
 pub mod watch;
-pub mod metrics;
 pub mod gitrun;
 pub mod logout;
 pub mod net;

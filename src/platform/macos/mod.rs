@@ -12,6 +12,7 @@ pub mod keychain;
 pub mod key_claim;
 pub mod keys;
 pub mod mdns;
+pub mod metrics;
 pub mod notify;
 pub mod print;
 pub mod proc_table;
