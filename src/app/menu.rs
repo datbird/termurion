@@ -1430,6 +1430,7 @@ impl App {
             "mergeAllWindows:" if self.layout_allowed(crate::winmodel::LayoutOp::MoveTab) => self.merge_all_windows(),
             "moveTabToNewWindow:" | "moveSelectedTabsToNewWindow:" | "moveSessionToWindow:" | "mergeAllWindows:" => {}
             "arrangeHorizontally:" => self.arrange_windows_horizontally(),
+            "cascadeWindows:" => self.cascade_windows(),
             s if self.broadcast_command(s) => {}
             "togglePinHotkeyWindow:" => {
                 if let Some(g) = self.hotkey.as_ref().map(|h| h.guid.clone()) {

@@ -2398,6 +2398,11 @@ selector = "arrangeHorizontally:"
 identifier = "Arrange Windows Horizontally"
 
 [[item]]
+path = ["Window", "Arrange Windows", "Cascade Windows"]
+selector = "cascadeWindows:"
+identifier = "Cascade Windows"
+
+[[item]]
 path = ["Window", "Arrange Windows", "Arrange Split Panes Evenly"]
 selector = "arrangeSplitPanesEvenly:"
 identifier = "Arrange Split Panes Evenly"

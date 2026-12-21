@@ -66,7 +66,7 @@ pub const DONE: &[&str] = &[
     "disableBroadcasting:", "enableSendInputToAllTabs:", "enableSendInputToAllPanes:", "toggleBroadcastingToCurrentSession:",
     "toggleUseBackgroundPatternIndicator:", "toggleBroadcastSource:",
     "toggleSizeLocked:", "toggleLayoutLocked:", "toggleLocationLocked:", "decreaseHeight:", "increaseHeight:", "decreaseWidth:", "increaseWidth:",
-    "editWindowTitle:", "editTabTitle:", "arrangeHorizontally:", "undoCloseSession:",
+    "editWindowTitle:", "editTabTitle:", "arrangeHorizontally:", "cascadeWindows:", "undoCloseSession:",
     "saveWindowArrangement:", "saveCurrentWindowAsArrangement:", "importWindowArrangement:", "changeProfileInArrangement:",
     "showBookmarkWindow:", "installShellIntegration:", "installPythonRuntime:", "revealScriptsInFinder:", "newPythonScript:", "openREPL:", "importScript:", "exportScript:", "openDependencyEditor:", "openScriptConsole:", "showSuppressedAlerts:", "saveScrollPosition:", "addNamedMark:", "jumpToSavedScrollPosition:", "nextMark:",
     "previousMark:", "clearToLastMark:", "selectOutputOfLastCommand:", "selectCurrentCommand:",
@@ -163,7 +163,7 @@ fn owner(item: &Item) -> u8 {
         || sel("TabGroup") || sel("Group") || sel("moveSession") || sel("movePane") || sel("bury")
         || sel("Hotkey") || sel("Archive") || sel("TabToNewWindow") || sel("Locked") || sel("duplicateWindow")
         || sel("undoClose") || sel("editWindowTitle") || sel("editTabTitle") || sel("Transparency") || sel("FullScreenTabBar")
-        || sel("mergeAll") || sel("arrangeHorizontally") || sel("SizeChanges")
+        || sel("mergeAll") || sel("arrangeHorizontally") || sel("cascadeWindows") || sel("SizeChanges")
     {
         7
     } else if has("Toolbelt") || has("Paste Special") || sel("compose") || sel("Composer") || sel("openQuickly")

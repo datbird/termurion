@@ -210,6 +210,28 @@ pub fn arrange_horizontally(work: Rect, windows: &[Rect]) -> Vec<Rect> {
     out
 }
 
+/// Window > Arrange Windows > Cascade Windows (iTerm2 `WindowCascade.frames`): equally sized
+/// frames, back to front, stepping down and right from the top left of `work`. They take the
+/// size of the last (front) window, shrunk to make room for the steps but not below half the
+/// work area; past that the steps get smaller so a corner of every window stays showing.
+pub fn cascade(work: Rect, windows: &[Rect], step: (f32, f32)) -> Vec<Rect> {
+    let Some(front) = windows.last() else { return Vec::new() };
+    let n = windows.len();
+    let lay = |desired: f32, available: f32, preferred: f32| -> (f32, f32) {
+        let goal = desired.min(available);
+        if n == 1 {
+            return (goal.floor(), 0.0);
+        }
+        let steps = (n - 1) as f32;
+        let shortest = goal.min((available / 2.0).floor());
+        let step = preferred.min((available - shortest) / steps);
+        (shortest.max(goal.min(available - step * steps)).floor(), step)
+    };
+    let (w, sx) = lay(front.w, work.w, step.0);
+    let (h, sy) = lay(front.h, work.h, step.1);
+    (0..n).map(|i| Rect { x: work.x + (i as f32 * sx).floor(), y: work.y + (i as f32 * sy).floor(), w, h }).collect()
+}
+
 /// A frame moved to another monitor at the same offset from its top-left.
 pub fn move_to(r: Rect, from: Rect, to: Rect) -> Rect {
     clamp_to_monitors(Rect { x: to.x + (r.x - from.x), y: to.y + (r.y - from.y), ..r }, &[to])
@@ -254,6 +276,29 @@ mod tests {
 
     const WORK: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 };
     const SIZE: (f32, f32) = (400.0, 300.0);
+
+    #[test]
+    fn cascade_staggers_from_top_left_same_size() {
+        let w = Rect { x: 300.0, y: 200.0, w: 800.0, h: 500.0 };
+        let out = cascade(WORK, &[w, w, w], (28.0, 28.0));
+        let expected: Vec<Rect> = (0..3).map(|i| Rect { x: i as f32 * 28.0, y: i as f32 * 28.0, w: 800.0, h: 500.0 }).collect();
+        assert_eq!(out, expected);
+        assert!(cascade(WORK, &[], (28.0, 28.0)).is_empty());
+    }
+
+    #[test]
+    fn cascade_wraps_inside_the_work_area() {
+        // The last window's size wins; a screen-sized one shrinks to make room, never below half.
+        let big = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 };
+        let out = cascade(WORK, &[big; 4], (28.0, 28.0));
+        assert_eq!((out[0].w, out[0].h), (1000.0 - 84.0, 800.0 - 84.0));
+        let many = cascade(WORK, &[big; 60], (28.0, 28.0));
+        assert_eq!((many[0].w, many[0].h), (500.0, 400.0));
+        for r in &many {
+            assert!(r.x >= WORK.x && r.y >= WORK.y && r.x + r.w <= WORK.x + WORK.w && r.y + r.h <= WORK.y + WORK.h, "{r:?}");
+        }
+        assert!(many.windows(2).all(|p| p[1].x > p[0].x && p[1].y > p[0].y));
+    }
 
     #[test]
     fn policies_follow_iterm2() {
