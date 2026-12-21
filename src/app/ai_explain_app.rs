@@ -179,9 +179,35 @@ impl App {
         ex::can_explain_with(has_selection(&own), own.last_command_mark().is_some())
     }
 
+    /// "Allow the use of large language model APIs?" changed: the menus are built again without (or with)
+    /// the AI items, and turning it off closes the AI chat window and withdraws Claude Code offers. Chats
+    /// are kept; an inline chat comes back by itself (iTerm2 98339d24f).
+    pub(super) fn llm_follows(&mut self) {
+        // Nothing built yet: the first build reads the setting itself.
+        if self.llm_seen.is_none() {
+            return;
+        }
+        let Some(change) = crate::ai_gate::llm_change(self.llm_seen, crate::ai_gate::llm_allowed(&self.globals)) else {
+            return;
+        };
+        self.llm_seen = Some(change == crate::ai_gate::LlmChange::Show);
+        if change.closes_chats() && self.chat_window.is_some() {
+            self.close_chat_window();
+        }
+        if change.withdraws_offers() {
+            for bars in self.bars.values_mut() {
+                bars.retain(|b| b.id != crate::claude_code::WATCHER_BAR);
+            }
+        }
+        self.install_menus();
+        self.relayout();
+        self.redraw();
+    }
+
     /// The Explain item follows the selection as it changes (`PTA:172-174`): checked every pass
     /// of the event loop, cheaply, and the bars are touched only on a change.
     pub(super) fn explain_follows(&mut self) {
+        self.llm_follows();
         let now = self.can_explain();
         let Some(on) = explain_refresh(self.explain_shown, now) else { return };
         self.explain_shown = Some(on);

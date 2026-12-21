@@ -201,6 +201,16 @@ impl Store {
         new_guid
     }
 
+    /// A new private copy of the session copy `guid`: its values and overrides, a Guid of its own, the
+    /// same saved profile behind it (iTerm2 `SameProfileLaunch`). None when `guid` is no session copy.
+    pub fn copy_session(&mut self, guid: &str) -> Option<String> {
+        let mut copy = self.sessions.iter().find(|s| s.profile.guid() == guid)?.clone();
+        let new_guid = uuid::Uuid::new_v4().to_string().to_uppercase();
+        copy.profile.set(GUID, Value::String(new_guid.clone()));
+        self.sessions.push(copy);
+        Some(new_guid)
+    }
+
     /// A session on the saved profile `guid` whose command was `before` when it was made: when the
     /// profile's type (terminal or browser) is not that type now, the session gets a private copy
     /// that keeps `before` and follows the rest of the profile (iTerm2 0ab4c83f7). The copy's Guid;

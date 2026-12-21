@@ -422,7 +422,7 @@ mod tests {
         let t1 = &resp.windows[0].tabs[1];
         assert_eq!((&t1.tab_group_parent_id, &t1.tab_group_parent_name, &t1.tab_group_parent_color, t1.tab_group_parent_collapsed), (&None, &None, &None, None));
         assert!(crate::builtin_fns::find(crate::builtin_fns::On::Function, "iterm2.set_tab_group_parent(group_id,parent_group_id)").is_some());
-        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.25");
+        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.26");
         assert_eq!(floating_session_error("abc"), "Session abc is in a floating pane, which is not part of the split layout");
     }
 }

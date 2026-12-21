@@ -709,7 +709,7 @@ impl App {
             // person knows the integration.
             let last_use = self.globals.number(crate::status_tool::LAST_USE_KEY).unwrap_or(0.0);
             let visible = self.belt.visible && self.toolbelt_tools().contains(&ToolId::SessionStatus);
-            if offered >= cc::WATCHER_THRESHOLD && cc::watcher_enabled(self.globals.bool(cc::WATCHER_OFF_KEY), last_use, visible) && !self.claude_watcher_off {
+            if offered >= cc::WATCHER_THRESHOLD && crate::ai_gate::llm_allowed(&self.globals) && cc::watcher_enabled(self.globals.bool(cc::WATCHER_OFF_KEY), last_use, visible) && !self.claude_watcher_off {
                 let live: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_none()).map(|(id, _)| *id).collect();
                 for pane in live {
                     if !self.bars.get(&pane).is_some_and(|b| b.has(cc::WATCHER_BAR)) {

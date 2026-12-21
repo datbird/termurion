@@ -34,12 +34,59 @@ pub fn custom_values(props: &[pb::ProfileProperty]) -> Option<Vec<(String, Optio
     Some(out)
 }
 
-/// The Guid of the profile a request names: the default profile when none is named, else the
-/// first saved profile with that name (`bookmarkWithName:`), None when there is none.
-pub fn profile_guid(name: Option<&str>, by_name: &dyn Fn(&str) -> Option<String>, default: &str) -> Option<String> {
-    match name {
-        None => Some(default.to_string()),
-        Some(n) => by_name(n),
+/// Where a request's new sessions get their profile from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// A profile in Settings (the default one when the request names none).
+    Saved(String),
+    /// A session's own copy of its profile: the new session gets a copy of it, local changes
+    /// included, as New Tab with Current Profile does (iTerm2 eb1658e3c).
+    SessionCopy(String),
+}
+
+/// Why a request's profile could not be found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    UnknownName,
+    UnknownGuid,
+    /// Both `profile_name` and `profile_guid` were set.
+    Conflict,
+}
+
+impl StartError {
+    pub fn create_status(self) -> pb::create_tab_response::Status {
+        use pb::create_tab_response::Status;
+        match self {
+            StartError::UnknownName => Status::InvalidProfileName,
+            StartError::UnknownGuid => Status::InvalidProfileGuid,
+            StartError::Conflict => Status::ConflictingProfileSources,
+        }
+    }
+
+    pub fn split_status(self) -> pb::split_pane_response::Status {
+        use pb::split_pane_response::Status;
+        match self {
+            StartError::UnknownName => Status::InvalidProfileName,
+            StartError::UnknownGuid => Status::InvalidProfileGuid,
+            StartError::Conflict => Status::ConflictingProfileSources,
+        }
+    }
+}
+
+/// The profile a request starts from: naming it both ways is refused first, then the name (the first
+/// saved profile with it), else the GUID (a saved profile's, or a session copy's), else the default.
+pub fn start_profile(store: &crate::store::Store, name: Option<&str>, guid: Option<&str>) -> Result<Start, StartError> {
+    if name.is_some() && guid.is_some() {
+        return Err(StartError::Conflict);
+    }
+    if let Some(n) = name {
+        return store.profiles.iter().find(|p| p.name() == n).map(|p| Start::Saved(p.guid())).ok_or(StartError::UnknownName);
+    }
+    match guid {
+        Some(g) if store.profiles.iter().any(|p| p.guid() == g) => Ok(Start::Saved(g.to_string())),
+        Some(g) if store.is_session(g) => Ok(Start::SessionCopy(g.to_string())),
+        Some(_) => Err(StartError::UnknownGuid),
+        None => Ok(Start::Saved(store.default_profile().guid())),
     }
 }
 
@@ -126,10 +173,6 @@ mod tests {
         assert_eq!(tab_index_status(Some(5), 3, None), CStatus::InvalidTabIndex);
         assert_eq!(tab_index_status(Some(3), 3, Some(3)), CStatus::InvalidTabIndex);
         assert_eq!(tab_index_status(Some(1), 3, Some(2)), CStatus::InvalidTabIndex);
-        let finds = |n: &str| (n == "Work").then(|| "W".to_string());
-        assert_eq!(profile_guid(None, &finds, "D"), Some("D".into()));
-        assert_eq!(profile_guid(Some("Work"), &finds, "D"), Some("W".into()));
-        assert_eq!(profile_guid(Some("Nope"), &finds, "D"), None);
         assert_eq!(split_axis(0), Axis::Row);
         assert_eq!(split_axis(1), Axis::Column);
     }
@@ -166,5 +209,64 @@ mod tests {
         let ssh = got[3].1.as_ref().unwrap().as_table().unwrap();
         assert!(ssh.get("pathToSSH").is_none());
         assert!(ssh["filesToCopy"].as_array().unwrap().is_empty());
+    }
+
+    use crate::profile::Profile;
+    use crate::store::Store;
+
+    fn store() -> Store {
+        let td = crate::test_tmp::TempDir::new("api-create");
+        let mut st = Store::fresh(&td.file("x.toml"));
+        let mut work = Profile::new("Work");
+        work.set(GUID, Value::String("WORK".into()));
+        st.profiles.push(work);
+        st
+    }
+
+    /// iTerm2 eb1658e3c: a Settings profile's GUID gives that profile.
+    #[test]
+    fn create_tab_uses_profile_guid() {
+        let mut st = store();
+        assert_eq!(start_profile(&st, None, Some("WORK")), Ok(Start::Saved("WORK".into())));
+        assert_eq!(start_profile(&st, Some("Work"), None), Ok(Start::Saved("WORK".into())));
+        assert_eq!(start_profile(&st, None, None), Ok(Start::Saved(st.default_profile().guid())));
+        // A session's own copy gives a copy of it: its changes, a new GUID, the same original.
+        let copy = st.divorce("WORK");
+        st.set_session(&copy, &[("Name".into(), Some(Value::String("Scratch".into())))]);
+        let Ok(Start::SessionCopy(from)) = start_profile(&st, None, Some(&copy)) else { panic!("a session copy") };
+        assert_eq!(from, copy);
+        let made = st.copy_session(&from).unwrap();
+        assert_ne!(made, copy);
+        assert_eq!(st.get(&made).unwrap().name(), "Scratch");
+        assert_eq!(st.shared_guid(&made), "WORK");
+        assert!(st.sessions.iter().find(|s| s.profile.guid() == made).unwrap().overridden.contains("Name"));
+    }
+
+    #[test]
+    fn split_pane_uses_profile_guid() {
+        let mut st = store();
+        let copy = st.divorce("WORK");
+        // Each split target gets a copy of its own, so closing one never changes another.
+        let a = st.copy_session(&copy).unwrap();
+        let b = st.copy_session(&copy).unwrap();
+        assert!(a != b && a != copy && b != copy);
+        assert!(st.is_session(&a) && st.is_session(&b));
+        // The copy need not belong to the session being split, and a saved profile has nothing to copy.
+        assert_eq!(st.copy_session("WORK"), None);
+        assert_eq!(start_profile(&st, None, Some(&copy)), Ok(Start::SessionCopy(copy)));
+    }
+
+    #[test]
+    fn unknown_profile_guid_is_an_error() {
+        let st = store();
+        assert_eq!(start_profile(&st, None, Some("NOPE")), Err(StartError::UnknownGuid));
+        assert_eq!(start_profile(&st, Some("Nope"), None), Err(StartError::UnknownName));
+        // Naming a profile both ways is rejected, even when each is fine.
+        assert_eq!(start_profile(&st, Some("Work"), Some("WORK")), Err(StartError::Conflict));
+        assert_eq!(StartError::UnknownGuid.create_status(), pb::create_tab_response::Status::InvalidProfileGuid);
+        assert_eq!(StartError::Conflict.create_status(), pb::create_tab_response::Status::ConflictingProfileSources);
+        assert_eq!(StartError::UnknownName.split_status(), pb::split_pane_response::Status::InvalidProfileName);
+        assert_eq!(StartError::UnknownGuid.split_status(), pb::split_pane_response::Status::InvalidProfileGuid);
+        assert_eq!(StartError::Conflict.split_status(), pb::split_pane_response::Status::ConflictingProfileSources);
     }
 }

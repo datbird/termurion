@@ -186,7 +186,11 @@ impl App {
     }
 
     pub(super) fn toolbelt_tools(&self) -> Vec<ToolId> {
-        toolbelt::shown_tools(&self.toolbelt_names(), &toolbelt::dynamic_tools(self.globals.get(toolbelt::DYNAMIC_TOOLS_KEY).as_ref()))
+        let llm = crate::ai_gate::llm_allowed(&self.globals);
+        let mut tools = toolbelt::shown_tools(&self.toolbelt_names(), &toolbelt::dynamic_tools(self.globals.get(toolbelt::DYNAMIC_TOOLS_KEY).as_ref()));
+        // Codecierge is out of the belt while LLM APIs are disallowed (iTerm2 98339d24f).
+        tools.retain(|t| crate::ai_gate::tool_allowed(t.name(), llm));
+        tools
     }
 
     /// The split view follows the tool list and the panel's height (hidden too: its height is

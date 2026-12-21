@@ -28,7 +28,7 @@ use winit::window::WindowId;
 use super::close_ui::Closing;
 use super::{App, Rect};
 use crate::api_buffer;
-use crate::api_create::{self, SplitResult};
+use crate::api_create::{self, SplitResult, Start};
 use crate::api_layout::{self, Arrange};
 use crate::api_misc;
 use crate::api_profile;
@@ -449,29 +449,39 @@ impl App {
         true
     }
 
-    /// The Guid of the profile a request names: the default one, else the first saved
-    /// profile with that name; None when no profile has it.
-    fn api_profile_guid(&self, name: Option<&str>) -> Option<String> {
-        let by_name = |n: &str| self.store.profiles.iter().find(|p| p.name() == n).map(|p| p.guid());
-        api_create::profile_guid(name, &by_name, &self.store.default_profile().guid())
-    }
-
-    /// A session copy (`store.sessions`) of the profile `guid` with `values` set, made before
-    /// a session starts from it so a Command or folder applies; its Guid.
-    pub(super) fn api_session_copy(&mut self, guid: &str, values: &[(String, Option<toml::Value>)]) -> String {
-        let shared = self.store.get(guid).cloned().unwrap_or_else(|| self.store.default_profile().clone());
-        let mut copy = crate::session_profile::divorce(&shared, uuid::Uuid::new_v4().to_string().to_uppercase());
-        copy.set(values, &shared);
-        let new_guid = copy.profile.guid();
-        self.store.sessions.push(copy);
+    /// A session copy (`store.sessions`) of the profile `base` with `values` set, made before
+    /// a session starts from it so a Command or folder applies; its Guid. A `base` that is a
+    /// session's own copy is copied as it is, changes included (iTerm2 `SameProfileLaunch`).
+    pub(super) fn api_session_copy(&mut self, base: &Start, values: &[(String, Option<toml::Value>)]) -> String {
+        let new_guid = match base {
+            Start::SessionCopy(g) => self.store.copy_session(g).unwrap_or_else(|| self.store.divorce(&self.store.default_profile().guid())),
+            Start::Saved(g) => {
+                let shared = self.store.get(g).cloned().unwrap_or_else(|| self.store.default_profile().clone());
+                let copy = crate::session_profile::divorce(&shared, uuid::Uuid::new_v4().to_string().to_uppercase());
+                let new_guid = copy.profile.guid();
+                self.store.sessions.push(copy);
+                new_guid
+            }
+        };
+        if !values.is_empty() {
+            self.store.set_session(&new_guid, values);
+        }
         new_guid
     }
 
-    /// The profile a request starts its sessions from: the named (or default) profile, or a
-    /// session copy of it when the request customizes it. Err with the name's status or the
-    /// custom properties' status.
-    fn api_start_profile<S>(&mut self, name: Option<&str>, props: &[pb::ProfileProperty], no_name: S, bad_props: S) -> Result<(String, Vec<(String, Option<toml::Value>)>), S> {
-        let base = self.api_profile_guid(name).ok_or(no_name)?;
+    /// The Guid a new session of `base` starts with: the saved profile itself when nothing changes,
+    /// else a copy of its own.
+    fn api_start_guid(&mut self, base: &Start, values: &[(String, Option<toml::Value>)]) -> String {
+        match base {
+            Start::Saved(g) if values.is_empty() => g.clone(),
+            _ => self.api_session_copy(base, values),
+        }
+    }
+
+    /// The profile a request starts its sessions from (by name, by GUID, or the default) and its
+    /// custom properties. Err with the status of what was wrong.
+    fn api_start_profile<S>(&mut self, name: Option<&str>, guid: Option<&str>, props: &[pb::ProfileProperty], bad_start: impl Fn(api_create::StartError) -> S, bad_props: S) -> Result<(Start, Vec<(String, Option<toml::Value>)>), S> {
+        let base = api_create::start_profile(&self.store, name, guid).map_err(bad_start)?;
         let values = api_create::custom_values(props).ok_or(bad_props)?;
         Ok((base, values))
     }
@@ -490,11 +500,11 @@ impl App {
             None => None,
         };
         // A custom property whose JSON does not parse leaves iTerm2 no profile, so no session.
-        let (base, values) = match self.api_start_profile(r.profile_name.as_deref(), &r.custom_profile_properties, Status::InvalidProfileName, Status::MissingSubstitution) {
+        let (base, values) = match self.api_start_profile(r.profile_name.as_deref(), r.profile_guid.as_deref(), &r.custom_profile_properties, api_create::StartError::create_status, Status::MissingSubstitution) {
             Ok(p) => p,
             Err(s) => return fail(s),
         };
-        let guid = if values.is_empty() { base } else { self.api_session_copy(&base, &values) };
+        let guid = self.api_start_guid(&base, &values);
         let Some((w, pane)) = self.api_start_tab(window, &guid, r.select_tab.unwrap_or(true), event_loop) else {
             self.forget_session_profile(&guid);
             return fail(Status::MissingSubstitution);
@@ -596,7 +606,7 @@ impl App {
         if targets.iter().any(|p| ids.pane_tab(*p).is_none()) {
             return fail(Status::SessionNotFound);
         }
-        let (base, values) = match self.api_start_profile(r.profile_name.as_deref(), &r.custom_profile_properties, Status::InvalidProfileName, Status::MalformedCustomProfileProperty) {
+        let (base, values) = match self.api_start_profile(r.profile_name.as_deref(), r.profile_guid.as_deref(), &r.custom_profile_properties, api_create::StartError::split_status, Status::MalformedCustomProfileProperty) {
             Ok(p) => p,
             Err(s) => return fail(s),
         };
@@ -604,7 +614,7 @@ impl App {
         let before = r.before.unwrap_or(false);
         let mut results = Vec::new();
         for target in targets {
-            let guid = if values.is_empty() { base.clone() } else { self.api_session_copy(&base, &values) };
+            let guid = self.api_start_guid(&base, &values);
             let result = self.api_split(target, axis, before, &guid);
             if !matches!(result, SplitResult::Made(_)) {
                 self.forget_session_profile(&guid);

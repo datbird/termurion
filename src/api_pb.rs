@@ -3823,6 +3823,12 @@ pub struct CreateTabRequest {
     /// behavior (select the new tab and order its window front).
     #[prost(bool, optional, tag = "6")]
     pub select_tab: ::core::option::Option<bool>,
+    /// The GUID of the profile to use. This may be the GUID of a profile in Settings, or of a
+    /// session's own modified copy of its profile, which gives the new session that copy, local
+    /// changes included, like Shell > New Tab with Current Profile. Mutually exclusive with
+    /// profile_name.
+    #[prost(string, optional, tag = "7")]
+    pub profile_guid: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CreateTabResponse {
@@ -3857,6 +3863,10 @@ pub mod create_tab_response {
         InvalidTabIndex = 3,
         /// A $$VAR$$ substitution was not provided by the user.
         MissingSubstitution = 4,
+        /// No profile has the GUID given in profile_guid.
+        InvalidProfileGuid = 5,
+        /// Both profile_name and profile_guid were set.
+        ConflictingProfileSources = 6,
     }
     impl Status {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -3870,6 +3880,8 @@ pub mod create_tab_response {
                 Self::InvalidWindowId => "INVALID_WINDOW_ID",
                 Self::InvalidTabIndex => "INVALID_TAB_INDEX",
                 Self::MissingSubstitution => "MISSING_SUBSTITUTION",
+                Self::InvalidProfileGuid => "INVALID_PROFILE_GUID",
+                Self::ConflictingProfileSources => "CONFLICTING_PROFILE_SOURCES",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -3880,6 +3892,8 @@ pub mod create_tab_response {
                 "INVALID_WINDOW_ID" => Some(Self::InvalidWindowId),
                 "INVALID_TAB_INDEX" => Some(Self::InvalidTabIndex),
                 "MISSING_SUBSTITUTION" => Some(Self::MissingSubstitution),
+                "INVALID_PROFILE_GUID" => Some(Self::InvalidProfileGuid),
+                "CONFLICTING_PROFILE_SOURCES" => Some(Self::ConflictingProfileSources),
                 _ => None,
             }
         }
@@ -3901,6 +3915,12 @@ pub struct SplitPaneRequest {
     /// Modifies the profile to customize its behavior just for this session.
     #[prost(message, repeated, tag = "5")]
     pub custom_profile_properties: ::prost::alloc::vec::Vec<ProfileProperty>,
+    /// The GUID of the profile to use. This may be the GUID of a profile in Settings, or of a
+    /// session's own modified copy of its profile (which need not be the session being split).
+    /// Mutually exclusive with profile_name. Ignored, like profile_name and
+    /// custom_profile_properties, when splitting a tmux pane, which always gets the tmux profile.
+    #[prost(string, optional, tag = "6")]
+    pub profile_guid: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Nested message and enum types in `SplitPaneRequest`.
 pub mod split_pane_request {
@@ -3976,6 +3996,10 @@ pub mod split_pane_response {
         CannotSplit = 3,
         /// Couldn't decode JSON
         MalformedCustomProfileProperty = 4,
+        /// No profile has the GUID given in profile_guid.
+        InvalidProfileGuid = 5,
+        /// Both profile_name and profile_guid were set.
+        ConflictingProfileSources = 6,
     }
     impl Status {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -3991,6 +4015,8 @@ pub mod split_pane_response {
                 Self::MalformedCustomProfileProperty => {
                     "MALFORMED_CUSTOM_PROFILE_PROPERTY"
                 }
+                Self::InvalidProfileGuid => "INVALID_PROFILE_GUID",
+                Self::ConflictingProfileSources => "CONFLICTING_PROFILE_SOURCES",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -4003,6 +4029,8 @@ pub mod split_pane_response {
                 "MALFORMED_CUSTOM_PROFILE_PROPERTY" => {
                     Some(Self::MalformedCustomProfileProperty)
                 }
+                "INVALID_PROFILE_GUID" => Some(Self::InvalidProfileGuid),
+                "CONFLICTING_PROFILE_SOURCES" => Some(Self::ConflictingProfileSources),
                 _ => None,
             }
         }

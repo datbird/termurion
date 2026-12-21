@@ -108,6 +108,27 @@ pub fn shown_items() -> impl Iterator<Item = &'static Item> {
     items().iter().filter(|i| !hidden_in_menu(&i.selector, cfg!(debug_assertions)) && !services_hidden(i))
 }
 
+/// `shown_items` for the setting "Allow the use of large language model APIs?": with it off the AI
+/// items are out, and so is the separator that closed the Explain item's section, so no two
+/// separators stand together (iTerm2 98339d24f).
+pub fn shown_items_llm(allowed: bool) -> Vec<&'static Item> {
+    let mut out: Vec<&Item> = Vec::new();
+    let mut drop_separator = false;
+    for i in shown_items() {
+        if !allowed && crate::ai_gate::hidden_when_llm_off(&i.selector) {
+            drop_separator = i.selector == "explainOutputWithAI:";
+            continue;
+        }
+        if i.separator && drop_separator {
+            drop_separator = false;
+            continue;
+        }
+        drop_separator = false;
+        out.push(i);
+    }
+    out
+}
+
 pub fn items() -> &'static [Item] {
     static ITEMS: OnceLock<Vec<Item>> = OnceLock::new();
     ITEMS.get_or_init(|| {
@@ -643,5 +664,24 @@ mod tests {
                 assert!(!c.is_ascii_uppercase(), "{} has uppercase key {:?}", item.id(), item.key);
             }
         }
+    }
+
+    /// iTerm2 98339d24f: with LLM APIs disallowed no AI item is in the menu, and the separator the
+    /// Explain item closed its section with goes too, so there are no two in a row.
+    #[test]
+    fn llm_off_hides_every_ai_menu_item() {
+        let on: Vec<&Item> = shown_items_llm(true);
+        for sel in crate::ai_gate::AI_MENU_SELECTORS {
+            assert!(on.iter().any(|i| i.selector == *sel), "{sel} is a menu item");
+        }
+        let off = shown_items_llm(false);
+        for i in &off {
+            assert!(!crate::ai_gate::hidden_when_llm_off(&i.selector), "{} is shown with LLMs off", i.id());
+        }
+        assert!(off.len() < on.len());
+        assert!(off.iter().any(|i| i.selector == "uninstallClaudeCodeIntegration:"), "an install can still be removed");
+        // Hiding adds no run of separators the full menu does not already have.
+        let runs = |v: &[&Item]| v.windows(2).filter(|p| p[0].separator && p[1].separator && p[0].path == p[1].path).count();
+        assert_eq!(runs(&off), runs(&on));
     }
 }

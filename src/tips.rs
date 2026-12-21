@@ -54,6 +54,22 @@ pub fn all() -> &'static [Tip] {
     })
 }
 
+/// The tips that may show: without the AI tips while LLM APIs are disallowed (iTerm2 98339d24f).
+pub fn visible(llm_allowed: bool) -> Vec<Tip> {
+    all().iter().filter(|t| llm_allowed || !crate::ai_gate::AI_TIP_KEYS.contains(&t.key.as_str())).cloned().collect()
+}
+
+/// The last of `keys` (sorted) that sorts before `key`; `key` need not be one of them, as an AI tip
+/// can be showing when the setting turns off.
+pub fn key_before(key: &str, keys: &[String]) -> Option<String> {
+    keys.iter().rev().find(|k| k.as_str() < key).cloned()
+}
+
+/// The last of `seen` that is one of `available`: any tip that may show beats showing none.
+pub fn last_seen_key(seen: &[String], available: &[String]) -> Option<String> {
+    seen.iter().rev().find(|k| available.contains(k)).cloned()
+}
+
 /// `tipKeyAfter:respectUnshowable:` (`iTermTipController.m:188-205`): the first tip, in key order,
 /// not in `unshowable` and (when `after` is given) sorting after it.
 pub fn next_key(all: &[Tip], after: Option<&str>, unshowable: &[String]) -> Option<String> {
@@ -521,4 +537,21 @@ mod tests {
         assert!(by("0089").is_some_and(|t| t.body.contains("View > Disable Transparency for Active Window")));
     }
 
+
+    /// iTerm2 98339d24f: AI tips are skipped while LLM APIs are disallowed.
+    #[test]
+    fn ai_tips_are_left_out_with_llms_off() {
+        let on = visible(true);
+        let off = visible(false);
+        assert_eq!(on.len(), all().len());
+        for k in crate::ai_gate::AI_TIP_KEYS {
+            assert!(!off.iter().any(|t| t.key == *k), "{k}");
+        }
+        assert!(off.iter().any(|t| t.key == "0003"));
+        // A tip showing when the setting turned off still has a place: the one before it.
+        let keys: Vec<String> = off.iter().map(|t| t.key.clone()).collect();
+        assert!(key_before("0086", &keys).unwrap() < "0086".to_string());
+        assert_eq!(last_seen_key(&["0003".to_string(), "0086".to_string()], &keys).as_deref(), Some("0003"));
+        assert_eq!(last_seen_key(&["0086".to_string()], &keys), None);
+    }
 }

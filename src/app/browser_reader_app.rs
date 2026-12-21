@@ -281,7 +281,7 @@ impl App {
             Some(io) => (!io.url.is_empty(), !io.url.is_empty() && crate::ai_browser::offerable(&io.url, io.dev_null)),
             None => (false, false),
         };
-        Some(crate::browser::ReaderMenu { reader: bv.reader.reader, distraction: bv.reader.distraction, has_url, ask_ai })
+        Some(crate::browser::ReaderMenu { reader: bv.reader.reader, distraction: bv.reader.distraction, has_url, ask_ai, llm: crate::ai_gate::llm_allowed(&self.globals) })
     }
 }
 

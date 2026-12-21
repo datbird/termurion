@@ -579,6 +579,8 @@ pub struct ReaderMenu {
     /// Whether "Ask AI\u{2026}" is enabled: a page with a URL that tools may read (never Dev Null, never
     /// a Termurion, local or extension page: `ai_browser::offerable`).
     pub ask_ai: bool,
+    /// Whether the entry is there at all: LLM APIs are allowed (iTerm2 98339d24f).
+    pub llm: bool,
 }
 
 /// The toolbar menu's "Ask AI\u{2026}" entry: its label is its id (`browser_menu_picked` reads the label).
@@ -595,7 +597,9 @@ pub fn menu_items(bookmarked: bool, has_url: bool, dev_null: bool, reader: Optio
         out.push(Some((if r.reader { "Exit Reader Mode" } else { "Reader Mode" }, r.has_url)));
         out.push(Some((if r.distraction { "Exit Distraction Removal" } else { "Remove Distractions" }, r.has_url)));
         out.push(None);
-        out.push(Some((ASK_AI_ID, r.ask_ai)));
+        if r.llm {
+            out.push(Some((ASK_AI_ID, r.ask_ai)));
+        }
     }
     if !dev_null {
         out.push(Some((if bookmarked { "Remove Bookmark" } else { "Add Bookmark" }, has_url)));
@@ -1952,7 +1956,7 @@ mod tests {
         assert!(crate::menus::hidden_in_menu(menu_selector("Debug Autofill Fields"), false), "debug builds only (iTermBrowserToolbar.swift:370-378)");
         assert!(!crate::menus::hidden_in_menu(menu_selector("Debug Autofill Fields"), true));
         for dev_null in [false, true] {
-            for (label, _) in menu_items(false, true, dev_null, Some(ReaderMenu { reader: false, distraction: true, has_url: true, ask_ai: true })).into_iter().flatten() {
+            for (label, _) in menu_items(false, true, dev_null, Some(ReaderMenu { reader: false, distraction: true, has_url: true, ask_ai: true, llm: true })).into_iter().flatten() {
                 assert!(!menu_selector(label).is_empty(), "{label} has its iTerm2 action");
                 assert!(!crate::menus::hidden_in_menu(menu_selector(label), false), "{label} shows in release");
             }
@@ -1966,7 +1970,7 @@ mod tests {
     /// when Reader Mode is offered.
     #[test]
     fn reader_menu_follows_iterm2() {
-        let rm = |reader, distraction, has_url| Some(ReaderMenu { reader, distraction, has_url, ask_ai: has_url });
+        let rm = |reader, distraction, has_url| Some(ReaderMenu { reader, distraction, has_url, ask_ai: has_url, llm: true });
         let m = menu_items(false, true, false, rm(false, false, true));
         assert_eq!(m[..5], [Some(("Reader Mode", true)), Some(("Remove Distractions", true)), None, Some(("Ask AI\u{2026}", true)), Some(("Add Bookmark", true))]);
         let on = menu_items(false, true, false, rm(true, true, true));
@@ -1988,7 +1992,7 @@ mod tests {
     #[test]
     fn ask_ai_follows_iterm2() {
         assert_eq!(ASK_AI_ID, "Ask AI\u{2026}");
-        let on = ReaderMenu { reader: false, distraction: false, has_url: true, ask_ai: true };
+        let on = ReaderMenu { reader: false, distraction: false, has_url: true, ask_ai: true, llm: true };
         let m = menu_items(false, true, false, Some(on));
         assert_eq!(m[..4], [Some(("Reader Mode", true)), Some(("Remove Distractions", true)), None, Some((ASK_AI_ID, true))]);
         let none = menu_items(false, true, false, None);
@@ -1997,6 +2001,9 @@ mod tests {
         assert!(dev.contains(&Some((ASK_AI_ID, true))), "Dev Null does not hide the item (the app disables it through ask_ai)");
         let off = menu_items(false, true, true, Some(ReaderMenu { ask_ai: false, ..on }));
         assert!(off.contains(&Some((ASK_AI_ID, false))));
+        // LLM APIs disallowed: no Ask AI entry at all (iTerm2 98339d24f).
+        let no_llm = menu_items(false, true, false, Some(ReaderMenu { llm: false, ..on }));
+        assert!(!no_llm.iter().flatten().any(|(n, _)| *n == ASK_AI_ID));
     }
 
     #[test]

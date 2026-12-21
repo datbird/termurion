@@ -1167,7 +1167,12 @@ impl App {
         // Every window's sessions, window by window. A browser pane has no screen: its
         // page answers below (`browser_global_start`).
         let windows = self.registry.order().len();
-        'panes: for (win, n, panes) in self.all_tab_panes() {
+        // Only the shown member of a workgroup peer group is in a tab: the others stand under it.
+        let mut rows = self.all_tab_panes();
+        for (win, n, id) in self.hidden_peer_panes() {
+            rows.push((win, n, vec![id]));
+        }
+        'panes: for (win, n, panes) in rows {
             for id in panes {
                 if hits.len() > crate::global_find_ui::MAX_HITS {
                     break 'panes;
@@ -1195,10 +1200,17 @@ impl App {
         self.browser_global_start(q);
     }
 
+    /// The workgroup peers no tab shows, each with the window and tab that show its group
+    /// (iTerm2 3095d1d69).
+    pub(super) fn hidden_peer_panes(&self) -> Vec<(usize, usize, PaneId)> {
+        let groups: Vec<Vec<PaneId>> = self.workgroups.values().map(|i| i.peers.iter().filter_map(|(_, p)| *p).filter(|p| self.panes.contains_key(p)).collect()).collect();
+        crate::workgroup_peers::hidden_members(&self.all_tab_panes(), &groups)
+    }
+
     /// The row title of pane `pane` in Find Globally, as the terminal rows have it.
     pub(super) fn global_title(&self, pane: PaneId) -> Option<String> {
         let windows = self.registry.order().len();
-        let (win, n, _) = self.all_tab_panes().into_iter().find(|(_, _, panes)| panes.contains(&pane))?;
+        let (win, n, _) = self.all_tab_panes().into_iter().chain(self.hidden_peer_panes().into_iter().map(|(w, n, p)| (w, n, vec![p]))).find(|(_, _, panes)| panes.contains(&pane))?;
         Some(global_row_title(windows, win, n, self.panes.get(&pane)?.own().title().unwrap_or("Shell")))
     }
 

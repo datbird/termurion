@@ -175,7 +175,8 @@ impl App {
     /// pane, whose size tmux locks (the panel is refused there).
     pub(super) fn inline_width(&self, id: PaneId) -> f32 {
         let Some(s) = self.inline.get(&id) else { return 0.0 };
-        if self.tmux_of(id).is_some() {
+        // The binding stays, so the panel comes back when LLM APIs are allowed again.
+        if self.tmux_of(id).is_some() || !crate::ai_gate::llm_allowed(&self.globals) {
             return 0.0;
         }
         let exists = s.binding.chat.as_deref().is_some_and(|c| self.inline_chat_exists(c));

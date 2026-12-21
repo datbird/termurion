@@ -480,7 +480,9 @@ impl App {
         let mut web_forward = None;
         let mut web_reload = None;
         let mut web_history = None;
-        for item in menus::shown_items() {
+        let llm = crate::ai_gate::llm_allowed(&self.globals);
+        self.llm_seen = Some(llm);
+        for item in menus::shown_items_llm(llm) {
             // With the recents off at launch the item is removed (`AD:1340-1342`).
             if item.selector == "removeRecentProfilesFromDockMenu:" && !self.globals.bool(super::jumplist_ui::KEY) {
                 continue;
@@ -1306,6 +1308,10 @@ impl App {
     /// Runs one iTerm2 menu command. Commands owned by a later milestone do nothing.
     pub(super) fn run_command(&mut self, item: &'static Item, event_loop: &ActiveEventLoop) {
         if item.path.first().is_some_and(|p| p == "Web") && !self.globals.bool("BrowserProfiles") {
+            return;
+        }
+        // A key, the palette or a binding never reaches an AI item the menu hides (iTerm2 98339d24f).
+        if crate::ai_gate::hidden_when_llm_off(&item.selector) && !crate::ai_gate::llm_allowed(&self.globals) {
             return;
         }
         if commands::status(item).unavailable() {

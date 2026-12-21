@@ -2195,6 +2195,8 @@ pub struct App {
     /// check ran, whether the announcement was put off for this run ("Ask Later"), and a
     /// setup wanted from an answer that has no event loop (the next pass opens it).
     cc_onboarding: Option<crate::cc_onboarding_ui::OnboardingWindow>,
+    /// Whether LLM APIs were allowed when the menus were last built; None before the first build.
+    llm_seen: Option<bool>,
     claude_health_done: bool,
     claude_watcher_off: bool,
     /// Each claude the watcher has not decided on yet, with when it began, and the one wake for the next look.
@@ -3593,6 +3595,7 @@ pub fn run() {
         cockpit_view,
         cockpit_save_due: None,
         cc_onboarding: None,
+        llm_seen: None,
         claude_health_done: false,
         claude_watcher_off: false,
         claude_checks: HashMap::new(),

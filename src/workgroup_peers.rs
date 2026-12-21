@@ -169,6 +169,23 @@ pub fn filter_to_restore_on_adopt(saved_filter: Option<String>, active_in_curren
     saved_filter.filter(|_| active_in_current_tab)
 }
 
+/// Global Search rows for the members of peer groups that no tab shows (iTerm2 3095d1d69): each is
+/// (window, tab, pane) of the tab that shows the group, in group order. `tabs` is every tab's panes
+/// and `groups` each group's live members. A member in a tab is already searched; a group with
+/// none in a tab has no place to stand.
+pub fn hidden_members(tabs: &[(usize, usize, Vec<crate::layout::PaneId>)], groups: &[Vec<crate::layout::PaneId>]) -> Vec<(usize, usize, crate::layout::PaneId)> {
+    let mut out = Vec::new();
+    for group in groups {
+        let Some((win, tab)) = tabs.iter().find(|(_, _, panes)| group.iter().any(|g| panes.contains(g))).map(|(w, t, _)| (*w, *t)) else { continue };
+        for pane in group {
+            if !tabs.iter().any(|(_, _, panes)| panes.contains(pane)) && !out.iter().any(|(_, _, p)| p == pane) {
+                out.push((win, tab, *pane));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +371,27 @@ mod tests {
 
         let tabs_ui = include_str!("app/tmux_tabs_ui.rs");
         assert!(tabs_ui.contains("tmux_filter_to_restore"), "parked filtered member saves and restores its filter");
+    }
+
+    /// iTerm2 3095d1d69: only the shown member of a peer group is in a tab, so Global Search adds the
+    /// others, once each, next to the tab that shows the group.
+    #[test]
+    fn global_search_finds_text_in_a_hidden_peer() {
+        // Window 1 tab 0 holds pane 1 (the group's shown member); panes 2 and 3 are hidden members.
+        let tabs = vec![(1usize, 0usize, vec![1u64]), (1, 1, vec![9])];
+        let groups = vec![vec![1u64, 2, 3]];
+        assert_eq!(hidden_members(&tabs, &groups), vec![(1, 0, 2), (1, 0, 3)]);
+        // Members that are in tabs at the same time (tmux) are not added again.
+        assert_eq!(hidden_members(&tabs, &[vec![1, 9]]), vec![]);
+        // A group with nothing in a tab (a buried leader) has no row to stand under.
+        assert_eq!(hidden_members(&tabs, &[vec![4, 5]]), vec![]);
+        // And the text is really found in the hidden screen.
+        let mut hidden = crate::screen::Screen::with_scrollback(20, 4, 100);
+        hidden.feed(b"needle in the hidden peer");
+        let hits = crate::find::find_hits(&hidden, "needle").unwrap();
+        assert_eq!(hits.len(), 1);
+        let src = include_str!("app/find_ui.rs");
+        let search = &src[src.find("fn global_search").unwrap()..src.find("fn global_title").unwrap()];
+        assert!(search.contains("hidden_peer_panes()"), "Find Globally reads the hidden peers");
     }
 }

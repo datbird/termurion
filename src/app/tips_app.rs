@@ -86,11 +86,17 @@ fn work_area(hwnd: Option<isize>) -> Work {
     super::requests_ui::work_areas().first().map_or((0.0, 0.0, 1920.0, 1040.0), |&(x, y, w, h)| (x as f32, y as f32, w as f32, h as f32))
 }
 
+/// The tip before `key` among `all`, which may leave `key` out (an AI tip showing when the setting turned off).
+fn prev_tip_key(all: &[Tip], key: &str) -> Option<String> {
+    let keys: Vec<String> = all.iter().map(|t| t.key.clone()).collect();
+    tips::key_before(key, &keys)
+}
+
 impl App {
     fn tip_buttons(&self, tip: &Tip, expanded: bool) -> Vec<(&'static str, Action)> {
-        let all = tips::all();
+        let all = &tips::visible(crate::ai_gate::llm_allowed(&self.globals));
         let has_next = tips::next_key(all, Some(&tip.key), &[]).is_some();
-        let has_prev = tips::prev_key(all, &tip.key).is_some();
+        let has_prev = prev_tip_key(all, &tip.key).is_some();
         tip_ui::card_buttons(tip.url.is_some(), expanded, tips::frequency_high(tips::between_of(&self.globals)), self.globals.bool(tips::DISABLED_KEY), has_next, has_prev)
     }
 
@@ -158,7 +164,7 @@ impl App {
             Try::Wait => self.arm_tip(retry_in(between)),
             Try::Show => {
                 let seen = tips::seen_of(&self.globals);
-                if let Some(key) = tips::next_key(tips::all(), None, &seen) {
+                if let Some(key) = tips::next_key(&tips::visible(crate::ai_gate::llm_allowed(&self.globals)), None, &seen) {
                     self.show_tip(event_loop, &key);
                     self.arm_tip(retry_in(between));
                 }
@@ -173,7 +179,7 @@ impl App {
             return;
         }
         let seen = tips::seen_of(&self.globals);
-        if let Some(key) = tips::menu_key(tips::all(), &seen) {
+        if let Some(key) = tips::menu_key(&tips::visible(crate::ai_gate::llm_allowed(&self.globals)), &seen) {
             self.show_tip(event_loop, &key);
         }
     }
@@ -282,8 +288,8 @@ impl App {
                 }
             }
             Action::Next | Action::Previous => {
-                let all = tips::all();
-                let key = if action == Action::Next { tips::next_key(all, Some(&tip.key), &[]) } else { tips::prev_key(all, &tip.key) };
+                let all = &tips::visible(crate::ai_gate::llm_allowed(&self.globals));
+                let key = if action == Action::Next { tips::next_key(all, Some(&tip.key), &[]) } else { prev_tip_key(all, &tip.key) };
                 let Some(other) = key.and_then(|k| all.iter().find(|t| t.key == k)).cloned() else { return };
                 self.tip_seen();
                 let expanded = self.tip_window.as_ref().is_some_and(|w| w.expanded());

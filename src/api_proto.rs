@@ -9,11 +9,11 @@ use sha2::{Digest, Sha256};
 
 /// iTerm2's protocol version, sent as `X-iTerm2-Protocol-Version` on a successful upgrade
 /// (`W:520-547`).
-pub const PROTOCOL_VERSION: &str = "1.25";
+pub const PROTOCOL_VERSION: &str = "1.26";
 
 /// Each protocol version past 1.19 with a check that its feature is implemented, in order
 /// (iTerm2's own: 1.20 Session Note, 1.21 floating panes, 1.22 `browser_eval_js`, 1.23 context
-/// menu submenus and `visible_when`, 1.24 nested tab groups, 1.25 `move_session_beside`).
+/// menu submenus and `visible_when`, 1.24 nested tab groups, 1.25 `move_session_beside`, 1.26 `profile_guid`).
 /// `PROTOCOL_VERSION` may not run past the last row of the unbroken run of true checks.
 pub const FEATURES: &[(&str, fn() -> bool)] = &[
     ("1.20", session_note),
@@ -22,6 +22,7 @@ pub const FEATURES: &[(&str, fn() -> bool)] = &[
     ("1.23", context_submenus),
     ("1.24", nested_tab_groups),
     ("1.25", move_session_beside),
+    ("1.26", profile_guid_requests),
 ];
 
 fn session_note() -> bool {
@@ -60,6 +61,11 @@ fn nested_tab_groups() -> bool {
     true
 }
 
+/// CreateTab and SplitPane take `profile_guid` (iTerm2 eb1658e3c); `api_create::start_profile` reads it.
+fn profile_guid_requests() -> bool {
+    pb::CreateTabRequest { profile_guid: Some("G".into()), ..Default::default() }.profile_guid.is_some() && pb::SplitPaneRequest { profile_guid: Some("G".into()), ..Default::default() }.profile_guid.is_some()
+}
+
 fn move_session_beside() -> bool {
     crate::builtin_fns::find(crate::builtin_fns::On::Function, "iterm2.move_session_beside(session,destination,side)").is_some()
 }
@@ -73,7 +79,7 @@ pub const MALFORMED: &str = "Invalid request. Upgrade Termurion to a newer versi
 
 /// Lowercase hex SHA-256 of the vendored `proto/api.proto`. `proto_is_vendored_unchanged` checks
 /// this against the file itself, so a forgotten regeneration after an edit fails the test suite.
-pub const PROTO_SHA256: &str = "78db2b2ef2378c61ec2f7991301f408e5db65c17f4e2fad094dd6f41baaca826";
+pub const PROTO_SHA256: &str = "0720ee384709e9c641f412320295f9243841e62b0af9cf3f83d9282a0133a77e";
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn proto_sha256(bytes: &[u8]) -> String {
@@ -233,8 +239,8 @@ mod tests {
         let last_complete = 19 + complete;
         assert!(minor(PROTOCOL_VERSION) <= last_complete, "{PROTOCOL_VERSION} runs ahead of 1.{last_complete}");
         // The rows each check what their text says.
-        assert!(session_note() && floating_panes() && eval_javascript() && context_submenus() && move_session_beside() && nested_tab_groups());
-        assert_eq!(PROTOCOL_VERSION, "1.25");
+        assert!(session_note() && floating_panes() && eval_javascript() && context_submenus() && move_session_beside() && nested_tab_groups() && profile_guid_requests());
+        assert_eq!(PROTOCOL_VERSION, "1.26");
     }
 
     #[test]

@@ -53,6 +53,58 @@ pub fn check_endpoint(g: &Globals, endpoint: Option<&Endpoint>) -> Check {
     }
 }
 
+/// Termurion's "Allow the use of large language model APIs?" (`GenerativeAIAllowed`). Off keeps AI out
+/// of sight instead of dimmed or failing (iTerm2 98339d24f). Every AI surface asks this first.
+pub fn llm_allowed(g: &Globals) -> bool {
+    g.bool(ADMIN)
+}
+
+/// The menu items that are AI (iTerm2's `AIMenuItemVisibilityController.identifiers`).
+pub const AI_MENU_SELECTORS: &[&str] = &["performNaturalLanguageQuery:", "explainOutputWithAI:", "toggleShowInlineChat:", "openAIChat:", "openAIChats:"];
+
+/// Whether the menu item `selector` is out while LLM APIs are disallowed. The Claude Code
+/// integration's Install and Reinstall go too; Uninstall stays so an existing install can be removed.
+pub fn hidden_when_llm_off(selector: &str) -> bool {
+    AI_MENU_SELECTORS.contains(&selector) || matches!(selector, "installClaudeCodeIntegration:" | "reinstallClaudeCodeIntegration:")
+}
+
+/// Tips about AI (keys in `resources/tips.toml`, as iTerm2's `AITips.identifiers`).
+pub const AI_TIP_KEYS: &[&str] = &["0085", "0086", "0117", "0127", "0142"];
+
+/// Whether the toolbelt may show the tool `name`: Codecierge needs LLM APIs allowed.
+pub fn tool_allowed(name: &str, llm_allowed: bool) -> bool {
+    name != "Codecierge" || llm_allowed
+}
+
+/// What a change of the setting asks of the running app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LlmChange {
+    Hide,
+    Show,
+}
+
+impl LlmChange {
+    /// The AI chat window closes (chats are kept).
+    pub fn closes_chats(self) -> bool {
+        self == LlmChange::Hide
+    }
+
+    /// Offers to set up Claude Code, showing or queued, are withdrawn without counting as an answer.
+    pub fn withdraws_offers(self) -> bool {
+        self == LlmChange::Hide
+    }
+}
+
+/// The change from what the menus were built for (`seen`, None before the first build) to `now`.
+pub fn llm_change(seen: Option<bool>, now: bool) -> Option<LlmChange> {
+    match (seen, now) {
+        (Some(a), b) if a == b => None,
+        (None, true) => None,
+        (_, false) => Some(LlmChange::Hide),
+        (_, true) => Some(LlmChange::Show),
+    }
+}
+
 /// Lowercased with trailing dots removed, as `ai_policy::host_of` normalizes.
 fn normalized(host: &str) -> String {
     host.to_lowercase().trim_end_matches('.').to_string()
@@ -312,6 +364,33 @@ mod tests {
         let mut g = Globals::empty(Path::new("ai-gate-test.toml"));
         g.set(ENABLE_AI, Value::Boolean(true));
         g
+    }
+
+    /// Termurion's "Allow the use of large language model APIs?" (iTerm2 98339d24f): off hides every AI surface.
+    #[test]
+    fn llm_off_switches_every_ai_surface() {
+        let mut g = open();
+        assert!(llm_allowed(&g));
+        g.set(ADMIN, Value::Boolean(false));
+        assert!(!llm_allowed(&g));
+        // Enable AI being off is a different gate: the surfaces stay.
+        let mut g = open();
+        g.set(ENABLE_AI, Value::Boolean(false));
+        assert!(llm_allowed(&g));
+        assert!(hidden_when_llm_off("openAIChat:") && hidden_when_llm_off("installClaudeCodeIntegration:"));
+        // An installed integration can still be removed.
+        assert!(!hidden_when_llm_off("uninstallClaudeCodeIntegration:") && !hidden_when_llm_off("copy:"));
+        assert!(!tool_allowed("Codecierge", false) && tool_allowed("Codecierge", true) && tool_allowed("Notes", false));
+    }
+
+    #[test]
+    fn llm_off_closes_ai_chat_windows() {
+        assert_eq!(llm_change(Some(true), true), None);
+        assert_eq!(llm_change(None, false), Some(LlmChange::Hide));
+        assert_eq!(llm_change(Some(true), false), Some(LlmChange::Hide));
+        assert_eq!(llm_change(Some(false), true), Some(LlmChange::Show));
+        assert!(LlmChange::Hide.closes_chats() && LlmChange::Hide.withdraws_offers());
+        assert!(!LlmChange::Show.closes_chats() && !LlmChange::Show.withdraws_offers());
     }
 
     fn needs(provider: &str, host: &str) -> Check {
