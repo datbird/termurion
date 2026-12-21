@@ -105,8 +105,17 @@ pub fn install_in(data_home: &Path, system_dirs: &[PathBuf], appimage: &Path, ic
     Ok(outcome)
 }
 
+/// The AppImage path an environment value may name: absolute, a file, and this process really runs
+/// from an AppImage mount (`/tmp/.mount_XXXX/usr/bin/termurion`). Anything else is ignored, so a
+/// value set by hand never becomes a program in a desktop entry.
+pub fn trusted_appimage(value: &Path, running: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mounted = running.is_some_and(|exe| exe.ancestors().skip(1).any(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".mount_"))));
+    (value.is_absolute() && mounted && is_file(value)).then(|| value.to_path_buf())
+}
+
 /// Points the link handler entry at `appimage` when the person registered one (its file exists in
-/// the user's folder) and the AppImage moved. Never creates the entry: only the person's OK does.
+/// the user's folder, already naming an AppImage) and the AppImage moved. Never creates the entry
+/// (only the person's OK does) and never replaces a handler a plain build registered.
 pub fn refresh_url_entry(data_home: &Path, appimage: &Path) -> io::Result<bool> {
     let Some(path) = appimage.to_str().filter(|p| !p.chars().any(char::is_control) && !p.contains(['"', '%'])) else { return Ok(false) };
     let file = data_home.join("applications").join(crate::url_schemes::URL_DESKTOP);
@@ -115,6 +124,10 @@ pub fn refresh_url_entry(data_home: &Path, appimage: &Path) -> io::Result<bool> 
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
+    let names_appimage = crate::url_schemes::parse_entry(&have).0.map(|e| crate::url_schemes::exec_to_command(&e)).and_then(|c| crate::url_schemes::command_argument_shape(&c)).is_some_and(|p| p.to_ascii_lowercase().ends_with(".appimage"));
+    if !names_appimage {
+        return Ok(false);
+    }
     let want = crate::url_schemes::url_entry_text(&exec_arg(path));
     if have == want {
         return Ok(false);
@@ -140,15 +153,20 @@ pub fn install_at_startup() {
     let Some(appimage) = std::env::var_os(APPIMAGE_VAR) else { return };
     // SAFETY: called first thing in `run`, before any thread exists.
     unsafe { std::env::remove_var(APPIMAGE_VAR) };
-    let _ = APPIMAGE_PATH.set(PathBuf::from(&appimage));
+    let running = std::env::current_exe().ok();
+    let Some(appimage) = trusted_appimage(Path::new(&appimage), running.as_deref(), &|p| p.is_file()) else {
+        crate::rlog!("ignoring {}: not an AppImage file this process runs from", APPIMAGE_VAR);
+        return;
+    };
+    let _ = APPIMAGE_PATH.set(appimage.clone());
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     let Some((data_home, system)) = data_folders(var("HOME"), var("XDG_DATA_HOME"), var("XDG_DATA_DIRS")) else { return };
     // The AppDir's icon, beside the running binary (usr/bin/termurion).
     let icon = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(|usr| usr.join("share/icons/hicolor/256x256/apps").join(format!("{APP_ID}.png")))).filter(|p| p.is_file());
-    if let Ok(true) = refresh_url_entry(&data_home, Path::new(&appimage)) {
+    if let Ok(true) = refresh_url_entry(&data_home, &appimage) {
         crate::rlog!("the link handler entry now points at this AppImage");
     }
-    match install_in(&data_home, &system, Path::new(&appimage), icon.as_deref()) {
+    match install_in(&data_home, &system, &appimage, icon.as_deref()) {
         Ok(Installed::Wrote) => crate::rlog!("installed the desktop entry for this AppImage"),
         Ok(Installed::Updated) => crate::rlog!("the desktop entry now points at this AppImage"),
         Ok(_) => {}
@@ -188,6 +206,33 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.lines().any(|l| l == "Exec=\"/home/me/Apps/Termurion.AppImage\" --url %u"), "{text}");
         assert!(!refresh_url_entry(&home, first).unwrap(), "already current");
+    }
+
+    #[test]
+    fn an_appimage_variable_is_trusted_only_for_a_real_mounted_file() {
+        let s = Scratch::new("trust");
+        let file = s.0.join("T.AppImage");
+        std::fs::write(&file, b"x").unwrap();
+        let is_file = |p: &Path| p.is_file();
+        let mount = Path::new("/tmp/.mount_ab12/usr/bin/termurion");
+        assert_eq!(trusted_appimage(&file, Some(mount), &is_file), Some(file.clone()));
+        assert_eq!(trusted_appimage(Path::new("T.AppImage"), Some(mount), &|_| true), None, "relative");
+        assert_eq!(trusted_appimage(&s.0.join("gone.AppImage"), Some(mount), &is_file), None, "no such file");
+        assert_eq!(trusted_appimage(&file, Some(Path::new("/usr/bin/termurion")), &is_file), None, "not running from a mount");
+        assert_eq!(trusted_appimage(&file, None, &is_file), None);
+    }
+
+    #[test]
+    fn a_plain_builds_link_entry_is_never_taken_over_by_an_appimage() {
+        let s = Scratch::new("plain");
+        let home = s.0.join("home");
+        let file = home.join("applications").join(crate::url_schemes::URL_DESKTOP);
+        let plain = crate::url_schemes::url_entry_text(&exec_arg("/usr/bin/termurion"));
+        write_whole(&file, plain.as_bytes()).unwrap();
+        assert!(!refresh_url_entry(&home, Path::new("/home/me/Apps/Termurion.AppImage")).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), plain);
+        write_whole(&file, crate::url_schemes::url_entry_text(&exec_arg("/old/Termurion.AppImage")).as_bytes()).unwrap();
+        assert!(refresh_url_entry(&home, Path::new("/home/me/Apps/Termurion.AppImage")).unwrap(), "an AppImage entry still follows the move");
     }
 
     #[test]

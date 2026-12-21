@@ -763,7 +763,7 @@ pub(crate) mod tests {
         ("platform/unix/open_judge.rs", "is_bundle", 1, "lstat of Contents inside a folder the open path already passed through netpath::may_probe; nothing is opened"),
         ("platform/linux/app_entry.rs", "install_in", 4, "Termurion's own desktop entry and icon under the user's XDG data folder, and the system data folders' applications, only looked at; an entry not marked as Termurion's is never written"),
         ("platform/linux/app_entry.rs", "write_whole", 3, "writes Termurion's own desktop entry and icon under the user's XDG data folder, through a file beside each"),
-        ("platform/linux/app_entry.rs", "install_at_startup", 1, "the icon inside the running AppImage's own AppDir, beside its binary"),
+        ("platform/linux/app_entry.rs", "install_at_startup", 2, "the icon inside the running AppImage's own AppDir, beside its binary, and the AppImage file the environment names (checked to be a file before it is trusted)"),
         ("platform/linux/url_scheme.rs", "read", 1, "a desktop entry by bare file name (no separator) in the XDG data folders' applications folders, only read to name the link handler; nothing is opened or run"),
         ("platform/linux/app_entry.rs", "refresh_url_entry", 1, "Termurion's own link handler entry under the user's XDG data folder, read once to see whether the moved AppImage path differs; created only by the person's OK, never here"),
         ("platform/linux/notify.rs", "desktop_entry_in", 3, "the desktop entry files under the XDG data dirs' applications folders, only read to name the installed entry; nothing is opened or run"),

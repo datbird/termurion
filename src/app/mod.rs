@@ -2692,6 +2692,12 @@ pub fn run() {
     // Before the app's clipboard opens: on Wayland it may need this display.
     crate::platform::clipboard::attach(&event_loop);
     let proxy = Arc::new(Mutex::new(event_loop.create_proxy()));
+    // A link macOS opens with Termurion arrives as an event and takes the path a `--url` takes. The hook
+    // goes in before the loop runs: the link that starts Termurion can arrive before it resumes.
+    let links = proxy.clone();
+    crate::platform::app_events::install_urls(Box::new(move |url| {
+        let _ = links.lock().map(|p| p.send_event(UserEvent::OpenUrl(url)));
+    }));
     let clicks = proxy.clone();
     crate::platform::notify::on_click(Box::new(move |click| {
         let _ = clicks.lock().map(|p| p.send_event(UserEvent::NotificationClicked(click)));
@@ -9251,11 +9257,6 @@ impl ApplicationHandler<UserEvent> for App {
         let events = self.proxy.clone();
         crate::platform::app_events::install(Box::new(move |e| {
             let _ = events.lock().map(|p| p.send_event(UserEvent::System(e)));
-        }));
-        // A link macOS opens with Termurion arrives as an event; it takes the path a `--url` takes.
-        let links = self.proxy.clone();
-        crate::platform::app_events::install_urls(Box::new(move |url| {
-            let _ = links.lock().map(|p| p.send_event(UserEvent::OpenUrl(url)));
         }));
         // An `-Embedding` start makes its window when the handoff arrives (`handoff_arrived`).
         if self.embedding.is_some() && self.start_handoff.is_none() {
