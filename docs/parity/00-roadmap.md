@@ -9,7 +9,7 @@ Windows cannot support them. Each milestone gets its own plan in `docs/superpowe
 | `01-profile-settings.md` | 324 | 314 | 6 | 0 | 4 |
 | `02-global-settings.md` | 827 | 728 | 11 | 0 | 88 |
 | `03-features-and-menus.md` | 791 | 749 | 24 | 1 | 17 |
-| Total | 1,942 | 1,788 | 41 | 1 | 112 |
+| Total | 1,942 | 1,791 | 41 | 1 | 109 |
 
 ## 1.1.16 parity update (upstream `d47d14052`)
 
