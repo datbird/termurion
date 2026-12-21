@@ -853,6 +853,7 @@ impl App {
             IndicatorKind::AiStreaming => chat_routes::indicator_routes(false, true, &reference),
             // The pin's popover links to Unpin.
             IndicatorKind::Pin => chat_routes::pin_routes(&reference),
+            IndicatorKind::SecureUser | IndicatorKind::SecureForced => chat_routes::secure_routes(&reference),
             _ => return false,
         };
         let Some(hwnd) = self.view() else { return true };
@@ -900,6 +901,7 @@ impl App {
                 }
             }
             Route::UnpinHotkeyWindow(session) => self.unpin_hotkey_window(session),
+            Route::DisableSecureIndicator(_) => self.disable_secure_indicator(),
             Route::RevealAnnotation { session, id } => self.reveal_ai_annotation(session, id, event_loop),
             Route::RevealLocation { session, start, end } => self.reveal_ai_location(session, *start, *end),
             Route::RevealMark { session, mark } => {

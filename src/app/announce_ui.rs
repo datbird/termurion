@@ -51,6 +51,10 @@ impl App {
                 }
                 true
             }
+            crate::secure_keyboard::OPEN_ID => {
+                self.open_bar_answered(button);
+                true
+            }
             _ => false,
         }
     }

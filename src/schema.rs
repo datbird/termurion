@@ -57,6 +57,10 @@ pub struct Setting {
     pub light_dark: bool,
     #[serde(default)]
     pub macos_only: bool,
+    /// The only OS (`std::env::consts::OS`) where the row works: it is an ordinary row there and
+    /// greyed out, with a note, everywhere else.
+    #[serde(default)]
+    pub only_on: Option<String>,
     /// The checkbox shows the opposite of the stored bool (iTerm2's
     /// `kPreferenceInfoTypeInvertedCheckbox`, e.g. `HideTab` as "Show tab bar...").
     #[serde(default)]
@@ -76,6 +80,12 @@ fn number(v: &toml::Value) -> Option<f64> {
 }
 
 impl Setting {
+    /// The row cannot be changed on this OS: it has no Windows counterpart (`macos_only`), or it
+    /// belongs to another OS (`only_on`).
+    pub fn unavailable_here(&self) -> bool {
+        self.macos_only || self.only_on.as_deref().is_some_and(|os| os != std::env::consts::OS)
+    }
+
     /// The label as a sentence names the setting: iTerm2's caption without its trailing colon.
     pub fn name(&self) -> &str {
         self.label.trim_end().trim_end_matches(':')

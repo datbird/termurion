@@ -1977,10 +1977,16 @@ impl Screen {
                     let command = (!text.is_empty()).then(|| text.clone());
                     self.api_events.push(crate::api_notify::ApiEvent::CommandStart { command, mark: Some(cur) });
                 }
+                if crate::secure_keyboard::watching() {
+                    self.requests.push(Request::OpenWatch(Some(text.clone())));
+                }
                 let (cwd, host) = (self.shell().cwd.clone(), self.shell().host.clone());
                 self.shell_mut().history.push(CommandRecord { command: text, cwd, host, start: now, end: None, code: None });
             }
             Osc::CommandEnd { code, aid } => {
+                if crate::secure_keyboard::watching() {
+                    self.requests.push(Request::OpenWatch(None));
+                }
                 self.marks.repainting = false;
                 self.repaint_hold_at = None;
                 let events = self.prompt_state.d();

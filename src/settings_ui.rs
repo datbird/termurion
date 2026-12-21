@@ -2623,7 +2623,7 @@ fn control_inner(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, dark: bo
     let reset_to = profile_default_value(s, &key);
     let differs = !profile_is_default(profile, s, &key);
     ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!s.macos_only, |ui| {
+        ui.add_enabled_ui(!s.unavailable_here(), |ui| {
             let enabled = ui.is_enabled();
             match s.kind {
                 Kind::Bool => {
@@ -2759,8 +2759,8 @@ fn control_inner(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, dark: bo
             }
         })
         .response
-        .on_hover_text(if s.macos_only {
-            format!("{} (macOS only, no Windows equivalent)", s.help)
+        .on_hover_text(if s.unavailable_here() {
+            format!("{} ({})", s.help, if s.only_on.is_some() { "macOS only" } else { "macOS only, no Windows equivalent" })
         } else {
             s.help.clone()
         });

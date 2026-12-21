@@ -6294,7 +6294,7 @@ section = "Terminal"
 label = "Secure Keyboard Entry"
 type = "bool"
 default = false
-macos_only = true
+only_on = "macos"
 help = "Secure Keyboard Entry\nSet by Termurion > Secure Keyboard Entry. While it is on and Termurion is in front, other programs cannot read your keystrokes. Windows and Linux have no such mode."
 
 [[setting]]
@@ -6304,7 +6304,7 @@ section = "Terminal"
 label = "Automatically enable secure keyboard entry at password prompts?"
 type = "bool"
 default = true
-macos_only = true
+only_on = "macos"
 help = "Automatically enable secure keyboard entry at password prompts?"
 
 [[setting]]
@@ -6314,5 +6314,15 @@ section = "Windows"
 label = "Show secure keyboard entry indicator?"
 type = "bool"
 default = true
-macos_only = true
+only_on = "macos"
 help = "Show secure keyboard entry indicator?"
+
+[[setting]]
+key = "WarnAboutSecureKeyboardInputWithOpenCommand"
+tab = "Advanced"
+section = "Terminal"
+label = "Warn if the `open` command appears to fail when secure keyboard input is enabled?"
+type = "bool"
+default = true
+only_on = "macos"
+help = "Warn if the `open` command appears to fail when secure keyboard input is enabled?"

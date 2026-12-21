@@ -92,7 +92,7 @@ pub fn documents() -> &'static [Doc] {
             docs.push(doc(&name, &s.key, Where::ProfileTab(tab), &[&s.section, caption]));
         }
         for s in schema::global() {
-            if s.macos_only || s.label.is_empty() || crate::settings_keys::row_hidden(&s.key) {
+            if s.unavailable_here() || s.label.is_empty() || crate::settings_keys::row_hidden(&s.key) {
                 continue;
             }
             if let Some(page) = pane_of(s) {

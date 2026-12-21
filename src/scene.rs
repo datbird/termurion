@@ -3889,8 +3889,8 @@ pub fn indicator_tip<T>(hits: &[(T, Rect, IndicatorKind)], x: f32, y: f32) -> Op
     match hits.iter().find(|(_, r, _)| r.contains(x, y))?.2 {
         IndicatorKind::Pin => Some(PIN_HOVER),
         IndicatorKind::DebugLogging => Some(crate::dlog::INDICATOR_HOVER),
-        IndicatorKind::SecureUser => Some(crate::secure_keyboard::USER_HELP),
-        IndicatorKind::SecureForced => Some(crate::secure_keyboard::FORCED_HELP),
+        IndicatorKind::SecureUser => Some(crate::secure_keyboard::USER_HOVER),
+        IndicatorKind::SecureForced => Some(crate::secure_keyboard::FORCED_HOVER),
         _ => None,
     }
 }
@@ -7736,7 +7736,7 @@ mod broadcast_tests {
         let glyphs: Vec<char> = session_indicators(&all, false).into_iter().map(|(g, _)| g).collect();
         assert_eq!(glyphs, vec!['\u{E740}', BROADCAST_GLYPH, COPROCESS_GLYPH, '\u{E890}', '\u{E8C8}', DEBUG_LOGGING_GLYPH, SECURE_KEYBOARD_GLYPH, SECURE_KEYBOARD_GLYPH, PIN_GLYPH, AI_LINKED_GLYPH, AI_STREAMING_GLYPH, '\u{EA8F}']);
         assert_eq!(indicators_secure(false, false, false, false, false, true, false, (true, false)).into_iter().map(|(_, k)| k).collect::<Vec<_>>(), vec![K::SecureUser, K::Pin]);
-        assert_eq!(indicator_tip(&[(1u8, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, K::SecureUser)], 1.0, 1.0), Some(crate::secure_keyboard::USER_HELP));
+        assert_eq!(indicator_tip(&[(1u8, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, K::SecureUser)], 1.0, 1.0), Some(crate::secure_keyboard::USER_HOVER));
         let ids: Vec<&str> = [K::Maximized, K::Broadcast, K::Receive, K::Alert, K::CopyMode, K::DebugLogging, K::Pin, K::AiLinked, K::AiStreaming, K::ShowRemembered].iter().map(|k| k.identifier()).collect();
         assert_eq!(ids, vec!["kiTermIndicatorMaximized", "kItermIndicatorBroadcastInput", "kItermIndicatorBroadcastInputReceiver", "kiTermIndicatorAlert", "kiTermIndicatorCopyMode", "kiTermIndicatorDebugLogging", "kiTermIndicatorPinned", "kiTermIndicatorAIChatLinked", "kiTermIndicatorAIChatStreaming", "kiTermIndicatorShowRememberedAlerts"]);
         assert_eq!(K::Maximized.help_markdown(), "This is a maximized split pane.");

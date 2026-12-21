@@ -2,7 +2,7 @@
 //! check mark, the warning and the corner key. The mode follows the app-wide front/back edge.
 
 use super::scripts_alerts::{Ask, Then};
-use super::App;
+use super::{App, Instant, PaneId};
 use crate::secure_keyboard::{self as sk, Plan};
 
 impl App {
@@ -13,10 +13,20 @@ impl App {
 
     /// Brings the system mode in line with the model; run on every pass, it does nothing unless
     /// something changed. Where the OS has no such mode it never acts.
-    pub(super) fn secure_keyboard_tick(&mut self) {
+    pub(super) fn secure_keyboard_tick(&mut self, edge: bool) {
         if crate::platform::secure_input::available().is_err() {
             return;
         }
+        // Activation and resignation are iTerm2's events: a refused step is tried again on them.
+        if edge {
+            self.secure_kb.event();
+            if !self.app_active {
+                self.open_detector.resigned();
+                self.open_timer = None;
+            }
+        }
+        crate::secure_keyboard::set_watching(crate::platform::secure_input::active());
+        self.open_timer_tick();
         let auto = self.globals.bool(sk::AUTO_KEY);
         let at_prompt = self.secure_at_prompt();
         let plan = self.secure_kb.plan(self.app_active, at_prompt, auto);
@@ -25,10 +35,13 @@ impl App {
         }
         let ok = matches!(crate::platform::secure_input::apply(plan == Plan::Enable), Ok(0));
         if !ok {
+            // Once per refusal: the model waits for an event before it tries again.
             crate::rlog!("Secure keyboard entry change was refused");
         }
         self.secure_kb.applied(plan, ok);
-        self.menus_dirty = true;
+        if ok {
+            self.menus_dirty = true;
+        }
         if plan == Plan::Enable && self.secure_kb.warning_due(at_prompt, crate::platform::secure_input::active()) {
             self.ask_scripts(Ask::new(sk::warning_spec(), Then::SecureKeyboard));
         }
@@ -38,9 +51,10 @@ impl App {
     /// accepted it.
     pub(super) fn toggle_secure_keyboard(&mut self) {
         self.secure_kb.enabled_by_user = !self.secure_kb.enabled_by_user;
+        self.secure_kb.event();
         self.globals.set(sk::KEY, toml::Value::Boolean(self.secure_kb.enabled_by_user));
         self.save_globals();
-        self.secure_keyboard_tick();
+        self.secure_keyboard_tick(false);
         self.menus_dirty = true;
     }
 
@@ -58,5 +72,51 @@ impl App {
     /// The corner key: (the person's choice, forced by a prompt or another program).
     pub(super) fn secure_keyboard_indicator(&self) -> (bool, bool) {
         self.secure_kb.indicator(crate::platform::secure_input::active(), self.globals.bool(sk::INDICATOR_KEY))
+    }
+
+    /// A command started (`Some`) or ended (`None`) in `pane` while the mode is on.
+    pub(super) fn open_watch(&mut self, pane: PaneId, command: Option<String>) {
+        let on = crate::platform::secure_input::active();
+        match command {
+            Some(text) => self.open_detector.executed(&text, on),
+            None => {
+                if self.open_detector.finished(on) {
+                    self.open_timer = Some((Instant::now() + crate::secure_keyboard::OPEN_WAIT, pane));
+                }
+            }
+        }
+    }
+
+    /// The timer of a finished `open`: still secure after the wait, say why nothing came forward.
+    fn open_timer_tick(&mut self) {
+        let Some((due, pane)) = self.open_timer else { return };
+        if Instant::now() < due {
+            return;
+        }
+        self.open_timer = None;
+        if !self.open_detector.timer(crate::platform::secure_input::active()) {
+            return;
+        }
+        // `openCommandDidFailWithSecureInputEnabled`: the setting, else a saved "Don't Remind Me Again".
+        if !self.globals.bool(sk::OPEN_KEY) && self.announcement_suppressed(sk::OPEN_KEY, sk::OPEN_TEXT) {
+            return;
+        }
+        self.ask(pane, sk::OPEN_ID, sk::OPEN_TEXT, &sk::OPEN_BUTTONS, false);
+    }
+
+    /// The announcement's answer: stop reminding (`warnAboutSecureKeyboardInputWithOpenCommand = NO`).
+    pub(super) fn open_bar_answered(&mut self, button: Option<&str>) {
+        if button == Some(sk::OPEN_BUTTONS[0]) {
+            self.globals.set(sk::OPEN_KEY, toml::Value::Boolean(false));
+            self.save_globals();
+            self.announcement_chosen(sk::OPEN_KEY, sk::OPEN_TEXT, sk::OPEN_BUTTONS[0]);
+        }
+    }
+
+    /// The indicator popover's link: hides the key (`disable-secure-keyboard-entry-indicator`).
+    pub(super) fn disable_secure_indicator(&mut self) {
+        self.globals.set(sk::INDICATOR_KEY, toml::Value::Boolean(false));
+        self.save_globals();
+        self.redraw();
     }
 }

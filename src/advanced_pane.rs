@@ -81,7 +81,7 @@ fn row_of(s: &'static Setting) -> Row {
         description,
         kind,
         default: s.default.clone(),
-        macos_only: s.macos_only,
+        macos_only: s.unavailable_here(),
     }
 }
 

@@ -19,6 +19,9 @@ pub enum Route {
     /// The pinned Hotkey Window indicator's Unpin link (`unpinHotkeyWindowFromURL:`, iTerm2
     /// c3560d2f8): the session's reference.
     UnpinHotkeyWindow(String),
+    /// The Secure Keyboard Entry indicator's link (`iTermApplicationDelegate.m:2229`): the session
+    /// is only the place the press came from.
+    DisableSecureIndicator(String),
 }
 
 const SCHEME: &str = "iterm2:";
@@ -26,6 +29,7 @@ const UNLINK: &str = "unlink-session-chat";
 const REVEAL_CHAT: &str = "reveal-chat-for-session";
 const DISABLE: &str = "disable-streaming-session-chat";
 const UNPIN_HOTKEY: &str = "unpin-hotkey-window";
+const DISABLE_SECURE: &str = "disable-secure-keyboard-entry-indicator";
 const REVEAL_MARK: &str = "reveal-mark";
 const ANNOTATION: &str = "annotation";
 const LOCATION: &str = "/compound-location";
@@ -68,6 +72,7 @@ pub fn format(r: &Route) -> String {
         Route::RevealChatForSession(s) => format!("{SCHEME}{REVEAL_CHAT}?s={}", encode(s)),
         Route::DisableStreaming(s) => format!("{SCHEME}{DISABLE}?s={}", encode(s)),
         Route::UnpinHotkeyWindow(s) => format!("{SCHEME}{UNPIN_HOTKEY}?s={}", encode(s)),
+        Route::DisableSecureIndicator(s) => format!("{SCHEME}{DISABLE_SECURE}?s={}", encode(s)),
         Route::RevealMark { session, mark } => format!("{SCHEME}{REVEAL_MARK}?s={}&m={}", encode(session), encode(mark)),
         Route::RevealAnnotation { session, id } => format!("{SCHEME}{ANNOTATION}?ann={}&s={}", encode(id), encode(session)),
         Route::RevealLocation { session, start, end } => format!("{SCHEME}{LOCATION}?session={}&sub={},{},{},{}", encode(session), start.0, start.1, end.0, end.1),
@@ -112,6 +117,7 @@ pub fn parse(url: &str) -> Option<Route> {
         REVEAL_CHAT => Some(Route::RevealChatForSession(session)),
         DISABLE => Some(Route::DisableStreaming(session)),
         UNPIN_HOTKEY => Some(Route::UnpinHotkeyWindow(session)),
+        DISABLE_SECURE => Some(Route::DisableSecureIndicator(session)),
         REVEAL_MARK => {
             let mark = mark.filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))?;
             Some(Route::RevealMark { session, mark })
@@ -141,6 +147,11 @@ pub fn indicator_routes(linked: bool, streaming: bool, session: &str) -> Vec<(St
         out.push(("Stop sending".to_string(), Route::DisableStreaming(session.to_string())));
     }
     out
+}
+
+/// The Secure Keyboard Entry indicator's menu: the popover's one link.
+pub fn secure_routes(session: &str) -> Vec<(String, Route)> {
+    vec![("Disable this indicator.".to_string(), Route::DisableSecureIndicator(session.to_string()))]
 }
 
 /// The pinned Hotkey Window indicator's menu: the popover's one link.

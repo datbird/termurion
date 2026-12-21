@@ -672,6 +672,9 @@ pub enum Request {
     /// The command being typed was aborted (Ctrl+C at the prompt, a line the shell rejected) in
     /// such a session: no exit status, no output (`screenCommandDidAbortWithOutput`).
     CommandAborted(Box<crate::ai_screen::Finished>),
+    /// A command started (its text) or ended (None), while Secure Keyboard Entry is on: the
+    /// detector of an `open` that could not activate its app.
+    OpenWatch(Option<String>),
     /// A command left kitty key reporting flags enabled behind it (`1acab0d1d`).
     OfferKeyReportingReset,
     /// The shell enabled key reporting itself, so any pending reset offer is dismissed.
