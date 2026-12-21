@@ -17,15 +17,24 @@ impl App {
         if crate::platform::secure_input::available().is_err() {
             return;
         }
+        // The Settings row writes the same key as the menu: follow it, so the two stay in step.
+        let chosen = self.globals.bool(sk::KEY);
+        if chosen != self.secure_kb.enabled_by_user {
+            self.secure_kb.enabled_by_user = chosen;
+            self.secure_kb.event();
+            self.menus_dirty = true;
+        }
         // Activation and resignation are iTerm2's events: a refused step is tried again on them.
         if edge {
             self.secure_kb.event();
             if !self.app_active {
-                self.open_detector.resigned();
-                self.open_timer = None;
+                self.open_detectors.clear();
+                self.open_timers.clear();
             }
         }
         crate::secure_keyboard::set_watching(crate::platform::secure_input::active());
+        self.open_detectors.retain(|id, _| self.panes.contains_key(id));
+        self.open_timers.retain(|id, _| self.panes.contains_key(id));
         self.open_timer_tick();
         let auto = self.globals.bool(sk::AUTO_KEY);
         let at_prompt = self.secure_at_prompt();
@@ -78,10 +87,10 @@ impl App {
     pub(super) fn open_watch(&mut self, pane: PaneId, command: Option<String>) {
         let on = crate::platform::secure_input::active();
         match command {
-            Some(text) => self.open_detector.executed(&text, on),
+            Some(text) => self.open_detectors.entry(pane).or_default().executed(&text, on),
             None => {
-                if self.open_detector.finished(on) {
-                    self.open_timer = Some((Instant::now() + crate::secure_keyboard::OPEN_WAIT, pane));
+                if self.open_detectors.get_mut(&pane).is_some_and(|d| d.finished(on)) {
+                    self.open_timers.insert(pane, Instant::now() + crate::secure_keyboard::OPEN_WAIT);
                 }
             }
         }
@@ -89,14 +98,18 @@ impl App {
 
     /// The timer of a finished `open`: still secure after the wait, say why nothing came forward.
     fn open_timer_tick(&mut self) {
-        let Some((due, pane)) = self.open_timer else { return };
-        if Instant::now() < due {
-            return;
+        let now = Instant::now();
+        let due: Vec<PaneId> = self.open_timers.iter().filter(|(_, t)| **t <= now).map(|(p, _)| *p).collect();
+        for pane in due {
+            self.open_timers.remove(&pane);
+            if !self.open_detectors.get_mut(&pane).is_some_and(|d| d.timer(crate::platform::secure_input::active())) {
+                continue;
+            }
+            self.open_warning(pane);
         }
-        self.open_timer = None;
-        if !self.open_detector.timer(crate::platform::secure_input::active()) {
-            return;
-        }
+    }
+
+    fn open_warning(&mut self, pane: PaneId) {
         // `openCommandDidFailWithSecureInputEnabled`: the setting, else a saved "Don't Remind Me Again".
         if !self.globals.bool(sk::OPEN_KEY) && self.announcement_suppressed(sk::OPEN_KEY, sk::OPEN_TEXT) {
             return;

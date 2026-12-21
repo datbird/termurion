@@ -649,7 +649,7 @@ fn menu_combo(ui: &mut egui::Ui, salt: &str, text: &mut String, pointer: bool) -
 fn toggle_choices() -> Vec<(String, bool, String)> {
     let bools = |list: &'static [Setting], is_profile: bool| {
         list.iter()
-            .filter(|s| s.kind == Kind::Bool && !s.macos_only && crate::ai_settings::toggle_allowed(&s.key) && crate::workgroup::toggle_allowed(&s.key))
+            .filter(|s| s.kind == Kind::Bool && !s.unavailable_here() && crate::ai_settings::toggle_allowed(&s.key) && crate::workgroup::toggle_allowed(&s.key))
             .map(move |s| (s.key.clone(), is_profile, s.label.clone()))
     };
     bools(schema::global(), false).chain(bools(schema::profile(), true)).collect()
@@ -1202,7 +1202,7 @@ pub fn global_control(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled: 
 fn global_control_with(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled: bool, forced_on: bool) -> bool {
     let top = ui.cursor().top();
     let mut changed = false;
-    ui.add_enabled_ui(enabled && !s.macos_only, |ui| {
+    ui.add_enabled_ui(enabled && !s.unavailable_here(), |ui| {
         let control = match s.kind {
             Kind::Bool => {
                 let mut b = forced_on || checkbox_shows(g.bool(&s.key), s.inverted);
@@ -1376,7 +1376,7 @@ fn global_control_with(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled:
         }
     })
     .response
-    .on_hover_text(if s.macos_only { format!("{} (macOS only)", s.help) } else { s.help.clone() });
+    .on_hover_text(if s.unavailable_here() { format!("{} (macOS only)", s.help) } else { s.help.clone() });
     crate::settings_search::flash_if_marked(ui, &s.key, top);
     changed
 }
@@ -2903,7 +2903,7 @@ mod tests {
         for (key, label, kind, default, help) in prof {
             let s = schema::find(key).unwrap_or_else(|| panic!("{key}"));
             assert_eq!(s.tab, "Keys", "{key}");
-            assert!(!s.macos_only, "{key} is not macOS-only");
+            assert!(!s.unavailable_here(), "{key} is not macOS-only");
             assert_eq!(s.kind, kind, "{key} kind");
             assert_eq!(s.default.as_ref(), Some(&default), "{key} default");
             assert_eq!(s.label, nw(label), "{key} label");

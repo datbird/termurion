@@ -289,4 +289,15 @@ mod tests {
         assert_eq!(crate::chat_routes::parse("iterm2:disable-secure-keyboard-entry-indicator?s=s1&t=x"), Some(r));
         assert!(include_str!("app/chat_session_app.rs").contains("IndicatorKind::SecureUser | IndicatorKind::SecureForced => chat_routes::secure_routes(&reference)"));
     }
+
+    /// The Settings row and the menu share one key; the tick follows the key, and each pane has its own detector.
+    #[test]
+    fn secure_input_row_follows_the_menu_and_detectors_are_per_pane() {
+        let ui = include_str!("app/secure_keyboard_ui.rs");
+        let tick = &ui[ui.find("fn secure_keyboard_tick").unwrap()..ui.find("pub(super) fn toggle_secure_keyboard").unwrap()];
+        assert!(tick.contains("self.globals.bool(sk::KEY)") && tick.contains("self.secure_kb.enabled_by_user = chosen"));
+        assert!(ui.contains("open_detectors.entry(pane)") && !ui.contains("self.open_detector."));
+        let keys = include_str!("settings_keys.rs");
+        assert!(!keys.contains(concat!("s.macos", "_only")), "Toggle Setting asks the per-OS rule");
+    }
 }
