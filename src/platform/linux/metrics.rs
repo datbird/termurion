@@ -32,7 +32,7 @@ pub fn parse_proc_stat(text: &str) -> Option<CpuTicks> {
 pub fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
     let (mut total, mut avail) = (None, None);
     for line in text.lines() {
-        let (key, rest) = line.split_once(':')?;
+        let Some((key, rest)) = line.split_once(':') else { continue };
         let slot = match key {
             "MemTotal" => &mut total,
             "MemAvailable" => &mut avail,
@@ -156,43 +156,79 @@ fn with_proc<T>(i: usize, what: &'static str, parse: impl FnOnce(&str) -> Option
     })
 }
 
-fn attr(dir: &LocalPath, name: &str) -> Option<String> {
+thread_local! {
+    static ATTR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+/// One sysfs attribute, trimmed, handed to `f` from a reused buffer (no allocation per read).
+fn attr<T>(dir: &LocalPath, name: &str, f: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     let p = dir.child(name)?;
-    Some(localfs::read_to_string(&p).ok()?.trim().to_string())
+    ATTR.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        localfs::open(&p).and_then(|mut file| file.read_to_string(&mut b)).ok()?;
+        f(b.trim())
+    })
 }
 
 fn number(dir: &LocalPath, names: &[&str]) -> Option<u64> {
-    names.iter().find_map(|n| attr(dir, n)?.parse::<u64>().ok())
+    names.iter().find_map(|n| attr(dir, n, |t| t.parse::<u64>().ok()))
+}
+
+/// A system power supply's folder and type. The list is made once (supplies come and go only
+/// with hardware), so the one-second AC check reads two small files, not the whole folder.
+struct Found {
+    dir: LocalPath,
+    kind: String,
 }
 
 /// Every system power supply (a peripheral's battery has scope `Device` and is left out).
-fn supplies() -> Vec<Supply> {
-    let Some(root) = localfs::judge("/sys/class/power_supply") else { return Vec::new() };
-    let Ok(names) = localfs::list_dir(&root, 32) else { return Vec::new() };
-    names
-        .into_iter()
-        .filter_map(|(name, _)| {
-            let dir = root.child(&name)?;
-            if attr(&dir, "scope").is_some_and(|s| s == "Device") {
-                return None;
-            }
-            Some(Supply {
-                kind: attr(&dir, "type")?,
-                status: attr(&dir, "status").unwrap_or_default(),
-                capacity: attr(&dir, "capacity").and_then(|s| s.parse().ok()),
-                online: attr(&dir, "online").map(|s| s == "1"),
-                now: number(&dir, &["energy_now", "charge_now"]),
-                full: number(&dir, &["energy_full", "charge_full"]),
-                rate: number(&dir, &["power_now", "current_now"]),
+fn found() -> &'static [Found] {
+    static F: OnceLock<Vec<Found>> = OnceLock::new();
+    F.get_or_init(|| {
+        let Some(root) = localfs::judge("/sys/class/power_supply") else { return Vec::new() };
+        let Ok(names) = localfs::list_dir(&root, 32) else { return Vec::new() };
+        names
+            .into_iter()
+            .filter_map(|(name, _)| {
+                let dir = root.child(&name)?;
+                if attr(&dir, "scope", |t| Some(t == "Device")) == Some(true) {
+                    return None;
+                }
+                let kind = attr(&dir, "type", |t| Some(t.to_string()))?;
+                Some(Found { dir, kind })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
-/// This computer has a battery (read once per process).
+impl Found {
+    fn is_battery(&self) -> bool {
+        self.kind == "Battery" || self.kind == "UPS"
+    }
+
+    fn status(&self) -> String {
+        attr(&self.dir, "status", |t| Some(t.to_string())).unwrap_or_default()
+    }
+
+    /// Every reading of a battery.
+    fn full(&self) -> Supply {
+        let d = &self.dir;
+        Supply {
+            kind: self.kind.clone(),
+            status: self.status(),
+            capacity: attr(d, "capacity", |t| t.parse().ok()),
+            online: None,
+            now: number(d, &["energy_now", "charge_now"]),
+            full: number(d, &["energy_full", "charge_full"]),
+            rate: number(d, &["power_now", "current_now"]),
+        }
+    }
+}
+
+/// This computer has a battery.
 pub fn has_battery() -> bool {
-    static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| supplies().iter().any(Supply::is_battery))
+    found().iter().any(Found::is_battery)
 }
 
 #[derive(Debug, Default)]
@@ -212,11 +248,23 @@ impl Samplers for SystemSamplers {
     }
 
     fn power(&mut self) -> Option<PowerState> {
-        parse_power_supply(&supplies())
+        let b = found().iter().find(|f| f.is_battery())?;
+        parse_power_supply(&[b.full()])
     }
 
     fn on_ac(&mut self) -> bool {
-        parse_on_ac(&supplies())
+        // Only what the answer needs: each mains supply's online flag and the first battery's status.
+        let mut entries = Vec::with_capacity(found().len());
+        let mut battery = false;
+        for f in found() {
+            if f.kind == "Mains" {
+                entries.push(Supply { kind: f.kind.clone(), online: attr(&f.dir, "online", |t| Some(t == "1")), ..Supply::default() });
+            } else if f.is_battery() && !battery {
+                battery = true;
+                entries.push(Supply { kind: f.kind.clone(), status: f.status(), ..Supply::default() });
+            }
+        }
+        parse_on_ac(&entries)
     }
 }
 
@@ -240,6 +288,8 @@ mod tests {
         let t = "MemTotal:       16000 kB\nMemFree:         100 kB\nMemAvailable:    6000 kB\n";
         assert_eq!(parse_meminfo(t), Some((10000 * 1024, 16000 * 1024)));
         assert_eq!(parse_meminfo("MemTotal: 5 kB\n"), None);
+        let odd = "garbage line\nMemTotal: 8 kB\nMemAvailable: 2 kB\n";
+        assert_eq!(parse_meminfo(odd), Some((6 * 1024, 8 * 1024)));
     }
 
     const NET: &str = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: 9000 1 0 0 0 0 0 0 9000 1 0 0 0 0 0 0\n  eth0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n  tun0: 70 1 0 0 0 0 0 0 30 1 0 0 0 0 0 0\n   wg0: 5 1 0 0 0 0 0 0 3 1 0 0 0 0 0 0\n";

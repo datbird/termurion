@@ -27,16 +27,17 @@ const RTA_IFP: i32 = 0x10;
 /// `HOST_VM_INFO64_REV1_COUNT`: the `vm_statistics64` fields up to the compressor's total, in
 /// 32-bit words (what iTerm2 asks for; newer fields are not needed).
 const VM_INFO64_REV1_WORDS: u32 = 38;
-// Word offsets in `vm_statistics64` (packed to 4 bytes, so every field sits on a word).
+// Word offsets in `vm_statistics64`: the struct is 8-aligned, but its 32-bit fields come in
+// pairs, so each one sits at the same word either way.
 const WIRE_COUNT: usize = 3;
 const COMPRESSOR_PAGE_COUNT: usize = 32;
 const INTERNAL_PAGE_COUNT: usize = 35;
 // Byte offsets in the routing table's `if_msghdr2` message.
 const MSG_ADDRS: usize = 4;
-const MSG_DATA_IBYTES: usize = 32 + 72;
-const MSG_DATA_OBYTES: usize = 32 + 80;
+const MSG_DATA_IBYTES: usize = std::mem::offset_of!(libc::if_msghdr2, ifm_data) + std::mem::offset_of!(libc::if_data64, ifi_ibytes);
+const MSG_DATA_OBYTES: usize = std::mem::offset_of!(libc::if_msghdr2, ifm_data) + std::mem::offset_of!(libc::if_data64, ifi_obytes);
 /// `sizeof(struct if_msghdr2)`: the link-level `sockaddr_dl` follows it.
-const MSG_HDR2_LEN: usize = 160;
+const MSG_HDR2_LEN: usize = std::mem::size_of::<libc::if_msghdr2>();
 
 fn host() -> u32 {
     static HOST: OnceLock<u32> = OnceLock::new();
@@ -262,6 +263,12 @@ mod tests {
         m[sa + 6] = 6;
         m[sa + 8..sa + 8 + name.len()].copy_from_slice(name);
         m
+    }
+
+    /// The fixture is built from the same constants, so the sizes are pinned to the C layout here.
+    #[test]
+    fn iflist2_offsets_match_the_c_layout() {
+        assert_eq!((MSG_DATA_IBYTES, MSG_DATA_OBYTES, MSG_HDR2_LEN), (96, 104, 160));
     }
 
     #[test]
