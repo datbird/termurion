@@ -190,7 +190,7 @@ impl App {
         }
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
         let (linked, streaming) = self.chat_pane_state(id);
-        let shown = scene::indicators(broadcast.0, broadcast.1, p.coprocess_command().is_some(), linked, streaming, self.in_pinned_hotkey_window(), crate::dlog::is_on());
+        let shown = scene::indicators_secure(broadcast.0, broadcast.1, p.coprocess_command().is_some(), linked, streaming, self.in_pinned_hotkey_window(), crate::dlog::is_on(), self.secure_keyboard_indicator());
         if shown.is_empty() {
             return Vec::new();
         }

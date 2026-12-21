@@ -103,7 +103,6 @@ const NOT_APPLICABLE: &[(&str, &str)] = &[
         "pairCompanionDevice:",
         "iTerm2's companion is a proprietary iPhone pairing over its relay, with no Windows host story; the item stays hidden, as iTerm2 hides it unless pairing is allowed.",
     ),
-    ("toggleSecureInput:", "macOS Secure Keyboard Entry (EnableSecureEventInput); Windows has no equivalent mode."),
     (
         "installAlreadyDownloadedPythonRuntime:",
         "Disabled, as iTerm2 does under its default uv setting; Termurion always provisions Python through uv.",
@@ -238,6 +237,11 @@ pub fn browser_refusal() -> Option<&'static str> {
     WHY.get_or_init(|| crate::platform::browser::available().err().map(|u| u.to_string())).as_deref()
 }
 
+pub fn secure_input_refusal() -> Option<&'static str> {
+    static WHY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    WHY.get_or_init(|| crate::platform::secure_input::available().err().map(|u| u.to_string())).as_deref()
+}
+
 pub fn status(item: &Item) -> Status {
     // A partial note wins over DONE: the command runs, and the note says how it differs.
     if let Some((_, note)) = PARTIAL.iter().find(|(entry, _)| names(entry, item)) {
@@ -249,6 +253,13 @@ pub fn status(item: &Item) -> Status {
     // Wayland lets a program neither read nor set its window's place.
     if item.selector == "toggleLocationLocked:" {
         return match crate::lock_location::refusal(crate::platform::window_place::session()) {
+            Some(why) => Status::NotApplicable(why),
+            None => Status::Done,
+        };
+    }
+    // Secure Keyboard Entry is macOS's; elsewhere the menu says so with the one text every missing piece uses.
+    if item.selector == "toggleSecureInput:" {
+        return match secure_input_refusal() {
             Some(why) => Status::NotApplicable(why),
             None => Status::Done,
         };
@@ -620,11 +631,23 @@ mod tests {
 
     #[test]
     fn a_not_applicable_command_is_unavailable_and_owns_no_chord() {
-        let item = find("toggleSecureInput:", "Secure Keyboard Entry");
+        let item = find("pairCompanionDevice:", "Companion Device Settings");
         assert!(matches!(status(item), Status::NotApplicable(_)));
         assert!(status(item).unavailable());
         assert!(Status::Later(14).unavailable());
         assert!(!Status::Done.unavailable() && !Status::Partial("x").unavailable());
+    }
+
+    #[test]
+    fn secure_input_menu_is_done_on_macos_only() {
+        let item = find("toggleSecureInput:", "Secure Keyboard Entry");
+        if cfg!(target_os = "macos") {
+            assert_eq!(status(item), Status::Done);
+        } else {
+            assert!(matches!(status(item), Status::NotApplicable(w) if w == "Secure Keyboard Entry is not available on ".to_string() + crate::platform::OS_NAME + " yet"));
+            assert!(crate::platform::secure_input::set(true).is_err() && !crate::platform::secure_input::active());
+        }
+        assert!(include_str!("app/seltools_ui.rs").contains("\"toggleSecureInput:\""), "the menu shows a check mark");
     }
 
     #[test]

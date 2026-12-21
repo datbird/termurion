@@ -48,6 +48,7 @@ pub mod locale;
 pub mod mdns;
 pub mod user_auth;
 pub mod screen_lock;
+pub mod secure_input;
 pub mod watch;
 pub mod metrics;
 pub mod gitrun;

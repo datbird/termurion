@@ -138,6 +138,7 @@ mod jobs_ui;
 mod close_ui;
 mod coprocess_ui;
 mod dlog_ui;
+mod secure_keyboard_ui;
 mod aps_ui;
 mod windows_ui;
 mod gpu_recovery_ui;
@@ -1409,6 +1410,8 @@ pub struct App {
     session_hotkey_seen: std::collections::HashSet<PaneId>,
     /// A Termurion window was in front at the last check (Reopen on activation).
     app_active: bool,
+    /// Secure Keyboard Entry's model; app-wide, like the system mode it drives.
+    secure_kb: crate::secure_keyboard::Controller,
     /// Focus follows mouse: the pointer's screen point when Termurion lost the foreground, then
     /// the point activation refuses to move focus from until the pointer moves. App-wide.
     ffm_saved: Option<(f64, f64)>,
@@ -2936,6 +2939,7 @@ pub fn run() {
         session_hotkeys_dirty: false,
         session_hotkey_seen: Default::default(),
         app_active: false,
+        secure_kb: crate::secure_keyboard::Controller::new(globals.bool(crate::secure_keyboard::KEY)),
         ffm_saved: None,
         ffm: Default::default(),
         magnifier: Default::default(),
@@ -9624,6 +9628,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.locale_tick();
         self.force_for_session();
         self.app_active = active;
+        self.secure_keyboard_tick();
         // The Win-hover underline follows the window's key state (`TVA:466-472`).
         if edge {
             self.update_hover();

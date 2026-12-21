@@ -1650,6 +1650,7 @@ impl App {
             "toggleAutoComposer:" => self.toggle_auto_composer(),
             "startStopLogging:" => self.start_stop_logging(),
             "debugLogging:" => self.toggle_debug_logging(),
+            "toggleSecureInput:" => self.toggle_secure_keyboard(),
             "saveRetrospectiveDebugLogs:" => self.save_retrospective_logs(),
             #[cfg(debug_assertions)]
             "captureNextMetalFrame:" => super::gpu_capture::arm(),

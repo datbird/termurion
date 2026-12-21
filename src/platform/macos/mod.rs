@@ -17,6 +17,7 @@ pub mod print;
 pub mod proc_table;
 pub mod quarantine;
 pub mod screen_lock;
+pub mod secure_input;
 pub mod screens;
 pub mod sound;
 pub mod status_item;

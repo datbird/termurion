@@ -95,6 +95,7 @@ pub mod tab_menu;
 pub mod tab_position;
 pub mod status_tool;
 pub mod seltools;
+pub mod secure_keyboard;
 pub mod dll;
 pub mod crashdump;
 pub mod crash_report;

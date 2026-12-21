@@ -3889,6 +3889,8 @@ pub fn indicator_tip<T>(hits: &[(T, Rect, IndicatorKind)], x: f32, y: f32) -> Op
     match hits.iter().find(|(_, r, _)| r.contains(x, y))?.2 {
         IndicatorKind::Pin => Some(PIN_HOVER),
         IndicatorKind::DebugLogging => Some(crate::dlog::INDICATOR_HOVER),
+        IndicatorKind::SecureUser => Some(crate::secure_keyboard::USER_HELP),
+        IndicatorKind::SecureForced => Some(crate::secure_keyboard::FORCED_HELP),
         _ => None,
     }
 }
@@ -3936,6 +3938,8 @@ pub const COPROCESS_GLYPH: char = '\u{E8AB}';
 pub const BROADCAST_GLYPH: char = '\u{EC05}';
 /// Debug logging is on (`IH:389`; Segoe Fluent Icons "Bug").
 pub const DEBUG_LOGGING_GLYPH: char = '\u{EBE8}';
+/// Secure Keyboard Entry is on (iTerm2's SF Symbol "key"; Segoe Fluent Icons "Permissions").
+pub const SECURE_KEYBOARD_GLYPH: char = '\u{E192}';
 pub const RECEIVE_ONLY_GLYPH: char = '\u{E701}';
 
 /// The top-right glyphs in iTerm2's order (right to left): broadcast or receive-only,
@@ -3956,6 +3960,8 @@ pub enum IndicatorKind {
     Alert,
     CopyMode,
     DebugLogging,
+    SecureUser,
+    SecureForced,
     Pin,
     AiLinked,
     AiStreaming,
@@ -3966,7 +3972,7 @@ impl IndicatorKind {
     /// Whether a press on it in a terminal pane's corner is Termurion's (the AI glyphs open their
     /// menu; the pin and the bug show hover text); the others are drawn only.
     pub fn terminal_press(self) -> bool {
-        matches!(self, IndicatorKind::AiLinked | IndicatorKind::AiStreaming | IndicatorKind::Pin | IndicatorKind::DebugLogging)
+        matches!(self, IndicatorKind::AiLinked | IndicatorKind::AiStreaming | IndicatorKind::Pin | IndicatorKind::DebugLogging | IndicatorKind::SecureUser | IndicatorKind::SecureForced)
     }
 
     /// iTerm2's identifier, the browser toolbar button's tooltip (`IH:19-40`, `BIV:102`; the
@@ -3980,6 +3986,8 @@ impl IndicatorKind {
             IndicatorKind::Alert => "kiTermIndicatorAlert",
             IndicatorKind::CopyMode => "kiTermIndicatorCopyMode",
             IndicatorKind::DebugLogging => "kiTermIndicatorDebugLogging",
+            IndicatorKind::SecureUser => "kiTermIndicatorSecureKeyboardEntry_User",
+            IndicatorKind::SecureForced => "kiTermIndicatorSecureKeyboardEntry_Forced",
             IndicatorKind::Pin => "kiTermIndicatorPinned",
             IndicatorKind::AiLinked => "kiTermIndicatorAIChatLinked",
             IndicatorKind::AiStreaming => "kiTermIndicatorAIChatStreaming",
@@ -3997,6 +4005,8 @@ impl IndicatorKind {
             IndicatorKind::Alert => "Will alert on next mark.",
             IndicatorKind::CopyMode => "In copy mode. See [documentation](https://github.com/datbird/termurion/blob/main/docs/help/copy-mode.md) for details.",
             IndicatorKind::DebugLogging => "Debug logging is enabled.",
+            IndicatorKind::SecureUser => crate::secure_keyboard::USER_HELP,
+            IndicatorKind::SecureForced => crate::secure_keyboard::FORCED_HELP,
             IndicatorKind::Pin => "This Hotkey Window is pinned. [Unpin](iterm2:unpin-hotkey-window)",
             IndicatorKind::AiLinked => "AI Chats can view or control this session.\n * [Unlink from AI Chat](iterm2:unlink-session-chat)\n * [Reveal AI Chat](iterm2:reveal-chat-for-session)",
             IndicatorKind::AiStreaming => "Commands run in this session are automatically sent to an AI chat, along with their output. [Stop sending](iterm2:disable-streaming-session-chat)",
@@ -4045,6 +4055,9 @@ pub struct IndicatorFacts {
     pub alert_next: bool,
     pub copy_mode: bool,
     pub debug_logging: bool,
+    /// Secure Keyboard Entry is on by the person's choice, or because a prompt or another app asked.
+    pub secure_user: bool,
+    pub secure_forced: bool,
     pub pinned: bool,
     pub ai_linked: bool,
     pub ai_streaming: bool,
@@ -4065,6 +4078,8 @@ pub fn session_indicators(f: &IndicatorFacts, disabled: bool) -> Vec<(char, Indi
         (f.alert_next, ALERT_NEXT_GLYPH, IndicatorKind::Alert),
         (f.copy_mode, COPY_MODE_GLYPH, IndicatorKind::CopyMode),
         (f.debug_logging, DEBUG_LOGGING_GLYPH, IndicatorKind::DebugLogging),
+        (f.secure_forced, SECURE_KEYBOARD_GLYPH, IndicatorKind::SecureForced),
+        (f.secure_user, SECURE_KEYBOARD_GLYPH, IndicatorKind::SecureUser),
         (f.pinned, PIN_GLYPH, IndicatorKind::Pin),
         (f.ai_linked, AI_LINKED_GLYPH, IndicatorKind::AiLinked),
         (f.ai_streaming, AI_STREAMING_GLYPH, IndicatorKind::AiStreaming),
@@ -4075,7 +4090,12 @@ pub fn session_indicators(f: &IndicatorFacts, disabled: bool) -> Vec<(char, Indi
 
 /// The terminal corner's glyphs with their kinds (the facts a terminal pane feeds so far).
 pub fn indicators(sends: bool, receives: bool, coprocess: bool, linked: bool, streaming: bool, pinned: bool, debug_logging: bool) -> Vec<(char, IndicatorKind)> {
-    session_indicators(&IndicatorFacts { sends, receives, coprocess, ai_linked: linked, ai_streaming: streaming, pinned, debug_logging, ..Default::default() }, false)
+    indicators_secure(sends, receives, coprocess, linked, streaming, pinned, debug_logging, (false, false))
+}
+
+/// `indicators` with the Secure Keyboard Entry key: (the person's choice, forced by something else).
+pub fn indicators_secure(sends: bool, receives: bool, coprocess: bool, linked: bool, streaming: bool, pinned: bool, debug_logging: bool, secure: (bool, bool)) -> Vec<(char, IndicatorKind)> {
+    session_indicators(&IndicatorFacts { sends, receives, coprocess, ai_linked: linked, ai_streaming: streaming, pinned, debug_logging, secure_user: secure.0, secure_forced: secure.1, ..Default::default() }, false)
 }
 
 /// The AI chat indicators: a session linked to a chat, and one whose finished commands stream to
@@ -7710,11 +7730,13 @@ mod broadcast_tests {
         assert_eq!(kinds(IndicatorFacts { maximized: true, ..Default::default() }, false), vec![K::Maximized]);
         assert_eq!(kinds(IndicatorFacts { sends: true, receives: true, ..Default::default() }, false), vec![K::Broadcast]);
         assert_eq!(kinds(IndicatorFacts { receives: true, ..Default::default() }, false), vec![K::Receive]);
-        let all = IndicatorFacts { maximized: true, sends: true, receives: true, coprocess: true, alert_next: true, copy_mode: true, debug_logging: true, pinned: true, ai_linked: true, ai_streaming: true, show_remembered: true };
-        assert_eq!(kinds(all, false), vec![K::Maximized, K::Broadcast, K::Coprocess, K::Alert, K::CopyMode, K::DebugLogging, K::Pin, K::AiLinked, K::AiStreaming, K::ShowRemembered]);
+        let all = IndicatorFacts { maximized: true, sends: true, receives: true, coprocess: true, alert_next: true, copy_mode: true, debug_logging: true, secure_user: true, secure_forced: true, pinned: true, ai_linked: true, ai_streaming: true, show_remembered: true };
+        assert_eq!(kinds(all, false), vec![K::Maximized, K::Broadcast, K::Coprocess, K::Alert, K::CopyMode, K::DebugLogging, K::SecureForced, K::SecureUser, K::Pin, K::AiLinked, K::AiStreaming, K::ShowRemembered]);
         assert!(kinds(all, true).is_empty(), "disableTopRightIndicators hides all");
         let glyphs: Vec<char> = session_indicators(&all, false).into_iter().map(|(g, _)| g).collect();
-        assert_eq!(glyphs, vec!['\u{E740}', BROADCAST_GLYPH, COPROCESS_GLYPH, '\u{E890}', '\u{E8C8}', DEBUG_LOGGING_GLYPH, PIN_GLYPH, AI_LINKED_GLYPH, AI_STREAMING_GLYPH, '\u{EA8F}']);
+        assert_eq!(glyphs, vec!['\u{E740}', BROADCAST_GLYPH, COPROCESS_GLYPH, '\u{E890}', '\u{E8C8}', DEBUG_LOGGING_GLYPH, SECURE_KEYBOARD_GLYPH, SECURE_KEYBOARD_GLYPH, PIN_GLYPH, AI_LINKED_GLYPH, AI_STREAMING_GLYPH, '\u{EA8F}']);
+        assert_eq!(indicators_secure(false, false, false, false, false, true, false, (true, false)).into_iter().map(|(_, k)| k).collect::<Vec<_>>(), vec![K::SecureUser, K::Pin]);
+        assert_eq!(indicator_tip(&[(1u8, Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }, K::SecureUser)], 1.0, 1.0), Some(crate::secure_keyboard::USER_HELP));
         let ids: Vec<&str> = [K::Maximized, K::Broadcast, K::Receive, K::Alert, K::CopyMode, K::DebugLogging, K::Pin, K::AiLinked, K::AiStreaming, K::ShowRemembered].iter().map(|k| k.identifier()).collect();
         assert_eq!(ids, vec!["kiTermIndicatorMaximized", "kItermIndicatorBroadcastInput", "kItermIndicatorBroadcastInputReceiver", "kiTermIndicatorAlert", "kiTermIndicatorCopyMode", "kiTermIndicatorDebugLogging", "kiTermIndicatorPinned", "kiTermIndicatorAIChatLinked", "kiTermIndicatorAIChatStreaming", "kiTermIndicatorShowRememberedAlerts"]);
         assert_eq!(K::Maximized.help_markdown(), "This is a maximized split pane.");

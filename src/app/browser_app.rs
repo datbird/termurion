@@ -911,6 +911,8 @@ impl App {
             alert_next: p.own().marks.alert_next,
             copy_mode: self.is_browser_copy_mode(pane),
             debug_logging: crate::dlog::is_on(),
+            secure_user: self.secure_keyboard_indicator().0,
+            secure_forced: self.secure_keyboard_indicator().1,
             pinned: self.in_pinned_hotkey_window(),
             ai_linked,
             ai_streaming,

@@ -6284,3 +6284,35 @@ label = "Show Snippet Content"
 type = "bool"
 default = true
 help = "Context menu option in the Snippets toolbelt tool that toggles whether a titled snippet's content is shown after its title."
+
+# Secure Keyboard Entry (macOS EnableSecureEventInput; Windows and Linux have no such mode)
+
+[[setting]]
+key = "Secure Input"
+tab = "Advanced"
+section = "Terminal"
+label = "Secure Keyboard Entry"
+type = "bool"
+default = false
+macos_only = true
+help = "Secure Keyboard Entry\nSet by Termurion > Secure Keyboard Entry. While it is on and Termurion is in front, other programs cannot read your keystrokes. Windows and Linux have no such mode."
+
+[[setting]]
+key = "EnableSecureKeyboardEntryAutomatically"
+tab = "Advanced"
+section = "Terminal"
+label = "Automatically enable secure keyboard entry at password prompts?"
+type = "bool"
+default = true
+macos_only = true
+help = "Automatically enable secure keyboard entry at password prompts?"
+
+[[setting]]
+key = "ShowSecureKeyboardEntryIndicator"
+tab = "Advanced"
+section = "Windows"
+label = "Show secure keyboard entry indicator?"
+type = "bool"
+default = true
+macos_only = true
+help = "Show secure keyboard entry indicator?"

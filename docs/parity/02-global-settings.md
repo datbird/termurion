@@ -935,7 +935,7 @@ The Advanced tab is a single long searchable list of hundreds of individually na
 | PaneTitleBarTextColor | PaneTitleBarTextColor (string, default @"") | Custom text color for pane title bars. | have | Hex color, #rgb, #rrggbb or #rrrrggggbbbb (p3# too); anything else is ignored. |
 | BordersOnlyInLightMode | BordersOnlyInLightMode (bool, default YES) | Opaque windows have a border only in light mode. | have | Milestone 13f: stored as BordersOnlyInLightMode; dark means the window's resolved theme is Dark or Dark High Contrast. |
 | AllowLiveResize | AllowLiveResize (bool, default YES) | Allow window resizing by dragging edges and corners? | have | Milestone 13f: stored as AllowLiveResize; off, no window (hotkey windows included) can be resized by its edges, as a size-locked one. |
-| showSecureKeyboardEntryIndicator | showSecureKeyboardEntryIndicator (bool, default YES) | Show secure keyboard entry indicator? | n/a | macOS Secure Keyboard Entry; Windows has no such mode, so there is nothing to warn about or indicate. |
+| showSecureKeyboardEntryIndicator | showSecureKeyboardEntryIndicator (bool, default YES) | Show secure keyboard entry indicator? | have | Task E1: macOS only; a key glyph in the top right of a session, hover text from iTerm2. |
 | leftAlignTitleBarMinimalTahoe | leftAlignTitleBarMinimalTahoe (bool, default YES) | Left-align title bar in Minimal and Compact themes in macOS 26 and later? | n/a | macOS title bar and tab accessory behavior; Termurion draws its own title and tab bar, so there is nothing to switch. |
 
 ### Tmux Integration

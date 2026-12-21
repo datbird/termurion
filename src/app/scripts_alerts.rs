@@ -356,6 +356,8 @@ pub(super) enum Then {
     /// "Debug Logging Enabled": OK starts the log (iTerm2 runs the alert modally, then starts), and
     /// so does a closed window. The person's own action, so never capped (P10).
     DebugLogStart,
+    /// The Secure Keyboard Entry warning: OK keeps it on, Cancel turns it off.
+    SecureKeyboard,
     /// An alert the person asked for whose answer changes nothing ("Debug Logging Stopped", "Problem
     /// Saving Debug Log"): not capped, so a flood of capped asks never drops the one naming the file (P10).
     Acknowledged,
@@ -727,6 +729,7 @@ impl App {
                 }
             }
             Then::DebugLogStart => self.debug_log_start_answered(),
+            Then::SecureKeyboard => self.secure_keyboard_warning_answered(index),
             Then::Nothing | Then::ErrorRunning | Then::ExportFailed | Then::ShortLived | Then::LogProblem | Then::Acknowledged => {}
             Then::CreateLogFolder { pane, path, append, style } => self.log_folder_answered(pane, path, append, style, index),
             Then::LogExists { pane, path } => self.log_exists_answered(pane, path, index),
