@@ -2131,7 +2131,7 @@ impl App {
 impl App {
     /// The current window's monitor: its work area and whole area.
     pub(super) fn monitor_rects(&self) -> Option<(Rect, Rect)> {
-        monitor_rects_for(&self.gpu.as_ref()?.window)
+        monitor_rects_of(self.view()?)
     }
 
     /// Applies an iTerm2 window style to the current window. The Window Style menu makes
@@ -2589,13 +2589,13 @@ impl App {
     /// Window > Arrange Windows > Arrange Windows Horizontally, on the current window's
     /// monitor.
     pub(super) fn arrange_windows_horizontally(&mut self) {
-        let Some((work, _)) = self.monitor_rects() else { return };
+        let Some((work, _)) = self.arrange_monitor() else { return };
         let ids: Vec<WindowId> = self.registry.order().into_iter().filter_map(|k| self.window_of_key(k)).collect();
         let mut frames = Vec::new();
         for id in &ids {
             if self.enter(*id) {
                 // Only this monitor's windows that are showing (iTerm2 arranges per screen).
-                let here = self.monitor_rects().is_some_and(|(w, _)| w == work);
+                let here = self.arrange_monitor().is_some_and(|(w, _)| w == work);
                 if let Some(g) = self.gpu.as_ref().filter(|g| here && g.window.is_minimized() != Some(true)) {
                     frames.push((*id, Self::outer_rect(g)));
                 }
@@ -2618,6 +2618,12 @@ impl App {
         let _ = crate::platform::caption::request_inner_size(&g.window, PhysicalSize::new((r.w as u32).saturating_sub(dw).max(1), (r.h as u32).saturating_sub(dh).max(1)));
     }
 
+    /// The current window's monitor for the arrange commands, which also work where the
+    /// platform gives no work area (Linux).
+    fn arrange_monitor(&self) -> Option<(Rect, Rect)> {
+        monitor_rects_for(&self.gpu.as_ref()?.window)
+    }
+
     /// Whether Cascade Windows may move the window (`canCascade`), on the monitor with `work`.
     fn cascade_ok(g: &Gpu, work: Rect, style: i64, hotkey: bool, size_locked: bool, loc_locked: bool) -> bool {
         let here = monitor_rects_for(&g.window).is_some_and(|(w, _)| w == work);
@@ -2626,7 +2632,7 @@ impl App {
 
     /// How many windows on the current window's monitor Cascade Windows would move.
     pub(super) fn cascadable_windows(&self) -> usize {
-        let Some((work, _)) = self.monitor_rects() else { return 0 };
+        let Some((work, _)) = self.arrange_monitor() else { return 0 };
         let current = self.gpu.iter().filter(|g| Self::cascade_ok(g, work, self.win_style, self.hotkey.is_some(), self.win_locks.size, self.loc_lock.is_some())).count();
         current + self.windows.parked().filter(|(_, s)| s.gpu.as_ref().is_some_and(|g| Self::cascade_ok(g, work, s.win_style, s.hotkey.is_some(), s.win_locks.size, s.loc_lock.is_some()))).count()
     }
@@ -2635,7 +2641,7 @@ impl App {
     /// that may move take the front one's size and step down and right from the work area's top
     /// left, the current window last (in front). The current window stays current.
     pub(super) fn cascade_windows(&mut self) {
-        let Some((work, _)) = self.monitor_rects() else { return };
+        let Some((work, _)) = self.arrange_monitor() else { return };
         let front = self.current_window();
         let mut ids: Vec<WindowId> = self.registry.order().into_iter().filter_map(|k| self.window_of_key(k)).collect();
         if let Some(f) = front
