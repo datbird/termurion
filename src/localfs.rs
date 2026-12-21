@@ -764,6 +764,7 @@ pub(crate) mod tests {
         ("platform/linux/app_entry.rs", "install_in", 4, "Termurion's own desktop entry and icon under the user's XDG data folder, and the system data folders' applications, only looked at; an entry not marked as Termurion's is never written"),
         ("platform/linux/app_entry.rs", "write_whole", 3, "writes Termurion's own desktop entry and icon under the user's XDG data folder, through a file beside each"),
         ("platform/linux/app_entry.rs", "install_at_startup", 1, "the icon inside the running AppImage's own AppDir, beside its binary"),
+        ("platform/linux/url_scheme.rs", "read", 1, "a desktop entry by bare file name (no separator) in the XDG data folders' applications folders, only read to name the link handler; nothing is opened or run"),
         ("platform/linux/notify.rs", "desktop_entry_in", 3, "the desktop entry files under the XDG data dirs' applications folders, only read to name the installed entry; nothing is opened or run"),
         ("platform/unix/proc.rs", "start_detached", 1, "the root folder, a constant: the detached host keeps no mount busy"),
         ("platform/unix/files.rs", "rename_no_replace", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),

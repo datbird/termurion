@@ -15,6 +15,7 @@ pub mod quarantine;
 pub mod screen_lock;
 pub mod secrets;
 pub mod tray;
+pub mod url_scheme;
 pub mod user_auth;
 pub mod window;
 pub mod window_place;

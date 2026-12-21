@@ -11,6 +11,7 @@ pub mod iterm2_prefs;
 pub mod keychain;
 pub mod key_claim;
 pub mod keys;
+pub mod launch_services;
 pub mod mdns;
 pub mod metrics;
 pub mod notify;

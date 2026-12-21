@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::super::window::APP_ID;
+use crate::url_schemes::exec_arg;
 
 /// The variable AppRun hands the AppImage's path in (the runtime's own APPIMAGE is cleared there,
 /// so no shell gets it); Termurion takes it out of its environment at once.
@@ -53,27 +54,8 @@ fn entry_text(appimage: &Path, icon: Option<&Path>) -> String {
     out
 }
 
-/// A path as one quoted Exec argument (Desktop Entry spec): `"`, backquote, `$` and `\` take a
-/// backslash inside the quotes, then the value's own escapes double each backslash, and `%` is `%%`.
-fn exec_arg(path: &str) -> String {
-    let mut quoted = String::from("\"");
-    for c in path.chars() {
-        match c {
-            '"' | '`' | '$' => {
-                quoted.push_str("\\\\");
-                quoted.push(c);
-            }
-            '\\' => quoted.push_str("\\\\\\\\"),
-            '%' => quoted.push_str("%%"),
-            _ => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
 /// Writes `text` to `path` through a file beside it, so a reader never sees half of it.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{}.part", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));

@@ -360,22 +360,30 @@ pub fn prune_globals(globals: &mut crate::globals::Globals, store: &crate::store
     true
 }
 
-/// The registry the app uses: Windows', and none elsewhere.
+/// The registry the app uses: Windows' registry, `xdg-mime` on Linux, Launch Services on macOS.
 pub fn system() -> Box<dyn SchemeRegistry> {
     #[cfg(windows)]
     {
         Box::new(WinRegistry)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::linux::url_scheme::registry()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::launch_services::registry()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Box::new(NoRegistry)
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct NoRegistry;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl SchemeRegistry for NoRegistry {
     fn handler_command(&self, _: &str) -> Option<String> {
         None
@@ -595,6 +603,236 @@ impl SchemeRegistry for WinRegistry {
         Self::register_under("Software\\Classes", scheme, exe)?;
         Self::notify_assoc_changed();
         Ok(())
+    }
+}
+
+// ---- macOS and Linux: the registries (E3) ----
+
+/// The desktop entry that opens `ssh`, `telnet` and `ftp` links (`--url`, which the plain launcher's `%U` is not).
+pub const URL_DESKTOP: &str = "dev.termurion.Termurion-url.desktop";
+const URL_ENTRY: &str = include_str!("../packaging/linux/dev.termurion.Termurion-url.desktop");
+
+pub fn xdg_mime_default_argv(scheme: &str) -> Vec<String> {
+    ["xdg-mime", "default", URL_DESKTOP, &format!("x-scheme-handler/{scheme}")].iter().map(|s| s.to_string()).collect()
+}
+
+pub fn xdg_mime_query_argv(scheme: &str) -> Vec<String> {
+    ["xdg-mime", "query", "default", &format!("x-scheme-handler/{scheme}")].iter().map(|s| s.to_string()).collect()
+}
+
+const NO_XDG_MIME: &str = "Termurion could not find xdg-mime, so it cannot be set as the handler for links. Install xdg-utils with your package manager, then try again.";
+
+/// A path as one quoted Exec argument (Desktop Entry spec): `"`, backquote, `$` and `\` take a
+/// backslash inside the quotes, then the value's own escapes double each backslash, and `%` is `%%`.
+pub fn exec_arg(path: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The packaged link entry with Exec pointing at `exec_arg_text` (an already quoted program).
+pub fn url_entry_text(exec_arg_text: &str) -> String {
+    let mut out = String::new();
+    for line in URL_ENTRY.lines() {
+        if line.starts_with("Exec=") {
+            out.push_str(&format!("Exec={exec_arg_text} --url %u\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The `Exec` and `Name` of a desktop entry's main group.
+pub fn parse_entry(text: &str) -> (Option<String>, Option<String>) {
+    let (mut exec, mut name, mut in_main) = (None, None, false);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+        } else if in_main {
+            if let Some(v) = line.strip_prefix("Exec=") {
+                exec.get_or_insert_with(|| v.to_string());
+            } else if let Some(v) = line.strip_prefix("Name=") {
+                name.get_or_insert_with(|| v.to_string());
+            }
+        }
+    }
+    (exec, name)
+}
+
+/// An Exec line as the command `is_default` compares: Termurion's own `"<exe>" --url %u` reads back as
+/// `termurion_command`, anything else is shown as written.
+pub fn exec_to_command(exec: &str) -> String {
+    let exec = exec.trim();
+    // The value's own escapes first (`\\` is one backslash), then the quoting's.
+    let mut value = String::new();
+    let mut it = exec.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' && it.peek() == Some(&'\\') {
+            it.next();
+        }
+        value.push(c);
+    }
+    let Some(rest) = value.strip_prefix('"') else { return exec.to_string() };
+    let mut program = String::new();
+    let mut chars = rest.chars();
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                closed = true;
+                break;
+            }
+            '\\' => program.extend(chars.next()),
+            c => program.push(c),
+        }
+    }
+    let tail: String = chars.collect();
+    let program = program.replace("%%", "%");
+    if closed && tail.trim() == "--url %u" && !program.is_empty() {
+        return termurion_command(Path::new(&program));
+    }
+    exec.to_string()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// The program is not installed.
+    Missing,
+    Failed(String),
+}
+
+/// Runs a program and returns its stdout. Real: `platform::linux::url_scheme::ProcessRunner`.
+pub trait Runner {
+    fn run(&self, argv: &[String]) -> Result<String, RunError>;
+}
+
+/// Desktop entries by file name: read from the data folders, written to the user's.
+pub trait Entries {
+    fn read(&self, name: &str) -> Option<String>;
+    fn write(&self, name: &str, text: &str) -> Result<(), String>;
+}
+
+/// Linux: `xdg-mime` says and sets the default handler of `x-scheme-handler/<scheme>`.
+pub struct XdgRegistry {
+    runner: Box<dyn Runner>,
+    entries: Box<dyn Entries>,
+}
+
+impl XdgRegistry {
+    pub fn new(runner: Box<dyn Runner>, entries: Box<dyn Entries>) -> Self {
+        XdgRegistry { runner, entries }
+    }
+
+    fn default_desktop(&self, scheme: &str) -> Option<String> {
+        let out = self.runner.run(&xdg_mime_query_argv(scheme)).ok()?;
+        Some(out.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    fn entry(&self, desktop: &str) -> (Option<String>, Option<String>) {
+        self.entries.read(desktop).map(|t| parse_entry(&t)).unwrap_or((None, None))
+    }
+}
+
+impl SchemeRegistry for XdgRegistry {
+    fn handler_command(&self, scheme: &str) -> Option<String> {
+        let desktop = self.default_desktop(scheme)?;
+        // An entry with no readable Exec still names the handler by its file.
+        Some(self.entry(&desktop).0.map(|e| exec_to_command(&e)).unwrap_or(desktop))
+    }
+    fn handler_name(&self, scheme: &str) -> Option<String> {
+        self.entry(&self.default_desktop(scheme)?).1
+    }
+    fn user_choice(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn classes_command(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn register(&mut self, scheme: &str, exe: &Path) -> Result<(), String> {
+        if !exe_ok(exe) {
+            return Err("Termurion's own path cannot be used in a desktop entry.".into());
+        }
+        let text = exe.to_str().ok_or("Termurion's own path is not text.")?;
+        // Nothing is written until xdg-mime is known to be there.
+        match self.runner.run(&["xdg-mime".to_string(), "--version".to_string()]) {
+            Err(RunError::Missing) => return Err(NO_XDG_MIME.into()),
+            Err(RunError::Failed(e)) => return Err(e),
+            Ok(_) => {}
+        }
+        self.entries.write(URL_DESKTOP, &url_entry_text(&exec_arg(text)))?;
+        match self.runner.run(&xdg_mime_default_argv(scheme)) {
+            Ok(_) => Ok(()),
+            Err(RunError::Missing) => Err(NO_XDG_MIME.into()),
+            Err(RunError::Failed(e)) => Err(format!("xdg-mime failed: {e}")),
+        }
+    }
+}
+
+/// The macOS Launch Services calls, behind a seam. Real: `platform::macos::launch_services`.
+pub trait LaunchServices {
+    /// The bundle id of the default handler (`LSCopyDefaultHandlerForURLScheme`).
+    fn default_bundle(&self, scheme: &str) -> Option<String>;
+    /// `LSSetDefaultHandlerForURLScheme`; the OSStatus when it is not 0.
+    fn set_default(&mut self, scheme: &str, bundle: &str) -> Result<(), i32>;
+}
+
+/// Whether `exe` is the binary of an app bundle (`X.app/Contents/MacOS/<exe>`): only a launched
+/// bundle is the one Launch Services knows by its `CFBundleURLTypes`.
+pub fn in_app_bundle(exe: &Path) -> bool {
+    let Some(macos) = exe.parent() else { return false };
+    let Some(contents) = macos.parent() else { return false };
+    macos.file_name().is_some_and(|n| n == "MacOS") && contents.file_name().is_some_and(|n| n == "Contents") && contents.parent().and_then(Path::extension).is_some_and(|e| e == "app")
+}
+
+/// macOS: Launch Services names and sets the default handler by bundle id.
+pub struct MacRegistry<L: LaunchServices> {
+    pub ls: L,
+    /// The exe `handler_command` reports when our bundle is the default (the one `is_default` is handed).
+    exe: std::path::PathBuf,
+}
+
+impl<L: LaunchServices> MacRegistry<L> {
+    pub fn new(ls: L, exe: std::path::PathBuf) -> Self {
+        MacRegistry { ls, exe }
+    }
+}
+
+impl<L: LaunchServices> SchemeRegistry for MacRegistry<L> {
+    fn handler_command(&self, scheme: &str) -> Option<String> {
+        let bundle = self.ls.default_bundle(scheme)?;
+        if bundle.eq_ignore_ascii_case(crate::presence::MAC_BUNDLE_ID) {
+            return Some(termurion_command(&self.exe));
+        }
+        Some(bundle)
+    }
+    fn handler_name(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn user_choice(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn classes_command(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn register(&mut self, scheme: &str, exe: &Path) -> Result<(), String> {
+        if !in_app_bundle(exe) {
+            return Err("Termurion is not running from its app bundle, so macOS cannot register it. Open the Termurion app from Applications and try again.".into());
+        }
+        self.ls.set_default(scheme, crate::presence::MAC_BUNDLE_ID).map_err(|code| format!("Launch Services refused (error {code})."))
     }
 }
 
@@ -1210,4 +1448,200 @@ fn read_version_names(exe: &str) -> Option<Vec<String>> {
         }
     }
     Some(names)
+}
+
+/// E3: the macOS and Linux registries, driven by fakes. No test here touches the real
+/// Launch Services database, `xdg-mime` or the person's desktop entries.
+#[cfg(test)]
+mod unix_registry_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn exe() -> PathBuf {
+        PathBuf::from(crate::platform::w(r"C:\T\termurion"))
+    }
+
+    #[derive(Default)]
+    struct FakeRunner {
+        calls: RefCell<Vec<Vec<String>>>,
+        default: RefCell<String>,
+        missing: bool,
+    }
+
+    impl Runner for FakeRunner {
+        fn run(&self, argv: &[String]) -> Result<String, RunError> {
+            if self.missing {
+                return Err(RunError::Missing);
+            }
+            self.calls.borrow_mut().push(argv.to_vec());
+            match argv.get(1).map(String::as_str) {
+                Some("query") => Ok(self.default.borrow().clone()),
+                Some("default") => {
+                    *self.default.borrow_mut() = argv[2].clone();
+                    Ok(String::new())
+                }
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeEntries(RefCell<HashMap<String, String>>);
+
+    impl Entries for FakeEntries {
+        fn read(&self, name: &str) -> Option<String> {
+            self.0.borrow().get(name).cloned()
+        }
+        fn write(&self, name: &str, text: &str) -> Result<(), String> {
+            self.0.borrow_mut().insert(name.to_string(), text.to_string());
+            Ok(())
+        }
+    }
+
+    // The registry owns its seams; the test keeps clones of the cells through shared Rc handles.
+    struct Shared<T>(std::rc::Rc<T>);
+    impl<T: Runner> Runner for Shared<T> {
+        fn run(&self, argv: &[String]) -> Result<String, RunError> {
+            self.0.run(argv)
+        }
+    }
+    impl<T: Entries> Entries for Shared<T> {
+        fn read(&self, name: &str) -> Option<String> {
+            self.0.read(name)
+        }
+        fn write(&self, name: &str, text: &str) -> Result<(), String> {
+            self.0.write(name, text)
+        }
+    }
+
+    #[test]
+    fn linux_registry_runs_xdg_mime() {
+        let runner = std::rc::Rc::new(FakeRunner::default());
+        let entries = std::rc::Rc::new(FakeEntries::default());
+        let mut reg = XdgRegistry::new(Box::new(Shared(runner.clone())), Box::new(Shared(entries.clone())));
+        let mut t = toml::Table::new();
+        register_and_bind(&mut t, &mut reg, "ssh", "G1", &exe()).unwrap();
+        let want: Vec<String> = ["xdg-mime", "default", URL_DESKTOP, "x-scheme-handler/ssh"].iter().map(|s| s.to_string()).collect();
+        assert!(runner.calls.borrow().contains(&want), "{:?}", runner.calls.borrow());
+        assert_eq!(xdg_mime_default_argv("ssh"), want);
+        assert_eq!(xdg_mime_query_argv("ssh"), ["xdg-mime", "query", "default", "x-scheme-handler/ssh"]);
+        // The entry xdg-mime now names exists, launches this exe with `--url`, and Termurion is the default.
+        let text = entries.read(URL_DESKTOP).expect("the entry was written");
+        assert!(text.contains(&format!("Exec={} --url %u", exec_arg(&exe().display().to_string()))), "{text}");
+        assert!(is_default(&reg, "ssh", &exe()));
+        assert_eq!(guid_for(&t, "ssh").as_deref(), Some("G1"));
+    }
+
+    #[test]
+    fn linux_registry_names_another_handler_and_never_calls_it_ours() {
+        let runner = FakeRunner::default();
+        *runner.default.borrow_mut() = "putty.desktop".into();
+        let entries = FakeEntries::default();
+        entries.write("putty.desktop", "[Desktop Entry]\nName=PuTTY\nExec=putty %u\n").unwrap();
+        let reg = XdgRegistry::new(Box::new(runner), Box::new(entries));
+        assert!(!is_default(&reg, "ssh", &exe()));
+        assert_eq!(reg.handler_name("ssh").as_deref(), Some("PuTTY"));
+        assert_eq!(reg.handler_command("ssh").as_deref(), Some("putty %u"));
+        assert!(ask_info(&reg, "ssh").contains("The current handler is: PuTTY"));
+    }
+
+    #[test]
+    fn scheme_registration_reports_missing_xdg_mime() {
+        let runner = FakeRunner { missing: true, ..FakeRunner::default() };
+        let entries = std::rc::Rc::new(FakeEntries::default());
+        let mut reg = XdgRegistry::new(Box::new(runner), Box::new(Shared(entries.clone())));
+        let mut t = toml::Table::new();
+        let err = register_and_bind(&mut t, &mut reg, "ssh", "G1", &exe()).unwrap_err();
+        assert!(err.contains("xdg-mime") && err.contains("xdg-utils"), "{err}");
+        assert!(t.is_empty(), "nothing is bound");
+        assert!(entries.0.borrow().is_empty(), "no entry is written when xdg-mime is missing");
+        assert!(reg.handler_command("ssh").is_none(), "a missing tool reads as no handler");
+    }
+
+    #[test]
+    fn an_entry_is_built_from_the_packaged_one() {
+        let text = url_entry_text("\"/opt/T x/termurion\"");
+        assert!(text.contains("Exec=\"/opt/T x/termurion\" --url %u\n"));
+        assert!(text.contains("NoDisplay=true"));
+        let mime = text.lines().find_map(|l| l.strip_prefix("MimeType=")).unwrap();
+        let schemes: Vec<&str> = mime.split(';').filter(|s| !s.is_empty()).collect();
+        let want: Vec<String> = SCHEMES.iter().map(|s| format!("x-scheme-handler/{s}")).collect();
+        assert_eq!(schemes, want);
+        assert_eq!(text.matches("Exec=").count(), 1);
+    }
+
+    #[test]
+    fn an_exec_line_reads_back_as_termurion_command() {
+        assert_eq!(exec_to_command("\"/opt/T/termurion\" --url %u"), termurion_command(Path::new("/opt/T/termurion")));
+        // The quoting of exec_arg round-trips, spaces and a backslash included.
+        let quoted = exec_arg("/a b/te\\rm");
+        assert_eq!(exec_to_command(&format!("{quoted} --url %u")), termurion_command(Path::new("/a b/te\\rm")));
+        // Anything else is shown as written.
+        assert_eq!(exec_to_command("putty %u"), "putty %u");
+        assert_eq!(exec_to_command("\"/x\" --other %u"), "\"/x\" --other %u");
+        let (exec, name) = parse_entry("[Desktop Action x]\nExec=no\n[Desktop Entry]\nName=N\nExec=real %u\n");
+        assert_eq!((exec.as_deref(), name.as_deref()), (Some("real %u"), Some("N")));
+    }
+
+    #[derive(Default)]
+    struct FakeLs {
+        default: Option<String>,
+        set: Vec<(String, String)>,
+        refuse: Option<i32>,
+    }
+
+    impl LaunchServices for FakeLs {
+        fn default_bundle(&self, _: &str) -> Option<String> {
+            self.default.clone()
+        }
+        fn set_default(&mut self, scheme: &str, bundle: &str) -> Result<(), i32> {
+            if let Some(code) = self.refuse {
+                return Err(code);
+            }
+            self.set.push((scheme.to_string(), bundle.to_string()));
+            self.default = Some(bundle.to_string());
+            Ok(())
+        }
+    }
+
+    fn app_exe() -> PathBuf {
+        PathBuf::from("/Applications/Termurion.app/Contents/MacOS/termurion")
+    }
+
+    #[test]
+    fn macos_registry_calls_launch_services() {
+        let mut reg = MacRegistry::new(FakeLs::default(), app_exe());
+        assert!(!is_default(&reg, "ssh", &app_exe()));
+        let mut t = toml::Table::new();
+        register_and_bind(&mut t, &mut reg, "ssh", "G1", &app_exe()).unwrap();
+        assert_eq!(reg.ls.set, vec![("ssh".to_string(), crate::presence::MAC_BUNDLE_ID.to_string())]);
+        assert!(is_default(&reg, "ssh", &app_exe()));
+        assert_eq!(guid_for(&t, "ssh").as_deref(), Some("G1"));
+        // Another app keeps the scheme: it is named and Termurion is not bound.
+        let other = MacRegistry::new(FakeLs { default: Some("com.example.Shell".into()), ..FakeLs::default() }, app_exe());
+        assert!(!is_default(&other, "ssh", &app_exe()));
+        assert!(ask_info(&other, "ssh").contains("com.example.Shell"));
+        // A refusal is the text shown, nothing is bound.
+        let mut refused = MacRegistry::new(FakeLs { refuse: Some(-10810), ..FakeLs::default() }, app_exe());
+        let mut t = toml::Table::new();
+        let err = register_and_bind(&mut t, &mut refused, "ssh", "G1", &app_exe()).unwrap_err();
+        assert!(err.contains("-10810"), "{err}");
+        assert!(t.is_empty());
+        // A bare binary (cargo run) is not the registered bundle: Launch Services is never asked.
+        let mut bare = MacRegistry::new(FakeLs::default(), app_exe());
+        let err = register_and_bind(&mut toml::Table::new(), &mut bare, "ssh", "G1", Path::new("/Users/x/target/debug/termurion")).unwrap_err();
+        assert!(err.contains("app bundle") && bare.ls.set.is_empty(), "{err}");
+    }
+
+    #[test]
+    fn the_bundle_declares_the_schemes_termurion_registers() {
+        let text = include_str!("../packaging/macos/Info.plist.in").replace("@VERSION@", "1").replace("@SHORT_VERSION@", "1").replace("@BUNDLE_ID@", "x");
+        let v = plist::Value::from_reader_xml(text.as_bytes()).expect("parses");
+        let types = v.as_dictionary().unwrap().get("CFBundleURLTypes").and_then(|t| t.as_array()).expect("CFBundleURLTypes");
+        let mut got: Vec<String> = types.iter().flat_map(|d| d.as_dictionary().unwrap().get("CFBundleURLSchemes").unwrap().as_array().unwrap().iter().map(|s| s.as_string().unwrap().to_string())).collect();
+        got.sort();
+        assert_eq!(got, SCHEMES);
+    }
 }

@@ -10,6 +10,24 @@
   <key>CFBundleIconFile</key><string>Termurion</string>
   <key>CFBundleShortVersionString</key><string>@SHORT_VERSION@</string>
   <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>FTP URL</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLSchemes</key><array><string>ftp</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleURLName</key><string>SSH URL</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLSchemes</key><array><string>ssh</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleURLName</key><string>Telnet URL</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLSchemes</key><array><string>telnet</string></array>
+    </dict>
+  </array>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
