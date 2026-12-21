@@ -26,6 +26,13 @@ pub fn install(sink: Box<dyn Fn(AppEvent) + Send + Sync>) {
     imp::install(sink)
 }
 
+/// Starts delivering the links the system opens with Termurion (macOS: `application:openURLs:`
+/// for ssh, telnet and ftp once Termurion is their handler) to `sink`. Call once, on the main
+/// thread. The sink gets raw text: the app judges it like a `--url` argument.
+pub fn install_urls(sink: Box<dyn Fn(String) + Send + Sync>) {
+    imp::install_urls(sink)
+}
+
 /// Tells the system whether the quit it asked about goes ahead. Only the first answer after a
 /// Terminate counts; with none waiting it does nothing.
 pub fn answer_terminate(quit: bool) {

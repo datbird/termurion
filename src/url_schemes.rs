@@ -164,7 +164,7 @@ pub fn repair(table: &toml::Table, reg: &mut dyn SchemeRegistry, exe: &Path, gon
 /// The recorded exe path is saved state, so it is judged before it is probed: a path the judge
 /// refuses counts as still there, and nothing is rewritten.
 pub fn repair_at_start(globals: &crate::globals::Globals) {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(exe) = own_exe() else { return };
     let table = globals.table(HANDLERS_KEY);
     if table.is_empty() {
         return;
@@ -360,6 +360,16 @@ pub fn prune_globals(globals: &mut crate::globals::Globals, store: &crate::store
     true
 }
 
+/// The program that URL registrations name and that `is_default` is asked about: the AppImage
+/// file when this is an AppImage run (its mount under /tmp is gone after exit), else this exe.
+pub fn own_exe() -> Option<std::path::PathBuf> {
+    choose_exe(crate::platform::app_image_path(), std::env::current_exe().ok())
+}
+
+fn choose_exe(appimage: Option<std::path::PathBuf>, current: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    appimage.or(current)
+}
+
 /// The registry the app uses: Windows' registry, `xdg-mime` on Linux, Launch Services on macOS.
 pub fn system() -> Box<dyn SchemeRegistry> {
     #[cfg(windows)]
@@ -380,10 +390,8 @@ pub fn system() -> Box<dyn SchemeRegistry> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct NoRegistry;
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl SchemeRegistry for NoRegistry {
     fn handler_command(&self, _: &str) -> Option<String> {
         None
@@ -606,7 +614,7 @@ impl SchemeRegistry for WinRegistry {
     }
 }
 
-// ---- macOS and Linux: the registries (E3) ----
+// ---- macOS and Linux: the registries ----
 
 /// The desktop entry that opens `ssh`, `telnet` and `ftp` links (`--url`, which the plain launcher's `%U` is not).
 pub const URL_DESKTOP: &str = "dev.termurion.Termurion-url.desktop";
@@ -770,7 +778,7 @@ impl SchemeRegistry for XdgRegistry {
         // Nothing is written until xdg-mime is known to be there.
         match self.runner.run(&["xdg-mime".to_string(), "--version".to_string()]) {
             Err(RunError::Missing) => return Err(NO_XDG_MIME.into()),
-            Err(RunError::Failed(e)) => return Err(e),
+            Err(RunError::Failed(e)) => return Err(format!("xdg-mime failed: {e}")),
             Ok(_) => {}
         }
         self.entries.write(URL_DESKTOP, &url_entry_text(&exec_arg(text)))?;
@@ -788,6 +796,10 @@ pub trait LaunchServices {
     fn default_bundle(&self, scheme: &str) -> Option<String>;
     /// `LSSetDefaultHandlerForURLScheme`; the OSStatus when it is not 0.
     fn set_default(&mut self, scheme: &str, bundle: &str) -> Result<(), i32>;
+    /// The app's name as Finder shows it, None when it cannot be found.
+    fn display_name(&self, _bundle: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Whether `exe` is the binary of an app bundle (`X.app/Contents/MacOS/<exe>`): only a launched
@@ -819,8 +831,9 @@ impl<L: LaunchServices> SchemeRegistry for MacRegistry<L> {
         }
         Some(bundle)
     }
-    fn handler_name(&self, _: &str) -> Option<String> {
-        None
+    fn handler_name(&self, scheme: &str) -> Option<String> {
+        let bundle = self.ls.default_bundle(scheme)?;
+        self.ls.display_name(&bundle)
     }
     fn user_choice(&self, _: &str) -> Option<String> {
         None
@@ -1450,7 +1463,7 @@ fn read_version_names(exe: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// E3: the macOS and Linux registries, driven by fakes. No test here touches the real
+/// The macOS and Linux registries, driven by fakes. No test here touches the real
 /// Launch Services database, `xdg-mime` or the person's desktop entries.
 #[cfg(test)]
 mod unix_registry_tests {
@@ -1558,6 +1571,57 @@ mod unix_registry_tests {
         assert!(t.is_empty(), "nothing is bound");
         assert!(entries.0.borrow().is_empty(), "no entry is written when xdg-mime is missing");
         assert!(reg.handler_command("ssh").is_none(), "a missing tool reads as no handler");
+    }
+
+    #[test]
+    fn an_appimage_run_registers_the_appimage_not_its_mount() {
+        let image = PathBuf::from(crate::platform::w(r"C:\Apps\Termurion.AppImage"));
+        let mount = PathBuf::from(crate::platform::w(r"C:\tmp\.mount_x1\usr\bin\termurion"));
+        assert_eq!(choose_exe(Some(image.clone()), Some(mount.clone())), Some(image.clone()));
+        assert_eq!(choose_exe(None, Some(mount.clone())), Some(mount));
+        let entries = std::rc::Rc::new(FakeEntries::default());
+        let mut reg = XdgRegistry::new(Box::new(FakeRunner::default()), Box::new(Shared(entries.clone())));
+        register_and_bind(&mut toml::Table::new(), &mut reg, "ssh", "G1", &image).unwrap();
+        let text = entries.read(URL_DESKTOP).unwrap();
+        assert!(text.contains(&format!("Exec={} --url %u", exec_arg(&image.display().to_string()))) && !text.contains(".mount_"), "{text}");
+        assert!(is_default(&reg, "ssh", &image), "the next run asks with the same path");
+    }
+
+    struct NoFolder;
+    impl Entries for NoFolder {
+        fn read(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("no data folder".into())
+        }
+    }
+
+    #[test]
+    fn a_failed_entry_write_stops_before_xdg_mime_sets_anything() {
+        let runner = std::rc::Rc::new(FakeRunner::default());
+        let mut reg = XdgRegistry::new(Box::new(Shared(runner.clone())), Box::new(NoFolder));
+        let mut t = toml::Table::new();
+        assert_eq!(register_and_bind(&mut t, &mut reg, "ssh", "G1", &exe()).unwrap_err(), "Could not register Termurion for ssh links: no data folder");
+        assert!(t.is_empty() && !runner.calls.borrow().iter().any(|c| c.get(1).map(String::as_str) == Some("default")));
+    }
+
+    #[test]
+    fn a_bundle_id_is_shown_by_its_app_name() {
+        struct Named(FakeLs);
+        impl LaunchServices for Named {
+            fn default_bundle(&self, s: &str) -> Option<String> {
+                self.0.default_bundle(s)
+            }
+            fn set_default(&mut self, s: &str, b: &str) -> Result<(), i32> {
+                self.0.set_default(s, b)
+            }
+            fn display_name(&self, b: &str) -> Option<String> {
+                (b == "com.apple.Terminal").then(|| "Terminal".to_string())
+            }
+        }
+        let reg = MacRegistry::new(Named(FakeLs { default: Some("com.apple.Terminal".into()), ..FakeLs::default() }), app_exe());
+        assert!(ask_info(&reg, "ssh").contains("The current handler is: Terminal"));
     }
 
     #[test]

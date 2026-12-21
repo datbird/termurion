@@ -18,6 +18,13 @@ pub const APPIMAGE_VAR: &str = "TERMURION_APPIMAGE";
 /// The line that marks an entry as the one this code wrote.
 const MARK: &str = "X-Termurion-AppImage=true";
 
+/// The AppImage file this run came from, kept when `install_at_startup` took it out of the environment.
+static APPIMAGE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn app_image_path() -> Option<PathBuf> {
+    APPIMAGE_PATH.get().cloned()
+}
+
 /// What an install did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Installed {
@@ -98,6 +105,24 @@ pub fn install_in(data_home: &Path, system_dirs: &[PathBuf], appimage: &Path, ic
     Ok(outcome)
 }
 
+/// Points the link handler entry at `appimage` when the person registered one (its file exists in
+/// the user's folder) and the AppImage moved. Never creates the entry: only the person's OK does.
+pub fn refresh_url_entry(data_home: &Path, appimage: &Path) -> io::Result<bool> {
+    let Some(path) = appimage.to_str().filter(|p| !p.chars().any(char::is_control) && !p.contains(['"', '%'])) else { return Ok(false) };
+    let file = data_home.join("applications").join(crate::url_schemes::URL_DESKTOP);
+    let have = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let want = crate::url_schemes::url_entry_text(&exec_arg(path));
+    if have == want {
+        return Ok(false);
+    }
+    write_whole(&file, want.as_bytes())?;
+    Ok(true)
+}
+
 /// The user's data folder and the system ones, as the XDG Base Directory spec reads them: a
 /// relative value is ignored (the default stands), and a system folder that is the user's own
 /// (some profiles list it) is left out, so the entry written there is never taken for a package's.
@@ -115,10 +140,14 @@ pub fn install_at_startup() {
     let Some(appimage) = std::env::var_os(APPIMAGE_VAR) else { return };
     // SAFETY: called first thing in `run`, before any thread exists.
     unsafe { std::env::remove_var(APPIMAGE_VAR) };
+    let _ = APPIMAGE_PATH.set(PathBuf::from(&appimage));
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     let Some((data_home, system)) = data_folders(var("HOME"), var("XDG_DATA_HOME"), var("XDG_DATA_DIRS")) else { return };
     // The AppDir's icon, beside the running binary (usr/bin/termurion).
     let icon = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(|usr| usr.join("share/icons/hicolor/256x256/apps").join(format!("{APP_ID}.png")))).filter(|p| p.is_file());
+    if let Ok(true) = refresh_url_entry(&data_home, Path::new(&appimage)) {
+        crate::rlog!("the link handler entry now points at this AppImage");
+    }
     match install_in(&data_home, &system, Path::new(&appimage), icon.as_deref()) {
         Ok(Installed::Wrote) => crate::rlog!("installed the desktop entry for this AppImage"),
         Ok(Installed::Updated) => crate::rlog!("the desktop entry now points at this AppImage"),
@@ -144,6 +173,21 @@ mod tests {
 
     fn entry(home: &Path) -> String {
         std::fs::read_to_string(home.join(format!("applications/{APP_ID}.desktop"))).unwrap()
+    }
+
+    #[test]
+    fn a_moved_appimage_repoints_the_link_entry_only_when_one_exists() {
+        let s = Scratch::new("urlentry");
+        let home = s.0.join("home");
+        let first = Path::new("/home/me/Apps/Termurion.AppImage");
+        assert!(!refresh_url_entry(&home, first).unwrap(), "nothing registered, nothing written");
+        assert!(!home.join("applications").exists());
+        let file = home.join("applications").join(crate::url_schemes::URL_DESKTOP);
+        write_whole(&file, crate::url_schemes::url_entry_text(&exec_arg("/old/Termurion.AppImage")).as_bytes()).unwrap();
+        assert!(refresh_url_entry(&home, first).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.lines().any(|l| l == "Exec=\"/home/me/Apps/Termurion.AppImage\" --url %u"), "{text}");
+        assert!(!refresh_url_entry(&home, first).unwrap(), "already current");
     }
 
     #[test]

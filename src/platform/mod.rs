@@ -25,6 +25,14 @@ pub use linux::app_entry::install_at_startup as install_app_entry;
 /// An AppImage run installs its desktop entry and icon (Linux); nothing elsewhere.
 #[cfg(not(target_os = "linux"))]
 pub fn install_app_entry() {}
+/// The AppImage file this run came from (Linux AppImage only).
+#[cfg(target_os = "linux")]
+pub use linux::app_entry::app_image_path;
+/// The AppImage file this run came from: none off Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn app_image_path() -> Option<std::path::PathBuf> {
+    None
+}
 pub mod clock;
 pub mod cmd_help;
 pub mod coproc;

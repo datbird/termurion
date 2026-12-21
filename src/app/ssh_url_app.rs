@@ -97,7 +97,7 @@ impl App {
 
     /// The profile `scheme` (ssh, telnet or ftp) is bound to, when Termurion is its default handler.
     pub(super) fn bound_profile(&self, scheme: &str) -> Option<String> {
-        let exe = std::env::current_exe().ok()?;
+        let exe = crate::url_schemes::own_exe()?;
         let table = self.globals.table(crate::url_schemes::HANDLERS_KEY);
         crate::url_schemes::profile_for_scheme(&table, crate::url_schemes::system().as_ref(), scheme, &exe, &|g| self.store.get(g).is_some())
     }

@@ -3,6 +3,8 @@
 
 use core_foundation::base::TCFType;
 use core_foundation::string::{CFString, CFStringRef};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSFileManager, NSString};
 
 use crate::url_schemes::{LaunchServices, MacRegistry, SchemeRegistry};
 
@@ -31,6 +33,12 @@ impl LaunchServices for System {
         // SAFETY: two valid CFStrings that outlive the call.
         let status = unsafe { LSSetDefaultHandlerForURLScheme(scheme.as_concrete_TypeRef(), bundle.as_concrete_TypeRef()) };
         if status == 0 { Ok(()) } else { Err(status) }
+    }
+
+    fn display_name(&self, bundle: &str) -> Option<String> {
+        let url = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))?;
+        let path = url.path()?;
+        Some(NSFileManager::defaultManager().displayNameAtPath(&path).to_string())
     }
 }
 

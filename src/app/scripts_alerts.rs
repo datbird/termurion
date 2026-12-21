@@ -565,9 +565,8 @@ impl App {
         if self.store.get(guid).is_none() {
             return self.banners.set("url-schemes", "That profile no longer exists, so nothing was registered.");
         }
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => return self.banners.set("url-schemes", format!("Could not find Termurion's own path to register it for {scheme} links: {e}")),
+        let Some(exe) = crate::url_schemes::own_exe() else {
+            return self.banners.set("url-schemes", format!("Could not find Termurion's own path to register it for {scheme} links."));
         };
         let mut reg = crate::url_schemes::system();
         let mut table = self.globals.table(crate::url_schemes::HANDLERS_KEY);

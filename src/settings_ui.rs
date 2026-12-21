@@ -2208,7 +2208,7 @@ fn url_schemes_control(ui: &mut egui::Ui, globals: &mut Globals, guid: &str, ask
         // The checks are read once when the menu opens (a registry query per scheme), never per frame.
         let cache_id = egui::Id::new(("url_scheme_checks", guid));
         let shown = ui.menu_button(us::SELECT, |ui| {
-            let Ok(exe) = std::env::current_exe() else { return };
+            let Some(exe) = us::own_exe() else { return };
             let reg = us::system();
             let mut table = globals.table(us::HANDLERS_KEY);
             let items: Vec<(String, bool)> = match ui.ctx().data(|d| d.get_temp::<Vec<(String, bool)>>(cache_id)) {

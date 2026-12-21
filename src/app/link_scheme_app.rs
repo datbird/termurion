@@ -13,7 +13,9 @@ struct Live {
 
 impl Live {
     fn new(scheme: &str) -> Self {
-        Live { reg: crate::url_schemes::system(), scheme: scheme.to_string() }
+        // Only Windows names another app's program; elsewhere a clicked scheme has no registered app.
+        let reg: Box<dyn crate::url_schemes::SchemeRegistry> = if crate::platform::IS_WINDOWS { crate::url_schemes::system() } else { Box::new(crate::url_schemes::NoRegistry) };
+        Live { reg, scheme: scheme.to_string() }
     }
 }
 

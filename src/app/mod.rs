@@ -9252,6 +9252,11 @@ impl ApplicationHandler<UserEvent> for App {
         crate::platform::app_events::install(Box::new(move |e| {
             let _ = events.lock().map(|p| p.send_event(UserEvent::System(e)));
         }));
+        // A link macOS opens with Termurion arrives as an event; it takes the path a `--url` takes.
+        let links = self.proxy.clone();
+        crate::platform::app_events::install_urls(Box::new(move |url| {
+            let _ = links.lock().map(|p| p.send_event(UserEvent::OpenUrl(url)));
+        }));
         // An `-Embedding` start makes its window when the handoff arrives (`handoff_arrived`).
         if self.embedding.is_some() && self.start_handoff.is_none() {
             return;

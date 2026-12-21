@@ -9,6 +9,7 @@ use objc2::encode::Encode;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::NSApplication;
+use objc2_foundation::{NSArray, NSURL};
 
 use crate::platform::app_events::{AppEvent, Terminate};
 
@@ -17,6 +18,7 @@ pub const HAS_APP_HIDING: bool = true;
 type Sink = Box<dyn Fn(AppEvent) + Send + Sync>;
 
 static SINK: OnceLock<Sink> = OnceLock::new();
+static URL_SINK: OnceLock<Box<dyn Fn(String) + Send + Sync>> = OnceLock::new();
 static TERMINATE: Mutex<Option<Terminate>> = Mutex::new(None);
 
 /// NSTerminateLater: the app replies when it knows.
@@ -42,6 +44,35 @@ extern "C-unwind" fn should_handle_reopen(_this: &AnyObject, _sel: Sel, _sender:
     send(AppEvent::Reopen);
     // The app opens its own window, so AppKit does nothing more.
     Bool::NO
+}
+
+/// `application:openURLs:` (the system opens a link with Termurion): each URL goes to the app as text.
+extern "C-unwind" fn open_urls(_this: &AnyObject, _sel: Sel, _app: &AnyObject, urls: &NSArray<NSURL>) {
+    let Some(sink) = URL_SINK.get() else { return };
+    for url in urls.iter() {
+        if let Some(text) = url.absoluteString() {
+            sink(text.to_string());
+        }
+    }
+}
+
+pub fn install_urls(sink: Box<dyn Fn(String) + Send + Sync>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    if URL_SINK.set(sink).is_err() {
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `delegate` returns the object winit set, or nil.
+    let delegate: Option<objc2::rc::Retained<AnyObject>> = unsafe { msg_send![&*app, delegate] };
+    let Some(delegate) = delegate else {
+        eprintln!("there is no application delegate to take the links the system opens");
+        return;
+    };
+    let class = delegate.class() as *const AnyClass as *mut AnyClass;
+    let f: extern "C-unwind" fn(&AnyObject, Sel, &AnyObject, &NSArray<NSURL>) = open_urls;
+    // SAFETY: same-size function pointers.
+    let f: Imp = unsafe { std::mem::transmute(f) };
+    add(class, sel!(application:openURLs:), f, "v@:@@");
 }
 
 fn add(class: *mut AnyClass, sel: Sel, imp: Imp, types: &str) {

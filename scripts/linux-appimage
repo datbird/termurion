@@ -92,9 +92,6 @@ mkdir -p "$app/usr/lib"
 cp "$tgt"/lib/*.so* "$app/usr/lib/"
 cp packaging/linux/AppRun "$app/AppRun"
 cp packaging/linux/dev.termurion.Termurion.desktop "$app/"
-# The link handler (ssh, telnet, ftp) is not a launcher: it stays out of the AppDir root, where appimagetool wants one entry.
-mkdir -p "$app/usr/share/applications"
-cp packaging/linux/dev.termurion.Termurion-url.desktop "$app/usr/share/applications/"
 icon=docs/assets/termurion/termurion-icon-256.png
 cp "$icon" "$app/dev.termurion.Termurion.png"
 cp "$icon" "$app/usr/share/icons/hicolor/256x256/apps/dev.termurion.Termurion.png"

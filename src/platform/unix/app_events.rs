@@ -6,6 +6,8 @@ pub const HAS_APP_HIDING: bool = false;
 
 pub fn install(_sink: Box<dyn Fn(AppEvent) + Send + Sync>) {}
 
+pub fn install_urls(_sink: Box<dyn Fn(String) + Send + Sync>) {}
+
 pub fn answer_terminate(_quit: bool) {}
 
 pub fn hide_app() -> bool {

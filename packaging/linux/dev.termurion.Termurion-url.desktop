@@ -6,6 +6,5 @@ Exec=termurion --url %u
 Icon=dev.termurion.Termurion
 Terminal=false
 NoDisplay=true
-Categories=System;TerminalEmulator;
 MimeType=x-scheme-handler/ftp;x-scheme-handler/ssh;x-scheme-handler/telnet;
 StartupWMClass=dev.termurion.Termurion
