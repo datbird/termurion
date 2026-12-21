@@ -2131,7 +2131,7 @@ impl App {
 impl App {
     /// The current window's monitor: its work area and whole area.
     pub(super) fn monitor_rects(&self) -> Option<(Rect, Rect)> {
-        monitor_rects_of(self.view()?)
+        monitor_rects_for(&self.gpu.as_ref()?.window)
     }
 
     /// Applies an iTerm2 window style to the current window. The Window Style menu makes
@@ -2603,19 +2603,37 @@ impl App {
         }
         let placed = crate::placement::arrange_horizontally(work, &frames.iter().map(|f| f.1).collect::<Vec<_>>());
         for ((id, _), r) in frames.iter().zip(placed) {
-            if self.enter(*id)
-                && let Some(g) = &self.gpu {
-                    let (outer, inner) = (g.window.outer_size(), g.window.inner_size());
-                    let (dw, dh) = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
-                    g.window.set_outer_position(PhysicalPosition::new(r.x as i32, r.y as i32));
-                    let _ = crate::platform::caption::request_inner_size(&g.window, PhysicalSize::new((r.w as u32).saturating_sub(dw).max(1), (r.h as u32).saturating_sub(dh).max(1)));
-                }
+            if self.enter(*id) {
+                self.place_outer(r);
+            }
         }
+    }
+
+    /// Moves the current window's outer frame to `r` (pixels).
+    fn place_outer(&self, r: Rect) {
+        let Some(g) = &self.gpu else { return };
+        let (outer, inner) = (g.window.outer_size(), g.window.inner_size());
+        let (dw, dh) = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
+        g.window.set_outer_position(PhysicalPosition::new(r.x as i32, r.y as i32));
+        let _ = crate::platform::caption::request_inner_size(&g.window, PhysicalSize::new((r.w as u32).saturating_sub(dw).max(1), (r.h as u32).saturating_sub(dh).max(1)));
+    }
+
+    /// Whether Cascade Windows may move the window (`canCascade`), on the monitor with `work`.
+    fn cascade_ok(g: &Gpu, work: Rect, style: i64, hotkey: bool, size_locked: bool, loc_locked: bool) -> bool {
+        let here = monitor_rects_for(&g.window).is_some_and(|(w, _)| w == work);
+        here && !g.window.is_maximized() && cascadable(style, g.window.fullscreen().is_some(), hotkey, size_locked, loc_locked, g.window.is_minimized() == Some(true))
+    }
+
+    /// How many windows on the current window's monitor Cascade Windows would move.
+    pub(super) fn cascadable_windows(&self) -> usize {
+        let Some((work, _)) = self.monitor_rects() else { return 0 };
+        let current = self.gpu.iter().filter(|g| Self::cascade_ok(g, work, self.win_style, self.hotkey.is_some(), self.win_locks.size, self.loc_lock.is_some())).count();
+        current + self.windows.parked().filter(|(_, s)| s.gpu.as_ref().is_some_and(|g| Self::cascade_ok(g, work, s.win_style, s.hotkey.is_some(), s.win_locks.size, s.loc_lock.is_some()))).count()
     }
 
     /// Window > Arrange Windows > Cascade Windows: the windows on the current window's monitor
     /// that may move take the front one's size and step down and right from the work area's top
-    /// left, the current window last (in front).
+    /// left, the current window last (in front). The current window stays current.
     pub(super) fn cascade_windows(&mut self) {
         let Some((work, _)) = self.monitor_rects() else { return };
         let front = self.current_window();
@@ -2627,35 +2645,31 @@ impl App {
             ids.push(f);
         }
         let mut frames = Vec::new();
+        let mut scale = 1.0;
         for id in ids {
             if !self.enter(id) {
                 continue;
             }
-            let here = self.monitor_rects().is_some_and(|(w, _)| w == work);
             let hotkey = self.hotkey.is_some();
-            let fits = cascadable(self.win_style, self.full_screen(), hotkey, self.win_locks.size, false);
-            if let Some(g) = self.gpu.as_ref().filter(|g| here && fits && g.window.is_minimized() != Some(true) && !g.window.is_maximized()) {
+            if let Some(g) = self.gpu.as_ref().filter(|g| Self::cascade_ok(g, work, self.win_style, hotkey, self.win_locks.size, self.loc_lock.is_some())) {
+                scale = g.window.scale_factor() as f32;
                 frames.push((id, Self::outer_rect(g)));
             }
         }
-        if frames.len() < 2 {
-            if let Some(f) = front {
-                self.enter(f);
+        if frames.len() >= 2 {
+            // iTerm2's 28 point step, in this screen's pixels.
+            let step = 28.0 * scale;
+            let placed = crate::placement::cascade(work, &frames.iter().map(|f| f.1).collect::<Vec<_>>(), (step, step));
+            for ((id, _), r) in frames.iter().zip(placed) {
+                if self.enter(*id) {
+                    self.place_outer(r);
+                }
+                // Each goes on top of the last, so the front window ends up in front.
+                self.order_front(*id);
             }
-            return;
         }
-        let placed = crate::placement::cascade(work, &frames.iter().map(|f| f.1).collect::<Vec<_>>(), (28.0, 28.0));
-        for ((id, _), r) in frames.iter().zip(placed) {
-            if self.enter(*id)
-                && let Some(g) = &self.gpu
-            {
-                let (outer, inner) = (g.window.outer_size(), g.window.inner_size());
-                let (dw, dh) = (outer.width.saturating_sub(inner.width), outer.height.saturating_sub(inner.height));
-                g.window.set_outer_position(PhysicalPosition::new(r.x as i32, r.y as i32));
-                let _ = crate::platform::caption::request_inner_size(&g.window, PhysicalSize::new((r.w as u32).saturating_sub(dw).max(1), (r.h as u32).saturating_sub(dh).max(1)));
-            }
-            // Each goes on top of the last, so the front window ends up in front.
-            self.order_front(*id);
+        if let Some(f) = front {
+            self.order_front(f);
         }
     }
 }
@@ -2690,12 +2704,24 @@ pub(super) fn monitor_rects_of(hwnd: isize) -> Option<(Rect, Rect)> {
     crate::platform::window::monitor_rects(hwnd)
 }
 
-/// Whether Cascade Windows may move a window. Full screen, hotkey, minimized and size-locked
+/// A window's monitor: the platform's work area, or where it cannot say (Linux) the whole
+/// monitor as the toolkit reports it.
+pub(super) fn monitor_rects_for(window: &Window) -> Option<(Rect, Rect)> {
+    if let Some(r) = crate::platform::window::view_of(window).and_then(monitor_rects_of) {
+        return Some(r);
+    }
+    let m = window.current_monitor()?;
+    let (p, z) = (m.position(), m.size());
+    let r = Rect { x: p.x as f32, y: p.y as f32, w: z.width as f32, h: z.height as f32 };
+    Some((r, r))
+}
+
+/// Whether Cascade Windows may move a window. Full screen, hotkey, minimized, size and location locked
 /// windows stay put, and so do the styles that frame themselves from the screen (maximized,
 /// centered, edge-attached), which would be repositioned anyway (iTerm2 `canCascade`).
-fn cascadable(style: i64, full_screen: bool, hotkey: bool, size_locked: bool, minimized: bool) -> bool {
+fn cascadable(style: i64, full_screen: bool, hotkey: bool, size_locked: bool, location_locked: bool, minimized: bool) -> bool {
     use crate::frames as f;
-    !(full_screen || hotkey || size_locked || minimized) && matches!(f::unthemed(style), f::NORMAL | f::NO_TITLE_BAR | f::ACCESSORY)
+    !(full_screen || hotkey || size_locked || location_locked || minimized) && matches!(f::unthemed(style), f::NORMAL | f::NO_TITLE_BAR | f::ACCESSORY)
 }
 
 /// A merge's split of a window's tabs: the ones that move, the ones `stays` keeps, and the
@@ -2722,16 +2748,17 @@ mod tests {
     #[test]
     fn cascade_skips_fullscreen_locked_hotkey_and_edge_windows() {
         use crate::frames as f;
-        let ok = |style, full, hotkey, locked, minimized| cascadable(style, full, hotkey, locked, minimized);
+        let ok = |style, full, hotkey, locked, loc, minimized| cascadable(style, full, hotkey, locked, loc, minimized);
         for style in [f::NORMAL, f::NO_TITLE_BAR, f::COMPACT, f::ACCESSORY] {
-            assert!(ok(style, false, false, false, false), "{style}");
+            assert!(ok(style, false, false, false, false, false), "{style}");
         }
-        assert!(!ok(f::NORMAL, true, false, false, false));
-        assert!(!ok(f::NORMAL, false, true, false, false));
-        assert!(!ok(f::NORMAL, false, false, true, false));
-        assert!(!ok(f::NORMAL, false, false, false, true));
+        assert!(!ok(f::NORMAL, true, false, false, false, false));
+        assert!(!ok(f::NORMAL, false, true, false, false, false));
+        assert!(!ok(f::NORMAL, false, false, true, false, false));
+        assert!(!ok(f::NORMAL, false, false, false, true, false));
+        assert!(!ok(f::NORMAL, false, false, false, false, true));
         for style in [f::CENTERED, f::COMPACT_CENTERED, f::CENTERED_NO_TITLE_BAR, f::MAXIMIZED, f::COMPACT_MAXIMIZED, f::TOP_PERCENT, f::BOTTOM_PERCENT, f::LEFT_PERCENT, f::RIGHT_PERCENT, f::TOP_CELLS, f::BOTTOM_CELLS, f::LEFT_CELLS, f::RIGHT_CELLS, f::FULL_SCREEN, f::LION_FULL_SCREEN] {
-            assert!(!ok(style, false, false, false, false), "{style}");
+            assert!(!ok(style, false, false, false, false, false), "{style}");
         }
     }
 

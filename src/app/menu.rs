@@ -196,6 +196,8 @@ pub(super) struct MenuBar {
     pub(super) peer_items: Vec<MenuItem>,
     /// Window > Move Tab Left and Right with their offsets, enabled by `can_move_current_tab`.
     pub(super) move_tab_items: Vec<(i32, MenuItem)>,
+    /// Window > Arrange Windows > Cascade Windows, enabled when two windows can cascade.
+    pub(super) cascade_item: Option<MenuItem>,
     /// Edit > Snippets and Edit > Actions, and what they list.
     pub(super) snippets: Option<Submenu>,
     pub(super) snippet_items: Option<Vec<crate::snippets::MenuEntry>>,
@@ -335,6 +337,7 @@ impl MenuBar {
             workgroups: None,
             peer_items: Vec::new(),
             move_tab_items: Vec::new(),
+            cascade_item: None,
             snippets: None,
             snippet_items: None,
             actions: None,
@@ -459,6 +462,7 @@ impl App {
         let mut sessionless_items: Vec<(MenuItem, bool)> = Vec::new();
         let mut peer_items: Vec<MenuItem> = Vec::new();
         let mut move_tab_items: Vec<(i32, MenuItem)> = Vec::new();
+        let mut cascade_item = None;
         let mut tip_item = None;
         let mut move_to_window = None;
         let mut move_to_tab = None;
@@ -557,6 +561,7 @@ impl App {
                     match item.selector.as_str() {
                         "moveTabLeft:" => move_tab_items.push((-1, m.clone())),
                         "moveTabRight:" => move_tab_items.push((1, m.clone())),
+                        "cascadeWindows:" => cascade_item = Some(m.clone()),
                         _ => {}
                     }
                     if item.selector == "sshDisconnect:" {
@@ -681,7 +686,7 @@ impl App {
         });
         let id = next_bar_id();
         let web_conflicts_guard = WebConflictGuard(menu.clone());
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, move_tab_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, move_selected_tabs_to_window, float_items, ssh_disconnect, ssh_download_files, ssh_remote_control, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, move_tab_items, cascade_item, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, move_selected_tabs_to_window, float_items, ssh_disconnect, ssh_download_files, ssh_remote_control, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -1023,6 +1028,12 @@ impl App {
         self.redraw();
     }
 
+    /// Cascade Windows is disabled with fewer than two windows to cascade (`canCascadeWindows`).
+    fn sync_cascade_item(&self) {
+        let Some(item) = self.menu_bar.as_ref().and_then(|b| b.cascade_item.as_ref()) else { return };
+        item.set_enabled(self.cascadable_windows() > 1);
+    }
+
     /// Move Tab Left and Right are disabled when no tab can trade places with the current one
     /// (`canMoveCurrentTabByOffset:`).
     fn sync_move_tab_items(&self) {
@@ -1050,6 +1061,7 @@ impl App {
         let cockpit_key = self.cockpit_is_key();
         self.sync_move_session_items();
         self.sync_move_tab_items();
+        self.sync_cascade_item();
         let can_new_float = self.can_create_floating_pane();
         let focused = self.focused_id();
         let active_is_float = self.tabs.get(self.active).is_some_and(|t| t.floats.contains(t.focused()));
