@@ -348,6 +348,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/parse_thread.rs", 1),
     ("app/requests_ui.rs", 1),
     ("app/restore_ui.rs", 3),
+    ("app/secure_keyboard_ui.rs", 1),
     ("app/selection_ui.rs", 1),
     ("app/session_end_ui.rs", 1),
     // The tab variable round limit: a constant number.
@@ -384,6 +385,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/macos/browser/adblock.rs", 1),
     ("platform/macos/browser/store.rs", 2),
     ("platform/macos/notify.rs", 1),
+    ("platform/secure_input.rs", 1),
     ("platform/unix/clipboard.rs", 2),
     ("platform/unix/clock.rs", 2),
     ("platform/unix/dialog.rs", 3),

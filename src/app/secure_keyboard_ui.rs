@@ -45,7 +45,7 @@ impl App {
         let ok = matches!(crate::platform::secure_input::apply(plan == Plan::Enable), Ok(0));
         if !ok {
             // Once per refusal: the model waits for an event before it tries again.
-            crate::rlog!("Secure keyboard entry change was refused");
+            crate::rlog!("Secure mode change was refused");
         }
         self.secure_kb.applied(plan, ok);
         if ok {

@@ -22,7 +22,7 @@ pub fn apply(_on: bool) -> Result<i32, Unsupported> {
 pub fn set(on: bool) -> Result<(), Unsupported> {
     let err = apply(on)?;
     if err != 0 {
-        crate::rlog!("Secure keyboard entry {} failed with error {}", if on { "enable" } else { "disable" }, err);
+        crate::rlog!("Secure mode {} failed with error {}", if on { "enable" } else { "disable" }, err);
     }
     Ok(())
 }

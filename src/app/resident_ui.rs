@@ -634,7 +634,8 @@ mod tests {
             ("replay_ui.rs", 1),
             ("restore_ui.rs", 1),
             ("tab_drag_ui.rs", 4),
-            ("tab_groups_ui.rs", 1),
+            // Group moves: tabs put back in, or added to, a window that was just opened or is awake; copies inserted in the current window.
+            ("tab_groups_ui.rs", 4),
             ("tmux_tabs_ui.rs", 1),
             ("undo_ui.rs", 2),
             ("windows_ui.rs", 7),
