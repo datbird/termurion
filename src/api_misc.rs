@@ -134,6 +134,23 @@ pub fn from_runs(runs: &[((i64, i32), (i64, i32))], lost: i64, width: i32) -> Ve
         .collect()
 }
 
+/// GetSelection's payload from `screen`: every sub-selection in the order `subs` gives them,
+/// None with no selection.
+pub fn get_selection(screen: &crate::screen::Screen) -> Option<pb::Selection> {
+    let f = crate::api_buffer::facts(screen);
+    let sub_selections: Vec<pb::SubSelection> = screen.subs().iter().map(|s| from_sub(s, f.lost(), f.cols)).collect();
+    (!sub_selections.is_empty()).then_some(pb::Selection { sub_selections })
+}
+
+/// SetSelection on `screen`: `subs` replace the selection, none clears it. None when any one
+/// is refused (nothing changes then), else whether more than `seltext::MAX_SUBS` were cut.
+pub fn set_selection(screen: &mut crate::screen::Screen, subs: &[pb::SubSelection]) -> Option<bool> {
+    let f = crate::api_buffer::facts(screen);
+    let sels = subs.iter().map(|s| to_sel(s, f.cols, f.lost())).collect::<Option<Vec<_>>>()?;
+    // The API's end is exclusive; a range that covers nothing is left out.
+    Some(screen.set_subs(sels.iter().filter_map(|s| s.to_sub(f.cols)).collect()))
+}
+
 /// SetBroadcastDomains' check (`H:4146-4182`): each domain's sessions, by id as
 /// `sessionForAPIIdentifier` finds them (buried ones too), all in one window (a buried
 /// session is in none: first in a domain it leaves the window to the next one, later it
@@ -253,6 +270,63 @@ mod tests {
         let range = pb::CoordRange { start: Some(pb::Coord { x: Some(start.0), y: Some(start.1) }), end: Some(pb::Coord { x: Some(end.0), y: Some(end.1) }) };
         let columns = columns.map(|(location, length)| pb::Range { location: Some(location), length: Some(length) });
         pb::SubSelection { windowed_coord_range: Some(pb::WindowedCoordRange { coord_range: Some(range), columns }), selection_mode: Some(mode as i32), connected: None }
+    }
+
+    fn get(s: &crate::screen::Screen) -> Vec<pb::SubSelection> {
+        get_selection(s).map(|s| s.sub_selections).unwrap_or_default()
+    }
+
+    fn screen(text: &[u8]) -> crate::screen::Screen {
+        let mut s = crate::screen::Screen::new(10, 3);
+        s.feed(text);
+        s
+    }
+
+    #[test]
+    fn set_selection_with_two_ranges_reads_back_two() {
+        use pb::SelectionMode as M;
+        let mut s = screen(b"one\r\ntwo");
+        let mut a = sub((0, 0), (3, 0), None, M::Character);
+        a.connected = Some(false);
+        let mut b = sub((0, 1), (3, 1), None, M::Character);
+        b.connected = Some(true);
+        assert_eq!(set_selection(&mut s, &[a, b]), Some(false));
+        assert_eq!(get(&s), [a, b]);
+        // A refused sub-selection leaves the selection alone; none clears it.
+        assert_eq!(set_selection(&mut s, &[sub((0, 0), (11, 0), None, M::Character)]), None);
+        assert_eq!(get(&s), [a, b]);
+        assert_eq!(set_selection(&mut s, &[]), Some(false));
+        assert_eq!(get_selection(&s), None);
+    }
+
+    #[test]
+    fn word_mode_reads_back_as_word() {
+        use pb::SelectionMode as M;
+        let mut s = screen(b"foo bar");
+        for mode in [M::Word, M::Smart, M::Line, M::WholeLine, M::Box, M::Character] {
+            let mut a = sub((4, 0), (7, 0), None, mode);
+            a.connected = Some(false);
+            set_selection(&mut s, &[a]);
+            assert_eq!(get(&s), [a], "{mode:?}");
+        }
+    }
+
+    /// `SX:20-31`: a newline between sub-selections, in buffer order, unless one is connected.
+    #[test]
+    fn copy_joins_sub_selections_with_newlines() {
+        use pb::SelectionMode as M;
+        let mut s = screen(b"one\r\ntwo");
+        let mut a = sub((0, 0), (3, 0), None, M::Character);
+        let b = sub((0, 1), (3, 1), None, M::Character);
+        for subs in [[a, b], [b, a]] {
+            set_selection(&mut s, &subs);
+            assert_eq!(s.selection_text().as_deref(), Some("one\ntwo"));
+        }
+        a.connected = Some(true);
+        for subs in [[a, b], [b, a]] {
+            set_selection(&mut s, &subs);
+            assert_eq!(s.selection_text().as_deref(), Some("onetwo"), "{subs:?}");
+        }
     }
 
     #[test]

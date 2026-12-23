@@ -1247,23 +1247,17 @@ impl App {
             None => answer(Status::RequestMalformed, None),
             Some(Request::GetSelectionRequest(g)) => {
                 let Some(p) = self.api_session_pane(g.session_id.as_deref()).and_then(|id| self.panes.get(&id)) else { return answer(Status::RequestMalformed, None) };
-                let screen = p.own();
-                let f = api_buffer::facts(&screen);
-                let subs: Vec<pb::SubSelection> = screen.subs().iter().map(|s| api_misc::from_sub(s, f.lost(), f.cols)).collect();
-                let response = (!subs.is_empty()).then_some(Response::GetSelectionResponse(GetSelectionResponse { selection: Some(pb::Selection { sub_selections: subs }) }));
+                let response = api_misc::get_selection(&p.own()).map(|selection| Response::GetSelectionResponse(GetSelectionResponse { selection: Some(selection) }));
                 answer(Status::Ok, response)
             }
             Some(Request::SetSelectionRequest(set)) => {
                 let Some(pane) = self.api_session_pane(set.session_id.as_deref()) else { return answer(Status::RequestMalformed, None) };
                 let Some(p) = self.panes.get_mut(&pane) else { return answer(Status::RequestMalformed, None) };
-                let f = api_buffer::facts(&p.own());
                 let subs = set.selection.as_ref().map_or(&[][..], |s| &s.sub_selections[..]);
-                let Some(sels) = subs.iter().map(|s| api_misc::to_sel(s, f.cols, f.lost())).collect::<Option<Vec<_>>>() else {
+                let Some(capped) = api_misc::set_selection(&mut p.own_mut(), subs) else {
                     return answer(Status::RequestMalformed, None);
                 };
-                // The API's end is exclusive; a range that covers nothing is left out.
-                let subs: Vec<_> = sels.iter().filter_map(|s| s.to_sub(f.cols)).collect();
-                if p.own_mut().set_subs(subs) {
+                if capped {
                     self.banners.set("select-matches", format!("Selected the first {} selections", crate::seltext::MAX_SUBS));
                 }
                 // The window that shows the pane redraws (the current one for a buried pane).

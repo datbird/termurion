@@ -25,6 +25,8 @@ pub enum Mode {
 pub struct State {
     pub live_mode: Mode,
     pub window: Option<(usize, usize)>,
+    /// The live selection's `connected` flag, which only `set_subs` (the API) sets.
+    pub connected: bool,
     pub anchor: Option<(Pos, Pos)>,
     /// The cell the last drag step looked at, so a pointer that stays in one cell costs nothing.
     pub last: Option<Pos>,

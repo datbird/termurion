@@ -1658,6 +1658,7 @@ impl Screen {
         sel.update(point(last.end), Side::Right);
         self.set_selection(Some(sel), last.mode);
         self.sel.window = last.window;
+        self.sel.connected = last.connected;
         self.carry_subs(subs);
         capped
     }
@@ -1685,7 +1686,9 @@ impl Screen {
                 });
             }
         } else if let Some(r) = sel.to_range(&self.term) {
-            out.push(crate::seltext::from_range(&r, history, self.sel.live_mode, self.sel.window));
+            let mut live = crate::seltext::from_range(&r, history, self.sel.live_mode, self.sel.window);
+            live.connected = self.sel.connected;
+            out.push(live);
         }
         out
     }
