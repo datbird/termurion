@@ -2,6 +2,7 @@
 
 pub mod activation;
 pub mod app_entry;
+pub mod blur;
 pub mod browser;
 pub mod desktops;
 pub mod display_watch;

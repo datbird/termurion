@@ -332,7 +332,7 @@ mod tests {
             "Finding the process on a port is",
             "Notifications are", "Password manager is", "Printing is",
             "Running a command line is", "The automation API is", "The color dialog is",
-            "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "X is",
+            "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Window blur on this compositor is", "X is",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {

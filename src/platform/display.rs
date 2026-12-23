@@ -43,9 +43,28 @@ pub fn watch(hwnd: isize) -> bool {
     imp::watch(hwnd)
 }
 
-/// Turns the system backdrop blur on or off. True when the system accepted it.
-pub fn set_blur(hwnd: isize, on: bool) -> bool {
-    imp::set_blur(hwnd, on)
+/// Turns the blur behind a window (its `view_of` handle) on or off. True when the system accepted it.
+/// `radius` counts on macOS only: acrylic and KWin have their own strength.
+pub fn set_blur(window: isize, on: bool, radius: f32) -> bool {
+    imp::set_blur(window, on, radius)
+}
+
+/// The part of the blur that needs the window itself: on Wayland winit holds the surface and speaks
+/// `org_kde_kwin_blur`. Nothing anywhere else (macOS's winit call would override the radius).
+pub fn set_window_blur(window: &winit::window::Window, on: bool) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    window.set_blur(on);
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = (window, on);
+}
+
+/// Why this system cannot blur behind a window; None when it can, and on Windows, where DWM's answer
+/// to `set_blur` is the only word.
+pub fn blur_refusal() -> Option<super::Unsupported> {
+    #[cfg(unix)]
+    return imp::blur_refusal();
+    #[cfg(not(unix))]
+    return None;
 }
 
 /// Where a sheet drops from: the top of the owner window's client area, centered for a window `width`

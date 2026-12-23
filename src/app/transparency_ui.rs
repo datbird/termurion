@@ -102,32 +102,39 @@ impl App {
             .collect()
     }
 
-    /// Applies the DWM backdrop to the current window when the blur it should have differs from what DWM was
+    /// Applies the blur behind the current window when what it should have differs from what the system was
     /// last told (`PTYTab.m:3027-3066`): the active tab's sessions, the window's toggle, not while minimized.
-    /// The radius is computed but acrylic has none. A refused backdrop (Windows 10, before 22H2) is not
-    /// retried until the wanted state changes again.
+    /// A refused blur (Windows 10, before 22H2) is not retried until the wanted state changes again.
     pub(super) fn sync_blur(&mut self) {
         let Some(g) = self.gpu.as_ref() else { return };
         if g.window.is_minimized().unwrap_or(false) {
             return;
         }
-        let want = self.tabs.get(self.active).is_some_and(|tab| {
+        let want = self.tabs.get(self.active).and_then(|tab| {
             let sessions: Vec<transparency::BlurInput> = tab
                 .all_panes()
                 .into_iter()
                 .filter_map(|id| self.panes.get(&id).and_then(|p| self.store.get(&p.profile)))
                 .map(|p| transparency::BlurInput { transparency: p.float("Transparency"), blur: p.bool("Blur"), radius: p.get("Blur Radius").map(|_| p.float("Blur Radius")) })
                 .collect();
-            let _radius = transparency::tab_blur_radius(&sessions);
-            transparency::tab_blur(&sessions, self.window_uses_transparency())
+            transparency::tab_blur(&sessions, self.window_uses_transparency()).then(|| transparency::tab_blur_radius(&sessions) as f32)
         });
         // Only a window that was blurred is switched back: margins set by other code stay.
         if want == self.blur_applied {
             return;
         }
-        let Some(hwnd) = self.hwnd() else { return };
-        crate::platform::display::set_blur(hwnd, want);
+        let Some(window) = self.view() else { return };
+        let on = want.is_some();
+        crate::platform::display::set_window_blur(&g.window, on);
+        let applied = crate::platform::display::set_blur(window, on, want.unwrap_or(0.0));
         self.blur_applied = want;
+        if on && !applied && let Some(why) = crate::platform::display::blur_refusal() {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                crate::rlog!("{} is not available on {} yet", why.feature, crate::platform::OS_NAME);
+                self.banners.set("blur", why.to_string());
+            });
+        }
     }
 
     /// Reconfigures the current window's surface when the alpha mode it should have differs from the one
@@ -339,7 +346,7 @@ impl App {
         // A hotkey window that was fading shows at once on its new window.
         self.end_fade_on_recreate();
         // The new handle has no backdrop yet.
-        self.blur_applied = false;
+        self.blur_applied = None;
         self.look_seen = None;
         // The new handle's IME has been given no candidate area yet.
         self.ime.system_reset();

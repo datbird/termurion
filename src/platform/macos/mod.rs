@@ -2,6 +2,7 @@
 
 pub mod alias;
 pub mod app_events;
+pub mod blur;
 pub mod browser;
 pub mod chrome;
 pub mod desktops;

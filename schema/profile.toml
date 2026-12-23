@@ -1659,7 +1659,7 @@ section = "Transparency"
 label = "Blur content behind the window"
 type = "bool"
 default = false
-help = "Enables a Gaussian-style blur of content behind the window, visible through transparent regions."
+help = "Enables a Gaussian-style blur of content behind the window, visible through transparent regions. On Linux this needs a KDE (KWin) desktop; elsewhere it is not available."
 light_dark = false
 macos_only = false
 
@@ -1674,7 +1674,7 @@ default = 2.0
 default_note = "Max is set programmatically by iTermMaxBlurRadius() (64); the xib's static maxValue of 100 is overridden at runtime."
 min = 0.0
 max = 64.0
-help = "Sets the strength of the background blur effect."
+help = "Sets the strength of the background blur effect. Used on macOS; Windows and KDE choose their own strength."
 light_dark = false
 macos_only = false
 

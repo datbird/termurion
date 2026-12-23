@@ -1190,8 +1190,8 @@ pub struct App {
     win_follow_desktop: bool,
     /// The monitor (primary first) the current window's profile anchors it to (`placement::anchor`).
     win_anchor: Option<usize>,
-    /// DWM was last told this window's backdrop is blurred (the frame is extended); `set_blur` runs on a change.
-    blur_applied: bool,
+    /// The blur radius the system was last told for this window, None for no blur; `set_blur` runs on a change.
+    blur_applied: Option<f32>,
     /// The look `presence_tick` last applied to the current window.
     look_seen: Option<crate::presence::Look>,
     /// The current window's toolbelt.
@@ -3096,7 +3096,7 @@ pub fn run() {
         win_alpha_failed: false,
         win_follow_desktop: false,
         win_anchor: None,
-        blur_applied: false,
+        blur_applied: None,
         look_seen: None,
         belt: Default::default(),
         tool_gen: 0,

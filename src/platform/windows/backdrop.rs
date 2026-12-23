@@ -18,7 +18,7 @@ fn frame_margin(on: bool, accepted: bool) -> i32 {
 
 /// Turns the acrylic backdrop on (with the frame extended over the whole client area, or the backdrop shows
 /// nothing) or off (backdrop none, zero margins). True when DWM accepted the backdrop attribute.
-pub fn set_blur(hwnd: isize, on: bool) -> bool {
+pub fn set_blur(hwnd: isize, on: bool, _radius: f32) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -49,6 +49,6 @@ mod tests {
 
     #[test]
     fn set_blur_refuses_a_dead_window() {
-        assert!(!set_blur(0, true));
+        assert!(!set_blur(0, true, 2.0));
     }
 }

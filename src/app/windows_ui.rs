@@ -123,8 +123,8 @@ pub(super) struct WinSlot {
     pub(super) win_follow_desktop: bool,
     /// The monitor this window's profile anchors it to (`placement::anchor`).
     pub(super) win_anchor: Option<usize>,
-    /// DWM was last told this window's backdrop is blurred (the frame is extended).
-    pub(super) blur_applied: bool,
+    /// The blur radius the system was last told for this window (`App::blur_applied`).
+    pub(super) blur_applied: Option<f32>,
     /// The taskbar and Alt+Tab look `presence_tick` last applied (winit's skip is set on a change only).
     pub(super) look_seen: Option<crate::presence::Look>,
     mru: Mru,
@@ -259,7 +259,7 @@ impl WinSlot {
             win_alpha_failed: false,
             win_follow_desktop: false,
             win_anchor: None,
-            blur_applied: false,
+            blur_applied: None,
             look_seen: None,
             mru: Mru::default(),
             mru_mods: None,
@@ -1326,7 +1326,7 @@ impl WinSlot {
             win_alpha_failed: false,
             win_follow_desktop: false,
             win_anchor: None,
-            blur_applied: false,
+            blur_applied: None,
             look_seen: None,
             mru: Mru::default(),
             mru_mods: None,
