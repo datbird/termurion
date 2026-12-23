@@ -1539,7 +1539,35 @@ impl Screen {
 
     /// Reshapes the live selection a drag is extending, keeping its mode, window and anchor.
     pub fn reshape_selection(&mut self, sel: alacritty_terminal::selection::Selection) {
+        self.sel.connected = false;
         self.term_mut().selection = Some(sel);
+    }
+
+    /// The columns of buffer row `row` before its trailing blanks. A right-to-left row and one
+    /// past the buffer count as full. A typed space and a never-written cell look alike here, so
+    /// typed trailing spaces count as blanks too (iTerm2 keeps them).
+    pub fn text_length(&self, row: i64) -> i32 {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::{Flags, LineLength};
+        let grid = self.term.grid();
+        let line = row - grid.history_size() as i64;
+        if line >= grid.screen_lines() as i64 || self.row_order(line as i32).is_some() {
+            return grid.columns() as i32;
+        }
+        let cells = &grid[Line(line as i32)];
+        let mut len = cells.line_length().0;
+        // A wide character's second cell holds a space but is part of the text.
+        if len < grid.columns() && cells[Column(len)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            len += 1;
+        }
+        len as i32
+    }
+
+    /// Moves the live selection's end; false with no live selection.
+    pub fn update_selection(&mut self, point: alacritty_terminal::index::Point, side: alacritty_terminal::index::Side) -> bool {
+        self.sel.connected = false;
+        self.term_mut().selection.as_mut().map(|sel| sel.update(point, side)).is_some()
     }
 
     /// What numbered extra selections depend on (B2).
@@ -7434,6 +7462,24 @@ mod tests {
     }
 
     /// Review I2: subs from a client are clamped to the buffer; a huge BOX cannot hang a copy.
+    /// `iTermSelection.m:249-255`: extending a selection the API made drops its connected flag.
+    #[test]
+    fn extending_drops_the_connected_flag() {
+        use crate::seltext::Mode;
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        let mut s = Screen::new(10, 3);
+        s.feed(b"one two");
+        let made = crate::seltext::Sub { start: crate::find::Pos { row: 0, col: 0 }, end: crate::find::Pos { row: 0, col: 2 }, mode: Mode::Character, window: None, connected: true };
+        s.set_subs(vec![made.clone()]);
+        assert!(s.subs()[0].connected);
+        assert!(s.update_selection(Point::new(Line(0), Column(5)), Side::Right));
+        assert!(!s.subs()[0].connected);
+        s.set_subs(vec![made]);
+        let sel = s.term().selection.clone().unwrap();
+        s.reshape_selection(sel);
+        assert!(!s.subs()[0].connected);
+    }
+
     #[test]
     fn set_subs_clamps_to_the_buffer() {
         use crate::seltext::{Mode, Sub};

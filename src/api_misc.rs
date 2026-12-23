@@ -26,10 +26,10 @@ pub struct Sel {
 /// wide that lost `lost` lines off the top of its history. None for what iTerm2 refuses, in
 /// its order: an end past the width, a negative column window length, a column window
 /// beyond the width, a negative start column, window location, start line or end line. A
-/// line above the history is the first line kept (`MAX(0, ..)`). iTerm2 keeps the range as
-/// sent for every mode (`iTermSelection.m:1082-1093`), so only BOX is a block and the word
-/// and line modes are the exact range (alacritty's would widen it); an unknown mode reads as
-/// the default CHARACTER.
+/// line above the history is the first line kept (`MAX(0, ..)`). Only BOX is a block: the
+/// word and line modes are not widened to words or lines (alacritty's would be); every mode
+/// but BOX is extended past trailing blanks later (`extend_past_blanks`). An unknown mode
+/// reads as the default CHARACTER.
 pub fn to_sel(s: &pb::SubSelection, width: i32, lost: i64) -> Option<Sel> {
     use pb::SelectionMode as M;
     let w = s.windowed_coord_range.unwrap_or_default();
@@ -117,6 +117,21 @@ impl Sel {
     }
 }
 
+/// `absRangeByExtendingRangePastNulls:` (`iTermSelection.m:791-823`): a range that starts
+/// after its line's `len` columns starts at `len`, one that ends after them ends at `width`.
+/// Either way round; a box is left as it is.
+fn extend_past_blanks(s: &mut Sel, width: i32, len: impl Fn(i64) -> i32) {
+    if s.mode == crate::seltext::Mode::Box {
+        return;
+    }
+    let flipped = s.end < s.start;
+    let (first, last) = if flipped { (&mut s.end, &mut s.start) } else { (&mut s.start, &mut s.end) };
+    first.1 = first.1.min(len(first.0));
+    if last.1 > len(last.0) {
+        last.1 = width;
+    }
+}
+
 /// GetSelection sub-selections for a visual (bidi) drag: one Character sub-selection per
 /// logical run, as iTerm2's `logicalSubSelections` answers (`iTermSelection.m`
 /// `decomposedLogicalSubSelectionsForVisualLiveRange`). Each run is `(first, last)` inclusive
@@ -134,21 +149,65 @@ pub fn from_runs(runs: &[((i64, i32), (i64, i32))], lost: i64, width: i32) -> Ve
         .collect()
 }
 
-/// GetSelection's payload from `screen`: every sub-selection in the order `subs` gives them,
-/// None with no selection.
+/// GetSelection's payload from `screen`: every sub-selection in the order it was made or
+/// set, None with no selection.
 pub fn get_selection(screen: &crate::screen::Screen) -> Option<pb::Selection> {
     let f = crate::api_buffer::facts(screen);
-    let sub_selections: Vec<pb::SubSelection> = screen.subs().iter().map(|s| from_sub(s, f.lost(), f.cols)).collect();
+    let mut sub_selections: Vec<pb::SubSelection> = screen.subs().iter().map(|s| from_sub(s, f.lost(), f.cols)).collect();
+    // The ones that cover no cell go back where SetSelection had them.
+    if screen.sel.epoch == screen.epoch() {
+        let dropped = screen.term().grid().dropped() as i64;
+        for (at, s) in &screen.sel.unselected {
+            if s.start.0.max(s.end.0) >= dropped {
+                let at = (*at).min(sub_selections.len());
+                sub_selections.insert(at, as_sent(s, f.lost() - dropped));
+            }
+        }
+    }
     (!sub_selections.is_empty()).then_some(pb::Selection { sub_selections })
+}
+
+/// `s` as it was sent, its rows `lost` behind the API's line numbers.
+fn as_sent(s: &Sel, lost: i64) -> pb::SubSelection {
+    let coord = |(y, x): (i64, i32)| Some(pb::Coord { x: Some(x), y: Some((y + lost).max(0)) });
+    let columns = s.window.map(|(lo, hi)| pb::Range { location: Some(lo as i64), length: Some((hi - lo + 1) as i64) });
+    let mode = match s.mode {
+        crate::seltext::Mode::Character => pb::SelectionMode::Character,
+        crate::seltext::Mode::Word => pb::SelectionMode::Word,
+        crate::seltext::Mode::Line => pb::SelectionMode::Line,
+        crate::seltext::Mode::Smart => pb::SelectionMode::Smart,
+        crate::seltext::Mode::Box => pb::SelectionMode::Box,
+        crate::seltext::Mode::WholeLine => pb::SelectionMode::WholeLine,
+    };
+    let range = pb::CoordRange { start: coord(s.start), end: coord(s.end) };
+    pb::SubSelection { windowed_coord_range: Some(pb::WindowedCoordRange { coord_range: Some(range), columns }), selection_mode: Some(mode as i32), connected: Some(s.connected) }
 }
 
 /// SetSelection on `screen`: `subs` replace the selection, none clears it. None when any one
 /// is refused (nothing changes then), else whether more than `seltext::MAX_SUBS` were cut.
 pub fn set_selection(screen: &mut crate::screen::Screen, subs: &[pb::SubSelection]) -> Option<bool> {
     let f = crate::api_buffer::facts(screen);
-    let sels = subs.iter().map(|s| to_sel(s, f.cols, f.lost())).collect::<Option<Vec<_>>>()?;
-    // The API's end is exclusive; a range that covers nothing is left out.
-    Some(screen.set_subs(sels.iter().filter_map(|s| s.to_sub(f.cols)).collect()))
+    let mut sels = subs.iter().map(|s| to_sel(s, f.cols, f.lost())).collect::<Option<Vec<_>>>()?;
+    let capped = sels.len() > crate::seltext::MAX_SUBS;
+    sels.truncate(crate::seltext::MAX_SUBS);
+    let mut covering = Vec::new();
+    let mut unselected = Vec::new();
+    for (at, mut s) in sels.into_iter().enumerate() {
+        extend_past_blanks(&mut s, f.cols, |row| screen.text_length(row));
+        // The API's end is exclusive; a range that covers nothing is only remembered.
+        match s.to_sub(f.cols) {
+            Some(sub) => covering.push(sub),
+            None => unselected.push((at, s)),
+        }
+    }
+    screen.set_subs(covering);
+    let dropped = screen.term().grid().dropped() as i64;
+    for (_, s) in &mut unselected {
+        s.start.0 += dropped;
+        s.end.0 += dropped;
+    }
+    screen.sel.unselected = unselected;
+    Some(capped)
 }
 
 /// SetBroadcastDomains' check (`H:4146-4182`): each domain's sessions, by id as
@@ -327,6 +386,52 @@ mod tests {
             set_selection(&mut s, &subs);
             assert_eq!(s.selection_text().as_deref(), Some("onetwo"), "{subs:?}");
         }
+    }
+
+    /// `iTermSelection.m:791-823,1090-1093`: every run that starts or ends in a line's trailing
+    /// blanks moves to the line's length or the width; a box stays.
+    #[test]
+    fn set_selection_extends_past_trailing_blanks() {
+        use pb::SelectionMode as M;
+        let mut s = screen("one\r\nab\u{4e16}\r\n\u{5e9}\u{5dc}".as_bytes());
+        let mut set = |from: (i32, i64), to: (i32, i64), mode| {
+            let mut a = sub(from, to, None, mode);
+            a.connected = Some(false);
+            assert_eq!(set_selection(&mut s, &[a]), Some(false));
+            let r = get(&s)[0].windowed_coord_range.unwrap().coord_range.unwrap();
+            let c = |p: Option<pb::Coord>| (p.unwrap().x(), p.unwrap().y());
+            (c(r.start), c(r.end))
+        };
+        for mode in [M::Character, M::Word, M::Smart, M::Line, M::WholeLine] {
+            assert_eq!(set((0, 0), (5, 0), mode), ((0, 0), (10, 0)), "{mode:?}");
+        }
+        assert_eq!(set((5, 0), (7, 0), M::Character), ((3, 0), (10, 0)));
+        assert_eq!(set((0, 0), (3, 0), M::Character), ((0, 0), (3, 0)), "the text's end is not in the blanks");
+        assert_eq!(set((0, 0), (5, 0), M::Box), ((0, 0), (5, 0)));
+        // A wide character at the end keeps its second cell.
+        assert_eq!(set((0, 1), (4, 1), M::Character), ((0, 1), (4, 1)));
+        // A right-to-left row is left alone.
+        assert_eq!(set((0, 2), (6, 2), M::Character), ((0, 2), (6, 2)));
+    }
+
+    /// `addSubSelections:` appends what was sent, so an empty or reversed range reads back.
+    #[test]
+    fn set_selection_keeps_empty_and_reversed_ranges_as_sent() {
+        use pb::SelectionMode as M;
+        let mut s = screen(b"one\r\ntwo");
+        let range = |from, to| {
+            let mut a = sub(from, to, None, M::Character);
+            a.connected = Some(false);
+            a
+        };
+        let subs = [range((2, 0), (2, 0)), range((0, 1), (3, 1)), range((2, 1), (1, 0))];
+        assert_eq!(set_selection(&mut s, &subs), Some(false));
+        assert_eq!(get(&s), subs);
+        assert_eq!(s.selection_text().as_deref(), Some("two"));
+        assert_eq!(set_selection(&mut s, &subs[..1]), Some(false));
+        assert_eq!(get(&s), subs[..1]);
+        s.clear_selection();
+        assert_eq!(get_selection(&s), None);
     }
 
     #[test]

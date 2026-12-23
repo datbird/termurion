@@ -33,6 +33,9 @@ pub struct State {
     /// Selections added beside the live one, as numbered lines (`dropped + row`) so a full
     /// scrollback dropping its oldest line never shifts them (B2).
     pub extras: Vec<Sub>,
+    /// What SetSelection gave that covers no cell, each with its place in the request and
+    /// numbered lines; only GetSelection reads them.
+    pub unselected: Vec<(usize, crate::api_misc::Sel)>,
     /// What the buffer's rows depended on when `extras` were made; a change drops them.
     pub epoch: Epoch,
 }

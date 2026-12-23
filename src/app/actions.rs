@@ -531,7 +531,7 @@ impl App {
             }
             "kExtendSelectionPointerAction" => {
                 let point = self.grid_point(pane, cell.0, cell.1);
-                let extended = self.panes.get_mut(&pane).is_some_and(|p| p.screen().term_mut().selection.as_mut().map(|sel| sel.update(point, Side::Right)).is_some());
+                let extended = self.panes.get_mut(&pane).is_some_and(|p| p.screen().update_selection(point, Side::Right));
                 if extended {
                     self.copy_on_selection(pane);
                 }

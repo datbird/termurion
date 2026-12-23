@@ -703,9 +703,7 @@ impl App {
         }
         let mode = p.screen().sel.live_mode;
         let Some((a0, b0)) = p.screen().sel.anchor.filter(|_| matches!(mode, Mode::Word | Mode::Line | Mode::WholeLine)) else {
-            if let Some(sel) = p.screen().term_mut().selection.as_mut() {
-                sel.update(point, side);
-            }
+            p.screen().update_selection(point, side);
             return;
         };
         if p.screen().sel.last == Some(at) {

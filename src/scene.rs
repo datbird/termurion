@@ -2103,9 +2103,10 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, an
             }
         }
         let mut selected = false;
-        // A visual selection (bidi rows) is its runs inside the hull.
-        let in_extra = || cx.extra_runs[row].iter().any(|&(a, b)| col >= a && col <= b);
-        if (cx.selection.is_some_and(|s| s.contains(point)) && cx.term_selection.is_none_or(|s| s.covers(point))) || in_extra() {
+        // A visual selection (bidi rows) is its runs inside the hull. A cell selected twice is
+        // not selected, as a copy has it.
+        let in_extra = cx.extra_runs[row].iter().filter(|&&(a, b)| col >= a && col <= b).count() % 2 == 1;
+        if (cx.selection.is_some_and(|s| s.contains(point)) && cx.term_selection.is_none_or(|s| s.covers(point))) != in_extra {
             // The text is adjusted against the selection color; `fg` is already muted otherwise.
             fg = match palette.selected_text {
                 Some(t) => crate::cursor_look::mute(adjust(t, palette.selection), palette.bg, look.boost),
@@ -9993,6 +9994,27 @@ mod tests {
         let mut drawn: Vec<(f32, f32, f32)> = f.quads.iter().filter(|q| q.color == rgba(rgb(10, 20, 30), 1.0)).map(|q| (q.rect.x, q.rect.y, q.rect.w)).collect();
         drawn.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert_eq!(drawn, vec![(0.0, 40.0, 20.0), (10.0, 0.0, 20.0)], "rows 0 and 2 only, row 1 untouched: {:?}", f.quads);
+    }
+
+    /// Cells selected twice are not selected (`iTermSelection.m:1278-1300`), as a copy has them.
+    #[test]
+    fn overlapping_selections_toggle_the_highlight() {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        let mut s = screen(b"aaaaaaaa\r\nbbbbbbbb");
+        s.palette.selection = rgb(10, 20, 30);
+        let at = |col| Point::new(Line(0), Column(col));
+        let mut live = Selection::new(SelectionType::Simple, at(2), Side::Left);
+        live.update(at(5), Side::Right);
+        s.set_selection(Some(live), crate::seltext::Mode::Character);
+        // Row 0: an extra over the live one. Row 1: two extras over each other.
+        let subs = [sub_at(0, 4, 0, 6), sub_at(1, 0, 1, 3), sub_at(1, 2, 1, 5)];
+        let hl = Highlights { selections: &subs, ..see_through(1.0, false) };
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, RECT, CELL, false, &CursorLook::shown(false), &DrawPrefs::default(), Some(&hl), crate::render::DEFAULT_FACE, None);
+        let mut drawn: Vec<(f32, f32, f32)> = f.quads.iter().filter(|q| q.color == rgba(rgb(10, 20, 30), 1.0)).map(|q| (q.rect.y, q.rect.x, q.rect.w)).collect();
+        drawn.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(drawn, vec![(0.0, 20.0, 20.0), (0.0, 60.0, 10.0), (20.0, 0.0, 20.0), (20.0, 40.0, 20.0)]);
     }
 
     #[test]
