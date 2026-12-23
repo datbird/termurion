@@ -2,10 +2,8 @@
 //! region is the whole window). Wayland: winit speaks `org_kde_kwin_blur` itself (see
 //! `platform::display::set_window_blur`); this only asks whether the compositor offers it.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::wl_registry;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
 use x11rb::wrapper::ConnectionExt as _;
@@ -14,22 +12,16 @@ use super::hotkey::with_x;
 use crate::platform::unix::global_keys::{session_kind, SessionKind};
 
 const X11_PROPERTY: &[u8] = b"_KDE_NET_WM_BLUR_BEHIND_REGION";
-const WAYLAND_GLOBAL: &str = "org_kde_kwin_blur_manager";
 
-struct Registry;
+/// Whether winit bound `org_kde_kwin_blur_manager` on the compositor.
+static WAYLAND_BLUR: AtomicBool = AtomicBool::new(false);
 
-impl wayland_client::Dispatch<wl_registry::WlRegistry, GlobalListContents> for Registry {
-    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &wayland_client::Connection, _: &wayland_client::QueueHandle<Self>) {}
+pub fn note_wayland(has_blur_manager: bool) {
+    WAYLAND_BLUR.store(has_blur_manager, Ordering::Relaxed);
 }
 
-/// Asked once: a compositor does not change under a running window.
 fn wayland_blur() -> bool {
-    static FOUND: OnceLock<bool> = OnceLock::new();
-    *FOUND.get_or_init(|| {
-        let Ok(conn) = wayland_client::Connection::connect_to_env() else { return false };
-        let Ok((globals, _queue)) = registry_queue_init::<Registry>(&conn) else { return false };
-        globals.contents().with_list(|l| l.iter().any(|g| g.interface == WAYLAND_GLOBAL))
-    })
+    WAYLAND_BLUR.load(Ordering::Relaxed)
 }
 
 /// KWin announces the effect with a root window property of the same name (KWindowEffects looks

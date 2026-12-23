@@ -81,9 +81,25 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
 pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+
+    // Termurion patch: whether `set_blur` can do anything here.
+    /// Whether the compositor offers `org_kde_kwin_blur_manager`; false for an X11 window.
+    fn has_blur_manager(&self) -> bool;
 }
 
 impl WindowExtWayland for Window {
+    // Termurion patch: see the trait.
+    #[inline]
+    fn has_blur_manager(&self) -> bool {
+        #[allow(clippy::single_match)]
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => false,
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.has_blur_manager(),
+        }
+    }
+
     #[inline]
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         #[allow(clippy::single_match)]

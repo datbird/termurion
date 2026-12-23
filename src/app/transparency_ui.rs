@@ -6,9 +6,6 @@ use super::*;
 use crate::transparency::{self, SurfaceKind};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 
-/// The text of the one banner a machine without Direct3D 12 shows.
-pub(super) const UNAVAILABLE: &str = "Transparency needs Direct3D 12; this machine draws every window opaque.";
-
 #[cfg(not(target_os = "macos"))]
 /// A window made for alpha: its surface, device and queue come from the second instance (`alpha`); the
 /// primary handles ride along for everything that opens from this window (egui windows, new opaque windows).
@@ -106,8 +103,8 @@ impl App {
     /// last told (`PTYTab.m:3027-3066`): the active tab's sessions, the window's toggle, not while minimized.
     /// A refused blur (Windows 10, before 22H2) is not retried until the wanted state changes again.
     pub(super) fn sync_blur(&mut self) {
-        let Some(g) = self.gpu.as_ref() else { return };
-        if g.window.is_minimized().unwrap_or(false) {
+        let Some(shown) = self.gpu.as_ref().map(|g| g.window.clone()) else { return };
+        if shown.is_minimized().unwrap_or(false) {
             return;
         }
         let want = self.tabs.get(self.active).and_then(|tab| {
@@ -119,22 +116,48 @@ impl App {
                 .collect();
             transparency::tab_blur(&sessions, self.window_uses_transparency()).then(|| transparency::tab_blur_radius(&sessions) as f32)
         });
+        let see_through = crate::platform::display::SEE_THROUGH_WINDOWS && !self.transparency_unavailable && !self.win_alpha_failed;
+        // Before the early return: a window can turn out opaque after its blur was asked for.
+        if want.is_some() && !see_through {
+            self.tell_no_blur(crate::platform::display::blur_notice(false, true));
+        }
         // Only a window that was blurred is switched back: margins set by other code stay.
         if want == self.blur_applied {
             return;
         }
         let Some(window) = self.view() else { return };
         let on = want.is_some();
-        crate::platform::display::set_window_blur(&g.window, on);
+        crate::platform::display::set_window_blur(&shown, on);
         let applied = crate::platform::display::set_blur(window, on, want.unwrap_or(0.0));
         self.blur_applied = want;
-        if on && !applied && let Some(why) = crate::platform::display::blur_refusal() {
-            static TOLD: std::sync::Once = std::sync::Once::new();
-            TOLD.call_once(|| {
-                crate::rlog!("{} is not available on {} yet", why.feature, crate::platform::OS_NAME);
-                self.banners.set("blur", why.to_string());
-            });
+        if on && see_through {
+            self.tell_no_blur(crate::platform::display::blur_notice(true, applied));
         }
+    }
+
+    /// The one notice per run that a wanted blur does not show.
+    fn tell_no_blur(&mut self, why: Option<crate::platform::Unsupported>) {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        let Some(why) = why else { return };
+        TOLD.call_once(|| {
+            let verb = if why.plural { "are" } else { "is" };
+            crate::rlog!("{} {} not available on {} yet", why.feature, verb, crate::platform::OS_NAME);
+            self.banners.set("blur", why.to_string());
+        });
+    }
+
+    /// The one banner that says no window here can be see-through.
+    fn tell_no_transparency(&mut self) {
+        if self.transparency_banner {
+            return;
+        }
+        self.transparency_banner = true;
+        let text = crate::platform::display::transparency_unavailable_text();
+        match crate::platform::display::SEE_THROUGH_WINDOWS {
+            true => crate::rlog!("transparency needs Direct3D 12"),
+            false => crate::rlog!("Transparency is not available on {} yet", crate::platform::OS_NAME),
+        }
+        self.banners.set_standing("transparency", text, "this system has no such effect");
     }
 
     /// Reconfigures the current window's surface when the alpha mode it should have differs from the one
@@ -168,9 +191,8 @@ impl App {
 
     /// Shows the one banner when a pane wants transparency and this machine cannot draw it.
     pub(super) fn warn_transparency_unavailable(&mut self, alphas: &[(PaneId, f32)]) {
-        if self.transparency_unavailable && !self.transparency_banner && transparency::needs_alpha(&alphas.iter().map(|(_, a)| *a).collect::<Vec<_>>()) {
-            self.transparency_banner = true;
-            self.banners.set_standing("transparency", UNAVAILABLE, "this system has no such effect");
+        if self.transparency_unavailable && transparency::needs_alpha(&alphas.iter().map(|(_, a)| *a).collect::<Vec<_>>()) {
+            self.tell_no_transparency();
         }
     }
 
@@ -224,7 +246,7 @@ impl App {
         // Every terminal window allows the IME, one that is recreated for alpha too.
         window.set_ime_allowed(true);
         if kind == SurfaceKind::Alpha {
-            let alpha = self.alpha_gpu(event_loop, &window).cloned().ok_or_else(|| UNAVAILABLE.to_string())?;
+            let alpha = self.alpha_gpu(event_loop, &window).cloned().ok_or_else(crate::platform::display::transparency_unavailable_text)?;
             let primary = self.gpu.as_ref().ok_or("no window to take the primary device from")?;
             return init_gpu_alpha(window, primary, &alpha);
         }
@@ -279,10 +301,7 @@ impl App {
                     eprintln!("transparency: could not recreate a window: {e}");
                     // Only this window stays opaque; windows that already work keep their alpha.
                     self.win_alpha_failed = true;
-                    if !self.transparency_banner {
-                        self.transparency_banner = true;
-                        self.banners.set_standing("transparency", UNAVAILABLE, "this system has no such effect");
-                    }
+                    self.tell_no_transparency();
                 }
             }
         }
@@ -496,7 +515,7 @@ fn init_gpu_alpha(_window: Arc<Window>, _primary: &Gpu, alpha: &AlphaGpu) -> Res
 
 #[cfg(target_os = "macos")]
 pub(super) fn make_alpha_gpu(_display: &winit::event_loop::OwnedDisplayHandle, _window: &Arc<Window>) -> Result<AlphaGpu, String> {
-    Err(UNAVAILABLE.to_string())
+    Err(crate::platform::display::transparency_unavailable_text())
 }
 
 #[cfg(test)]

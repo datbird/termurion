@@ -49,7 +49,7 @@ pub fn set_blur(window: isize, on: bool, radius: f32) -> bool {
 /// Why `set_blur` cannot blur on this system; None when it can.
 pub fn blur_refusal() -> Option<Unsupported> {
     #[cfg(target_os = "macos")]
-    return compositor_refusal(crate::platform::macos::blur::available());
+    return None;
     #[cfg(not(target_os = "macos"))]
     return compositor_refusal(crate::platform::linux::blur::available());
 }
@@ -60,16 +60,14 @@ pub(crate) fn compositor_refusal(can_blur: bool) -> Option<Unsupported> {
 
 /// iTerm2's `enableBlur:` and `disableBlur` (iTermWindowImpl.m:237-266): the radius is truncated, and
 /// a window blurred at 1 or more is from then on never set below 1 (`floored` is its `_minBlur`).
-/// `call` is the window server's function; None when this macOS has none.
+/// `floored` holds the views that have, `call` is the window server's function.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn mac_blur(window: u32, on: bool, radius: f32, floored: &mut HashSet<u32>, call: Option<&mut dyn FnMut(u32, usize)>) -> bool {
-    let Some(call) = call else { return false };
+pub(crate) fn mac_blur(view: isize, window: u32, on: bool, radius: f32, floored: &mut HashSet<isize>, call: &mut dyn FnMut(u32, usize)) {
     if on && radius >= 1.0 {
-        floored.insert(window);
+        floored.insert(view);
     }
-    let min = if floored.contains(&window) { 1.0 } else { 0.0 };
+    let min = if floored.contains(&view) { 1.0 } else { 0.0 };
     call(window, if on { radius.max(min) } else { min } as usize);
-    true
 }
 
 /// The window manager places a sheet; there is no owner client rect to read.
@@ -121,15 +119,17 @@ mod tests {
         let mut floored = HashSet::new();
         let mut calls = Vec::new();
         let mut call = |window: u32, radius: usize| calls.push((window, radius));
-        assert!(mac_blur(7, true, 10.7, &mut floored, Some(&mut call)));
-        assert!(mac_blur(7, true, 64.0, &mut floored, Some(&mut call)));
+        mac_blur(1, 7, true, 10.7, &mut floored, &mut call);
+        mac_blur(1, 7, true, 64.0, &mut floored, &mut call);
         // iTerm2 `_minBlur`: once blurred, the window goes back to 1, not 0.
-        assert!(mac_blur(7, false, 64.0, &mut floored, Some(&mut call)));
-        assert!(mac_blur(7, true, 0.0, &mut floored, Some(&mut call)));
-        assert!(mac_blur(8, true, 0.5, &mut floored, Some(&mut call)));
-        assert!(mac_blur(8, false, 2.0, &mut floored, Some(&mut call)));
-        assert_eq!(calls, [(7, 10), (7, 64), (7, 1), (7, 1), (8, 0), (8, 0)]);
-        assert!(!mac_blur(7, true, 10.0, &mut floored, None::<&mut dyn FnMut(u32, usize)>), "no symbol");
+        mac_blur(1, 7, false, 64.0, &mut floored, &mut call);
+        mac_blur(1, 7, true, 0.0, &mut floored, &mut call);
+        mac_blur(2, 8, true, 0.5, &mut floored, &mut call);
+        mac_blur(2, 8, false, 2.0, &mut floored, &mut call);
+        // A closed window is forgotten: a later one with its number starts afresh.
+        floored.remove(&1);
+        mac_blur(3, 7, false, 2.0, &mut floored, &mut call);
+        assert_eq!(calls, [(7, 10), (7, 64), (7, 1), (7, 1), (8, 0), (8, 0), (7, 0)]);
     }
 
     #[test]

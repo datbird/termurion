@@ -1077,6 +1077,11 @@ impl WindowState {
         }
     }
 
+    // Termurion patch: whether `set_blur` can do anything here.
+    pub fn has_blur_manager(&self) -> bool {
+        self.blur_manager.is_some()
+    }
+
     /// Make window background blurred
     #[inline]
     pub fn set_blur(&mut self, blurred: bool) {

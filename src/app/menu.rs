@@ -407,6 +407,7 @@ pub(super) fn window_gone(window: &Window) {
         crate::platform::chrome::forget_key_equivalents(v);
         crate::platform::chrome::forget_window(v);
         crate::platform::hotkey::forget(v);
+        crate::platform::display::forget_window(v);
     }
 }
 

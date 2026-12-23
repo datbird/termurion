@@ -411,6 +411,12 @@ impl Window {
         self.window_state.lock().unwrap().scale_factor()
     }
 
+    // Termurion patch: whether `set_blur` can do anything here.
+    #[inline]
+    pub fn has_blur_manager(&self) -> bool {
+        self.window_state.lock().unwrap().has_blur_manager()
+    }
+
     #[inline]
     pub fn set_blur(&self, blur: bool) {
         self.window_state.lock().unwrap().set_blur(blur);

@@ -12,5 +12,8 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
 2. System DLLs load from System32 only. `platform_impl/windows/util.rs` (`get_function_impl`)
    and `dark_mode.rs` (uxtheme.dll) call `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32`
    instead of a bare `LoadLibraryA`, as Termurion's DLL rule asks (`src/dll.rs`).
+3. Whether the compositor can blur. `platform::wayland::WindowExtWayland` has `has_blur_manager`
+   (`window/mod.rs` and `window/state.rs` under `platform_impl/linux/wayland`), so Termurion can say
+   when `Window::set_blur` does nothing without opening a second Wayland connection.
 
 To update winit, copy the new version here and apply these changes again.

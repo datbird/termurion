@@ -51,11 +51,46 @@ pub fn set_blur(window: isize, on: bool, radius: f32) -> bool {
 
 /// The part of the blur that needs the window itself: on Wayland winit holds the surface and speaks
 /// `org_kde_kwin_blur`. Nothing anywhere else (macOS's winit call would override the radius).
+/// Call it before `set_blur`, which answers from what is noted here.
 pub fn set_window_blur(window: &winit::window::Window, on: bool) {
     #[cfg(all(unix, not(target_os = "macos")))]
-    window.set_blur(on);
+    {
+        use winit::platform::wayland::WindowExtWayland;
+        crate::platform::linux::blur::note_wayland(window.has_blur_manager());
+        window.set_blur(on);
+    }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let _ = (window, on);
+}
+
+/// Terminal windows can be see-through on Windows only: macOS draws an opaque Metal layer, and the
+/// second wgpu instance is DX12.
+pub const SEE_THROUGH_WINDOWS: bool = cfg!(windows);
+
+/// The banner when a pane wants transparency and no window can draw it.
+pub fn transparency_unavailable_text() -> String {
+    if SEE_THROUGH_WINDOWS {
+        "Transparency needs Direct3D 12; this machine draws every window opaque.".to_string()
+    } else {
+        super::Unsupported { feature: "Transparency", plural: false }.to_string()
+    }
+}
+
+/// What to tell the user about a wanted blur that does not show: an opaque window (`see_through`
+/// false) hides any blur, else the system may have refused it (`applied` false).
+pub fn blur_notice(see_through: bool, applied: bool) -> Option<super::Unsupported> {
+    if !see_through {
+        return Some(super::Unsupported { feature: "Window blur", plural: false });
+    }
+    if applied { None } else { blur_refusal() }
+}
+
+/// Forgets what is kept per window (`view` is its `view_of` handle), as the window goes.
+pub fn forget_window(view: isize) {
+    #[cfg(target_os = "macos")]
+    super::macos::blur::forget(view);
+    #[cfg(not(target_os = "macos"))]
+    let _ = view;
 }
 
 /// Why this system cannot blur behind a window; None when it can, and on Windows, where DWM's answer
@@ -115,4 +150,27 @@ pub fn desktop_work_area() -> Option<(f64, f64, f64, f64)> {
 /// Empty where the OS gives no monitor list without a window (Unix: winit lists monitors per window).
 pub fn work_areas() -> Vec<(f64, f64, f64, f64)> {
     imp::work_areas()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blur_nobody_can_see_is_reported() {
+        let want = format!("Window blur is not available on {} yet", crate::platform::OS_NAME);
+        assert_eq!(blur_notice(false, true).map(|u| u.to_string()), Some(want));
+        assert_eq!(blur_notice(true, true), None);
+        assert_eq!(SEE_THROUGH_WINDOWS, cfg!(windows), "E4b turns macOS and Linux on");
+    }
+
+    #[test]
+    fn the_transparency_banner_is_true_for_this_os() {
+        let text = transparency_unavailable_text();
+        if cfg!(windows) {
+            assert!(text.contains("Direct3D 12"), "{text}");
+        } else {
+            assert_eq!(text, format!("Transparency is not available on {} yet", crate::platform::OS_NAME));
+        }
+    }
 }
