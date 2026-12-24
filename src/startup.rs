@@ -6,6 +6,12 @@ pub const SYSTEM: i64 = 0;
 pub const DEFAULT_ARRANGEMENT: i64 = 1;
 pub const HOTKEY_ONLY: i64 = 2;
 
+/// Policy 0 is the system's restoration setting: on macOS windows come back only while
+/// NSQuitAlwaysKeepsWindows is on (`iTermRestorableStateController.m:68`). None: no such setting.
+pub fn system_restores(system_keeps: Option<bool>) -> bool {
+    system_keeps != Some(false)
+}
+
 /// The settings page's note under Always open (GeneralPreferencesViewController).
 pub const HOTKEY_NOTE: &str = "The existence of hotkey windows disables opening a window at startup.";
 
@@ -48,6 +54,13 @@ pub fn plan(p: StartupPrefs, has_default_arrangement: bool, has_hotkey_windows: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoration_policy_0_reads_nsquitalwayskeepswindows() {
+        assert!(!system_restores(Some(false)), "macOS closes windows on quit: nothing comes back");
+        assert!(system_restores(Some(true)));
+        assert!(system_restores(None), "an OS with no such setting always restores");
+    }
 
     fn prefs(policy: i64) -> StartupPrefs {
         StartupPrefs { open_profiles_window: false, policy, always_open: false, open_new_window: true }

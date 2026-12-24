@@ -402,6 +402,7 @@ pub(super) fn hwnd_of(window: &Window) -> Option<isize> {
 /// handle is dropped. The one place for it, so a new path cannot forget a part (the key claim's
 /// view address can be reused by a window that is not a terminal).
 pub(super) fn window_gone(window: &Window) {
+    crate::platform::window::leave_simple_full_screen(window);
     if let Some(h) = hwnd_of(window) {
         crate::platform::keys::remove_window(h);
         crate::platform::input::first_mouse_forget(h);
@@ -1502,7 +1503,7 @@ impl App {
             }
             "performZoom:" => self.zoom_window(),
             "toggleFullScreenMode:" => {
-                let entering = window.as_ref().is_some_and(|w| w.fullscreen().is_none());
+                let entering = window.as_ref().is_some_and(|w| !crate::platform::window::is_full_screen(w));
                 // The border goes in full screen and comes back after it, size change or not.
                 self.toggle_fullscreen();
                 // Entering full screen flashes the tab bar (`PseudoTerminal+WindowStyle.m:857`).

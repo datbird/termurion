@@ -823,6 +823,7 @@ mod tests {
         ("platform/shell_open.rs", "reveal", "the platform reveal itself: it selects a path in the file manager and runs nothing; its callers are checked through the shell_open::reveal( token"),
         ("platform/shell_open.rs", "reveal_all", "the platform reveal of several items itself: it selects them in their folder and runs nothing; its callers are checked through the shell_open::reveal_all( token"),
         ("platform/windows/shell_open.rs", "reveal_all", "Explorer from the Windows folder (one item) or the shell's select-items call (several, in one folder): selects, runs nothing; its callers are checked through the shell_open::reveal_all( token"),
+        ("settings_keys.rs", "restoration_row", "Open System Settings under the restoration warning: a fixed system preference pane, no pane or settings text"),
         ("app/ssh_panel_app.rs", "ssh_batch_finish", "selects the files of the Download Files batch Termurion made (P12) in their folder; nothing is opened or run"),
         ("platform/windows/shell_open.rs", "reveal", "Explorer from the Windows folder with the one select argument (explorer_select_arg): selects, runs nothing; its callers are checked through the shell_open::reveal( token"),
         ("platform/shell_open.rs", "open_with", "the platform sink itself: it refuses anything but a URL (semantic::shell_url) first; its callers are checked through the shell_open::open token"),

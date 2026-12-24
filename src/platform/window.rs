@@ -101,6 +101,68 @@ impl SentTitle {
     }
 }
 
+/// The proxy icon a window last got, kept with that window like `SentTitle`.
+#[derive(Default)]
+pub struct SentProxy(Option<std::path::PathBuf>);
+
+impl SentProxy {
+    /// True when `dir` differs from what was sent last (and records it).
+    pub fn changed(&mut self, dir: Option<&std::path::Path>) -> bool {
+        if self.0.as_deref() == dir {
+            return false;
+        }
+        self.0 = dir.map(Into::into);
+        true
+    }
+}
+
+/// Shows `dir` as the title bar's proxy icon (macOS representedURL), or takes the icon away.
+pub fn set_proxy_icon(window: &Window, dir: Option<&std::path::Path>) -> Result<(), super::Unsupported> {
+    imp::set_proxy_icon(window, dir)
+}
+
+/// The system's "keep windows when quitting" setting, None where the OS has none.
+pub fn system_keeps_windows() -> Option<bool> {
+    imp::system_keeps_windows()
+}
+
+/// Whether full screen uses the OS's own (`UseLionStyleFullscreen`): hotkey windows and floating
+/// panels never do (`toggleFullScreenShouldUseLionFullScreen`).
+pub fn native_full_screen(lion_setting: bool, hotkey: bool, accessory: bool) -> bool {
+    lion_setting && !hotkey && !accessory
+}
+
+/// Full screen of either kind.
+pub fn is_full_screen(window: &Window) -> bool {
+    imp::is_full_screen(window)
+}
+
+/// In macOS's own full screen (its own Space). False elsewhere.
+pub fn in_native_full_screen(window: &Window) -> bool {
+    cfg!(target_os = "macos") && window.fullscreen().is_some()
+}
+
+/// Enters or leaves full screen. `native` picks the kind on macOS; leaving undoes whichever is on.
+pub fn set_full_screen(window: &Window, on: bool, native: bool, monitor: Option<winit::monitor::MonitorHandle>) {
+    imp::set_full_screen(window, on, native, monitor)
+}
+
+/// For a window about to go: non-native full screen hides the Dock and menu bar app-wide, so it
+/// is left first.
+pub fn leave_simple_full_screen(window: &Window) {
+    imp::leave_simple_full_screen(window)
+}
+
+/// Why a macOS-only window setting does nothing here.
+pub fn unsupported_setting(key: &str) -> Option<super::Unsupported> {
+    let (feature, plural) = match key {
+        "EnableProxyIcon" => ("The proxy icon", false),
+        "UseLionStyleFullscreen" => ("Native full screen windows", true),
+        _ => return None,
+    };
+    (!cfg!(target_os = "macos")).then_some(super::Unsupported { feature, plural })
+}
+
 /// Starts, off the UI thread, what `os_title` needs to know (Linux: the title bar's font).
 pub fn prepare_os_title(window: &Window) {
     imp::prepare_os_title(window)
@@ -215,6 +277,29 @@ pub fn placement(hwnd: isize) -> Option<(u32, u32, [i32; 4], (i32, i32))> {
 
 #[cfg(all(test, target_os = "linux"))] // test: windows on a private X server are Linux's
 mod tests {
+    #[test]
+    fn proxy_icon_follows_the_session_directory() {
+        use std::path::Path;
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let mut sent = super::SentProxy::default();
+        assert!(!sent.changed(None), "a new window has no icon to take away");
+        assert!(sent.changed(Some(a)));
+        assert!(!sent.changed(Some(a)));
+        assert!(sent.changed(Some(b)), "cd moves the icon");
+        assert!(sent.changed(None), "a remote session or the setting off clears it");
+    }
+
+    #[test]
+    fn lion_fullscreen_setting_picks_native() {
+        use super::native_full_screen as native;
+        assert!(native(true, false, false));
+        assert!(!native(false, false, false), "UseLionStyleFullscreen off");
+        assert!(!native(true, true, false), "hotkey windows cannot enter Lion full screen");
+        assert!(!native(true, false, true), "nor can floating panels");
+        let row = crate::schema::find_global("UseLionStyleFullscreen").expect("the row");
+        assert_eq!((row.label.as_str(), row.default.as_ref().and_then(|d| d.as_bool()), row.only_on.as_deref()), ("Native full screen windows", Some(true), Some("macos")));
+    }
+
 
     /// Every window is built from `attributes`, so none goes without the app id (on Wayland a
     /// dock would not group it with the launcher).

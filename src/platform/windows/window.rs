@@ -156,6 +156,24 @@ pub fn is_arranged(hwnd: isize) -> bool {
     f.is_some_and(|f| unsafe { f(hwnd as HWND) } != 0)
 }
 
+pub fn set_proxy_icon(_window: &Window, _dir: Option<&std::path::Path>) -> Result<(), crate::platform::Unsupported> {
+    crate::platform::unsupported("The proxy icon")
+}
+
+pub fn system_keeps_windows() -> Option<bool> {
+    None
+}
+
+pub fn is_full_screen(window: &Window) -> bool {
+    window.fullscreen().is_some()
+}
+
+pub fn leave_simple_full_screen(_window: &Window) {}
+
+pub fn set_full_screen(window: &Window, on: bool, _native: bool, monitor: Option<winit::monitor::MonitorHandle>) {
+    window.set_fullscreen(on.then(|| winit::window::Fullscreen::Borderless(monitor)));
+}
+
 /// Queues the Windows taskbar suite overlay icon for `handle` on the dedicated STA worker.
 pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
     let _ = crate::taskbar_win::set_suite_badge(handle, badge);

@@ -13,6 +13,11 @@ use crate::platform::chrome::QueuedPopup;
 /// shares this file only for the no-ops below and has its own bar.
 pub const IN_WINDOW_BAR: bool = true;
 
+/// No menu here has alternate items.
+pub const MENU_ALTERNATES: bool = false;
+
+pub fn mark_option_alternates(_menu: &muda::Menu, _is_pair: fn(&str, &str) -> bool) {}
+
 /// Linux draws its menus itself and always can.
 pub fn available() -> Result<(), Unsupported> {
     Ok(())

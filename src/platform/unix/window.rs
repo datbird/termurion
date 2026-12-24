@@ -303,6 +303,63 @@ pub fn is_arranged(_hwnd: isize) -> bool {
 
 /// Applies or clears the suite Dock/title badge on Unix (`ShowSuiteNameInDockIcon`).
 #[cfg(target_os = "macos")]
+pub fn set_proxy_icon(window: &Window, dir: Option<&std::path::Path>) -> Result<(), crate::platform::Unsupported> {
+    if let Some(view) = view_of(window) {
+        crate::platform::macos::window::set_proxy_icon(view, dir);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_proxy_icon(_window: &Window, _dir: Option<&std::path::Path>) -> Result<(), crate::platform::Unsupported> {
+    crate::platform::unsupported("The proxy icon")
+}
+
+pub fn system_keeps_windows() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    return Some(crate::platform::macos::window::system_keeps_windows());
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+pub fn is_full_screen(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    if winit::platform::macos::WindowExtMacOS::simple_fullscreen(window) {
+        return true;
+    }
+    window.fullscreen().is_some()
+}
+
+pub fn leave_simple_full_screen(_window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        if _window.simple_fullscreen() {
+            _window.set_simple_fullscreen(false);
+        }
+    }
+}
+
+pub fn set_full_screen(window: &Window, on: bool, _native: bool, monitor: Option<winit::monitor::MonitorHandle>) {
+    // Non-native full screen is winit's "simple" one; winit ignores set_fullscreen while it is on.
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowExtMacOS;
+        if window.simple_fullscreen() {
+            if !on {
+                window.set_simple_fullscreen(false);
+            }
+            return;
+        }
+        if on && !_native && window.fullscreen().is_none() {
+            window.set_simple_fullscreen(true);
+            return;
+        }
+    }
+    window.set_fullscreen(on.then(|| winit::window::Fullscreen::Borderless(monitor)));
+}
+
+#[cfg(target_os = "macos")]
 pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
     crate::platform::macos::window::set_suite_badge(handle, badge);
 }

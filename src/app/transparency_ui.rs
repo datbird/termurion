@@ -20,7 +20,7 @@ fn init_gpu_alpha(window: Arc<Window>, primary: &crate::gpu_shared::GpuShared, a
         fx: None,
         bar: Default::default(),
         layout: None,
-        title_sent: Default::default(),
+        title_sent: Default::default(), proxy_sent: Default::default(),
         scene: Default::default(),
         painted_at: 0,
         display_hz: super::display_hz_of(&window),
@@ -41,10 +41,10 @@ fn facts_of(profile: &crate::profile::Profile) -> (f64, bool) {
 
 impl App {
     /// The current window's Use Transparency toggle (iTerm2's `useTransparency`). It does not mean some
-    /// session is see-through: a window whose profiles all have Transparency 0 can answer true. Termurion has
-    /// no native full screen, so iTerm2's Lion check never applies.
+    /// session is see-through: a window whose profiles all have Transparency 0 can answer true. macOS' own
+    /// full screen is opaque (`PT:7545-7550`).
     pub(super) fn window_uses_transparency(&self) -> bool {
-        self.win_transparency.on
+        self.win_transparency.on && !self.gpu.as_ref().is_some_and(|g| crate::platform::window::in_native_full_screen(&g.window))
     }
 
     /// View > Use Transparency (Win+U, `PT:6296-6305`): flips this window's state and redraws it.
@@ -82,13 +82,18 @@ impl App {
         self.win_transparency.before_fullscreen_toggle(full_screen_now, disable);
     }
 
+    /// The kind of full screen the current window takes (macOS).
+    fn full_screen_native(&self) -> bool {
+        crate::platform::window::native_full_screen(self.globals.bool("UseLionStyleFullscreen"), self.hotkey.is_some(), self.win_style == crate::frames::ACCESSORY)
+    }
+
     /// Enters or leaves full screen for the current window, the one entry point (the menu, the API, the key
     /// action). The window's Use Transparency follows `DisableFullscreenTransparency`.
     pub(super) fn toggle_fullscreen(&mut self) {
         let Some(w) = self.gpu.as_ref().map(|g| g.window.clone()) else { return };
-        let is_full = w.fullscreen().is_some();
+        let is_full = crate::platform::window::is_full_screen(&w);
         self.before_fullscreen_toggle(is_full);
-        w.set_fullscreen(if is_full { None } else { Some(winit::window::Fullscreen::Borderless(None)) });
+        crate::platform::window::set_full_screen(&w, !is_full, self.full_screen_native(), None);
         self.transparency_changed();
     }
 
@@ -97,11 +102,12 @@ impl App {
     pub(super) fn pane_alphas(&self, tab: &Tab) -> Vec<(PaneId, f32)> {
         let disable_for_key = self.globals.bool(transparency::DISABLE_KEY_WINDOW_KEY);
         let key_window = self.focused && self.app_active;
+        let uses = self.window_uses_transparency();
         self.visible(tab)
             .into_iter()
             .map(|(id, _)| {
                 let t = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)).map_or(0.0, |p| p.float("Transparency"));
-                (id, transparency::pane_alpha(t, self.win_transparency.on, key_window, disable_for_key))
+                (id, transparency::pane_alpha(t, uses, key_window, disable_for_key))
             })
             .collect()
     }
@@ -380,7 +386,7 @@ impl App {
         let has_placement = placement.is_some();
         // Unix has no placement: the live state is carried, the window keeps its live frame.
         let placed = placement.unwrap_or_else(|| transparency::live_placed(old.is_minimized().unwrap_or(false), old.is_maximized()));
-        let carried = transparency::carry(old.fullscreen().is_some(), self.win_style == crate::frames::ACCESSORY, floating_hotkey, old.is_visible() != Some(false), self.focused, &placed);
+        let carried = transparency::carry(crate::platform::window::is_full_screen(&old), self.win_style == crate::frames::ACCESSORY, floating_hotkey, old.is_visible() != Some(false), self.focused, &placed);
         // A minimized or maximized window's rectangle is the iconic or screen-filling one: its normal
         // frame (from the placement) is what the new window takes, and the state is applied after.
         let restore_frame = transparency::restores_frame(has_placement, &placed);
@@ -458,7 +464,7 @@ impl App {
         self.install_menus();
         self.relayout();
         if carried.fullscreen {
-            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(old.current_monitor())));
+            crate::platform::window::set_full_screen(&window, true, self.full_screen_native(), old.current_monitor());
         }
         // After full screen, so the border rule sees the state the window ends in.
         self.apply_border();

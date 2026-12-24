@@ -255,7 +255,7 @@ impl App {
                 let prefs = crate::hotkey::Prefs::from_profile(p);
                 ui::hotkey_feature(prefs.primary.as_ref().map(crate::settings_hotkey::label), prefs.double_tap)
             });
-            let features = ui::window_features(monitors, monitor.as_deref(), w.is_minimized().unwrap_or(false), w.fullscreen().is_some(), hotkey_text);
+            let features = ui::window_features(monitors, monitor.as_deref(), w.is_minimized().unwrap_or(false), crate::platform::window::is_full_screen(&w), hotkey_text);
             s.windows.push((k, w.title(), features));
         }
 

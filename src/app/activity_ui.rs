@@ -127,7 +127,7 @@ impl App {
         };
         let mut windows = vec![look(self.full_screen(), self.tab_flash.flashing(), &self.tabs, self.active)];
         for (_, s) in self.windows.parked() {
-            let full = s.gpu.as_ref().is_some_and(|g| g.window.fullscreen().is_some());
+            let full = s.gpu.as_ref().is_some_and(|g| crate::platform::window::is_full_screen(&g.window));
             windows.push(look(full, s.tab_flash.flashing(), &s.tabs, s.active));
         }
         spinner_in(&windows, self.globals.bool("HideActivityIndicator"))

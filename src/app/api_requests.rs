@@ -757,7 +757,7 @@ impl App {
                         let s = g.window.outer_size();
                         Some(api_props::frame_json(p.x.into(), p.y.into(), s.width.into(), s.height.into()))
                     }
-                    Some(Prop::Fullscreen) => Some(g.window.fullscreen().is_some().to_string()),
+                    Some(Prop::Fullscreen) => Some(crate::platform::window::is_full_screen(&g.window).to_string()),
                     _ => None,
                 }
             }
@@ -816,7 +816,7 @@ impl App {
                     }
                     Some(Prop::Fullscreen) => {
                         let Some(on) = api_props::as_bool(&value) else { return Status::InvalidValue };
-                        if g.window.fullscreen().is_some() != on {
+                        if crate::platform::window::is_full_screen(&g.window) != on {
                             // The border goes in full screen and comes back after it.
                             self.toggle_fullscreen();
                             // Entering full screen flashes the tab bar (`windowDidEnterFullScreen`).
@@ -1596,7 +1596,7 @@ impl App {
         use pb::set_property_response::Status;
         let in_window = self.enter_pane_window(pane);
         let (fullscreen, locked, tmux) = match self.gpu.as_ref().filter(|_| in_window) {
-            Some(g) => (g.window.fullscreen().is_some(), self.win_locks.size, self.tmux_of(pane).is_some()),
+            Some(g) => (crate::platform::window::is_full_screen(&g.window), self.win_locks.size, self.tmux_of(pane).is_some()),
             None => (false, false, self.tmux_of(pane).is_some()),
         };
         let status = api_props::grid_status(fullscreen, locked, tmux, in_window);

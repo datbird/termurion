@@ -446,6 +446,7 @@ struct Gpu {
     /// The title last sent for this window: it goes with the window, so a new window on a reused
     /// id sends its own.
     title_sent: crate::platform::window::SentTitle,
+    proxy_sent: crate::platform::window::SentProxy,
     /// The frame drawn last, for the frames only an effect's animation wants (`scene_cache`).
     scene: scene_cache::SceneCache<Frame>,
     /// `App::waits` at this window's last paint.
@@ -3842,7 +3843,7 @@ impl App {
         crate::winmodel::can_fit(crate::winmodel::FitState {
             normal_style: style == crate::frames::NORMAL || style == crate::frames::NO_TITLE_BAR,
             maximized: g.window.is_maximized(),
-            full_screen: g.window.fullscreen().is_some(),
+            full_screen: crate::platform::window::is_full_screen(&g.window),
             minimized: g.window.is_minimized() == Some(true),
             snapped: self.hwnd().is_some_and(crate::platform::window::is_arranged),
             size_locked: self.win_locks.size,
@@ -3933,7 +3934,7 @@ impl App {
 
     /// The window is full screen (Toggle Full Screen: borderless).
     fn full_screen(&self) -> bool {
-        self.gpu.as_ref().is_some_and(|g| g.window.fullscreen().is_some())
+        self.gpu.as_ref().is_some_and(|g| crate::platform::window::is_full_screen(&g.window))
     }
 
     /// A flash may start in this window (`tab_flash::eligible`).
@@ -4031,6 +4032,15 @@ impl App {
             self.refresh_route();
         }
         self.scroll_active_tab_into_view();
+    }
+
+    /// The folder the title bar's proxy icon shows: the focused session's local directory while
+    /// `EnableProxyIcon` is on (a remote one is no use as an icon).
+    fn proxy_directory(&self) -> Option<std::path::PathBuf> {
+        if !self.globals.bool("EnableProxyIcon") {
+            return None;
+        }
+        self.focused_id().and_then(|id| self.pane_dir(id))
     }
 
     /// View > Show Tabs in Fullscreen (`AD toggleFullScreenTabBar:`): flips
@@ -8902,7 +8912,9 @@ impl App {
             (scene_cache::Take::Build { last }, None) => (self.build_frame(), now, last),
         };
         let mut title = None;
+        let mut proxy = None;
         if !will_reuse {
+            proxy = Some(self.proxy_directory());
             // The caption's hit tests answer from what this frame drew.
             self.publish_caption();
             let (text, menu_text) = self.caption_text();
@@ -8961,6 +8973,18 @@ impl App {
         // Only a changed title goes out: the compositor hears every set_title (H2).
         if let Some(title) = &title {
             gpu.title_sent.send(&gpu.window, &crate::platform::window::os_title(title));
+        }
+        if let Some(dir) = &proxy
+            && gpu.proxy_sent.changed(dir.as_deref())
+        {
+            // macOS reads the folder for its icon: only a judged local one is handed over.
+            let shown = dir.as_deref().filter(|d| crate::localfs::is_local_dir(d));
+            if let Err(why) = crate::platform::window::set_proxy_icon(&gpu.window, shown)
+                && shown.is_some()
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::rlog!("{} {} not available on {} yet", why.feature, if why.plural { "are" } else { "is" }, crate::platform::OS_NAME));
+            }
         }
         let skip = Skip { same, fx_active: gpu.fx.as_ref().is_some_and(|f| f.active()), bar_busy: bar_changes, alpha_changed, fade: frame.fade };
         if skip_gpu(&skip) {
@@ -9297,6 +9321,16 @@ impl ApplicationHandler<UserEvent> for App {
         let system_policy = !arrangement_policy && !hotkey_only;
         // `state_frozen` at launch: a second copy of Termurion, which leaves the state to the first.
         let mut saved = if (system_policy || hotkey_only) && !self.state_frozen && self.start_handoff.is_none() { self.saved_windows() } else { None };
+        // With macOS closing windows on quit only hotkey windows come back (iTerm2 keeps those itself);
+        // sessions still in the host are adopted as orphans. An imported state was asked for.
+        if system_policy && !self.state_imported && !crate::startup::system_restores(crate::platform::window::system_keeps_windows())
+            && let Some((windows, _)) = saved.as_mut()
+        {
+            windows.retain(|w| crate::arrangement::hotkey_guid(w).is_some());
+            if windows.is_empty() {
+                self.restore_count_reset();
+            }
+        }
         let regular_saved = saved.as_ref().is_some_and(|(w, _)| w.iter().any(|w| crate::arrangement::hotkey_guid(w).is_none()));
         let g = &self.globals;
         let policy = if arrangement_policy { crate::startup::DEFAULT_ARRANGEMENT } else if hotkey_only { crate::startup::HOTKEY_ONLY } else { crate::startup::SYSTEM };
@@ -10546,7 +10580,7 @@ fn init_gpu_on(window: Arc<Window>, display: &winit::event_loop::OwnedDisplayHan
         crate::host_base::log(&format!("renderer: {:?} on {} ({})", info.backend, info.name, gpu_pick::why(power_preference, &facts, &gpu_pick::Facts::of(&info))));
     });
     let win = WgpuWindow::open(window.clone(), surface, &handles, &handles, false, &first_font(), FONT_PX * window.scale_factor() as f32)?;
-    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
+    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), proxy_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
 }
 
 /// The first terminal window on the native Metal backend: a new device for the GPU preference.
@@ -10562,7 +10596,7 @@ fn init_metal(window: Arc<Window>, power_preference: gpu_pick::PowerPreference) 
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| crate::host_base::log(&format!("renderer: native Metal on {} ({})", chosen.name, gpu_pick::why(power_preference, &facts, &chosen))));
     let win = crate::metal_backend::MetalWindow::open(window.clone(), &shared, &first_font(), FONT_PX * window.scale_factor() as f32)?;
-    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
+    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), proxy_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
 }
 
 /// The refresh rate of the monitor `window` is on, in Hz; None when the OS does not report it.

@@ -181,7 +181,7 @@ impl App {
             let up = s.gpu.as_ref().is_some_and(|g| super::frames_ui::window_on_screen(g.window.is_visible(), g.window.is_minimized(), s.hotkey.as_ref().map(|h| h.shown)));
             if up {
                 let (front, back) = super::frames_ui::split_tabs(s.tabs.iter().map(|t| t.layout.panes()).collect(), s.active);
-                let full = s.gpu.as_ref().is_some_and(|g| g.window.fullscreen().is_some());
+                let full = s.gpu.as_ref().is_some_and(|g| crate::platform::window::is_full_screen(&g.window));
                 let bar = self.window_bar_visible(full, false, s.tabs.len());
                 out.extend(seen_tabs(front, back, s.tabs.len(), bar));
             }

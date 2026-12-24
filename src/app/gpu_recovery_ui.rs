@@ -37,6 +37,7 @@ fn after_rebuild(g: &mut Gpu) {
     g.layout = None;
     // The same window: its title is sent once more, which is harmless.
     g.title_sent = Default::default();
+    g.proxy_sent = Default::default();
     g.scene = Default::default();
     // The new surface is SDR; the next frame reads the display again.
     g.hdr = Default::default();

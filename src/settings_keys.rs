@@ -1103,6 +1103,10 @@ pub fn restoration_set(choice: usize) -> (bool, bool) {
     }
 }
 
+/// iTerm2's warning under the policy when macOS closes windows on quit, and its button.
+pub const RESTORATION_DISABLED: &str = "System window restoration has been disabled, which prevents Termurion from respecting this setting. Disable \u{201c}System Settings \u{203a} Desktop & Dock \u{203a} Close windows when quitting an application\u{201d} to enable window restoration.";
+pub const OPEN_SYSTEM_SETTINGS: &str = "Open System Settings";
+
 /// "Window restoration policy:" and its popup, one view of the two stored switches. The arrangement
 /// item is off until a window arrangement is saved. True when a switch changed.
 pub fn restoration_row(ui: &mut egui::Ui, g: &mut Globals) -> bool {
@@ -1128,6 +1132,14 @@ pub fn restoration_row(ui: &mut egui::Ui, g: &mut Globals) -> bool {
     // The mark of a value that is not the default (`hasDefaultValue`): both switches off.
     if indicate_non_default() && (g.bool("OpenArrangementAtStartup") || g.bool("OpenNoWindowsAtStartup")) {
         non_default_bar(ui, rect, true);
+    }
+    if now == 0 && !crate::startup::system_restores(crate::platform::window::system_keeps_windows()) {
+        ui.label(RESTORATION_DISABLED);
+        if ui.button(OPEN_SYSTEM_SETTINGS).clicked()
+            && crate::platform::shell_open::open_file(std::path::Path::new("/System/Library/PreferencePanes/Dock.prefPane"), false).is_err()
+        {
+            crate::rlog!("could not open System Settings");
+        }
     }
     match picked {
         Some(i) if i != now => {
@@ -1376,9 +1388,24 @@ fn global_control_with(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled:
         }
     })
     .response
-    .on_hover_text(if s.unavailable_here() { format!("{} (macOS only)", s.help) } else { s.help.clone() });
+    .on_hover_text(unavailable_help(s));
     crate::settings_search::flash_if_marked(ui, &s.key, top);
     changed
+}
+
+/// The hover text, with why the row is off on this OS.
+fn unavailable_help(s: &Setting) -> String {
+    if !s.unavailable_here() {
+        return s.help.clone();
+    }
+    let Some(why) = crate::platform::window::unsupported_setting(&s.key) else { return format!("{} (macOS only)", s.help) };
+    static LOGGED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if !logged.contains(&why.feature) {
+        logged.push(why.feature);
+        crate::rlog!("{} {} not available on {} yet", why.feature, if why.plural { "are" } else { "is" }, crate::platform::OS_NAME);
+    }
+    format!("{}\n{why}", s.help)
 }
 
 fn globals_in(section: &str) -> Vec<&'static Setting> {
@@ -1802,7 +1829,9 @@ pub fn row_enabled_with_ui_element(g: &Globals, key: &str, both_gpu_kinds: bool,
         // Enabled only under the system restore policy (`GP:3496-3506`).
         // Opening the default arrangement or no window replaces "at least one window" (`GP:3486-3494`).
         "AlwaysOpenWindowAtStartup" => !g.bool("OpenArrangementAtStartup") && !g.bool("OpenNoWindowsAtStartup"),
-        "RestoreWindowsToSameSpaces" => crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup")),
+        "RestoreWindowsToSameSpaces" => crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup")) && crate::startup::system_restores(crate::platform::window::system_keeps_windows()),
+        // macOS' own full screen is opaque, so this is only for the other kind (`APV:422-424`).
+        crate::transparency::DISABLE_FULLSCREEN_KEY => !cfg!(target_os = "macos") || !g.bool("UseLionStyleFullscreen"),
         // Narrows the first (`APV:285-290`).
         crate::presence::REQUIRES_HOTKEYS_KEY => g.bool(crate::presence::UI_ELEMENT_KEY),
         crate::menu_bar_item::SHOW_KEY => !menu_bar_item_forced(g, ui_element_now),
@@ -3493,7 +3522,8 @@ mod tests {
         for (arr, none) in [(false, false), (true, false), (false, true), (true, true)] {
             g.set("OpenArrangementAtStartup", Value::Boolean(arr));
             g.set("OpenNoWindowsAtStartup", Value::Boolean(none));
-            assert_eq!(row_enabled(&g, "RestoreWindowsToSameSpaces"), crate::desktops::restore_row_enabled(arr, none));
+            let system = crate::startup::system_restores(crate::platform::window::system_keeps_windows());
+            assert_eq!(row_enabled(&g, "RestoreWindowsToSameSpaces"), crate::desktops::restore_row_enabled(arr, none) && system);
         }
     }
 

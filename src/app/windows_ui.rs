@@ -4,7 +4,6 @@
 
 use super::*;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::window::Fullscreen;
 
 /// What belongs to one window.
 pub(super) struct WinSlot {
@@ -1382,7 +1381,7 @@ pub(super) fn init_gpu_from(window: Arc<Window>, from: &crate::gpu_shared::GpuSh
         #[cfg(target_os = "macos")]
         crate::gpu_shared::GpuShared::Metal(m) => crate::metal_backend::MetalWindow::open(window.clone(), m, &super::first_font(), px)?,
     };
-    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
+    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), proxy_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
 }
 
 impl App {
@@ -1950,7 +1949,7 @@ impl App {
         if self.hotkey.is_some() {
             return crate::lock_location::Mode::None;
         }
-        crate::lock_location::mode_for(self.win_style, g.window.is_maximized(), g.window.fullscreen().is_some())
+        crate::lock_location::mode_for(self.win_style, g.window.is_maximized(), crate::platform::window::is_full_screen(&g.window))
     }
 
     /// Window > Lock Location can take a new lock here (the menu allows releasing one always).
@@ -2190,13 +2189,14 @@ impl App {
         let f = frames::frame(&input);
         let w = &g.window;
         // Entering or leaving full screen runs the Use Transparency state machine (`PTWS:587-600`).
-        if f.fullscreen != w.fullscreen().is_some() {
-            self.win_transparency.before_fullscreen_toggle(w.fullscreen().is_some(), self.globals.bool(crate::transparency::DISABLE_FULLSCREEN_KEY));
+        if f.fullscreen != crate::platform::window::is_full_screen(w) {
+            self.win_transparency.before_fullscreen_toggle(crate::platform::window::is_full_screen(w), self.globals.bool(crate::transparency::DISABLE_FULLSCREEN_KEY));
         }
         if f.fullscreen {
-            w.set_fullscreen(Some(Fullscreen::Borderless(w.current_monitor())));
+            let native = crate::platform::window::native_full_screen(self.globals.bool("UseLionStyleFullscreen"), self.hotkey.is_some(), s == frames::ACCESSORY);
+            crate::platform::window::set_full_screen(w, true, native, w.current_monitor());
         } else {
-            w.set_fullscreen(None);
+            crate::platform::window::set_full_screen(w, false, false, None);
             w.set_decorations(f.decorations);
             w.set_maximized(f.maximized);
             if !f.maximized && !matches!(s, frames::NORMAL | frames::NO_TITLE_BAR | frames::ACCESSORY) {
@@ -2391,7 +2391,7 @@ impl App {
         let Some((guid, slot)) = self.win_slot.take() else { return };
         self.slots.give(&guid, slot);
         let Some(g) = self.gpu.as_ref() else { return };
-        if g.window.is_minimized() == Some(true) || g.window.fullscreen().is_some() || g.window.is_maximized() {
+        if g.window.is_minimized() == Some(true) || crate::platform::window::is_full_screen(&g.window) || g.window.is_maximized() {
             return;
         }
         let r = Self::outer_rect(g);
@@ -2631,7 +2631,7 @@ impl App {
     /// Whether Cascade Windows may move the window (`canCascade`), on the monitor with `work`.
     fn cascade_ok(g: &Gpu, work: Rect, style: i64, hotkey: bool, size_locked: bool, loc_locked: bool) -> bool {
         let here = monitor_rects_for(&g.window).is_some_and(|(w, _)| w == work);
-        here && !g.window.is_maximized() && cascadable(style, g.window.fullscreen().is_some(), hotkey, size_locked, loc_locked, g.window.is_minimized() == Some(true))
+        here && !g.window.is_maximized() && cascadable(style, crate::platform::window::is_full_screen(&g.window), hotkey, size_locked, loc_locked, g.window.is_minimized() == Some(true))
     }
 
     /// How many windows on the current window's monitor Cascade Windows would move.

@@ -81,7 +81,7 @@ impl App {
     /// Whether this Quit leaves the shells running in the host for the next launch.
     pub(super) fn keep_jobs_on_quit(&self) -> bool {
         let g = &self.globals;
-        let system_policy = !g.bool("OpenArrangementAtStartup") && !g.bool("OpenNoWindowsAtStartup");
+        let system_policy = !g.bool("OpenArrangementAtStartup") && !g.bool("OpenNoWindowsAtStartup") && crate::startup::system_restores(crate::platform::window::system_keeps_windows());
         self.host.is_some() && crate::close_rules::keep_jobs(true, g.bool("RestoreWindowContents"), system_policy, g.bool("KillJobsInServersOnQuit"))
     }
 

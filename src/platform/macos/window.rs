@@ -1,6 +1,8 @@
-//! macOS Dock icon suite badge rendering (`ShowSuiteNameInDockIcon`). Main thread only.
+//! macOS window pieces: the Dock icon suite badge (`ShowSuiteNameInDockIcon`), the title bar's
+//! proxy icon and the system's window restoration setting.
 
 use std::cell::RefCell;
+use std::path::Path;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -9,9 +11,9 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSStringDrawing, NSTextAlignment,
+    NSStringDrawing, NSTextAlignment, NSView,
 };
-use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string};
 
 thread_local! {
     static ORIGINAL_ICON: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
@@ -116,5 +118,43 @@ pub fn set_suite_badge(_handle: isize, badge: Option<&str>) {
     };
     unsafe {
         let _: () = msg_send![&*app, setApplicationIconImage: Some(&*next)];
+    }
+}
+
+/// System Settings > Desktop & Dock > "Close windows when quitting an application" turned off.
+pub fn system_keeps_windows() -> bool {
+    keeps_windows(&NSUserDefaults::standardUserDefaults())
+}
+
+fn keeps_windows(defaults: &NSUserDefaults) -> bool {
+    defaults.boolForKey(ns_string!("NSQuitAlwaysKeepsWindows"))
+}
+
+/// Sets the represented URL of the window holding `view` to `dir`, which the caller has judged local.
+pub fn set_proxy_icon(view: isize, dir: Option<&Path>) {
+    if MainThreadMarker::new().is_none() || view == 0 {
+        return;
+    }
+    // The handle is the live window's NSView, and this is the main thread.
+    let view: &NSView = unsafe { &*(view as *const NSView) };
+    let Some(window) = view.window() else { return };
+    let url = dir.and_then(Path::to_str).map(|d| NSURL::fileURLWithPath_isDirectory(&NSString::from_str(d), true));
+    window.setRepresentedURL(url.as_deref());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::AnyThread;
+
+    #[test]
+    fn restoration_policy_0_reads_nsquitalwayskeepswindows() {
+        let suite = NSString::from_str("dev.termurion.test.restoration");
+        let d = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite)).expect("a suite");
+        for on in [true, false] {
+            d.setBool_forKey(on, ns_string!("NSQuitAlwaysKeepsWindows"));
+            assert_eq!(keeps_windows(&d), on);
+        }
+        d.removePersistentDomainForName(&suite);
     }
 }

@@ -11,19 +11,23 @@ const OPENER: &str = "open";
 #[cfg(not(target_os = "macos"))]
 const OPENER: &str = "xdg-open";
 
-/// The opener with `target` as its one argument, never a shell string.
-fn opener(target: &OsStr) -> Command {
+/// The opener with `target` as its one argument, never a shell string. `background` is macOS'
+/// `open -g`; xdg-open has no such switch.
+fn opener(target: &OsStr, background: bool) -> Command {
     let mut cmd = Command::new(OPENER);
+    if background && cfg!(target_os = "macos") {
+        cmd.arg("-g");
+    }
     cmd.arg(target);
     cmd
 }
 
 /// As `opener`, for a file: a bare name that starts with a dash gets "./" so it is not read as an option.
-fn file_opener(path: &Path) -> Command {
+fn file_opener(path: &Path, background: bool) -> Command {
     if path.as_os_str().as_encoded_bytes().first() == Some(&b'-') {
-        return opener(Path::new(".").join(path).as_os_str());
+        return opener(Path::new(".").join(path).as_os_str(), background);
     }
-    opener(path.as_os_str())
+    opener(path.as_os_str(), background)
 }
 
 /// Which failure line a waited-on child reports.
@@ -58,13 +62,13 @@ fn spawn_and_wait(mut cmd: Command, kind: Kind, folder: Option<PathBuf>) -> Resu
 /// Finder on a Mac; Linux keeps the Windows word.
 pub const FILE_MANAGER: &str = if cfg!(target_os = "macos") { "Finder" } else { "Explorer" };
 
-pub fn open_url(url: &str, _background: bool) -> Result<(), String> {
-    spawn_and_wait(opener(OsStr::new(url)), Kind::Opener, None)
+pub fn open_url(url: &str, background: bool) -> Result<(), String> {
+    spawn_and_wait(opener(OsStr::new(url), background), Kind::Opener, None)
 }
 
 /// Opens a judged file or folder with its default app.
-pub fn open_file(path: &Path, _background: bool) -> Result<(), String> {
-    spawn_and_wait(file_opener(path), Kind::Opener, None)
+pub fn open_file(path: &Path, background: bool) -> Result<(), String> {
+    spawn_and_wait(file_opener(path, background), Kind::Opener, None)
 }
 
 /// Command used to open a judged file for editing without executing it.
@@ -80,8 +84,8 @@ fn edit_command(path: &Path, background: bool) -> Command {
 
 /// Command used to open a judged non-executable text file for editing on Linux.
 #[cfg(not(target_os = "macos"))]
-fn edit_command(path: &Path, _background: bool) -> Command {
-    file_opener(path)
+fn edit_command(path: &Path, background: bool) -> Command {
+    file_opener(path, background)
 }
 
 /// Opens a judged file in a text editor without executing it.
@@ -90,8 +94,8 @@ pub fn edit_file(path: &Path, background: bool) -> Result<(), String> {
 }
 
 /// Another app's scheme, already judged and percent-encoded: the same opener.
-pub fn open_scheme(encoded_url: &str, _background: bool) -> Result<(), String> {
-    spawn_and_wait(opener(OsStr::new(encoded_url)), Kind::Opener, None)
+pub fn open_scheme(encoded_url: &str, background: bool) -> Result<(), String> {
+    spawn_and_wait(opener(OsStr::new(encoded_url), background), Kind::Opener, None)
 }
 
 pub fn reveal(path: &str) -> Result<(), String> {
@@ -154,6 +158,14 @@ fn dbus_reveal_args(paths: &[PathBuf]) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_url_in_background_passes_g() {
+        let args = |background| opener(std::ffi::OsStr::new("https://example.com"), background).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let behind: &[&str] = if cfg!(target_os = "macos") { &["-g", "https://example.com"] } else { &["https://example.com"] };
+        assert_eq!(args(true), behind);
+        assert_eq!(args(false), ["https://example.com"]);
+    }
+
     use super::*;
 
     fn args(c: &Command) -> Vec<String> {
@@ -163,11 +175,11 @@ mod tests {
     #[test]
     fn openers_take_one_argument() {
         let url = "https://example.com/a b;rm -rf x?q=1&r=2";
-        assert_eq!(args(&opener(std::ffi::OsStr::new(url))), vec![url.to_string()]);
+        assert_eq!(args(&opener(std::ffi::OsStr::new(url), false)), vec![url.to_string()]);
         // A name that starts with a dash is not an option.
-        assert_eq!(args(&file_opener(Path::new("-n"))), vec!["./-n".to_string()]);
+        assert_eq!(args(&file_opener(Path::new("-n"), false)), vec!["./-n".to_string()]);
         // A link is never rewritten into a file name.
-        assert_eq!(args(&opener(std::ffi::OsStr::new("-n"))), vec!["-n".to_string()]);
+        assert_eq!(args(&opener(std::ffi::OsStr::new("-n"), false)), vec!["-n".to_string()]);
     }
 
     #[test]

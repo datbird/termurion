@@ -21,7 +21,7 @@ fn set_tool_style(window: &winit::window::Window, hwnd: isize, want: bool, hotke
     crate::platform::caption::keep_client(hwnd, || native::set_tool_style(hwnd, want));
     if presence::restyle_needs_reshow(hotkey, window.is_visible() != Some(false)) {
         let minimized = native::is_minimized(hwnd);
-        let maximized = native::is_maximized(hwnd) && window.fullscreen().is_none();
+        let maximized = native::is_maximized(hwnd) && !crate::platform::window::is_full_screen(window);
         let focused = native::is_foreground(hwnd);
         native::show(hwnd, Show::Hide);
         native::show(

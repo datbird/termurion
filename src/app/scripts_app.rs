@@ -78,6 +78,29 @@ pub(super) fn reveal_label(name: &str) -> String {
     format!("Reveal {name}")
 }
 
+/// One item a script puts in the Scripts menu: `checked` is None for a plain item.
+pub(super) struct ScriptRow {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) checked: Option<bool>,
+}
+
+/// A script entry's items: the run item and, where the menu has Option alternates, "Reveal <name>"
+/// right after it (`M:1559-1576`). Folders are submenus, not rows.
+pub(super) fn script_rows(e: &MenuEntry, alternates: bool) -> Vec<ScriptRow> {
+    let MenuEntry::Script { id, label, path, checked } = e else { return Vec::new() };
+    let mut rows = vec![ScriptRow { id: id.clone(), title: label.clone(), checked: Some(*checked) }];
+    if alternates {
+        rows.push(ScriptRow { id: format!("{SCRIPT_ID}{REVEAL_PREFIX}{}", path.display()), title: reveal_label(label), checked: None });
+    }
+    rows
+}
+
+/// Whether the menu item titled `alternate` is the Option alternate of the one titled `title`.
+pub(super) fn is_alternate_of(alternate: &str, title: &str) -> bool {
+    alternate == reveal_label(title)
+}
+
 /// Every script item of the Scripts menu and its Option alternate, in menu order, as iTerm2
 /// adds them (`addFile:withFullPath:toScriptMenu:`, `M:1559-1576`): the script's path and the
 /// menu item, whose path runs from `parents` (the Scripts menu, then the folders) to its title
@@ -425,6 +448,7 @@ impl App {
         let mut errors = Vec::new();
         fill_scripts(sub, &entries, &mut errors);
         bar.script_entries = entries;
+        crate::platform::chrome::mark_option_alternates(&bar.menu, is_alternate_of);
         if let Some(e) = errors.first() {
             self.banners.set("menu", format!("Scripts menu: {e}"));
         }
@@ -1678,7 +1702,13 @@ impl App {
 fn fill_scripts(sub: &muda::Submenu, entries: &[MenuEntry], errors: &mut Vec<String>) {
     for e in entries {
         let appended = match e {
-            MenuEntry::Script { id, label, checked, .. } => sub.append(&muda::CheckMenuItem::with_id(id.clone(), label.replace('&', "&&"), true, *checked, None)),
+            MenuEntry::Script { .. } => script_rows(e, crate::platform::chrome::MENU_ALTERNATES).into_iter().try_for_each(|row| {
+                let title = row.title.replace('&', "&&");
+                match row.checked {
+                    Some(on) => sub.append(&muda::CheckMenuItem::with_id(row.id, title, true, on, None)),
+                    None => sub.append(&muda::MenuItem::with_id(row.id, title, true, None)),
+                }
+            }),
             MenuEntry::Folder { label, children } => {
                 let folder = muda::Submenu::new(label.replace('&', "&&"), true);
                 fill_scripts(&folder, children, errors);
@@ -1715,6 +1745,18 @@ pub(super) fn archive_ask(path: &Path) -> super::scripts_alerts::Ask {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reveal_is_the_option_alternate_of_run() {
+        let e = MenuEntry::Script { id: format!("{SCRIPT_ID}/s/a.py"), label: "a.py".into(), path: "/s/a.py".into(), checked: true };
+        let rows = script_rows(&e, true);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].title.as_str(), rows[0].checked), ("a.py", Some(true)));
+        assert_eq!((rows[1].title.as_str(), rows[1].checked, rows[1].id.clone()), ("Reveal a.py", None, format!("{SCRIPT_ID}{REVEAL_PREFIX}/s/a.py")));
+        assert_eq!(script_rows(&e, false).len(), 1, "no alternate items where the menu cannot draw them");
+        assert!(is_alternate_of("Reveal a.py", "a.py"));
+        assert!(!is_alternate_of("Reveal b.py", "a.py") && !is_alternate_of("a.py", "Reveal a.py"));
+    }
+
     use crate::test_tmp::TempDir;
     use super::*;
     use crate::scripts::Node;

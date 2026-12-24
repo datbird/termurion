@@ -22,6 +22,14 @@ pub fn available() -> Result<(), super::Unsupported> {
 /// an item gets a native key equivalent instead.
 pub const NATIVE_ACCELERATORS: bool = imp::NATIVE_ACCELERATORS;
 
+/// The menu draws Option alternates: an item that replaces the one above it while Option is held.
+pub const MENU_ALTERNATES: bool = imp::MENU_ALTERNATES;
+
+/// Makes each item of `menu` that `is_pair(item, the one above)` accepts that one's Option alternate.
+pub fn mark_option_alternates(menu: &muda::Menu, is_pair: fn(&str, &str) -> bool) {
+    imp::mark_option_alternates(menu, is_pair)
+}
+
 /// The bar is a strip the app draws inside the window (Linux), so the layout reserves its height.
 pub const IN_WINDOW_BAR: bool = imp::IN_WINDOW_BAR;
 

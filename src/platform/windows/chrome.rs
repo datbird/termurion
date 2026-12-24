@@ -245,6 +245,11 @@ mod menu_bar_replace_tests {
     }
 }
 
+/// No menu here has alternate items.
+pub const MENU_ALTERNATES: bool = false;
+
+pub fn mark_option_alternates(_menu: &muda::Menu, _is_pair: fn(&str, &str) -> bool) {}
+
 /// Menus are always there on Windows.
 pub fn available() -> Result<(), crate::platform::Unsupported> {
     Ok(())

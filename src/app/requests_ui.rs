@@ -337,7 +337,7 @@ impl App {
             crate::chrome::resize_permission(p.bool("Disable Window Resizing"), p.bool("Disable Window Resizing by Unfocused Sessions"), focused)
         });
         let Some(g) = &self.gpu else { return };
-        if g.window.fullscreen().is_some() {
+        if crate::platform::window::is_full_screen(&g.window) {
             return;
         }
         // A refusal is announced on the session, with Allow Once (`askToEnableTerminalInitiatedResizing:`).

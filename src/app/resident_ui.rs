@@ -177,7 +177,7 @@ impl App {
         if let Some(g) = &self.gpu {
             // The window the next tab wakes is a plain one, not the last window's full screen,
             // maximized or Compact look (its slot starts fresh: style NORMAL).
-            g.window.set_fullscreen(None);
+            crate::platform::window::set_full_screen(&g.window, false, false, None);
             g.window.set_maximized(false);
             crate::platform::window_style::set_skip_taskbar(&g.window, true);
             g.show_window(false);
@@ -420,7 +420,7 @@ mod tests {
             assert!(place.contains(step), "the in-place wake runs {step}");
         }
         let go = body(production(OWN), "go_resident");
-        assert!(go.contains("set_fullscreen(None)") && go.contains("set_maximized(false)") && go.contains("frames::NORMAL"), "the hidden window leaves the last window's full screen, maximized or Compact look");
+        assert!(go.contains("set_full_screen(&g.window, false,") && go.contains("set_maximized(false)") && go.contains("frames::NORMAL"), "the hidden window leaves the last window's full screen, maximized or Compact look");
         assert!(!body(production(MOD), "about_to_wait").contains("wake_from_resident"), "nothing polls for the wake");
         for (src, name) in [(MOD, "add_tab"), (include_str!("arrange_ui.rs"), "restore_arrangement"), (include_str!("replay_ui.rs"), "import_recording"), (include_str!("bury_ui.rs"), "disinter")] {
             let b = body(production(src), name);
