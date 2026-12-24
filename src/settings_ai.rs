@@ -952,11 +952,7 @@ fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
 
         row_label(ui, TIMEOUT_LABEL);
         ui.horizontal(|ui| {
-            let mut t = g.int(ai::TIMEOUT);
-            if crate::settings_keys::field(ui, egui::DragValue::new(&mut t).range(0..=i64::from(i32::MAX))).changed() {
-                g.set(ai::TIMEOUT, Value::Integer(t));
-                changed = true;
-            }
+            changed |= timeout_field(ui, g);
             ui.label(SECONDS);
         });
         ui.end_row();
@@ -1932,8 +1928,34 @@ pub fn section(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
     changed
 }
 
+/// The Timeout field. True when it changed.
+fn timeout_field(ui: &mut egui::Ui, g: &mut Globals) -> bool {
+    let mut t = g.int(ai::TIMEOUT);
+    let r = ui.add(egui::DragValue::new(&mut t).range(0..=i64::from(i32::MAX)));
+    let mut changed = r.changed();
+    if changed {
+        g.set(ai::TIMEOUT, Value::Integer(t));
+    }
+    if let Some(s) = crate::schema::find_global(ai::TIMEOUT)
+        && let Some(d) = crate::settings_keys::reset_value(&r, s.default.as_ref(), !crate::settings_keys::global_is_default(g, s))
+    {
+        g.set(ai::TIMEOUT, d);
+        changed = true;
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timeout_field_resets_to_default() {
+        let mut g = Globals::empty(std::path::Path::new("ai-timeout-test.toml"));
+        g.set(ai::TIMEOUT, Value::Integer(30));
+        let title = crate::settings_keys::field_test::Screen::new(|ui| _ = timeout_field(ui, &mut g)).reset("30");
+        assert_eq!(title.as_deref(), Some("Reset to 1200"));
+        assert_eq!(g.int(ai::TIMEOUT), 1200);
+    }
+
     use super::*;
     use crate::ai_catalog::bundled;
     use crate::ai_models::ManualModel;

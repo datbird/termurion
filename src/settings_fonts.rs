@@ -189,9 +189,16 @@ fn spacings(ui: &mut egui::Ui, profile: &mut Profile) -> bool {
             let s = setting(key);
             ui.label(&s.label);
             let mut pct = (profile.float(key) * 100.0).clamp(SPACING_MIN, SPACING_MAX);
-            let r = crate::settings_keys::field(ui, egui::DragValue::new(&mut pct).range(SPACING_MIN..=SPACING_MAX).speed(1.0).suffix("%")).on_hover_text(&s.help);
+            let r = ui.add(egui::DragValue::new(&mut pct).range(SPACING_MIN..=SPACING_MAX).speed(1.0).suffix("%")).on_hover_text(&s.help);
             if r.changed() {
                 profile.set(key, Value::Float(pct / 100.0));
+                changed = true;
+            }
+            // The item names the percentage the field shows, not the stored fraction.
+            let default = s.default.as_ref().and_then(|d| d.as_float()).unwrap_or(1.0);
+            let shown = crate::settings_keys::number_text(default * 100.0);
+            if crate::settings_keys::reset_menu(&r, &shown, !crate::settings_ui::profile_is_default(profile, s, key)) {
+                profile.set(key, Value::Float(default));
                 changed = true;
             }
         }
@@ -255,6 +262,17 @@ pub const GROUPED: [&str; 9] = ["Normal Font", "Non Ascii Font", "Use Non-ASCII 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spacing_fields_reset_to_default() {
+        for key in ["Horizontal Spacing", "Vertical Spacing"] {
+            let mut p = Profile::new("t");
+            p.set(key, Value::Float(1.3));
+            let title = crate::settings_keys::field_test::Screen::new(|ui| _ = spacings(ui, &mut p)).reset("130");
+            assert_eq!(title.as_deref(), Some("Reset to 100"), "{key}");
+            assert_eq!(p.float(key), 1.0, "{key}");
+        }
+    }
+
     use super::*;
 
     #[test]

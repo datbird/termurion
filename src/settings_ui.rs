@@ -2058,17 +2058,24 @@ fn window_size_row(ui: &mut egui::Ui, profile: &mut Profile) -> bool {
             let r = ui.add_enabled_ui(enabled, |ui| {
                 let mut v = if percent { profile.float(key).round() as i64 } else { profile.int(key) };
                 let range = if percent { 0..=100 } else { 1..=1250 };
-                let r = crate::settings_keys::field(ui, egui::DragValue::new(&mut v).range(range));
+                let r = ui.add(egui::DragValue::new(&mut v).range(range));
                 if r.changed() {
                     profile.set(key, if percent { Value::Float(v as f64) } else { Value::Integer(v) });
                 }
+                let mut reset = None;
                 if let Some(s) = setting {
                     r.clone().on_hover_text(&s.help);
-                    if settings_keys::indicate_non_default() && !profile_is_default(profile, s, key) {
+                    let differs = !profile_is_default(profile, s, key);
+                    reset = settings_keys::reset_value(&r, profile_default_value(s, key).as_ref(), differs);
+                    if settings_keys::indicate_non_default() && differs {
                         settings_keys::non_default_bar(ui, r.rect, enabled);
                     }
                 }
-                r.drag_stopped() || (r.changed() && !r.dragged())
+                let was_reset = reset.is_some();
+                if let Some(d) = reset {
+                    profile.set(key, d);
+                }
+                was_reset || r.drag_stopped() || (r.changed() && !r.dragged())
             });
             commit |= r.inner;
             if let Some(now) = *u {
@@ -2319,12 +2326,19 @@ fn progress_height_row(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, ma
     ui.horizontal(|ui| {
         ui.label(&s.label);
         let mut height = profile.float(&s.key);
-        let r = crate::settings_keys::field(ui, egui::DragValue::new(&mut height).speed(0.1).range(0.0..=1000.0));
+        let r = ui.add(egui::DragValue::new(&mut height).speed(0.1).range(0.0..=1000.0));
         if r.changed() {
             let (value, cut) = crate::progress::clamp_typed(height, margin as f64);
             profile.set(&s.key, Value::Float(value));
             ui.ctx().data_mut(|d| d.insert_temp(id, cut));
             commit = r.drag_stopped() || !r.dragged();
+        }
+        if let Some(d) = settings_keys::reset_value(&r, profile_default_value(s, &s.key).as_ref(), !profile_is_default(profile, s, &s.key)) {
+            // The default is held to the top margin like a typed height.
+            let (value, cut) = crate::progress::clamp_typed(d.as_float().unwrap_or_default(), margin as f64);
+            profile.set(&s.key, Value::Float(value));
+            ui.ctx().data_mut(|d| d.insert_temp(id, cut));
+            commit = true;
         }
         if ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
             ui.label(egui::RichText::new(crate::progress::HEIGHT_TOO_TALL.replace("**", "")).small());
@@ -2894,6 +2908,61 @@ fn shows_ai_models_on(mode: Mode, page: Page, sub: crate::settings_ai::SubTab) -
 
 #[cfg(test)]
 mod tests {
+    use crate::settings_keys::field_test::Screen;
+
+    fn test_profile() -> Profile {
+        Profile::new("t")
+    }
+
+    #[test]
+    fn window_size_and_progress_fields_reset_to_default() {
+        for (key, other, value, shown) in [("Columns", "Rows", 120, "120"), ("Rows", "Columns", 40, "40")] {
+            let mut p = test_profile();
+            p.set(key, Value::Integer(value));
+            p.set(other, Value::Integer(999));
+            let default = schema::find(key).unwrap().default.as_ref().unwrap().as_integer().unwrap();
+            let title = Screen::new(|ui| _ = window_size_row(ui, &mut p)).reset(shown);
+            assert_eq!(title, Some(format!("Reset to {default}")), "{key}");
+            assert_eq!(p.int(key), default, "{key}");
+        }
+        let s = schema::find("Progress Bar Height").unwrap();
+        let mut p = test_profile();
+        p.set(&s.key, Value::Float(7.0));
+        let title = Screen::new(|ui| _ = progress_height_row(ui, &mut p, s, 100)).reset("7.0");
+        assert_eq!(title.as_deref(), Some("Reset to 2"));
+        assert_eq!(p.float(&s.key), 2.0);
+    }
+
+    /// A number field being typed into keeps its own text; the reset must beat it (iTerm2 97a204edb).
+    #[test]
+    fn reset_is_stored_while_the_field_is_edited() {
+        let mut p = test_profile();
+        p.set("Columns", Value::Integer(120));
+        p.set("Rows", Value::Integer(999));
+        {
+            let mut screen = Screen::new(|ui| _ = window_size_row(ui, &mut p));
+            screen.frame(Vec::new());
+            let at = screen.find("120").unwrap();
+            screen.click(at, egui::PointerButton::Primary);
+            screen.frame(Vec::new());
+            screen.frame(vec![egui::Event::Text("77".into())]);
+            assert_eq!(screen.reset("77").as_deref(), Some("Reset to 80"));
+        }
+        assert_eq!(p.int("Columns"), 80);
+    }
+
+    /// The terminal type combo box's field has the item too (iTerm2 d35b3de3b).
+    #[test]
+    fn terminal_type_field_resets_to_default() {
+        let s = schema::find("Terminal Type").unwrap();
+        let mut p = test_profile();
+        p.set(&s.key, Value::String("vt100".into()));
+        let default = profile_default_value(s, &s.key).unwrap();
+        let title = Screen::new(|ui| _ = control_bare(ui, &mut p, s, false)).reset("vt100");
+        assert_eq!(title, Some(format!("Reset to {}", default.as_str().unwrap())));
+        assert_eq!(p.string(&s.key), default.as_str().unwrap());
+    }
+
     use crate::test_tmp::TempDir;
 
     /// iTerm2 8d5538e58: a popup whose saved text value is in no entry shows the setting's default,

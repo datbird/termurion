@@ -1323,6 +1323,10 @@ fn global_control_with(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled:
                     g.set(&s.key, Value::String(text));
                     changed = true;
                 }
+                if let Some(d) = reset_value(&r, s.default.as_ref(), !global_is_default(g, s)) {
+                    g.set(&s.key, d);
+                    changed = true;
+                }
                 Some(r.rect)
             }
             Kind::String if s.key == crate::menu_bar_item::STRING_KEY => {
@@ -2738,6 +2742,73 @@ fn quick_look_sheet_ui(ctx: &egui::Context, g: &mut Globals, st: &mut KeysState)
         st.quick_look_sheet = None;
     }
     changed
+}
+
+/// Drives real frames over a field to use its context menu.
+#[cfg(test)]
+pub(crate) mod field_test {
+    use egui::{Event, PointerButton, Pos2, Rect, Shape};
+
+    pub struct Screen<'a> {
+        pub ctx: egui::Context,
+        draw: Box<dyn FnMut(&mut egui::Ui) + 'a>,
+    }
+
+    fn collect(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+            Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+
+    impl<'a> Screen<'a> {
+        pub fn new(draw: impl FnMut(&mut egui::Ui) + 'a) -> Self {
+            Self { ctx: egui::Context::default(), draw: Box::new(draw) }
+        }
+
+        /// The texts on screen after a frame with `events`.
+        pub fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))), events, ..Default::default() };
+            let draw = &mut self.draw;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                super::apply_field_op(ui.ctx());
+                egui::CentralPanel::default().show(ui, |ui| draw(ui));
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
+            texts
+        }
+
+        pub fn click(&mut self, at: Pos2, button: PointerButton) {
+            let press = |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+            self.frame(vec![Event::PointerMoved(at), press(true)]);
+            self.frame(vec![press(false)]);
+        }
+
+        pub fn find(&mut self, text: &str) -> Option<Pos2> {
+            self.frame(Vec::new()).into_iter().find(|(t, _)| t == text).map(|(_, r)| r.center())
+        }
+
+        /// Right-clicks the field showing `shown`; the menu's "Reset to ..." item, if it has one.
+        pub fn menu_reset(&mut self, shown: &str) -> Option<(String, Pos2)> {
+            self.frame(Vec::new());
+            let at = self.find(shown).unwrap_or_else(|| panic!("no field shows {shown:?}"));
+            self.click(at, PointerButton::Secondary);
+            self.frame(Vec::new()).into_iter().find(|(t, _)| t.starts_with("Reset to ")).map(|(t, r)| (t, r.center()))
+        }
+
+        /// Picks the reset item of the field showing `shown` and returns its title.
+        pub fn reset(&mut self, shown: &str) -> Option<String> {
+            let (title, at) = self.menu_reset(shown)?;
+            self.click(at, PointerButton::Primary);
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+            Some(title)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5437,6 +5508,27 @@ mod tests {
         let out = frame(&mut text, true);
         assert_eq!(text, "", "Cut removed the selection");
         assert!(out.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "abc")), "and copied it");
+    }
+
+    /// Picks "Reset to ..." on a global row's field and returns the menu title and the value stored.
+    fn reset_global(key: &str, value: Value, shown: &str) -> (Option<String>, Option<Value>) {
+        let s = schema::find_global(key).unwrap();
+        let mut g = Globals::empty(std::path::Path::new("reset-field-test.toml"));
+        g.set(key, value);
+        let title = field_test::Screen::new(|ui| _ = global_control(ui, &mut g, s, true)).reset(shown);
+        (title, g.get(key))
+    }
+
+    #[test]
+    fn text_field_context_menu_offers_reset_to_default() {
+        for key in ["WordCharacters", "WordSelectionRegexPattern"] {
+            let default = schema::find_global(key).unwrap().default.clone().unwrap();
+            let (title, now) = reset_global(key, Value::String("abc".into()), "abc");
+            assert_eq!(title, Some(format!("Reset to {}", default.as_str().unwrap())), "{key}");
+            assert_eq!(now, Some(default.clone()), "{key}");
+            // At its default there is nothing to reset.
+            assert_eq!(reset_global(key, default.clone(), default.as_str().unwrap()).0, None, "{key}");
+        }
     }
 
     #[test]
