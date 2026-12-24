@@ -574,6 +574,11 @@ pub fn session_hotkey_refusal() -> Option<String> {
     None
 }
 
+/// The keyboard hook needs no permission.
+pub fn tap_note() -> Option<&'static str> {
+    None
+}
+
 pub fn set_hotkeys(chords: Vec<(u32, crate::hotkey::Chord)>, taps: Vec<(u32, u8)>, min: std::time::Duration, max: std::time::Duration) -> Result<Vec<(u32, Result<(), String>)>, String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
     let thread = HOOK_THREAD.load(Ordering::Acquire);

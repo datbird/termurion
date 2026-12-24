@@ -1,6 +1,6 @@
 //! System-wide hotkeys through the global-hotkey crate: Carbon hot keys on macOS, an X11 key grab
 //! on Linux. One manager, made on the main thread; a press maps back to the ids the app registered
-//! the chord under. Double-tap hotkeys are watched by the platform's key monitor (NSEvent on
+//! the chord under. Double-tap hotkeys are watched by the platform's key monitor (an event tap on
 //! macOS, XInput2 raw events on X11). A Wayland session has neither and says so.
 
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use crate::platform::Unsupported;
 #[cfg(not(target_os = "macos"))]
 use crate::platform::linux::doubletap as imp;
 #[cfg(target_os = "macos")]
-use crate::platform::macos::doubletap as imp;
+use crate::platform::macos::hotkey as imp;
 
 type Sink = Box<dyn Fn(Vec<u32>) + Send + Sync>;
 type Results = Vec<(u32, Result<(), String>)>;
@@ -230,12 +230,19 @@ static TAPS: Mutex<Option<Taps>> = Mutex::new(None);
 
 /// Watches for `taps`; each id gets the monitor's answer.
 fn set_taps(taps: &[(u32, u8)], min: Duration, max: Duration) -> Results {
-    *locked(&TAPS) = Some(Taps::new(taps, min, max));
     if taps.is_empty() {
+        imp::stop_taps();
+        *locked(&TAPS) = None;
         return Vec::new();
     }
+    *locked(&TAPS) = Some(Taps::new(taps, min, max));
     let answer = imp::watch_taps();
     taps.iter().map(|(id, _)| (*id, answer.clone())).collect()
+}
+
+/// What limits the double taps that are watched, for the person to read.
+pub fn tap_note() -> Option<&'static str> {
+    imp::tap_note()
 }
 
 /// A modifier went down or up, from the key monitor (any thread).

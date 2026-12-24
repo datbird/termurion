@@ -230,7 +230,7 @@ fn trim_tail(out: &mut String, floor: usize) {
 /// One sub's text (`iTermTextExtractor.m:1490-1545`): a newline ends a row that ends hard,
 /// except after the sub's last row unless `last_newline`; with `trim` the spaces and tabs
 /// before each newline and at the end go.
-fn extract_sub(cells: &dyn Cells, sub: &Sub, opts: Options, end_trim: bool, out: &mut String) {
+fn extract_sub(cells: &dyn Cells, sub: &Sub, opts: Options, end_trim: bool, out: &mut String, max: usize) {
     let width = cells.width();
     if width == 0 || cells.rows() == 0 {
         return;
@@ -238,6 +238,9 @@ fn extract_sub(cells: &dyn Cells, sub: &Sub, opts: Options, end_trim: bool, out:
     let base = out.len();
     let last_row = sub.end.row.min(cells.rows() - 1);
     for row in sub.start.row.min(last_row)..=last_row {
+        if out.len() >= max {
+            return;
+        }
         let (mut from, mut to) = if sub.mode == Mode::Box {
             (sub.start.col.min(sub.end.col), sub.start.col.max(sub.end.col))
         } else {
@@ -292,9 +295,14 @@ fn extract_sub(cells: &dyn Cells, sub: &Sub, opts: Options, end_trim: bool, out:
 /// The text of `subs` over `cells`: each sub's text, a newline after each unless it already
 /// ends with one or is the last (`SX:20-31`).
 pub fn extract(cells: &dyn Cells, subs: &[Sub], opts: Options) -> String {
+    extract_capped(cells, subs, opts, usize::MAX)
+}
+
+/// `extract`, reading no further rows once `max` bytes are out (the last row read is whole).
+pub fn extract_capped(cells: &dyn Cells, subs: &[Sub], opts: Options, max: usize) -> String {
     let mut out = String::new();
     if subs.len() == 1 {
-        extract_sub(cells, &subs[0], opts, true, &mut out);
+        extract_sub(cells, &subs[0], opts, true, &mut out, max);
         return out;
     }
     let runs = ranges(subs, cells.width());
@@ -302,7 +310,10 @@ pub fn extract(cells: &dyn Cells, subs: &[Sub], opts: Options) -> String {
     for (k, (start, end, eol)) in runs.into_iter().enumerate() {
         let run = Sub { start, end, mode: Mode::Character, window: None, connected: false };
         // A run that goes on into the next (a connector) keeps its trailing spaces.
-        extract_sub(cells, &run, opts, eol || k + 1 == n, &mut out);
+        extract_sub(cells, &run, opts, eol || k + 1 == n, &mut out, max);
+        if out.len() >= max {
+            break;
+        }
         if eol && !out.ends_with('\n') {
             out.push('\n');
         }
@@ -319,6 +330,33 @@ pub fn side_for(frac: f32, fraction: f32) -> Side {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Services cap the selection while it is read, not after (maximumBytesToProvideToServices).
+    #[test]
+    fn a_capped_extract_stops_reading_rows() {
+        struct Rows(std::cell::Cell<usize>);
+        impl Cells for Rows {
+            fn width(&self) -> usize {
+                4
+            }
+            fn rows(&self) -> usize {
+                1000
+            }
+            fn wraps(&self, _row: usize) -> bool {
+                false
+            }
+            fn push_cell(&self, row: usize, _col: usize, out: &mut String) -> bool {
+                self.0.set(self.0.get().max(row));
+                out.push('a');
+                true
+            }
+        }
+        let cells = Rows(Default::default());
+        let sub = Sub { start: crate::find::Pos { row: 0, col: 0 }, end: crate::find::Pos { row: 999, col: 3 }, mode: Mode::Character, window: None, connected: false };
+        let text = extract_capped(&cells, &[sub], Options { trim: false, last_newline: false }, 12);
+        assert!(text.len() >= 12 && text.len() < 20, "{}", text.len());
+        assert!(cells.0.get() < 4, "read to row {}", cells.0.get());
+    }
 
     #[test]
     fn neighbor_fraction_follows_iterm2() {

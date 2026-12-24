@@ -510,7 +510,11 @@ mod tests {
         tap("Control_L");
         until("the double tap", || HITS.lock().unwrap().contains(&7103));
         assert_eq!(*HITS.lock().unwrap(), vec![7103]);
+        // With no double tap left the thread ends and its connection is closed.
+        let conn = crate::platform::linux::doubletap::watching().expect("watching");
         global_keys::set_hotkeys(vec![], vec![], MIN, MAX).unwrap();
+        assert!(crate::platform::linux::doubletap::watching().is_none());
+        until("the watcher to stop", || conn.upgrade().is_none());
     }
 
     #[test]

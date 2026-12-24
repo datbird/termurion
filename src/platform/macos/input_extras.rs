@@ -56,8 +56,14 @@ pub fn set_services_source(view: isize, source: Source) {
 }
 
 pub fn forget(view: isize) {
-    VIEWS.with_borrow_mut(|v| v.remove(&(view as usize)));
+    let none_left = VIEWS.with_borrow_mut(|v| {
+        v.remove(&(view as usize));
+        v.is_empty()
+    });
     SOURCES.with_borrow_mut(|s| s.remove(&(view as usize)));
+    if none_left {
+        unwatch_fn();
+    }
 }
 
 /// How many fingers are on the trackpad over a terminal.
@@ -154,7 +160,8 @@ static DONE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
 fn add_methods(class: &AnyClass) -> Result<(), String> {
     let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
     let done = done.get_or_insert_with(HashSet::new);
-    if !done.insert(class as *const AnyClass as usize) {
+    let key = class as *const AnyClass as usize;
+    if done.contains(&key) {
         return Ok(());
     }
     let b = Bool::ENCODING.to_string();
@@ -179,36 +186,60 @@ fn add_methods(class: &AnyClass) -> Result<(), String> {
         let types = CString::new(types).map_err(|e| e.to_string())?;
         // SAFETY: adds a method the class has none of; the class lives forever.
         let added = unsafe { objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, sel, imp, types.as_ptr()) };
-        if !added.as_bool() {
+        // One of ours from a try that failed further on is as good as added.
+        let ours = class.instance_method(sel).is_some_and(|m| m.implementation() as usize == imp as usize);
+        if !added.as_bool() && !ours {
             return Err(format!("The view class {} already answers {}.", class.name().to_string_lossy(), sel.name().to_string_lossy()));
         }
     }
+    done.insert(key);
     Ok(())
 }
 
 static ONCE: Once = Once::new();
 
-/// Services' types (iTermApplicationDelegate.m) and the fn key monitor.
+thread_local! {
+    /// The fn key's monitor, kept while a terminal view is up.
+    static FN_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+}
+
+/// Services' types (iTermApplicationDelegate.m) and the key translator.
 fn once(mtm: MainThreadMarker) {
     ONCE.call_once(|| {
         // SAFETY: constants the framework defines.
         let (file, string) = unsafe { (NSPasteboardTypeFileURL, NSPasteboardTypeString) };
         NSApplication::sharedApplication(mtm).registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[string]), &NSArray::from_slice(&[file, string]));
-        let state = RefCell::new(FnKey::default());
-        let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            // SAFETY: AppKit hands the monitor a live event.
-            let ev = unsafe { event.as_ref() };
-            let held = state.borrow_mut().flags_changed(ev.keyCode(), ev.modifierFlags().bits() as u64);
-            if held != macinput::fn_held() {
-                macinput::set_fn_held(held);
-                tell(0, MacInput::FnChanged);
-            }
-            event.as_ptr()
-        });
-        // SAFETY: the block returns the event; the monitor lives as long as the app.
-        let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &handler) };
-        std::mem::forget(monitor);
+        // winit reads fn with an arrow as the arrow again when fn is remapped.
+        winit::platform::macos::set_key_translator(macinput::fn_translation);
     });
+}
+
+fn watch_fn() {
+    if FN_MONITOR.with_borrow(Option::is_some) {
+        return;
+    }
+    let state = RefCell::new(FnKey::default());
+    let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit hands the monitor a live event.
+        let ev = unsafe { event.as_ref() };
+        let held = state.borrow_mut().flags_changed(ev.keyCode(), ev.modifierFlags().bits() as u64);
+        if held != macinput::fn_held() {
+            macinput::set_fn_held(held);
+            tell(0, MacInput::FnChanged);
+        }
+        event.as_ptr()
+    });
+    // SAFETY: the block returns the event it was given.
+    let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &handler) };
+    FN_MONITOR.set(monitor);
+}
+
+fn unwatch_fn() {
+    if let Some(monitor) = FN_MONITOR.take() {
+        // SAFETY: the token addLocalMonitor gave, removed once.
+        unsafe { NSEvent::removeMonitor(&monitor) };
+        macinput::set_fn_held(false);
+    }
 }
 
 /// A terminal view: it offers Services and hears the trackpad's gestures.
@@ -225,12 +256,116 @@ pub fn install(view: isize, sink: Sink) -> Result<(), String> {
     ns_view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
     VIEWS.with_borrow_mut(|v| v.insert(view as usize));
     once(mtm);
+    watch_fn();
     Ok(())
 }
 
+/// MultitouchSupport's actuator calls (Haptics/iTermHapticActuator.m, from HapticKey). They
+/// work with no finger on the trackpad, which NSHapticFeedbackManager does not.
+struct Multitouch {
+    create: unsafe extern "C" fn(u64) -> *const c_void,
+    open: unsafe extern "C" fn(*const c_void) -> i32,
+    close: unsafe extern "C" fn(*const c_void) -> i32,
+    actuate: unsafe extern "C" fn(*const c_void, i32, u32, f32, f32) -> i32,
+}
+
+/// The built-in trackpads' Multitouch IDs iTerm2 knows.
+const TRACKPADS: [u64; 2] = [0x200000001000000, 0x300000080500000];
+/// The strong click, and the value iTerm2 passes for a touch down.
+const STRONG: i32 = 6;
+const TOUCH_DOWN: f32 = 2.0;
+
+/// The calls, looked up once. None, said once in the log, on a system without them.
+fn multitouch() -> Option<&'static Multitouch> {
+    static FOUND: std::sync::OnceLock<Option<Multitouch>> = std::sync::OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            let found = load_multitouch();
+            if found.is_none() {
+                crate::dlog!("MultitouchSupport is missing; the system haptic is used");
+            }
+            found
+        })
+        .as_ref()
+}
+
+fn load_multitouch() -> Option<Multitouch> {
+    // SAFETY: a fixed system path; the handle stays open for the process.
+    let lib = unsafe { libc::dlopen(c"/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport".as_ptr(), libc::RTLD_LAZY) };
+    if lib.is_null() {
+        return None;
+    }
+    let find = |name: &std::ffi::CStr| {
+        // SAFETY: a live handle and a terminated name.
+        let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+        (!p.is_null()).then_some(p)
+    };
+    // SAFETY: each symbol has the signature iTerm2 declares for it (FutureMethods.h).
+    unsafe {
+        Some(Multitouch {
+            create: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64) -> *const c_void>(find(c"MTActuatorCreateFromDeviceID")?),
+            open: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> i32>(find(c"MTActuatorOpen")?),
+            close: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void) -> i32>(find(c"MTActuatorClose")?),
+            actuate: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const c_void, i32, u32, f32, f32) -> i32>(find(c"MTActuatorActuate")?),
+        })
+    }
+}
+
+thread_local! {
+    /// The open actuator, null when none is.
+    static ACTUATOR: std::cell::Cell<*const c_void> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Clicks the trackpad through its actuator. False when there is none to click.
+fn actuate() -> bool {
+    let Some(mt) = multitouch() else { return false };
+    // A second go with a fresh actuator, as iTerm2 does when one has gone stale.
+    for _ in 0..2 {
+        let mut actuator = ACTUATOR.get();
+        if actuator.is_null() {
+            for id in TRACKPADS {
+                // SAFETY: an ID in, a retained actuator or null out.
+                let made = unsafe { (mt.create)(id) };
+                if made.is_null() {
+                    continue;
+                }
+                // SAFETY: the actuator just made.
+                if unsafe { (mt.open)(made) } == 0 {
+                    actuator = made;
+                } else {
+                    // SAFETY: the create's one reference.
+                    unsafe { core_foundation_sys::base::CFRelease(made.cast()) };
+                }
+                break;
+            }
+            ACTUATOR.set(actuator);
+        }
+        if actuator.is_null() {
+            return false;
+        }
+        // SAFETY: an open actuator.
+        if unsafe { (mt.actuate)(actuator, STRONG, 0, 0.0, TOUCH_DOWN) } == 0 {
+            return true;
+        }
+        // SAFETY: open, and released once: the cell is cleared with it.
+        unsafe {
+            (mt.close)(actuator);
+            core_foundation_sys::base::CFRelease(actuator.cast());
+        }
+        ACTUATOR.set(std::ptr::null());
+    }
+    false
+}
+
 pub fn haptic() {
-    let performer = NSHapticFeedbackManager::defaultPerformer();
-    performer.performFeedbackPattern_performanceTime(NSHapticFeedbackPattern::Generic, NSHapticFeedbackPerformanceTime::Now);
+    if !actuate() {
+        let performer = NSHapticFeedbackManager::defaultPerformer();
+        performer.performFeedbackPattern_performanceTime(NSHapticFeedbackPattern::Generic, NSHapticFeedbackPerformanceTime::Now);
+    }
+}
+
+pub fn key_click() {
+    super::sound::play_key_click();
 }
 
 #[repr(C)]
@@ -298,6 +433,12 @@ mod tests {
         for sel in [sel!(swipeWithEvent:), sel!(touchesEndedWithEvent:), sel!(validRequestorForSendType:returnType:), sel!(writeSelectionToPasteboard:types:), sel!(readSelectionFromPasteboard:)] {
             assert!(class.instance_method(sel).is_some(), "{sel:?}");
         }
+    }
+
+    /// The private actuator calls resolve here; a system without them falls back.
+    #[test]
+    fn esc_feedback_finds_the_haptic_actuator() {
+        assert!(multitouch().is_some());
     }
 
     /// The CGEvent read matches AppKit's own type (a debug build checks it on every send).

@@ -251,8 +251,6 @@ pub struct Screen {
     /// It travels with the screen (a Zoom or Filter view swaps both), so a view never reads
     /// another screen's window.
     pub sel: crate::seltext::State,
-    /// The esc key's visual indicator is showing.
-    pub esc_flash: bool,
     parser: Processor,
     events: Receiver<Event>,
     pub palette: Palette,
@@ -1022,7 +1020,6 @@ impl Screen {
             term_name: "xterm-256color".to_string(),
             saw_location_code: false,
             tick_gen: 0,
-            esc_flash: false,
             region_cache: None,
             offscreen_cache: None,
             keys: KeyState::new(look.csi_u),
@@ -3344,6 +3341,23 @@ impl Screen {
         let mut t = crate::seltext::extract(self, &subs, self.copy_options);
         crate::encoding::normalize_in_place(&mut t, self.normalization);
         Some(t)
+    }
+
+    /// `selection_text`, extraction stopping once `max` bytes are out.
+    pub fn selection_text_capped(&self, max: usize) -> Option<String> {
+        let subs = self.subs();
+        if subs.is_empty() {
+            return None;
+        }
+        let mut t = crate::seltext::extract_capped(self, &subs, self.copy_options, max);
+        crate::encoding::normalize_in_place(&mut t, self.normalization);
+        Some(t)
+    }
+
+    /// How many cells the selection spans.
+    pub fn selected_cells(&self) -> usize {
+        let width = self.term.columns() as i64;
+        self.subs().iter().map(|s| ((s.end.row as i64 - s.start.row as i64) * width + s.end.col as i64 - s.start.col as i64 + 1).max(0) as usize).sum()
     }
 
     /// Notes that the main grid's rows, marks or notes may have changed.

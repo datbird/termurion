@@ -127,6 +127,7 @@ impl App {
         // A double tap the platform watches itself is a way in with no result of its own.
         let tapped: Vec<u32> = if crate::platform::keys::DOUBLE_TAPS_HOOKED { taps.iter().map(|(id, _)| *id).collect() } else { Vec::new() };
         let windows: Vec<u32> = (1..=self.hotkey_ids.len() as u32).filter(|id| !tapped.contains(id)).collect();
+        let tap_ids: Vec<u32> = taps.iter().map(|(id, _)| *id).collect();
         let answer = crate::platform::keys::set_hotkeys(chords, taps, min, max);
         let worked = hotkey::grabs_worked(asked, &answer, &windows);
         self.hotkeys_reachable = hotkey::reachable_profiles(&answer, &self.hotkey_ids, &tapped);
@@ -153,6 +154,18 @@ impl App {
             }
             Err(_) if !asked => self.banners.clear("hotkeys"),
             Err(e) => self.banners.set_clearing("hotkeys", format!("Hotkeys are unavailable: {e}")),
+        }
+        // Watched, with a limit (macOS without Input Monitoring): said, the window stays hidden.
+        match crate::platform::keys::tap_note().filter(|_| !tap_ids.is_empty()) {
+            Some(note) => {
+                for id in tap_ids {
+                    if let Some(guid) = self.hotkey_ids.get((id as usize).wrapping_sub(1)) {
+                        self.hotkey_errors.entry(guid.clone()).or_insert_with(|| note.to_string());
+                    }
+                }
+                self.banners.set_clearing("hotkeytap", note);
+            }
+            None => self.banners.clear("hotkeytap"),
         }
         if too_many {
             self.banners.set_clearing("hotkeys", "Too many profiles have a hotkey: the rest are not registered.");

@@ -8,7 +8,7 @@ use crate::macinput::MacInput;
 pub type Sink = Arc<dyn Fn(isize, MacInput) + Send + Sync>;
 
 #[cfg(target_os = "macos")]
-pub use super::macos::input_extras::{Source, cancel_tap, fingers, forget, haptic, install, keyboard_type, set_services_source, show_definition, system_force_click, system_three_finger_tap};
+pub use super::macos::input_extras::{Source, cancel_tap, fingers, forget, haptic, install, key_click, keyboard_type, set_services_source, show_definition, system_force_click, system_three_finger_tap};
 
 #[cfg(not(target_os = "macos"))]
 mod other {
@@ -37,6 +37,7 @@ mod other {
     }
     pub fn cancel_tap() {}
     pub fn haptic() {}
+    pub fn key_click() {}
     pub fn keyboard_type() -> Option<i64> {
         None
     }

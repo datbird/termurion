@@ -92,6 +92,12 @@ use crate::event_loop::{ActiveEventLoop, EventLoopBuilder};
 use crate::monitor::MonitorHandle;
 use crate::window::{Window, WindowAttributes};
 
+// Termurion patch: lets the app rewrite a key event before winit reads it. `translate` gets the
+// event's key code and gives the code and character to use instead. Set once, for the process.
+pub fn set_key_translator(translate: fn(u16) -> Option<(u16, char)>) {
+    crate::platform_impl::set_key_translator(translate);
+}
+
 /// Additional methods on [`Window`] that are specific to MacOS.
 pub trait WindowExtMacOS {
     /// Returns whether or not the window is in simple fullscreen mode.

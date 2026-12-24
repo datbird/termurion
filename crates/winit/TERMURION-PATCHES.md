@@ -15,5 +15,9 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
 3. Whether the compositor can blur. `platform::wayland::WindowExtWayland` has `has_blur_manager`
    (`window/mod.rs` and `window/state.rs` under `platform_impl/linux/wayland`), so Termurion can say
    when `Window::set_blur` does nothing without opening a second Wayland connection.
+4. A key translator on macOS. `platform::macos::set_key_translator` and
+   `platform_impl/macos/event.rs` (`create_key_event`) let Termurion rewrite a key event's code and
+   character before winit reads it, as iTerm2 does to undo fn's arrow translation when fn is
+   remapped (`iTermModifierRemapper.m`).
 
 To update winit, copy the new version here and apply these changes again.

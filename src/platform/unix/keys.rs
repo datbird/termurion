@@ -193,6 +193,10 @@ pub fn remove_window(_hwnd: isize) {}
 
 pub fn set_web_focus(_hwnd: isize) {}
 
+pub fn tap_note() -> Option<&'static str> {
+    super::global_keys::tap_note()
+}
+
 pub fn set_hotkey_sink(sink: Box<dyn Fn(Vec<u32>) + Send + Sync>) {
     super::global_keys::set_hotkey_sink(sink)
 }

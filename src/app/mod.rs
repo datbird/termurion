@@ -300,8 +300,6 @@ pub enum UserEvent {
     Menu(String),
     /// From a terminal view or the fn monitor (macOS); the view is 0 for fn.
     MacInput(isize, crate::macinput::MacInput),
-    /// Something changed off the event loop that only needs a paint.
-    Redraw,
     /// A notification was clicked: which one, and its activation token.
     NotificationClicked(crate::platform::notify::Click),
     /// The monitors or a work area changed.
@@ -951,8 +949,9 @@ pub struct App {
     sides: crate::keyproto::Sides,
     /// The modifiers as the keys are physically held, before an in-app remap.
     phys_mods: Mods,
-    mac: macinput_app::MacState,
     phys_sides: crate::keyproto::Sides,
+    /// Mac gestures, the fn key and the esc flash (app-wide).
+    mac: macinput_app::MacState,
     /// Force keyboard: app-wide (nothing here is per window).
     locale: crate::input_locale::Forcer,
     /// The layout last seen (or forced), to notice the person changing it.
@@ -9839,6 +9838,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.ask_scripts(scripts_alerts::ask(crate::desktops::SPACES_WARNING_HEADING, crate::desktops::SPACES_WARNING, &["OK"], Some(crate::desktops::SPACES_WARNING_ID), crate::warnings::Kind::Permanent, scripts_alerts::Then::Nothing));
         }
         let tip_due = self.tick_tab_tip();
+        let esc_due = self.tick_esc_flash();
         let spring_due = self.tick_spring_load();
         let tab_hold_due = self.tick_tab_bar_hold();
         let flash_due = self.tick_tab_flash();
@@ -9884,7 +9884,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -9904,7 +9904,6 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Hotkey(ids) => self.hotkey_pressed(&ids, event_loop),
             UserEvent::Uia(r) => self.uia_request(r),
             UserEvent::MacInput(view, input) => self.mac_input(view, input, event_loop),
-            UserEvent::Redraw => self.redraw(),
             UserEvent::Menu(id) => {
                 // A pick from the panel's menu while Wayland's window is gone: it is made again
                 // first, so every command finds the window it would find on Windows (hidden there).

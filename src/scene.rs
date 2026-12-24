@@ -2587,13 +2587,7 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
     let own_cursor = cursor_cell(screen);
     let painted = (draw.fx_cursor.is_some() && focused && ime.is_none() && own_cursor.is_none()).then(|| effects_cursor(screen, draw.fx_find.as_deref().unwrap_or(shell_rules()))).flatten();
     let shape = if painted.is_some() { CursorShape::Block } else { content.cursor.shape };
-    // The esc key's visual indicator: an underline for a block, else a block, for a moment.
-    let shape = match shape {
-        CursorShape::Hidden => shape,
-        CursorShape::Block if screen.esc_flash => CursorShape::Underline,
-        _ if screen.esc_flash => CursorShape::Block,
-        _ => shape,
-    };
+    let shape = crate::cursor_look::flash_shape(shape, look.esc_flash);
     let cursor_at = own_cursor.or(painted).filter(|_| ime.is_none() && look.visible && look.alpha > CURSOR_MIN_ALPHA && !(look.hide_unfocused && !focused)).map(|(row, col, _)| (row, col));
     let wide_cursor = own_cursor.or(painted).is_some_and(|(_, _, w)| w);
     let block_cursor = !key_cursor && focused && shape == CursorShape::Block;

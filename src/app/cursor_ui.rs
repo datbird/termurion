@@ -34,6 +34,7 @@ impl App {
             shadow,
             outline,
             hide_unfocused,
+            esc_flash: self.esc_flashing(pane),
             alpha: smooth.unwrap_or(1.0),
             smart,
             geometry: Geometry::from_globals(&self.globals, self.scale(), self.pane_base_cell(pane)),

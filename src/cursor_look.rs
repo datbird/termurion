@@ -195,6 +195,8 @@ pub struct CursorLook {
     pub outline: bool,
     pub smear: Option<[(f32, f32); 6]>,
     pub ime: Option<crate::ime::Drawn>,
+    /// The esc key's visual indicator is showing.
+    pub esc_flash: bool,
 }
 
 impl CursorLook {
@@ -213,7 +215,19 @@ impl CursorLook {
             outline: false,
             smear: None,
             ime: None,
+            esc_flash: false,
         }
+    }
+}
+
+/// The esc indicator's shape: an underline for a block, else a block (PTYSession.m
+/// showVisualIndicatorForEvent:). A hidden cursor stays hidden.
+pub fn flash_shape(shape: CursorShape, flashing: bool) -> CursorShape {
+    match shape {
+        CursorShape::Hidden => shape,
+        CursorShape::Block if flashing => CursorShape::Underline,
+        _ if flashing => CursorShape::Block,
+        _ => shape,
     }
 }
 
@@ -222,6 +236,14 @@ mod tests {
     use super::*;
 
     const ORIGIN: (f32, f32) = (0.0, 0.0);
+
+    #[test]
+    fn esc_feedback_flashes_the_cursor_shape() {
+        assert_eq!(flash_shape(CursorShape::Block, true), CursorShape::Underline);
+        assert_eq!(flash_shape(CursorShape::Beam, true), CursorShape::Block);
+        assert_eq!(flash_shape(CursorShape::Hidden, true), CursorShape::Hidden);
+        assert_eq!(flash_shape(CursorShape::Beam, false), CursorShape::Beam);
+    }
 
     fn geo(scale: f32, base: (f32, f32)) -> Geometry {
         Geometry { scale, base_cell: base, ..Geometry::default() }

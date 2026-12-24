@@ -1,7 +1,7 @@
 //! The decisions behind the Mac's input extras (Services, esc feedback, trackpad gestures, the
 //! fn key, double taps), kept apart from AppKit so every OS tests them.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use crate::doubletap::{Ev, Machine};
@@ -23,13 +23,18 @@ pub enum MacInput {
 
 // --- Services ---
 
-/// NSPasteboardTypeString, and its old name, which some services still ask for.
-const TEXT_TYPES: [&str; 2] = ["public.utf8-plain-text", "NSStringPboardType"];
+/// NSPasteboardTypeString, the one type iTerm2 accepts.
+const TEXT_TYPE: &str = "public.utf8-plain-text";
 
 /// validRequestorForSendType:returnType: (PTYTextView.m).
 pub fn services_accepts(send: Option<&str>, ret: Option<&str>, has_selection: bool) -> bool {
-    let text = |t: &str| TEXT_TYPES.contains(&t);
+    let text = |t: &str| t == TEXT_TYPE;
     send.is_none_or(|t| has_selection && text(t)) && ret.is_none_or(text)
+}
+
+/// A selection is offered to services only up to this many cells (PTYTextView.m).
+pub fn services_offers(selected_cells: usize, columns: usize) -> bool {
+    selected_cells > 0 && selected_cells <= columns.saturating_mul(10_000)
 }
 
 /// The selection a service gets, cut at maximumBytesToProvideToServices.
@@ -287,7 +292,40 @@ pub fn fn_remap(tag: i64, held: bool, mut mods: Mods, mut sides: Sides) -> (Mods
     (mods, sides)
 }
 
+/// The "Remap fn key to:" choice, for the key translator winit calls.
+static FN_TAG: AtomicI64 = AtomicI64::new(FN_UNMAPPED);
+
+pub fn set_fn_tag(tag: i64) {
+    FN_TAG.store(tag, Ordering::Relaxed);
+}
+
+/// macOS turns fn with an arrow or Delete into another key; a remapped fn takes that back
+/// (iTermModifierRemapper.m reverseFnKeyTranslationIfNeeded:). Key codes are NSEvent's.
+pub fn fn_reverse(key_code: u16, held: bool, tag: i64) -> Option<(u16, char)> {
+    if !held || tag == FN_UNMAPPED {
+        return None;
+    }
+    Some(match key_code {
+        0x74 => (0x7E, '\u{f700}'),
+        0x79 => (0x7D, '\u{f701}'),
+        0x73 => (0x7B, '\u{f702}'),
+        0x77 => (0x7C, '\u{f703}'),
+        0x75 => (0x33, '\u{7f}'),
+        _ => return None,
+    })
+}
+
+/// `fn_reverse` with the fn key and setting as they are now.
+pub fn fn_translation(key_code: u16) -> Option<(u16, char)> {
+    fn_reverse(key_code, fn_held(), FN_TAG.load(Ordering::Relaxed))
+}
+
 // --- Double-tap hotkeys ---
+
+/// iTerm2's tap for double taps: key downs (10) and flags changes (12), listening only, which
+/// is what Input Monitoring grants (iTermEventTap.m).
+pub const TAP_EVENT_MASK: u64 = (1 << 10) | (1 << 12);
+pub const TAP_OPTION_LISTEN_ONLY: u32 = 1;
 
 /// The Windows virtual key of a macOS modifier key code.
 fn mac_modifier_vk(key_code: u16) -> Option<u32> {
@@ -367,13 +405,14 @@ mod tests {
         assert!(services_accepts(Some(TEXT), None, true));
         assert!(!services_accepts(Some(TEXT), None, false), "nothing selected, nothing to send");
         assert!(services_accepts(None, Some(TEXT), false), "a service may type text into the session");
-        assert!(services_accepts(Some("NSStringPboardType"), Some(TEXT), true));
+        assert!(!services_accepts(Some("NSStringPboardType"), None, true), "iTerm2 takes one type");
         assert!(!services_accepts(Some("public.tiff"), None, true));
         assert!(!services_accepts(None, Some("public.tiff"), true));
         assert_eq!(services_selection(Some("ls -l".into()), 100_000).as_deref(), Some("ls -l"));
         assert_eq!(services_selection(Some("a\u{e9}b".into()), 2).as_deref(), Some("a"), "the cap is in bytes and cuts no character");
         assert_eq!(services_selection(Some(String::new()), 100), None);
         assert_eq!(services_selection(None, 100), None);
+        assert!(services_offers(800_000, 80) && !services_offers(800_001, 80) && !services_offers(0, 80));
         let s = setting("MaximumBytesToProvideToServices");
         assert_eq!((s.default.clone(), s.tab.as_str()), (Some(toml::Value::Integer(100_000)), "Advanced"));
     }
@@ -476,12 +515,27 @@ mod tests {
             assert_eq!(crate::keyproto::cook(NONE, Sides::default(), b), 0, "fn not held");
         }
 
+        // Page Up, Page Down, Home, End and Forward Delete go back to the arrows and Delete.
+        let arrows = [(0x74, 0x7E, '\u{f700}'), (0x79, 0x7D, '\u{f701}'), (0x73, 0x7B, '\u{f702}'), (0x77, 0x7C, '\u{f703}'), (0x75, 0x33, '\u{7f}')];
+        for (from, to, c) in arrows {
+            assert_eq!(fn_reverse(from, true, 11), Some((to, c)), "{from:#x}");
+            assert_eq!(fn_reverse(from, true, 10), None, "fn keeps macOS's translation when not remapped");
+            assert_eq!(fn_reverse(from, false, 11), None, "a real Page Up key");
+        }
+        assert_eq!(fn_reverse(0x00, true, 11), None, "a letter");
+
         let mut k = FnKey::default();
         assert!(k.flags_changed(0x3F, 1 << 23));
         assert!(k.flags_changed(0x38, (1 << 17) | (1 << 23)), "another modifier leaves it held");
         assert!(!k.flags_changed(0x38, 0), "a release that was missed");
         assert!(k.flags_changed(0x3F, 1 << 23));
         assert!(!k.flags_changed(0x3F, 0));
+    }
+
+    #[test]
+    fn double_tap_listens_only() {
+        assert_eq!(TAP_EVENT_MASK, 0x1400, "key down and flags changed, nothing else");
+        assert_eq!(TAP_OPTION_LISTEN_ONLY, 1, "kCGEventTapOptionListenOnly");
     }
 
     /// The flags-changed monitor's events drive the same machine as Windows' hook.

@@ -92,9 +92,41 @@ fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
 /// Create `KeyEvent` for the given `NSEvent`.
 ///
 /// This function shouldn't be called when the IME input is in process.
+// Termurion patch: see `platform::macos::set_key_translator`.
+static KEY_TRANSLATOR: std::sync::OnceLock<fn(u16) -> Option<(u16, char)>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn set_key_translator(translate: fn(u16) -> Option<(u16, char)>) {
+    let _ = KEY_TRANSLATOR.set(translate);
+}
+
+/// The event as the translator says it should read, None to keep it.
+fn translated(event: &NSEvent) -> Option<Retained<NSEvent>> {
+    let (key_code, character) = KEY_TRANSLATOR.get()?(unsafe { event.keyCode() })?;
+    let characters = objc2_foundation::NSString::from_str(&character.to_string());
+    unsafe {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            event.r#type(),
+            event.locationInWindow(),
+            event.modifierFlags(),
+            event.timestamp(),
+            event.windowNumber(),
+            None,
+            &characters,
+            &characters,
+            event.isARepeat(),
+            key_code,
+        )
+    }
+}
+
 pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bool) -> KeyEvent {
     use ElementState::{Pressed, Released};
     let state = if is_press { Pressed } else { Released };
+
+    // Termurion patch: a remapped fn does not turn arrows into Page Up and friends.
+    let replaced = translated(ns_event);
+    let ns_event = replaced.as_deref().unwrap_or(ns_event);
 
     let scancode = unsafe { ns_event.keyCode() };
     let mut physical_key = scancode_to_physicalkey(scancode as u32);

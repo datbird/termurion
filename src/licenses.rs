@@ -168,6 +168,7 @@ mod tests {
         ("ai/", Cover::Root),
         ("scripts/", Cover::Root),
         ("ColorPresets.plist", Cover::Root),
+        ("keyclick.m4a", Cover::Root),
         ("tips.toml", Cover::Root),
         ("code-review-settings.txt", Cover::Root),
         ("shell_integration/termurion_shell_integration.ps1", Cover::Own("Termurion's own PowerShell script")),

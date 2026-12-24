@@ -59,3 +59,30 @@ pub fn play_file(path: &Path) -> Result<(), String> {
         Ok(())
     })
 }
+
+/// iTerm2's key click (OtherResources/keyclick.m4a).
+const KEY_CLICK: &[u8] = include_bytes!("../../../resources/keyclick.m4a");
+
+thread_local! {
+    static CLICK: Option<Retained<NSSound>> = NSSound::initWithData(NSSound::alloc(), &objc2_foundation::NSData::with_bytes(KEY_CLICK));
+}
+
+/// Plays the click, from the start if it is still sounding.
+pub fn play_key_click() {
+    CLICK.with(|c| {
+        if let Some(c) = c {
+            let _ = c.stop();
+            let _ = c.play();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esc_feedback_has_a_key_click_that_decodes() {
+        assert!(CLICK.with(Option::is_some));
+    }
+}

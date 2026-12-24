@@ -310,8 +310,8 @@ A table of global keystroke to action bindings (add/remove rows, each with a key
 | When set, the Open Quickly window can be opened even when another app is active | n/a (explanatory text tied to the Open Quickly hotkey) | Describes that the Open Quickly hotkey works system-wide, not just while iTerm2 is frontmost. | have | Milestone 9k: the Settings > Keys > Hotkey help line, with the accidental-shortcut confirmation question. |
 | Hotkey Window | n/a (per-profile flag surfaced here as a shortcut link) | Jumps to the profile editor's Keys tab to configure which profile is the hotkey window and its dropdown behavior. | have | Milestone 7e: the Create a Dedicated Hotkey Window... row. |
 | Remap modifiers globally | RemapModifiersGlobally | Applies the Keys > Remap Modifiers mapping system-wide (via an event tap) instead of only while iTerm2 is frontmost. | have | Milestone 13u: on (the default, iTerm2's) the hook remaps while Termurion is in front, as before; off, nothing is injected and Termurion reads the keys it receives with the remapped modifiers, so Windows' own shortcuts (Alt+Tab) see the physical keys. Flipping it releases any remapped key still held. |
-| Haptic feedback for Esc | EnableHapticFeedbackForEsc | Triggers a trackpad haptic tap when pressing Esc, as tactile confirmation. | have | macOS only, Touch Bar keyboards, as iTerm2. |
-| Sound for Esc | EnableSoundForEsc | Plays a sound when Esc is pressed, as audible confirmation. | have | macOS only, Touch Bar keyboards; the system alert sound stands in for the key click. |
+| Haptic feedback for Esc | EnableHapticFeedbackForEsc | Triggers a trackpad haptic tap when pressing Esc, as tactile confirmation. | have | macOS only, Touch Bar keyboards, as iTerm2: the trackpad actuator, else the system haptic. |
+| Sound for Esc | EnableSoundForEsc | Plays a sound when Esc is pressed, as audible confirmation. | have | macOS only, Touch Bar keyboards: iTerm2's key click. |
 | Visual indicator for Esc | VisualIndicatorForEsc | Flashes a visual indicator on screen when Esc is pressed. | have | macOS only, Touch Bar keyboards: the cursor changes shape for a moment. |
 
 
@@ -325,7 +325,7 @@ A table of global keystroke to action bindings (add/remove rows, each with a key
 | Remap right option key to | RightOption | Reassigns what the physical Right Option/Alt key sends. | have | Option is Alt and Command is Win. Works while a Termurion window is in front, as in iTerm2. |
 | Remap left command key to | LeftCommand | Reassigns what the physical Left Command/Win key sends. | have | Option is Alt and Command is Win. Works while a Termurion window is in front, as in iTerm2. |
 | Remap right command key to | RightCommand | Reassigns what the physical Right Command/Win key sends. | have | Option is Alt and Command is Win. Works while a Termurion window is in front, as in iTerm2. |
-| Remap fn key to | FunctionKey | Reassigns what the physical Function (fn) key sends. | partial | macOS only: in-app remap and the profile fn key bucky bit. fn with arrows keeps macOS's Page Up and Home translation when remapped. |
+| Remap fn key to | FunctionKey | Reassigns what the physical Function (fn) key sends. | have | macOS only: in-app remap, the profile fn key bucky bit, and fn's arrow translation undone when remapped. |
 | Remap modifiers globally (checkbox shown again here) | RemapModifiersGlobally | Same setting as on the Hotkey tab; applies the remapping system-wide via an event tap. | have | Milestone 13u: same key and behavior as the Keys tab row. |
 | Reset to Defaults | n/a (button) | Resets all seven modifier remapping popups back to their shipped defaults. | have |  |
 
@@ -505,7 +505,7 @@ Gesture types (trackpad), in addition to the button+click-count+modifier combos 
 | Three-finger swipe left | kThreeFingerSwipeLeft | A three-finger trackpad swipe to the left; default action Previous Tab. | have | macOS only. |
 | Three-finger swipe up | kThreeFingerSwipeUp | A three-finger trackpad swipe upward; default action Next Window. | have | macOS only. |
 | Three-finger swipe down | kThreeFingerSwipeDown | A three-finger trackpad swipe downward; default action Previous Window. | have | macOS only. |
-| Force Touch click | kForceTouchSingleClick | A pressure-sensitive Force Touch click on supported trackpads. | have | macOS only; with no binding the system force click choice gives Quick Look or look up. |
+| Force Touch click | kForceTouchSingleClick | A pressure-sensitive Force Touch click on supported trackpads. | have | macOS only; with no binding the system force click choice gives Quick Look of web links or a dictionary look up (local files are not previewed). |
 
 | Button + click-count + modifier binding | n/a (e.g. "Button,1,1,," plist key format) | The general binding shape: mouse button number, click count (1-3), and an optional modifier mask, each mapped to one action above. | have |  |
 
