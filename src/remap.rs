@@ -104,6 +104,7 @@ pub fn remap_in_app(tags: &Tags, physical: Mods, sides: Sides) -> (Mods, Sides) 
     }
     let has = |vk: u16| out.contains(&vk);
     let sides = Sides {
+        func: sides.func,
         lalt: has(LALT),
         ralt: has(RALT),
         lctrl: has(LCTRL),

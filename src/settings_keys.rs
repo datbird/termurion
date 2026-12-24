@@ -329,6 +329,8 @@ pub struct KeyEditor {
 
 pub struct PointerEditor {
     pub old_key: Option<String>,
+    /// A trackpad gesture instead of a button and click count (macOS).
+    pub gesture: Option<String>,
     pub button: u8,
     pub clicks: u8,
     pub mods: Mods,
@@ -865,17 +867,30 @@ const CLICKS: [&str; 4] = ["single click", "double click", "triple click", "quad
 pub fn pointer_editor(ctx: &egui::Context, e: &mut PointerEditor, profiles: &[(String, String)]) -> Outcome {
     let mut out = Outcome::Open;
     egui::Window::new("Edit Pointer Binding").collapsible(false).default_width(520.0).show(ctx, |ui| {
+        let gesture_name = |g: &str| crate::macinput::GESTURES.iter().find(|x| x.0 == g).map_or(g.to_string(), |x| x.1.to_string());
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("ptr-button").selected_text(BUTTONS[e.button.min(7) as usize]).show_ui(ui, |ui| {
+            let shown = e.gesture.as_deref().map_or_else(|| BUTTONS[e.button.min(7) as usize].to_string(), gesture_name);
+            egui::ComboBox::from_id_salt("ptr-button").selected_text(shown).show_ui(ui, |ui| {
                 for (i, name) in BUTTONS.iter().enumerate() {
-                    ui.selectable_value(&mut e.button, i as u8, *name);
+                    if ui.selectable_label(e.gesture.is_none() && e.button == i as u8, *name).clicked() {
+                        (e.gesture, e.button) = (None, i as u8);
+                    }
+                }
+                if cfg!(target_os = "macos") {
+                    for (gesture, name) in crate::macinput::GESTURES {
+                        if ui.selectable_label(e.gesture.as_deref() == Some(gesture), name).clicked() {
+                            e.gesture = Some(gesture.to_string());
+                        }
+                    }
                 }
             });
-            egui::ComboBox::from_id_salt("ptr-clicks").selected_text(CLICKS[(e.clicks.clamp(1, 4) - 1) as usize]).show_ui(ui, |ui| {
-                for (i, name) in CLICKS.iter().enumerate() {
-                    ui.selectable_value(&mut e.clicks, i as u8 + 1, *name);
-                }
-            });
+            if e.gesture.is_none() {
+                egui::ComboBox::from_id_salt("ptr-clicks").selected_text(CLICKS[(e.clicks.clamp(1, 4) - 1) as usize]).show_ui(ui, |ui| {
+                    for (i, name) in CLICKS.iter().enumerate() {
+                        ui.selectable_value(&mut e.clicks, i as u8 + 1, *name);
+                    }
+                });
+            }
         });
         ui.horizontal(|ui| {
             ui.checkbox(&mut e.mods.cmd, crate::shortcut_key::mode().show("Win+").trim_end_matches('+')).on_hover_text(crate::platform::native_words("iTerm2's Command, pressed as these keys. Windows keeps the Win key.").into_owned());
@@ -883,7 +898,9 @@ pub fn pointer_editor(ctx: &egui::Context, e: &mut PointerEditor, profiles: &[(S
             ui.checkbox(&mut e.mods.shift, "Shift");
             ui.checkbox(&mut e.mods.ctrl, "Ctrl");
         });
-        ui.add_enabled(false, egui::Label::new("Trackpad gestures (three-finger tap and swipes, Force Touch) are macOS only."));
+        if !cfg!(target_os = "macos") {
+            ui.add_enabled(false, egui::Label::new(crate::platform::Unsupported { feature: "Trackpad gestures", plural: true }.to_string()));
+        }
         ui.horizontal(|ui| {
             ui.label("Action:");
             let shown = format!("{}{}", pointer::name(&e.binding.action), later_note(pointer::status(&e.binding)));
@@ -2356,11 +2373,18 @@ pub fn pointer_page(ui: &mut egui::Ui, g: &mut Globals, st: &mut KeysState, prof
         let mut map = g.table("PointerActions");
         match table(ui, "pointer", &pointer_rows(&map), &mut st.pointer_selected) {
             TableAction::Add => {
-                st.pointer_editor = Some(PointerEditor { old_key: None, button: 2, clicks: 1, mods: Mods::default(), binding: PointerBinding::new("kIgnoreAction", "") })
+                st.pointer_editor = Some(PointerEditor { old_key: None, gesture: None, button: 2, clicks: 1, mods: Mods::default(), binding: PointerBinding::new("kIgnoreAction", "") })
             }
             TableAction::Edit(k) => {
-                if let (Some((button, clicks, mods)), Some(binding)) = (pointer::parse_key(&k), map.get(&k).and_then(PointerBinding::from_value)) {
-                    st.pointer_editor = Some(PointerEditor { old_key: Some(k), button, clicks, mods, binding });
+                if let Some(binding) = map.get(&k).and_then(PointerBinding::from_value) {
+                    if let Some((button, clicks, mods)) = pointer::parse_key(&k) {
+                        st.pointer_editor = Some(PointerEditor { old_key: Some(k), gesture: None, button, clicks, mods, binding });
+                    } else if cfg!(target_os = "macos")
+                        && let Some((gesture, mods)) = pointer::parse_gesture(&k)
+                    {
+                        let gesture = Some(gesture.to_string());
+                        st.pointer_editor = Some(PointerEditor { old_key: Some(k), gesture, button: 2, clicks: 1, mods, binding });
+                    }
                 }
             }
             TableAction::Remove(k) => {
@@ -2391,7 +2415,7 @@ pub fn pointer_page(ui: &mut egui::Ui, g: &mut Globals, st: &mut KeysState, prof
                 if let Some(old) = &e.old_key {
                     map.remove(old);
                 }
-                let key = pointer::key(e.button, e.clicks, e.mods);
+                let key = e.gesture.as_deref().map_or_else(|| pointer::key(e.button, e.clicks, e.mods), |g| pointer::gesture_key(g, e.mods));
                 map.insert(key.clone(), e.binding.to_value());
                 st.pointer_selected = Some(key);
                 g.set("PointerActions", Value::Table(map));

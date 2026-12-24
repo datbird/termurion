@@ -552,6 +552,7 @@ pub mod bury;
 pub mod transfers;
 pub mod tmux_prefix;
 pub mod doubletap;
+pub mod macinput;
 pub mod hotkey_motion;
 pub mod input_locale;
 pub mod toolbelt;

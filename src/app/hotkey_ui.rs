@@ -125,7 +125,7 @@ impl App {
         // the plan refused was asked for too.
         let asked = !chords.is_empty() || !taps.is_empty() || !self.hotkey_errors.is_empty();
         // A double tap the platform watches itself is a way in with no result of its own.
-        let tapped: Vec<u32> = if crate::platform::keys::DOUBLE_TAPS_WORK { taps.iter().map(|(id, _)| *id).collect() } else { Vec::new() };
+        let tapped: Vec<u32> = if crate::platform::keys::DOUBLE_TAPS_HOOKED { taps.iter().map(|(id, _)| *id).collect() } else { Vec::new() };
         let windows: Vec<u32> = (1..=self.hotkey_ids.len() as u32).filter(|id| !tapped.contains(id)).collect();
         let answer = crate::platform::keys::set_hotkeys(chords, taps, min, max);
         let worked = hotkey::grabs_worked(asked, &answer, &windows);
@@ -659,7 +659,7 @@ impl App {
     }
 
     /// The terminal window with this OS handle.
-    fn terminal_window_of_hwnd(&self, hwnd: isize) -> Option<WindowId> {
+    pub(super) fn terminal_window_of_hwnd(&self, hwnd: isize) -> Option<WindowId> {
         let of = |g: &Gpu| (crate::platform::window::view_of(&g.window) == Some(hwnd)).then(|| g.window.id());
         self.gpu.as_ref().and_then(of).or_else(|| self.windows.parked().find_map(|(_, s)| s.gpu.as_ref().and_then(of)))
     }

@@ -1,17 +1,25 @@
 //! System-wide hotkeys through the global-hotkey crate: Carbon hot keys on macOS, an X11 key grab
 //! on Linux. One manager, made on the main thread; a press maps back to the ids the app registered
-//! the chord under. Double-tap hotkeys need an event tap (macOS) or a key snoop (X11), so they are
-//! refused by name. A Wayland session has no global grab at all and says so.
+//! the chord under. Double-tap hotkeys are watched by the platform's key monitor (NSEvent on
+//! macOS, XInput2 raw events on X11). A Wayland session has neither and says so.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::hotkey::{Chord, ChordKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use crate::macinput::Taps;
 use crate::platform::OS_NAME;
+#[cfg(not(target_os = "macos"))]
+use crate::platform::Unsupported;
+#[cfg(not(target_os = "macos"))]
+use crate::platform::linux::doubletap as imp;
+#[cfg(target_os = "macos")]
+use crate::platform::macos::doubletap as imp;
 
 type Sink = Box<dyn Fn(Vec<u32>) + Send + Sync>;
 type Results = Vec<(u32, Result<(), String>)>;
@@ -217,9 +225,35 @@ pub fn mods_of(mods: u32) -> Modifiers {
     m
 }
 
-/// Every double tap is refused: the answer `set_hotkeys` gives for them.
-pub fn tap_results(taps: &[(u32, u8)]) -> Results {
-    taps.iter().map(|(id, _)| (*id, Err(format!("Double-tap hotkeys are not available on {OS_NAME} yet")))).collect()
+/// The double taps watched for, fed by the platform's key monitor.
+static TAPS: Mutex<Option<Taps>> = Mutex::new(None);
+
+/// Watches for `taps`; each id gets the monitor's answer.
+fn set_taps(taps: &[(u32, u8)], min: Duration, max: Duration) -> Results {
+    *locked(&TAPS) = Some(Taps::new(taps, min, max));
+    if taps.is_empty() {
+        return Vec::new();
+    }
+    let answer = imp::watch_taps();
+    taps.iter().map(|(id, _)| (*id, answer.clone())).collect()
+}
+
+/// A modifier went down or up, from the key monitor (any thread).
+pub fn tap_event(e: crate::doubletap::Ev) {
+    if recording() {
+        return;
+    }
+    let ids = locked(&TAPS).as_mut().map(|t| t.feed(e)).unwrap_or_default();
+    if !ids.is_empty() {
+        deliver(&SINK, ids);
+    }
+}
+
+/// Some other key went down: a tap in progress is over.
+pub fn tap_other_key(time: Duration) {
+    if let Some(t) = locked(&TAPS).as_mut() {
+        t.other_key(time);
+    }
 }
 
 /// A chord's registration error as the person reads it. Carbon refuses a chord another app owns;
@@ -254,9 +288,13 @@ fn plan(chords: &[(u32, Chord)]) -> Vec<(Resolved, Vec<u32>)> {
 }
 
 /// Replaces the registered hotkeys with `chords`; the answer holds each chord's and tap's outcome.
-pub fn set_hotkeys(chords: Vec<(u32, Chord)>, taps: Vec<(u32, u8)>) -> Result<Results, String> {
+pub fn set_hotkeys(chords: Vec<(u32, Chord)>, taps: Vec<(u32, u8)>, min: Duration, max: Duration) -> Result<Results, String> {
     #[cfg(not(target_os = "macos"))]
     if let Some(why) = session_refusal() {
+        // Asked for double taps alone: name them.
+        if chords.is_empty() && !taps.is_empty() && session_kind() == SessionKind::Wayland {
+            return Err(Unsupported { feature: "Double-tap hotkeys", plural: true }.into());
+        }
         return Err(why);
     }
     if !on_main_thread() {
@@ -278,7 +316,7 @@ pub fn set_hotkeys(chords: Vec<(u32, Chord)>, taps: Vec<(u32, u8)>) -> Result<Re
         let st = s.as_mut().expect("made above");
         st.last = chords.clone();
         let mut out = register(st, &chords, *locked(&PAUSED));
-        out.extend(tap_results(&taps));
+        out.extend(set_taps(&taps, min, max));
         Ok(out)
     })
 }
@@ -401,13 +439,13 @@ mod tests {
         assert_eq!(mods_of(MOD_ALT | MOD_CONTROL), Modifiers::ALT | Modifiers::CONTROL);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
-    fn taps_are_refused_by_name() {
-        let r = tap_results(&[(3, 1)]);
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].0, 3);
-        assert!(r[0].1.as_ref().unwrap_err().contains("Double-tap"));
-        assert!(r[0].1.as_ref().unwrap_err().contains(OS_NAME));
+    fn double_tap_reports_wayland() {
+        force_session(Some(SessionKind::Wayland));
+        let e = set_hotkeys(Vec::new(), vec![(3, 0)], std::time::Duration::ZERO, std::time::Duration::ZERO).unwrap_err();
+        assert_eq!(e, "Double-tap hotkeys are not available on Linux yet");
+        force_session(None);
     }
 
     #[test]

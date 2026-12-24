@@ -197,9 +197,9 @@ pub fn set_hotkey_sink(sink: Box<dyn Fn(Vec<u32>) + Send + Sync>) {
     super::global_keys::set_hotkey_sink(sink)
 }
 
-/// Carbon hot keys on macOS, an X11 grab on Linux; the double-tap delays have no use on either (taps are refused).
-pub fn set_hotkeys(chords: Vec<(u32, crate::hotkey::Chord)>, taps: Vec<(u32, u8)>, _min: std::time::Duration, _max: std::time::Duration) -> Result<Vec<(u32, Result<(), String>)>, String> {
-    super::global_keys::set_hotkeys(chords, taps)
+/// Carbon hot keys on macOS, an X11 grab on Linux; double taps are watched by each.
+pub fn set_hotkeys(chords: Vec<(u32, crate::hotkey::Chord)>, taps: Vec<(u32, u8)>, min: std::time::Duration, max: std::time::Duration) -> Result<Vec<(u32, Result<(), String>)>, String> {
+    super::global_keys::set_hotkeys(chords, taps, min, max)
 }
 
 /// Why this session can have no system-wide hotkey at all (Wayland), for Settings to say; None

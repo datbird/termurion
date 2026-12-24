@@ -40,6 +40,8 @@ pub struct Sides {
     pub rctrl: bool,
     pub lwin: bool,
     pub rwin: bool,
+    /// The Mac's fn key, when it is not remapped.
+    pub func: bool,
 }
 
 /// The profile's Left/Right Control and Win (Command) key mappings: 0 Normal, 1 Hyper, 2 Meta, 3 Super.
@@ -49,12 +51,13 @@ pub struct Bucky {
     pub right_ctrl: u8,
     pub left_win: u8,
     pub right_win: u8,
+    pub function: u8,
 }
 
 impl Bucky {
     pub fn from_profile(p: &crate::profile::Profile) -> Bucky {
         let v = |k: &str| p.int(k).clamp(0, 3) as u8;
-        Bucky { left_ctrl: v("Left Control Key"), right_ctrl: v("Right Control Key"), left_win: v("Left Command Key"), right_win: v("Right Command Key") }
+        Bucky { left_ctrl: v("Left Control Key"), right_ctrl: v("Right Control Key"), left_win: v("Left Command Key"), right_win: v("Right Command Key"), function: v("Function Key") }
     }
 }
 
@@ -86,6 +89,9 @@ pub fn cook(mods: Mods, sides: Sides, b: Bucky) -> u32 {
     }
     if sides.rwin {
         bits |= side(b.right_win, 0);
+    }
+    if sides.func {
+        bits |= side(b.function, 0);
     }
     bits
 }
@@ -694,7 +700,7 @@ mod tests {
         for (k, v) in keys.iter().zip([1, 2, 3, 9]) {
             p.set(k, toml::Value::Integer(v));
         }
-        assert_eq!(Bucky::from_profile(&p), Bucky { left_ctrl: 1, right_ctrl: 2, left_win: 3, right_win: 3 }, "each key maps its own side; past Super clamps");
+        assert_eq!(Bucky::from_profile(&p), Bucky { left_ctrl: 1, right_ctrl: 2, left_win: 3, right_win: 3, function: 0 }, "each key maps its own side; past Super clamps");
         p.set("Left Control Key", toml::Value::Integer(-4));
         assert_eq!(Bucky::from_profile(&p).left_ctrl, 0);
     }

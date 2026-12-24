@@ -414,6 +414,8 @@ mod tests {
     }
 
     const SPACE: u32 = 0x39;
+    const MIN: Duration = crate::doubletap::MIN_DELAY;
+    const MAX: Duration = crate::doubletap::MAX_DELAY;
     const K: u32 = 0x25;
 
     fn chord(scan: u32) -> Chord {
@@ -461,13 +463,13 @@ mod tests {
     #[test]
     fn a_registered_chord_fires() {
         let _x = xenv();
-        let r = global_keys::set_hotkeys(vec![(7101, chord(SPACE))], vec![]).unwrap();
+        let r = global_keys::set_hotkeys(vec![(7101, chord(SPACE))], vec![], MIN, MAX).unwrap();
         assert_eq!(r, vec![(7101, Ok(()))]);
         key("ctrl+alt+space");
         until("the press", || HITS.lock().unwrap().contains(&7101));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(*HITS.lock().unwrap(), vec![7101], "one press, one id");
-        global_keys::set_hotkeys(vec![], vec![]).unwrap();
+        global_keys::set_hotkeys(vec![], vec![], MIN, MAX).unwrap();
     }
 
     #[test]
@@ -477,18 +479,38 @@ mod tests {
         let root = conn.setup().roots[screen].root;
         let code = keycode(&conn, KEY_K);
         conn.grab_key(false, root, ModMask::CONTROL | ModMask::M1, code, GrabMode::ASYNC, GrabMode::ASYNC).unwrap().check().unwrap();
-        let r = global_keys::set_hotkeys(vec![(7102, chord(K))], vec![]).unwrap();
+        let r = global_keys::set_hotkeys(vec![(7102, chord(K))], vec![], MIN, MAX).unwrap();
         assert_eq!(r, vec![(7102, Err("Another app already uses this shortcut".to_string()))]);
-        global_keys::set_hotkeys(vec![], vec![]).unwrap();
+        global_keys::set_hotkeys(vec![], vec![], MIN, MAX).unwrap();
     }
 
+    /// A real X server: XTEST keys reach the raw-event watcher whichever window has the focus.
     #[test]
-    fn taps_are_refused_on_linux() {
+    fn double_tap_fires_on_x11() {
         let _x = xenv();
-        let r = global_keys::set_hotkeys(vec![], vec![(7103, 1)]).unwrap();
-        assert_eq!(r.len(), 1);
-        let why = r[0].1.as_ref().unwrap_err();
-        assert!(why.contains("Double-tap") && why.contains("Linux"), "{why}");
+        let r = global_keys::set_hotkeys(vec![], vec![(7103, 0)], MIN, MAX).unwrap();
+        assert_eq!(r, vec![(7103, Ok(()))]);
+        // One xdotool call per change: a chain presses extra modifiers of its own.
+        let step = |verb: &str, name: &str| {
+            assert!(Command::new("xdotool").args([verb, name]).status().expect("xdotool").success());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let tap = |name: &str| {
+            step("keydown", name);
+            step("keyup", name);
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        // A letter between two taps is no double tap.
+        tap("Control_L");
+        tap("a");
+        tap("Control_L");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(HITS.lock().unwrap().is_empty());
+        tap("Control_L");
+        tap("Control_L");
+        until("the double tap", || HITS.lock().unwrap().contains(&7103));
+        assert_eq!(*HITS.lock().unwrap(), vec![7103]);
+        global_keys::set_hotkeys(vec![], vec![], MIN, MAX).unwrap();
     }
 
     #[test]
@@ -555,7 +577,7 @@ mod tests {
         let why = global_keys::session_refusal().expect("a refusal");
         assert!(why.contains("X"), "{why}");
         assert!(available().is_err());
-        assert!(global_keys::set_hotkeys(vec![(7104, chord(SPACE))], vec![]).is_err());
+        assert!(global_keys::set_hotkeys(vec![(7104, chord(SPACE))], vec![], MIN, MAX).is_err());
     }
 
     #[test]
@@ -607,23 +629,23 @@ mod tests {
     fn a_console_switch_chord_is_refused() {
         let _x = xenv();
         assert!(switches_console(12), "the stock keymap has the console keysyms");
-        let r = global_keys::set_hotkeys(vec![(7105, chord(0x58))], vec![]).unwrap();
+        let r = global_keys::set_hotkeys(vec![(7105, chord(0x58))], vec![], MIN, MAX).unwrap();
         assert_eq!(r, vec![(7105, Err("Ctrl+Alt+F12 switches to a text console on this system; pick another shortcut".to_string()))]);
         // The keymap ignores Super for this switch, so the chord with Super is refused too.
         let sup = Chord { key: ChordKey::Scan(0x58), mods: MOD_CONTROL | MOD_ALT | crate::hotkey::MOD_WIN };
-        let r = global_keys::set_hotkeys(vec![(7107, sup)], vec![]).unwrap();
+        let r = global_keys::set_hotkeys(vec![(7107, sup)], vec![], MIN, MAX).unwrap();
         assert!(matches!(&r[..], [(7107, Err(e))] if e.contains("switches to a text console")), "{r:?}");
         let plain = Chord { key: ChordKey::Scan(0x58), mods: MOD_ALT };
-        let r = global_keys::set_hotkeys(vec![(7106, plain)], vec![]).unwrap();
+        let r = global_keys::set_hotkeys(vec![(7106, plain)], vec![], MIN, MAX).unwrap();
         assert_eq!(r, vec![(7106, Ok(()))], "Alt+F12 alone is no console switch");
-        global_keys::set_hotkeys(vec![], vec![]).unwrap();
+        global_keys::set_hotkeys(vec![], vec![], MIN, MAX).unwrap();
     }
 
     #[test]
     fn an_apostrophe_chord_is_refused_in_plain_words() {
         let _x = xenv();
         let c = Chord { key: ChordKey::Char('\''), mods: MOD_CONTROL | MOD_ALT };
-        let r = global_keys::set_hotkeys(vec![(7107, c)], vec![]).unwrap();
+        let r = global_keys::set_hotkeys(vec![(7107, c)], vec![], MIN, MAX).unwrap();
         let why = r[0].1.as_ref().unwrap_err();
         assert!(why.contains("apostrophe") && !why.contains("keycode"), "{why}");
     }
@@ -643,10 +665,10 @@ mod tests {
     #[test]
     fn hotkeys_are_set_from_the_main_thread_only() {
         let _x = xenv();
-        assert!(global_keys::set_hotkeys(vec![], vec![]).is_ok());
-        let from_elsewhere = std::thread::spawn(|| global_keys::set_hotkeys(vec![], vec![])).join().unwrap();
+        assert!(global_keys::set_hotkeys(vec![], vec![], MIN, MAX).is_ok());
+        let from_elsewhere = std::thread::spawn(|| global_keys::set_hotkeys(vec![], vec![], MIN, MAX)).join().unwrap();
         assert!(from_elsewhere.unwrap_err().contains("main thread"));
-        global_keys::set_hotkeys(vec![], vec![]).unwrap();
+        global_keys::set_hotkeys(vec![], vec![], MIN, MAX).unwrap();
     }
 
     /// The flake of `the_connection_follows_display`: `make_window` only flushed, so `ours`, on

@@ -160,6 +160,7 @@ mod arrange_ui;
 mod restore_ui;
 mod hdr_ui;
 mod hotkey_ui;
+mod macinput_app;
 mod session_hotkey_ui;
 mod broadcast_ui;
 mod tmux_ui;
@@ -297,6 +298,10 @@ pub enum UserEvent {
     DebugLogSaved(Result<PathBuf, String>, bool),
     /// A menu item was clicked (its id).
     Menu(String),
+    /// From a terminal view or the fn monitor (macOS); the view is 0 for fn.
+    MacInput(isize, crate::macinput::MacInput),
+    /// Something changed off the event loop that only needs a paint.
+    Redraw,
     /// A notification was clicked: which one, and its activation token.
     NotificationClicked(crate::platform::notify::Click),
     /// The monitors or a work area changed.
@@ -946,6 +951,7 @@ pub struct App {
     sides: crate::keyproto::Sides,
     /// The modifiers as the keys are physically held, before an in-app remap.
     phys_mods: Mods,
+    mac: macinput_app::MacState,
     phys_sides: crate::keyproto::Sides,
     /// Force keyboard: app-wide (nothing here is per window).
     locale: crate::input_locale::Forcer,
@@ -3005,6 +3011,7 @@ pub fn run() {
         alt_side: AltSide::Left,
         sides: crate::keyproto::Sides::default(),
         phys_mods: Mods::default(),
+        mac: Default::default(),
         phys_sides: crate::keyproto::Sides::default(),
         locale: Default::default(),
         locale_seen: String::new(),
@@ -7158,6 +7165,7 @@ impl App {
         if self.ime_holds_key(ev) {
             return;
         }
+        self.esc_feedback(ev);
         // Esc ends a title bar drag or float drag (the drag session cancels, nothing moves).
         if ev.state == ElementState::Pressed
             && ev.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
@@ -7220,7 +7228,7 @@ impl App {
             && let Some(item) = crate::menus::by_id("Edit > Paste") {
                 return self.run_command(item, event_loop);
             }
-        if self.remap_in_app_on() && self.mods.cmd && !self.phys_mods.cmd
+        if (self.remap_in_app_on() || self.fn_is_held()) && self.mods.cmd && !self.phys_mods.cmd
             && let Some(chord) = crate::platform::key_record::chord_key_of(ev).map(|key| crate::menus::Chord { key, cmd: true, alt: self.mods.alt, shift: self.mods.shift, ctrl: self.mods.ctrl }) {
                 return self.run_chord(&chord, event_loop);
             }
@@ -9577,6 +9585,7 @@ impl ApplicationHandler<UserEvent> for App {
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::AboutToWait);
         // Focus and join notes from this turn's events (a flag-free read when there are none).
         self.flush_tab_vars();
+        self.services_follow_focus();
         // The next paint is outside a drag: it only draws.
         self.waits += 1;
         if self.fx_wake_pass(event_loop) {
@@ -9894,6 +9903,8 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Hotkey(ids) => self.hotkey_pressed(&ids, event_loop),
             UserEvent::Uia(r) => self.uia_request(r),
+            UserEvent::MacInput(view, input) => self.mac_input(view, input, event_loop),
+            UserEvent::Redraw => self.redraw(),
             UserEvent::Menu(id) => {
                 // A pick from the panel's menu while Wayland's window is gone: it is made again
                 // first, so every command finds the window it would find on Windows (hidden there).
@@ -10280,7 +10291,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => {
                 let s = m.state();
                 self.phys_mods = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
-                self.phys_sides = crate::keyproto::Sides { lalt: m.lalt_state() == ModifiersKeyState::Pressed, ralt: m.ralt_state() == ModifiersKeyState::Pressed, lctrl: m.lcontrol_state() == ModifiersKeyState::Pressed, rctrl: m.rcontrol_state() == ModifiersKeyState::Pressed, lwin: m.lsuper_state() == ModifiersKeyState::Pressed, rwin: m.rsuper_state() == ModifiersKeyState::Pressed };
+                self.phys_sides = crate::keyproto::Sides { lalt: m.lalt_state() == ModifiersKeyState::Pressed, ralt: m.ralt_state() == ModifiersKeyState::Pressed, lctrl: m.lcontrol_state() == ModifiersKeyState::Pressed, rctrl: m.rcontrol_state() == ModifiersKeyState::Pressed, lwin: m.lsuper_state() == ModifiersKeyState::Pressed, rwin: m.rsuper_state() == ModifiersKeyState::Pressed, func: false };
                 // What every key reader sees: remapped here when Remap modifiers globally is off.
                 self.apply_remapped_mods();
                 // A held Win key keeps a flashing tab bar up (`PT flagsChanged:`, `PT:13278`).
@@ -10309,6 +10320,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                self.sync_fn();
                 // A key that ends find typing, a tool's focus, Copy Mode, the completion list
                 // or the labels gives the terminal the keyboard back (`notifyActive`).
                 let elsewhere = self.focused_keys_elsewhere();
@@ -10352,11 +10364,22 @@ impl ApplicationHandler<UserEvent> for App {
                 // As for keys: a press that ends another consumer's keyboard (the find bar's
                 // close button, a press away from a tool) gives the terminal it back.
                 let elsewhere = self.focused_keys_elsewhere();
-                self.mouse_press(button, event_loop);
+                self.sync_fn();
+                if let Some(button) = self.three_finger_button(button, true, event_loop) {
+                    self.mouse_press(button, event_loop);
+                }
                 self.composer_take_back(elsewhere);
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button, .. } => self.mouse_release(button, event_loop),
-            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            WindowEvent::MouseInput { state: ElementState::Released, button, .. } => {
+                if let Some(button) = self.three_finger_button(button, false, event_loop) {
+                    self.mouse_release(button, event_loop);
+                }
+            }
+            WindowEvent::TouchpadPressure { stage, .. } => self.touchpad_pressure(stage, event_loop),
+            WindowEvent::MouseWheel { delta, .. } => {
+                crate::platform::mac_input::cancel_tap();
+                self.wheel(delta)
+            }
             WindowEvent::RedrawRequested => {
                 // Windows' title-bar drag runs its own message loop with no `about_to_wait`, so
                 // a paint there is where owed output gets its slice; while output is still owed

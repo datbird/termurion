@@ -146,9 +146,9 @@ section = "Remap Modifiers"
 label = "Remap fn key to:"
 type = "enum"
 default = 10
-choices = [ { value = 10, label = "Function" } ]
+choices = [ { value = 11, label = "Left Control" }, { value = 12, label = "Right Control" }, { value = 2, label = "Left Alt" }, { value = 3, label = "Right Alt" }, { value = 7, label = "Left Win" }, { value = 8, label = "Right Win" }, { value = 10, label = "Function" } ]
 macos_only = true
-help = "Windows cannot see the fn key."
+help = "What the fn key acts as inside Termurion. Only macOS reports the fn key."
 
 [[setting]]
 key = "RemapModifiersGlobally"
@@ -230,7 +230,7 @@ label = "Three-finger tap emulates middle click"
 type = "bool"
 default = false
 macos_only = true
-help = "macOS trackpad gesture; Windows keeps three-finger gestures for itself."
+help = "A three-finger tap or click on the trackpad acts as a middle click. Only on macOS."
 
 [[setting]]
 key = "FocusFollowsMouse"
@@ -1400,6 +1400,56 @@ label = "Duration in seconds of the Open Quickly window height animation."
 type = "float"
 default = 0.12
 help = "Duration in seconds of the Open Quickly window height animation.\nSet to 0 to disable the animation."
+
+[[setting]]
+key = "HapticFeedbackForEsc"
+tab = "Keys"
+section = "Key Bindings"
+label = "Haptic feedback when pressing esc"
+type = "bool"
+default = false
+macos_only = true
+help = "A trackpad tap when esc is pressed on a Touch Bar keyboard. Only on macOS."
+
+[[setting]]
+key = "SoundForEsc"
+tab = "Keys"
+section = "Key Bindings"
+label = "Key click for esc key"
+type = "bool"
+default = false
+macos_only = true
+help = "A click sound when esc is pressed on a Touch Bar keyboard. Only on macOS."
+
+[[setting]]
+key = "VisualIndicatorForEsc"
+tab = "Keys"
+section = "Key Bindings"
+label = "Visual esc key indicator"
+type = "bool"
+default = false
+macos_only = true
+help = "The cursor changes shape for a moment when esc is pressed on a Touch Bar keyboard. Only on macOS."
+
+[[setting]]
+key = "MaximumBytesToProvideToServices"
+tab = "Advanced"
+section = "General"
+label = "Maximum number of bytes of selection to provide to Services."
+type = "int"
+default = 100000
+macos_only = true
+help = "Maximum number of bytes of selection to provide to Services.\nA large value here can cause performance issues when you have a big selection."
+
+[[setting]]
+key = "PerformDictionaryLookupOnQuickLook"
+tab = "Advanced"
+section = "General"
+label = "Perform dictionary lookups on force press."
+type = "bool"
+default = true
+macos_only = true
+help = "Perform dictionary lookups on force press.\nIf this is NO, force press will still preview the Semantic History action; only dictionary lookups can be disabled."
 
 [[setting]]
 key = "HotKeyDoubleTapMaxDelay"

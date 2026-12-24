@@ -409,6 +409,7 @@ pub(super) fn window_gone(window: &Window) {
     }
     if let Some(v) = crate::platform::window::view_of(window) {
         crate::platform::chrome::forget_key_equivalents(v);
+        crate::platform::mac_input::forget(v);
         crate::platform::chrome::forget_window(v);
         crate::platform::hotkey::forget(v);
         crate::platform::display::forget_window(v);
@@ -643,6 +644,7 @@ impl App {
         if let Err(e) = crate::platform::chrome::claim_key_equivalents(view, self.route_snapshot.clone()) {
             self.banners.set_standing("keyclaim", format!("Key mappings may lose to menu shortcuts: {e}"), "the system refused the key claim for this run");
         }
+        self.install_mac_input(view);
         // Tips beside highlighted items, after the delay `MenuTipDelay` sets (iTerm2 reads it per tip).
         crate::platform::chrome::install_menu_tips(view, crate::menu_tips::delay_of(self.globals.number("MenuTipDelay").unwrap_or(1.0)));
 

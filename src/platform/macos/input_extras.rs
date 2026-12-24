@@ -1,0 +1,313 @@
+//! What winit's view does not do on the Mac: Services, the three-finger swipe and tap, the fn
+//! key, the haptic tap and dictionary look up. The methods are added to the view's class, as
+//! `key_claim` does; only terminal views act on them.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, c_void};
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, Once};
+
+use objc2::encode::{Encode, Encoding, RefEncode};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{AnyThread, ClassType, MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventMask, NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSTouchPhase, NSTouchTypeMask, NSView,
+};
+use objc2_foundation::{NSArray, NSAttributedString, NSPoint, NSString, NSUserDefaults};
+
+use crate::macinput::{self, FnKey, MacInput, Touches};
+
+/// Told the view (0 for the fn key, which is no view's) and what happened.
+pub type Sink = Arc<dyn Fn(isize, MacInput) + Send + Sync>;
+
+/// The focused session of a view: whether it has a selection, and the text a service gets.
+pub struct Source {
+    pub has_selection: Box<dyn Fn() -> bool>,
+    pub selection: Box<dyn Fn() -> Option<String>>,
+}
+
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+
+thread_local! {
+    static VIEWS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static SOURCES: RefCell<HashMap<usize, Source>> = RefCell::new(HashMap::new());
+    static TOUCHES: RefCell<Touches> = RefCell::new(Touches::default());
+}
+
+fn tell(view: isize, input: MacInput) {
+    let sink = SINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(sink) = sink {
+        sink(view, input);
+    }
+}
+
+fn address(view: &AnyObject) -> isize {
+    view as *const AnyObject as isize
+}
+
+fn registered(view: &AnyObject) -> bool {
+    VIEWS.with_borrow(|v| v.contains(&(view as *const AnyObject as usize)))
+}
+
+pub fn set_services_source(view: isize, source: Source) {
+    SOURCES.with_borrow_mut(|s| s.insert(view as usize, source));
+}
+
+pub fn forget(view: isize) {
+    VIEWS.with_borrow_mut(|v| v.remove(&(view as usize)));
+    SOURCES.with_borrow_mut(|s| s.remove(&(view as usize)));
+}
+
+/// How many fingers are on the trackpad over a terminal.
+pub fn fingers() -> usize {
+    TOUCHES.with_borrow(Touches::fingers)
+}
+
+/// A click or a scroll came: no tap from these fingers.
+pub fn cancel_tap() {
+    TOUCHES.with_borrow_mut(Touches::cancel);
+}
+
+extern "C-unwind" fn swipe(this: &AnyObject, _sel: Sel, event: &NSEvent) {
+    if registered(this) {
+        tell(address(this), MacInput::Swipe(event.deltaX(), event.deltaY()));
+    } else {
+        // SAFETY: the view's own default.
+        let _: () = unsafe { msg_send![super(this, NSView::class()), swipeWithEvent: event] };
+    }
+}
+
+fn touching(this: &AnyObject, event: &NSEvent, phase: NSTouchPhase) -> usize {
+    let view = this.downcast_ref::<NSView>();
+    event.touchesMatchingPhase_inView(phase, view).count()
+}
+
+extern "C-unwind" fn touches_began(this: &AnyObject, _sel: Sel, event: &NSEvent) {
+    if registered(this) {
+        let n = touching(this, event, NSTouchPhase::Began | NSTouchPhase::Stationary);
+        TOUCHES.with_borrow_mut(|t| t.began(n, event.timestamp()));
+    }
+}
+
+extern "C-unwind" fn touches_moved(this: &AnyObject, _sel: Sel, _event: &NSEvent) {
+    if registered(this) {
+        TOUCHES.with_borrow_mut(Touches::moved);
+    }
+}
+
+extern "C-unwind" fn touches_ended(this: &AnyObject, _sel: Sel, event: &NSEvent) {
+    if registered(this) {
+        let left = touching(this, event, NSTouchPhase::Stationary);
+        if TOUCHES.with_borrow_mut(|t| t.ended(left, event.timestamp())) {
+            tell(address(this), MacInput::ThreeFingerTap);
+        }
+    }
+}
+
+extern "C-unwind" fn touches_cancelled(this: &AnyObject, _sel: Sel, _event: &NSEvent) {
+    if registered(this) {
+        TOUCHES.with_borrow_mut(Touches::cancelled);
+    }
+}
+
+extern "C-unwind" fn valid_requestor(this: &AnyObject, _sel: Sel, send: Option<&NSString>, ret: Option<&NSString>) -> *const AnyObject {
+    let (send_text, ret_text) = (send.map(ToString::to_string), ret.map(ToString::to_string));
+    if registered(this) {
+        let key = this as *const AnyObject as usize;
+        let has = send.is_some() && SOURCES.with_borrow(|s| s.get(&key).is_some_and(|s| (s.has_selection)()));
+        if macinput::services_accepts(send_text.as_deref(), ret_text.as_deref(), has) {
+            return this;
+        }
+    }
+    // SAFETY: the responder chain's own answer.
+    unsafe { msg_send![super(this, NSView::class()), validRequestorForSendType: send, returnType: ret] }
+}
+
+extern "C-unwind" fn write_selection(this: &AnyObject, _sel: Sel, board: &NSPasteboard, _types: &NSArray<NSString>) -> Bool {
+    let key = this as *const AnyObject as usize;
+    let Some(text) = SOURCES.with_borrow(|s| s.get(&key).and_then(|s| (s.selection)())) else { return Bool::NO };
+    // SAFETY: a constant the framework defines.
+    let kind = unsafe { NSPasteboardTypeString };
+    // SAFETY: no owner: the data is set right away.
+    unsafe { board.declareTypes_owner(&NSArray::from_slice(&[kind]), None) };
+    Bool::new(board.setString_forType(&NSString::from_str(&text), kind))
+}
+
+extern "C-unwind" fn read_selection(this: &AnyObject, _sel: Sel, board: &NSPasteboard) -> Bool {
+    if !registered(this) {
+        return Bool::NO;
+    }
+    // SAFETY: a constant the framework defines.
+    let text = board.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string()).unwrap_or_default();
+    if text.is_empty() {
+        return Bool::NO;
+    }
+    tell(address(this), MacInput::ServicesText(text));
+    Bool::YES
+}
+
+/// Classes already given the methods.
+static DONE: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+
+fn add_methods(class: &AnyClass) -> Result<(), String> {
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    let done = done.get_or_insert_with(HashSet::new);
+    if !done.insert(class as *const AnyClass as usize) {
+        return Ok(());
+    }
+    let b = Bool::ENCODING.to_string();
+    let event: extern "C-unwind" fn(&AnyObject, Sel, &NSEvent) = swipe;
+    let requestor: extern "C-unwind" fn(&AnyObject, Sel, Option<&NSString>, Option<&NSString>) -> *const AnyObject = valid_requestor;
+    let write: extern "C-unwind" fn(&AnyObject, Sel, &NSPasteboard, &NSArray<NSString>) -> Bool = write_selection;
+    let read: extern "C-unwind" fn(&AnyObject, Sel, &NSPasteboard) -> Bool = read_selection;
+    // SAFETY (each transmute): same-size function pointers matching the type string beside it.
+    let methods: [(Sel, Imp, String); 8] = unsafe {
+        [
+            (sel!(swipeWithEvent:), std::mem::transmute::<_, Imp>(event), "v@:@".into()),
+            (sel!(touchesBeganWithEvent:), std::mem::transmute::<_, Imp>(touches_began as extern "C-unwind" fn(_, _, _)), "v@:@".into()),
+            (sel!(touchesMovedWithEvent:), std::mem::transmute::<_, Imp>(touches_moved as extern "C-unwind" fn(_, _, _)), "v@:@".into()),
+            (sel!(touchesEndedWithEvent:), std::mem::transmute::<_, Imp>(touches_ended as extern "C-unwind" fn(_, _, _)), "v@:@".into()),
+            (sel!(touchesCancelledWithEvent:), std::mem::transmute::<_, Imp>(touches_cancelled as extern "C-unwind" fn(_, _, _)), "v@:@".into()),
+            (sel!(validRequestorForSendType:returnType:), std::mem::transmute::<_, Imp>(requestor), "@@:@@".into()),
+            (sel!(writeSelectionToPasteboard:types:), std::mem::transmute::<_, Imp>(write), format!("{b}@:@@")),
+            (sel!(readSelectionFromPasteboard:), std::mem::transmute::<_, Imp>(read), format!("{b}@:@")),
+        ]
+    };
+    for (sel, imp, types) in methods {
+        let types = CString::new(types).map_err(|e| e.to_string())?;
+        // SAFETY: adds a method the class has none of; the class lives forever.
+        let added = unsafe { objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, sel, imp, types.as_ptr()) };
+        if !added.as_bool() {
+            return Err(format!("The view class {} already answers {}.", class.name().to_string_lossy(), sel.name().to_string_lossy()));
+        }
+    }
+    Ok(())
+}
+
+static ONCE: Once = Once::new();
+
+/// Services' types (iTermApplicationDelegate.m) and the fn key monitor.
+fn once(mtm: MainThreadMarker) {
+    ONCE.call_once(|| {
+        // SAFETY: constants the framework defines.
+        let (file, string) = unsafe { (NSPasteboardTypeFileURL, NSPasteboardTypeString) };
+        NSApplication::sharedApplication(mtm).registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[string]), &NSArray::from_slice(&[file, string]));
+        let state = RefCell::new(FnKey::default());
+        let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit hands the monitor a live event.
+            let ev = unsafe { event.as_ref() };
+            let held = state.borrow_mut().flags_changed(ev.keyCode(), ev.modifierFlags().bits() as u64);
+            if held != macinput::fn_held() {
+                macinput::set_fn_held(held);
+                tell(0, MacInput::FnChanged);
+            }
+            event.as_ptr()
+        });
+        // SAFETY: the block returns the event; the monitor lives as long as the app.
+        let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, &handler) };
+        std::mem::forget(monitor);
+    });
+}
+
+/// A terminal view: it offers Services and hears the trackpad's gestures.
+pub fn install(view: isize, sink: Sink) -> Result<(), String> {
+    let Some(mtm) = MainThreadMarker::new() else { return Err("Gestures can only be set up on the main thread.".to_string()) };
+    if view == 0 {
+        return Err("There is no view for gestures.".to_string());
+    }
+    // SAFETY: the app passes the live NSView of its window.
+    let obj: &AnyObject = unsafe { &*(view as *const AnyObject) };
+    let Some(ns_view) = obj.downcast_ref::<NSView>() else { return Err("The window handle is not an NSView.".to_string()) };
+    *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    add_methods(obj.class())?;
+    ns_view.setAllowedTouchTypes(NSTouchTypeMask::Indirect);
+    VIEWS.with_borrow_mut(|v| v.insert(view as usize));
+    once(mtm);
+    Ok(())
+}
+
+pub fn haptic() {
+    let performer = NSHapticFeedbackManager::defaultPerformer();
+    performer.performFeedbackPattern_performanceTime(NSHapticFeedbackPattern::Generic, NSHapticFeedbackPerformanceTime::Now);
+}
+
+#[repr(C)]
+struct CGEvent {
+    _private: [u8; 0],
+}
+
+// SAFETY: the encoding of a CGEventRef.
+unsafe impl RefEncode for CGEvent {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
+}
+
+/// The keyboard type of the key event being handled (kCGKeyboardEventKeyboardType).
+pub fn keyboard_type() -> Option<i64> {
+    let mtm = MainThreadMarker::new()?;
+    keyboard_type_of(&*NSApplication::sharedApplication(mtm).currentEvent()?)
+}
+
+fn keyboard_type_of(event: &NSEvent) -> Option<i64> {
+    // SAFETY: -[NSEvent CGEvent] gives a CGEventRef that lives with the event.
+    let cg: *const CGEvent = unsafe { msg_send![event, CGEvent] };
+    // SAFETY: a live CGEventRef.
+    (!cg.is_null()).then(|| unsafe { CGEventGetIntegerValueField(cg.cast(), 10) })
+}
+
+/// Whether macOS is set to look up on a force click.
+pub fn system_force_click() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str("com.apple.trackpad.forceClick"))
+}
+
+/// macOS's three-finger tap choice (2 is look up).
+pub fn system_three_finger_tap() -> i64 {
+    NSUserDefaults::standardUserDefaults().integerForKey(&NSString::from_str("com.apple.trackpad.threeFingerTapGesture")) as i64
+}
+
+/// The dictionary's popover for `word`, its baseline at (x, y) in the view's points from the top left.
+pub fn show_definition(view: isize, word: &str, x: f64, y: f64) {
+    if !VIEWS.with_borrow(|v| v.contains(&(view as usize))) {
+        return;
+    }
+    // SAFETY: a registered view is alive (`forget` runs when its window goes).
+    let obj: &AnyObject = unsafe { &*(view as *const AnyObject) };
+    let text: Retained<NSAttributedString> = NSAttributedString::initWithString(NSAttributedString::alloc(), &NSString::from_str(word));
+    // SAFETY: NSView's showDefinitionForAttributedString:atPoint:.
+    let _: () = unsafe { msg_send![obj, showDefinitionForAttributedString: &*text, atPoint: NSPoint::new(x, y)] };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::runtime::ClassBuilder;
+    use objc2_app_kit::{NSEventModifierFlags, NSEventType};
+
+    /// The runtime takes every method, once, on a view class that has none of them (winit's).
+    #[test]
+    fn three_finger_and_services_methods_join_a_view_class() {
+        let class = ClassBuilder::new(c"TermurionInputExtrasTestView", NSView::class()).expect("a new name").register();
+        add_methods(class).unwrap();
+        add_methods(class).unwrap();
+        for sel in [sel!(swipeWithEvent:), sel!(touchesEndedWithEvent:), sel!(validRequestorForSendType:returnType:), sel!(writeSelectionToPasteboard:types:), sel!(readSelectionFromPasteboard:)] {
+            assert!(class.instance_method(sel).is_some(), "{sel:?}");
+        }
+    }
+
+    /// The CGEvent read matches AppKit's own type (a debug build checks it on every send).
+    #[test]
+    fn esc_feedback_reads_the_keyboard_type() {
+        let none = NSString::from_str("");
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::new(0.0, 0.0), NSEventModifierFlags::empty(), 0.0, 0, None, &none, &none, false, 53,
+        )
+        .expect("a key event");
+        assert!(keyboard_type_of(&event).is_some());
+    }
+}

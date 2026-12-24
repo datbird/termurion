@@ -46,9 +46,10 @@ pub fn live_mods() -> Option<winit::keyboard::ModifiersState> {
     None
 }
 
-/// Double-tap hotkeys work only on Windows, whose keyboard hook watches them (macOS and Linux
-/// refuse them as not available yet).
-pub const DOUBLE_TAPS_WORK: bool = cfg!(windows);
+
+/// Windows' keyboard hook watches double taps and lists no result for them; macOS and X11
+/// answer each tap (`unix::global_keys`).
+pub const DOUBLE_TAPS_HOOKED: bool = cfg!(windows);
 
 /// Windows Terminal's habits beside iTerm2's chords (F11 full screen, Ctrl+V paste). Off on macOS,
 /// where Ctrl+V is literal-next in a shell and Cmd is the shortcut key.

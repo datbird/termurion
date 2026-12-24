@@ -125,10 +125,25 @@ pub fn parse_key(k: &str) -> Option<(u8, u8, Mods)> {
     Some((button, clicks, m))
 }
 
+/// "Gesture,<name>,<mods>,", iTerm2's key for a trackpad gesture.
+pub fn gesture_key(gesture: &str, m: Mods) -> String {
+    format!("Gesture,{gesture},{},", mod_chars(m))
+}
+
+/// The gesture and modifiers of a gesture key.
+pub fn parse_gesture(k: &str) -> Option<(&str, Mods)> {
+    let mut parts = k.strip_prefix("Gesture,")?.split(',');
+    let gesture = parts.next()?;
+    let mods = parts.next().unwrap_or("");
+    Some((gesture, Mods { cmd: mods.contains('c'), alt: mods.contains('o'), shift: mods.contains('s'), ctrl: mods.contains('^') }))
+}
+
 /// "Right button, double click, Win+Shift": how a key reads in the bindings table.
 pub fn key_label(k: &str) -> String {
-    if let Some(g) = k.strip_prefix("Gesture,") {
-        return g.split(',').next().unwrap_or(g).to_string();
+    if let Some((g, m)) = parse_gesture(k) {
+        let name = crate::macinput::GESTURES.iter().find(|x| x.0 == g).map_or(g, |x| x.1);
+        let mods = crate::keystroke::modifiers_label(crate::keystroke::from_mods(m));
+        return if mods.is_empty() { name.to_string() } else { format!("{name}, {mods}") };
     }
     let Some((button, clicks, m)) = parse_key(k) else { return k.to_string() };
     let button = match button {
@@ -355,7 +370,7 @@ mod tests {
         assert_eq!(key_label("Button,1,1,,"), "Right button, single click");
         assert_eq!(key_label("Button,0,2,cs,"), crate::platform::by_cmd("Left button, double click, Ctrl+Shift+Alt", "Left button, double click, \u{21e7}\u{2318}"));
         assert_eq!(key_label("Button,4,1,,"), "Button #5, single click");
-        assert_eq!(key_label("Gesture,ThreeFingerSwipeUp,,"), "ThreeFingerSwipeUp");
+        assert_eq!(key_label("Gesture,ThreeFingerSwipeUp,,"), "Three-finger Swipe Up");
     }
 
     #[test]

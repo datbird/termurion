@@ -310,9 +310,9 @@ A table of global keystroke to action bindings (add/remove rows, each with a key
 | When set, the Open Quickly window can be opened even when another app is active | n/a (explanatory text tied to the Open Quickly hotkey) | Describes that the Open Quickly hotkey works system-wide, not just while iTerm2 is frontmost. | have | Milestone 9k: the Settings > Keys > Hotkey help line, with the accidental-shortcut confirmation question. |
 | Hotkey Window | n/a (per-profile flag surfaced here as a shortcut link) | Jumps to the profile editor's Keys tab to configure which profile is the hotkey window and its dropdown behavior. | have | Milestone 7e: the Create a Dedicated Hotkey Window... row. |
 | Remap modifiers globally | RemapModifiersGlobally | Applies the Keys > Remap Modifiers mapping system-wide (via an event tap) instead of only while iTerm2 is frontmost. | have | Milestone 13u: on (the default, iTerm2's) the hook remaps while Termurion is in front, as before; off, nothing is injected and Termurion reads the keys it receives with the remapped modifiers, so Windows' own shortcuts (Alt+Tab) see the physical keys. Flipping it releases any remapped key still held. |
-| Haptic feedback for Esc | EnableHapticFeedbackForEsc | Triggers a trackpad haptic tap when pressing Esc, as tactile confirmation. | n/a | macOS trackpad haptics; no Windows equivalent hardware. |
-| Sound for Esc | EnableSoundForEsc | Plays a sound when Esc is pressed, as audible confirmation. | n/a | macOS Esc accessibility feedback (a sound); Windows screen readers and Narrator give their own feedback. |
-| Visual indicator for Esc | VisualIndicatorForEsc | Flashes a visual indicator on screen when Esc is pressed. | n/a | macOS Esc accessibility feedback (a flash); Windows has no equivalent. |
+| Haptic feedback for Esc | EnableHapticFeedbackForEsc | Triggers a trackpad haptic tap when pressing Esc, as tactile confirmation. | have | macOS only, Touch Bar keyboards, as iTerm2. |
+| Sound for Esc | EnableSoundForEsc | Plays a sound when Esc is pressed, as audible confirmation. | have | macOS only, Touch Bar keyboards; the system alert sound stands in for the key click. |
+| Visual indicator for Esc | VisualIndicatorForEsc | Flashes a visual indicator on screen when Esc is pressed. | have | macOS only, Touch Bar keyboards: the cursor changes shape for a moment. |
 
 
 ### Remap Modifiers
@@ -325,7 +325,7 @@ A table of global keystroke to action bindings (add/remove rows, each with a key
 | Remap right option key to | RightOption | Reassigns what the physical Right Option/Alt key sends. | have | Option is Alt and Command is Win. Works while a Termurion window is in front, as in iTerm2. |
 | Remap left command key to | LeftCommand | Reassigns what the physical Left Command/Win key sends. | have | Option is Alt and Command is Win. Works while a Termurion window is in front, as in iTerm2. |
 | Remap right command key to | RightCommand | Reassigns what the physical Right Command/Win key sends. | have | Option is Alt and Command is Win. Works while a Termurion window is in front, as in iTerm2. |
-| Remap fn key to | FunctionKey | Reassigns what the physical Function (fn) key sends. | n/a | Windows cannot see the fn key. |
+| Remap fn key to | FunctionKey | Reassigns what the physical Function (fn) key sends. | partial | macOS only: in-app remap and the profile fn key bucky bit. fn with arrows keeps macOS's Page Up and Home translation when remapped. |
 | Remap modifiers globally (checkbox shown again here) | RemapModifiersGlobally | Same setting as on the Hotkey tab; applies the remapping system-wide via an event tap. | have | Milestone 13u: same key and behavior as the Keys tab row. |
 | Reset to Defaults | n/a (button) | Resets all seven modifier remapping popups back to their shipped defaults. | have |  |
 
@@ -447,7 +447,7 @@ Every action selectable for a row in the Key Bindings table (also used by per-pr
 | Ctrl-Click reported to apps, does not open menu | PassOnControlClick | Sends a Control-click straight to the running program (e.g. for mouse reporting) instead of opening iTerm2's context menu. | have |  |
 | Right click reported to apps, does not open menu | ReportRightClick | Sends a right-click straight to the running program instead of opening iTerm2's context menu. | have |  |
 | Option-Click moves cursor | OptionClickMovesCursor | Lets Option-click reposition the cursor on the current line, for apps that support cursor-repositioning reports. | have | Option is Alt. |
-| Three-finger tap emulates middle click | ThreeFingerEmulates | Maps a three-finger trackpad tap to a middle-click (paste). | n/a | macOS trackpad gesture; Windows keeps three-finger gestures for itself. |
+| Three-finger tap emulates middle click | ThreeFingerEmulates | Maps a three-finger trackpad tap to a middle-click (paste). | have | macOS only. |
 | Focus follows mouse | FocusFollowsMouse | Moves keyboard focus to whichever pane/window the mouse is over, without clicking. | have | Milestone 13j and 1.1.16 Task 23: Termurion windows become key under the pointer while Termurion is active (iTerm2's non-steal path); StealKeyFocus and AggressiveFocusFollowsMouse extend it (see Advanced > Mouse). Never acts from a title bar, status bar or any overlay. |
 | Focus follows mouse even to subviews | FFM Including Subviews | Extends focus-follows-mouse onto pane subviews (find bar, composer) and back onto the terminal. | partial | 1.1.16 Task 23: subview targets here are find bar and composer only (session note, chat, Clippings, and status-bar search are not pane subviews). Upstream freeze/rebaseline after a layout change under a resting pointer is not ported. |
 | Focus window after right or middle click | FocusOnRightOrMiddleClick | Also focuses the window on a right- or middle-click, not just a left-click. | have | Milestone 13x2: in a browser page too, for every non-left button, before a bound press's action runs (iTerm2's rightMouseDown and otherMouseDown). |
@@ -500,12 +500,12 @@ Gesture types (trackpad), in addition to the button+click-count+modifier combos 
 
 | Setting (UI name) | Key | What it does | Termurion status | Windows note |
 |---|---|---|---|---|
-| Three-finger tap | kThreeFingerClickGesture | A three-finger trackpad tap. | n/a | macOS trackpad gesture; Windows keeps three-finger gestures and has no Force Touch, so nothing can be bound. |
-| Three-finger swipe right | kThreeFingerSwipeRight | A three-finger trackpad swipe to the right; default action Next Tab. | n/a | macOS trackpad gesture; Windows keeps three-finger gestures and has no Force Touch, so nothing can be bound. |
-| Three-finger swipe left | kThreeFingerSwipeLeft | A three-finger trackpad swipe to the left; default action Previous Tab. | n/a | macOS trackpad gesture; Windows keeps three-finger gestures and has no Force Touch, so nothing can be bound. |
-| Three-finger swipe up | kThreeFingerSwipeUp | A three-finger trackpad swipe upward; default action Next Window. | n/a | macOS trackpad gesture; Windows keeps three-finger gestures and has no Force Touch, so nothing can be bound. |
-| Three-finger swipe down | kThreeFingerSwipeDown | A three-finger trackpad swipe downward; default action Previous Window. | n/a | macOS trackpad gesture; Windows keeps three-finger gestures and has no Force Touch, so nothing can be bound. |
-| Force Touch click | kForceTouchSingleClick | A pressure-sensitive Force Touch click on supported trackpads. | n/a | macOS trackpad gesture; Windows keeps three-finger gestures and has no Force Touch, so nothing can be bound. |
+| Three-finger tap | kThreeFingerClickGesture | A three-finger trackpad tap. | have | macOS only. |
+| Three-finger swipe right | kThreeFingerSwipeRight | A three-finger trackpad swipe to the right; default action Next Tab. | have | macOS only. |
+| Three-finger swipe left | kThreeFingerSwipeLeft | A three-finger trackpad swipe to the left; default action Previous Tab. | have | macOS only. |
+| Three-finger swipe up | kThreeFingerSwipeUp | A three-finger trackpad swipe upward; default action Next Window. | have | macOS only. |
+| Three-finger swipe down | kThreeFingerSwipeDown | A three-finger trackpad swipe downward; default action Previous Window. | have | macOS only. |
+| Force Touch click | kForceTouchSingleClick | A pressure-sensitive Force Touch click on supported trackpads. | have | macOS only; with no binding the system force click choice gives Quick Look or look up. |
 
 | Button + click-count + modifier binding | n/a (e.g. "Button,1,1,," plist key format) | The general binding shape: mouse button number, click count (1-3), and an optional modifier mask, each mapped to one action above. | have |  |
 
@@ -712,12 +712,12 @@ The Advanced tab is a single long searchable list of hundreds of individually na
 | PreventSleepOnBatteryToo | PreventSleepOnBatteryToo (bool, default NO) | Prevent system idle sleep on battery too, for profiles with “Prevent sleep” enabled? By default the “Prevent sleep” profile setting only prevents idle sleep while connected to power. | have | Milestone 13p: Advanced > General; Prevent Sleep also holds on battery. |
 | IdleTimeSeconds | IdleTimeSeconds (float, default 2) | Time in seconds before a session is considered idle. | have | Milestone 13p: Advanced > General; read once per session into the idle indicator, the processing test and the frame cadence. |
 | FindDelaySeconds | FindDelaySeconds (float, default 1) | Time to wait before performing Find action on 1- or 2- character queries. | have | Milestone 13s: Settings > Advanced > General; queries of one or two characters wait this long, clamped 0 to 10. |
-| maximumBytesToProvideToServices | maximumBytesToProvideToServices (int, default 100000) | Maximum number of bytes of selection to provide to Services. | n/a | macOS Services and Quick Look dictionary lookup; no Windows equivalent. |
+| maximumBytesToProvideToServices | maximumBytesToProvideToServices (int, default 100000) | Maximum number of bytes of selection to provide to Services. | have | macOS only. |
 | maximumBytesToProvideToPythonAPI | MaximumBytesToProvideToPythonAPI (int, default 100) | Maximum number of bytes of selection to provide to Python API. | have | Milestone 11c: caps the `selection` variable's character count given to script calls and to the API's GetVariable for a session (Termurion counts Unicode scalar values, iTerm2 counts UTF-16 units); `selectionLength` still reports the full count; a negative value caps nothing. |
 | useOpenDirectory | useOpenDirectory (bool, default YES) | Use Open Directory to determine the user shell. | n/a | macOS Open Directory user database; on Windows the shell comes from the profile's command or the default shell. |
 | disableDECRQCRA | disableDECRQCRA (bool, default YES) | Disable DECRQCRA? This control sequence allows an app running in the terminal to read its contents. | have | Milestone 13o and 1.1.16 Task 1: Settings > Advanced > General (key `DisableDECRQCRA`, migrating legacy `NoSyncDisableDECRQCRA`, default on). DECRQCRA answers only at emulation level 400 or more, on a trusted screen, with the key off; unset asks "An app tried to read screen contents with DECRQCRA. Enable this feature?" once and the answer is kept even when it equals the default. A burst answers at most 64 per output batch. |
 | disablePotentiallyInsecureEscapeSequences | DisablePotentiallyInsecureEscapeSequences (bool, default NO) | Disable potentially insecure escape sequences. | have |  |
-| performDictionaryLookupOnQuickLook | performDictionaryLookupOnQuickLook (bool, default YES) | Perform dictionary lookups on force press. | n/a | macOS Services and Quick Look dictionary lookup; no Windows equivalent. |
+| performDictionaryLookupOnQuickLook | performDictionaryLookupOnQuickLook (bool, default YES) | Perform dictionary lookups on force press. | have | macOS only. |
 | WebUserAgent | WebUserAgent (string, default @"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15") | User agent for web views. | have | Milestone 13x (Advanced > General): an empty value is WebView2's own user agent with " Termurion" appended; a value is used as written (control characters removed, 512 characters). |
 | JiggleTTYSizeOnClearBuffer | JiggleTTYSizeOnClearBuffer (bool, default NO) | Redraw the screen after the Clear Buffer menu item is selected. | have | Milestone 13p: Advanced > General; Clear Buffer briefly resizes the pty by one column and back so the shell redraws. |
 | SaveScrollBufferWhenClearing | SaveScrollBufferWhenClearing (bool, default YES) | Save scroll buffer when clearing screen. | have | Milestone 13o: Settings > Advanced > General; ED 0 from the home cell of the alternate screen (and ED 2 there) scrolls the screen into history first; the main screen never does. |

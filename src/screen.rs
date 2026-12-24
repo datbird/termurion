@@ -251,6 +251,8 @@ pub struct Screen {
     /// It travels with the screen (a Zoom or Filter view swaps both), so a view never reads
     /// another screen's window.
     pub sel: crate::seltext::State,
+    /// The esc key's visual indicator is showing.
+    pub esc_flash: bool,
     parser: Processor,
     events: Receiver<Event>,
     pub palette: Palette,
@@ -1020,6 +1022,7 @@ impl Screen {
             term_name: "xterm-256color".to_string(),
             saw_location_code: false,
             tick_gen: 0,
+            esc_flash: false,
             region_cache: None,
             offscreen_cache: None,
             keys: KeyState::new(look.csi_u),

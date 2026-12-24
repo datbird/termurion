@@ -3238,7 +3238,7 @@ section = "Hotkey Window"
 label = "Activate hotkey with modifier alone"
 type = "bool"
 default = false
-help = "Lets a bare modifier tap, instead of a full combo, toggle the hotkey window."
+help = "Lets a double tap of a modifier key, instead of a full combo, toggle the hotkey window. On macOS this needs Input Monitoring to work in other apps. Not available on Wayland."
 light_dark = false
 macos_only = false
 

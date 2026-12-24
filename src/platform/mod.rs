@@ -53,6 +53,7 @@ pub mod log_store;
 pub mod input;
 pub mod key_record;
 pub mod keys;
+pub mod mac_input;
 pub mod locale;
 pub mod mdns;
 pub mod user_auth;
@@ -328,7 +329,7 @@ mod tests {
     #[test]
     fn every_unsupported_text_has_its_own_verb() {
         let want = [
-            "Bell sound is", "Browser is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is", "Open With is",
+            "Bell sound is", "Browser is", "Double-tap hotkeys are", "Services are", "Trackpad gestures are", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is", "Open With is",
             "Finding the process on a connection is",
             "Finding the process on a port is",
             "Notifications are", "Password manager is", "Printing is",

@@ -3436,6 +3436,11 @@ impl Pane {
     }
 
     /// What the pane shows, locked while the result lives.
+    /// The shared screen, for a reader that outlives this borrow.
+    pub fn screen_cell(&self) -> crate::screen_cell::ScreenCell {
+        self.cell.clone()
+    }
+
     pub fn screen(&self) -> ScreenRef<'_> {
         ScreenRef::shown(self.cell.lock())
     }

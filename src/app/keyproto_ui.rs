@@ -22,6 +22,7 @@ impl App {
         } else {
             (self.phys_mods, self.phys_sides)
         };
+        let (mods, sides) = crate::macinput::fn_remap(self.globals.int("FunctionKey"), crate::macinput::fn_held(), mods, sides);
         self.mods = mods;
         self.sides = sides;
         if mods.alt {

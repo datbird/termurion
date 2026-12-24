@@ -341,6 +341,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     // A surface mode change: fixed words and the headroom and SDR scale numbers.
     ("app/hdr_ui.rs", 1),
     ("app/hotkey_ui.rs", 3),
+    // A gesture setup failure (`private`).
+    ("app/macinput_app.rs", 1),
     // The menu bar and menu command texts are Termurion's own fixed strings, a selector `name(..)` and window counts.
     ("app/menu.rs", 4),
     ("app/mod.rs", 10),
@@ -385,6 +387,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/linux/notify.rs", 1),
     ("platform/linux/quarantine.rs", 2),
     ("platform/linux/tray.rs", 5),
+    // What the OS has not (fixed words).
+    ("platform/mac_input.rs", 1),
     ("platform/macos/blur.rs", 1),
     ("platform/macos/browser/adblock.rs", 1),
     ("platform/macos/browser/store.rs", 2),

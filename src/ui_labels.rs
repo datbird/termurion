@@ -69,6 +69,11 @@ const OVERRIDES: &[(&str, &str, &str, &str)] = &[
 /// Rows with no label to hold, in groups: (scope, keys, why). A group is a reason, not a favor.
 const EXEMPT: &[(&str, &[&str], &str)] = &[
     (
+        "global",
+        &["HapticFeedbackForEsc", "SoundForEsc", "VisualIndicatorForEsc"],
+        "iTerm2 draws them in iTermKeyMapping.xib's Touch Bar Mitigations panel, which the label table does not read; the labels are that xib's",
+    ),
+    (
         "profile",
         &["Custom Icon Path", "Working Directory", "Custom Directory", "AWDS Window Option", "AWDS Window Directory", "AWDS Tab Option", "AWDS Tab Directory", "AWDS Pane Option", "AWDS Pane Directory"],
         "iTerm2 draws these as radio buttons and a text field inside a box or sheet that has no label of their own (the titles are the radios'); the radio titles are held by schema_choices_are_iterm2s",
@@ -279,7 +284,7 @@ const CHOICES_EXEMPT: &[(&str, &str, &str)] = &[
     ("global", "RightOption", "iTerm2 puts a key glyph before each key's name; Termurion names the Windows key"),
     ("global", "LeftCommand", "iTerm2 puts a key glyph before each key's name; Termurion names the Windows key"),
     ("global", "RightCommand", "iTerm2 puts a key glyph before each key's name; Termurion names the Windows key"),
-    ("global", "FunctionKey", "iTerm2 puts the fn glyph before the name; Windows has no fn key"),
+    ("global", "FunctionKey", "iTerm2 puts a key glyph before each key's name; Termurion names the Windows key"),
     ("global", "API Authentication Method", "iTerm2 asks for macOS Automation permission; Termurion's methods are the cookie and all apps (the Python API rulings)"),
 ];
 

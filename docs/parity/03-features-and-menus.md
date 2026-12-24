@@ -18,7 +18,7 @@ Sources used: `~/gitrepos/iterm2-ref/sources/MainMenu/Base.lproj/MainMenu.xib` f
 | iTerm2 > Capture GPU Frame | Ctrl+Opt+Cmd+G | Captures a single Metal GPU frame for renderer debugging. | have in debug builds only, milestone 13w: iTerm2's release builds remove it, so Termurion's release build has no item and leaves the chord to Windows (R5) |
 | iTerm2 > Check Settings Control Truncation | no shortcut | Debug tool that scans the Preferences UI for truncated control text. | n/a, milestone 13w: iTerm2 builds it only for development and Termurion's Settings wrap (R5) |
 | iTerm2 > Preferences... | Cmd+, | Opens the Preferences/Settings window. | have |
-| iTerm2 > Services | no shortcut | macOS system Services submenu, populated dynamically by the OS. | n/a, macOS system Services submenu; Windows has no Services. |
+| iTerm2 > Services | no shortcut | macOS system Services submenu, populated dynamically by the OS. | have (macOS): the submenu, and Services that send the selection or type text into the session; Windows has no Services. |
 | iTerm2 > Hide iTerm2 | Cmd+H | Hides the application. | have |
 | iTerm2 > Hide Others | Opt+Cmd+H | Hides all other applications. | n/a, macOS hides other applications; Windows has no such command. |
 | iTerm2 > Show All | no shortcut | Unhides all hidden applications. | n/a, macOS unhides applications; Windows has no such command. |
