@@ -2461,10 +2461,13 @@ pub struct App {
     prefs_startup: Vec<scripts_alerts::Ask>,
     prefs_reveal: bool,
     prefs_gpu: Option<crate::gpu_shared::GpuShared>,
-    /// The second wgpu instance for see-through windows, made on first need (app-wide).
+    /// The see-through handles, made on first need (app-wide): a second instance on Windows.
     alpha_gpu: Option<AlphaGpu>,
-    /// No DX12 adapter answered: every window draws opaque (a banner says so once).
+    /// No window can be see-through (no DX12 adapter; on Linux no compositor or no premultiplied surface):
+    /// every window draws opaque (a banner says so once).
     transparency_unavailable: bool,
+    /// `transparency_unavailable` only because no compositing manager ran: looked at again later.
+    alpha_waits_compositor: bool,
     /// Windows whose surface kind no longer fits their profiles, recreated on the next pass.
     alpha_pending: Vec<WindowId>,
     /// The unavailable banner was shown.
@@ -3736,6 +3739,7 @@ pub fn run() {
         gpu_recovery: gpu_pick::Recovery::new(gpu_pick::api_order(crate::platform::IS_WINDOWS, cfg!(target_os = "macos"), std::env::var(gpu_pick::FORCE_ENV).ok().as_deref()).len()),
         alpha_gpu: None,
         transparency_unavailable: false,
+        alpha_waits_compositor: false,
         alpha_pending: Vec::new(),
         transparency_banner: false,
         frame_alpha: false,
@@ -8909,6 +8913,10 @@ impl App {
         // A mode change reconfigures the surface once; this frame draws with it.
         let transparent = self.frame_alpha;
         let alpha_changed = self.sync_surface_alpha(transparent);
+        // An effect chain keeps alpha only on a see-through surface: it follows the change this frame.
+        if alpha_changed {
+            self.fx_sync();
+        }
         // Tab switches, focus, restore from minimized: the backdrop follows what this frame shows.
         if !will_reuse {
             self.sync_blur();
@@ -10876,6 +10884,10 @@ impl App {
         let win_view = self.view();
         if f {
             crate::platform::browser::note_foreground_window(win_view);
+            // Coming back to Termurion is when a compositor that started meanwhile is noticed.
+            if self.alpha_waits_compositor {
+                self.check_alpha_surfaces();
+            }
         } else if win_view.is_some() && win_view == crate::platform::browser::foreground_root() {
             crate::platform::browser::note_foreground_window(None);
         }

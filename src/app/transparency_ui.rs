@@ -11,8 +11,8 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 #[cfg(not(target_os = "macos"))]
 /// A window made for alpha: its surface, device and queue come from the second instance (`alpha`); the
 /// primary handles ride along for everything that opens from this window (egui windows, new opaque windows).
-fn init_gpu_alpha(window: Arc<Window>, primary: &Gpu, alpha: &AlphaGpu) -> Result<Gpu, String> {
-    let shared = crate::gpu_window::GpuHandles::of(&primary.shared())?;
+fn init_gpu_alpha(window: Arc<Window>, primary: &crate::gpu_shared::GpuShared, alpha: &AlphaGpu) -> Result<Gpu, String> {
+    let shared = crate::gpu_window::GpuHandles::of(primary)?;
     let win = crate::gpu_window::WgpuWindow::open_new(window.clone(), alpha, &shared, true, &super::first_font(), FONT_PX * window.scale_factor() as f32)?;
     Ok(Gpu {
         win,
@@ -28,6 +28,11 @@ fn init_gpu_alpha(window: Arc<Window>, primary: &Gpu, alpha: &AlphaGpu) -> Resul
         window,
     })
 }
+
+/// The first window can be made for alpha before any primary device exists: on Linux the see-through
+/// handles are the primary ones, made from that window. Windows needs the DX12 instance beside a primary,
+/// and macOS switches the open window anyway.
+const FIRST_WINDOW_ALPHA: bool = !crate::platform::IS_WINDOWS && !cfg!(target_os = "macos");
 
 /// The profiles a window opens with, as (Transparency, Blur), for `transparency::wants_alpha_surface`.
 fn facts_of(profile: &crate::profile::Profile) -> (f64, bool) {
@@ -149,7 +154,7 @@ impl App {
     }
 
     /// The one banner that says no window here can be see-through.
-    fn tell_no_transparency(&mut self) {
+    pub(super) fn tell_no_transparency(&mut self) {
         if self.transparency_banner {
             return;
         }
@@ -179,18 +184,44 @@ impl App {
     /// The see-through handles, made on first use against `window`'s surface (a window made for alpha).
     /// None, with `transparency_unavailable` set, when this machine cannot draw one (no DX12 adapter; on
     /// Linux no compositing manager or no premultiplied surface).
-    pub(super) fn alpha_gpu(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Option<&AlphaGpu> {
+    pub(super) fn alpha_gpu_on(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>, primary: &crate::gpu_shared::GpuShared) -> Option<&AlphaGpu> {
         if self.alpha_gpu.is_none() && !self.transparency_unavailable {
-            let primary = self.gpu.as_ref()?.shared();
-            match make_alpha_gpu(&event_loop.owned_display_handle(), window, &primary) {
+            match make_alpha_gpu(&event_loop.owned_display_handle(), window, primary) {
                 Ok(a) => self.alpha_gpu = Some(a),
-                Err(e) => {
-                    eprintln!("transparency unavailable: {e}");
-                    self.transparency_unavailable = true;
-                }
+                Err(e) => self.transparency_refused(&e),
             }
         }
         self.alpha_gpu.as_ref()
+    }
+
+    /// No window here can be see-through now, for `why`. Only a missing compositing manager is looked at
+    /// again (`retry_transparency`); a surface without premultiplied alpha stays refused.
+    pub(super) fn transparency_refused(&mut self, why: &str) {
+        eprintln!("transparency unavailable: {why}");
+        self.transparency_unavailable = true;
+        self.alpha_waits_compositor = transparency::refusal_passes(why);
+        // The log takes only fixed text: the two Linux reasons are told apart, anything else is named.
+        let reason = [transparency::NO_COMPOSITOR, transparency::NO_PREMULTIPLIED].into_iter().find(|r| *r == why).unwrap_or("the see-through device could not be made");
+        crate::rlog!("transparency unavailable: {}", reason);
+    }
+
+    /// After a refusal that can pass: once a compositing manager runs, transparency is tried again (the
+    /// banner goes, windows that stayed opaque may be made again). True when it was.
+    pub(super) fn retry_transparency(&mut self) -> bool {
+        let waiting = self.transparency_unavailable && self.alpha_waits_compositor;
+        if !transparency::retry_alpha(self.transparency_unavailable, self.alpha_waits_compositor, waiting && crate::platform::display::compositor_alpha()) {
+            return false;
+        }
+        crate::rlog!("transparency: a compositing manager runs now, trying again");
+        self.transparency_unavailable = false;
+        self.alpha_waits_compositor = false;
+        self.transparency_banner = false;
+        self.banners.clear("transparency");
+        self.win_alpha_failed = false;
+        for (_, s) in self.windows.parked_mut() {
+            s.win_alpha_failed = false;
+        }
+        true
     }
 
     /// Shows the one banner when a pane wants transparency and this machine cannot draw it.
@@ -240,8 +271,10 @@ impl App {
     }
 
     /// The surface kind a window about to open should have.
+    /// On Linux the first window is made for alpha from the start (its ARGB visual is chosen at creation),
+    /// so it never shows opaque and is then made again.
     pub(super) fn surface_kind_for(&self, first: &NewWindow) -> SurfaceKind {
-        if !self.transparency_unavailable && self.gpu.is_some() && transparency::wants_alpha_surface(&self.new_window_facts(first)) { SurfaceKind::Alpha } else { SurfaceKind::Opaque }
+        transparency::alpha_kind(self.transparency_unavailable, self.gpu.is_some(), FIRST_WINDOW_ALPHA, &self.new_window_facts(first))
     }
 
     /// A `Gpu` for a new window of `kind`: alpha windows on the see-through handles, everything else exactly as
@@ -250,9 +283,14 @@ impl App {
         // Every terminal window allows the IME, one that is recreated for alpha too.
         window.set_ime_allowed(true);
         if kind == SurfaceKind::Alpha {
-            let alpha = self.alpha_gpu(event_loop, &window).cloned().ok_or_else(crate::platform::display::transparency_unavailable_text)?;
-            let primary = self.gpu.as_ref().ok_or("no window to take the primary device from")?;
-            return init_gpu_alpha(window, primary, &alpha);
+            let primary = match self.gpu.as_ref() {
+                Some(g) => g.shared(),
+                // The first window (Linux only, `FIRST_WINDOW_ALPHA`): its own device is the primary one.
+                // The opaque surface made on it goes before the see-through one is made.
+                None => init_gpu(window.clone(), event_loop, power::chosen_preference(self.globals.bool("preferIntegratedGPU")))?.shared(),
+            };
+            let alpha = self.alpha_gpu_on(event_loop, &window, &primary).cloned().ok_or_else(crate::platform::display::transparency_unavailable_text)?;
+            return init_gpu_alpha(window, &primary, &alpha);
         }
         match self.gpu.as_ref() {
             Some(g) => init_gpu_shared(window, g),
@@ -263,6 +301,7 @@ impl App {
     /// Marks every window whose surface kind no longer fits the profiles it shows (after a profile edit, a
     /// new tab or split, an arrangement restore or a hotkey window opening); `alpha_recreate_tick` rebuilds them.
     pub(super) fn check_alpha_surfaces(&mut self) {
+        self.retry_transparency();
         if self.transparency_unavailable {
             return;
         }
@@ -337,13 +376,14 @@ impl App {
         }
         let floating_hotkey = self.hotkey.as_ref().is_some_and(|h| h.shown) && self.hotkey.as_ref().and_then(|h| self.store.get(&h.guid)).is_some_and(|p| crate::hotkey::Prefs::from_profile(p).floats);
         let old_hwnd = menu::hwnd_of(&old);
-        let placed = old_hwnd.and_then(placement_of).unwrap_or_else(|| transparency::placed(1, 0, [0; 4], (0, 0)));
+        let placement = old_hwnd.and_then(placement_of);
+        let has_placement = placement.is_some();
+        // Unix has no placement: the live state is carried, the window keeps its live frame.
+        let placed = placement.unwrap_or_else(|| transparency::live_placed(old.is_minimized().unwrap_or(false), old.is_maximized()));
         let carried = transparency::carry(old.fullscreen().is_some(), self.win_style == crate::frames::ACCESSORY, floating_hotkey, old.is_visible() != Some(false), self.focused, &placed);
-        // A manager owned by the old window would be destroyed with it: close it, so it can open again.
-        self.close_pwm();
         // A minimized or maximized window's rectangle is the iconic or screen-filling one: its normal
         // frame (from the placement) is what the new window takes, and the state is applied after.
-        let restore_frame = placed.minimized || placed.maximized;
+        let restore_frame = transparency::restores_frame(has_placement, &placed);
         let [pl, pt, pr, pb] = placed.frame;
         let position = if restore_frame { Some(PhysicalPosition::new(pl, pt)) } else { old.outer_position().ok() };
         let size: PhysicalSize<u32> = if restore_frame { PhysicalSize::new((pr - pl).max(1) as u32, (pb - pt).max(1) as u32) } else { old.inner_size() };
@@ -373,6 +413,9 @@ impl App {
         }
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
         let gpu = self.gpu_for(event_loop, window.clone(), SurfaceKind::Alpha)?;
+        // A manager owned by the old window would be destroyed with it: close it, so it can open again.
+        // Only now: a refused see-through window leaves the old one and its manager as they were.
+        self.close_pwm();
         if let Some(p) = position {
             window.set_outer_position(PhysicalPosition::new(p.x, p.y));
         }
@@ -450,7 +493,12 @@ impl App {
             match menu::hwnd_of(&window) {
                 // Minimized shows without activation, over the frame set above.
                 Some(h) if carried.minimized => crate::platform::window::show(h, crate::platform::window::Show::ShowMinimizedNoActivate),
-                _ => window.set_visible(true),
+                h => {
+                    window.set_visible(true);
+                    if transparency::minimize_after_show(h.is_some(), &carried) {
+                        window.set_minimized(true);
+                    }
+                }
             }
         }
         if carried.activate {
@@ -535,8 +583,8 @@ pub(super) fn make_alpha_gpu(display: &winit::event_loop::OwnedDisplayHandle, wi
 
 /// A window made for alpha on Metal: the primary device, allowed to clear its layers' opaque flag.
 #[cfg(target_os = "macos")]
-fn init_gpu_alpha(window: Arc<Window>, primary: &Gpu, _alpha: &AlphaGpu) -> Result<Gpu, String> {
-    let mut g = init_gpu_shared(window, primary)?;
+fn init_gpu_alpha(window: Arc<Window>, primary: &crate::gpu_shared::GpuShared, _alpha: &AlphaGpu) -> Result<Gpu, String> {
+    let mut g = super::windows_ui::init_gpu_from(window, primary)?;
     g.win.allow_alpha_in_place();
     Ok(g)
 }

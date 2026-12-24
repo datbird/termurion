@@ -188,15 +188,38 @@ pub fn pick_alpha_mode(modes: &[wgpu::CompositeAlphaMode], transparent: bool) ->
     }
 }
 
+/// The one refusal that can pass: a compositing manager may start later.
+pub const NO_COMPOSITOR: &str = "no compositing manager runs";
+
+/// A surface that keeps no premultiplied alpha (wgpu's OpenGL, some drivers): it stays refused.
+pub const NO_PREMULTIPLIED: &str = "the surface offers no premultiplied alpha";
+
+/// A refusal worth looking at again (no compositing manager); a surface without premultiplied alpha stays.
+pub fn refusal_passes(why: &str) -> bool {
+    why == NO_COMPOSITOR
+}
+
+/// Transparency, off for a refusal that can pass (`waiting`), is tried again once a compositor composites.
+pub fn retry_alpha(unavailable: bool, waiting: bool, compositing: bool) -> bool {
+    unavailable && waiting && compositing
+}
+
+/// The surface kind for a window about to open: alpha when its profiles want transparency and this
+/// machine can draw it, with a primary device already made, or for the first window where its own
+/// device is the primary one too (`first_can_be_alpha`, Linux).
+pub fn alpha_kind(unavailable: bool, has_primary: bool, first_can_be_alpha: bool, profiles: &[(f64, bool)]) -> SurfaceKind {
+    if !unavailable && (has_primary || first_can_be_alpha) && wants_alpha_surface(profiles) { SurfaceKind::Alpha } else { SurfaceKind::Opaque }
+}
+
 #[cfg(not(target_os = "macos"))]
 /// Why a Linux window cannot draw see-through on the primary instance: no compositing manager, or a
 /// surface without a premultiplied alpha mode (wgpu's OpenGL offers only opaque). The frame is
 /// premultiplied, so a post-multiplied surface does not count. None when it can.
 pub fn alpha_refusal(compositing: bool, modes: &[wgpu::CompositeAlphaMode]) -> Option<&'static str> {
     if !compositing {
-        return Some("no compositing manager runs");
+        return Some(NO_COMPOSITOR);
     }
-    (!modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied)).then_some("the surface offers no premultiplied alpha")
+    (!modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied)).then_some(NO_PREMULTIPLIED)
 }
 
 /// True when a window showing these profiles (Transparency, Blur) needs an alpha surface. Only Transparency
@@ -222,6 +245,24 @@ pub fn needs_recreate(current: SurfaceKind, profiles: &[(f64, bool)]) -> bool {
 /// An opaque window is recreated only when it needs alpha and a try has not already failed for it.
 pub fn recreate_due(current: SurfaceKind, profiles: &[(f64, bool)], failed: bool) -> bool {
     !failed && needs_recreate(current, profiles)
+}
+
+/// A window with no `WINDOWPLACEMENT` (Unix): its live minimized and maximized state. The frame is
+/// unknown, so `restores_frame` never uses it.
+pub fn live_placed(minimized: bool, maximized: bool) -> Placed {
+    Placed { frame: [0; 4], minimized, maximized }
+}
+
+/// The new window takes the old one's normal frame only from a real placement of a minimized or
+/// maximized window; otherwise its live position and size.
+pub fn restores_frame(real_placement: bool, p: &Placed) -> bool {
+    real_placement && (p.minimized || p.maximized)
+}
+
+/// A recreated window that must come back minimized and has no handle to show it minimized with
+/// (Unix) is shown and then minimized.
+pub fn minimize_after_show(has_handle: bool, c: &Carry) -> bool {
+    c.minimized && !has_handle
 }
 
 /// What a recreated window takes over from the one it replaces.
@@ -319,6 +360,52 @@ mod tests {
         assert_eq!(placed(1, 0, [0, 0, 800, 600], (0, 40)).frame, [0, 40, 800, 640]);
         let n = placed(1, 0, [0, 0, 1, 1], (0, 0));
         assert!(!n.minimized && !n.maximized);
+    }
+
+    /// Fix round 1, I1: a Unix window has no `WINDOWPLACEMENT`; its live minimized and maximized state
+    /// is carried, the normal frame is not restored from a placement it never had, and a minimized
+    /// window is shown and then minimized (only Windows shows it minimized through its handle).
+    #[test]
+    fn a_window_without_a_placement_keeps_its_state() {
+        let max = live_placed(false, true);
+        let c = carry(false, false, false, true, true, &max);
+        assert!(c.maximized && !c.minimized && c.show && c.activate);
+        assert!(!restores_frame(false, &max), "no placement, no normal frame to restore");
+        assert!(restores_frame(true, &placed(3, 0, [0, 0, 10, 10], (0, 0))));
+        let min = live_placed(true, false);
+        let c = carry(false, false, false, true, true, &min);
+        assert!(c.minimized && c.show && !c.activate, "comes back minimized and never takes focus");
+        assert!(minimize_after_show(false, &c));
+        assert!(!minimize_after_show(true, &c), "Windows shows it minimized through its handle");
+        assert!(!minimize_after_show(false, &carry(false, false, false, true, true, &max)));
+    }
+
+    /// Fix round 1, M1: only a missing compositing manager can pass; it is looked at again, and only
+    /// then is transparency tried again. A surface without premultiplied alpha stays refused.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_a_missing_compositor_is_tried_again() {
+        use wgpu::CompositeAlphaMode as M;
+        let no_cm = alpha_refusal(false, &[M::PreMultiplied]).unwrap();
+        let no_mode = alpha_refusal(true, &[M::Opaque]).unwrap();
+        assert!(refusal_passes(no_cm));
+        assert!(!refusal_passes(no_mode));
+        assert!(retry_alpha(true, true, true), "unavailable, waiting for a compositor, one is up");
+        assert!(!retry_alpha(true, true, false), "still no compositor");
+        assert!(!retry_alpha(true, false, true), "a permanent refusal is never retried");
+        assert!(!retry_alpha(false, true, true), "nothing to retry");
+    }
+
+    /// Fix round 1, M4: the first window (no primary device yet) is made for alpha from the start where
+    /// its own device is the primary one too (Linux), so it is never shown and then swapped.
+    #[test]
+    fn the_first_window_is_made_for_alpha_where_its_device_can_be() {
+        let want = [(0.3, false)];
+        assert_eq!(alpha_kind(false, false, true, &want), SurfaceKind::Alpha);
+        assert_eq!(alpha_kind(false, false, false, &want), SurfaceKind::Opaque, "Windows and macOS: opaque first, then switched");
+        assert_eq!(alpha_kind(false, true, false, &want), SurfaceKind::Alpha);
+        assert_eq!(alpha_kind(true, true, true, &want), SurfaceKind::Opaque, "transparency is unavailable");
+        assert_eq!(alpha_kind(false, true, true, &[(0.0, true)]), SurfaceKind::Opaque, "blur alone is opaque");
     }
 
     #[test]

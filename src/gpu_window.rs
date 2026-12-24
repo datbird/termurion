@@ -842,11 +842,12 @@ impl WgpuWindow {
 
     fn rebuild(&mut self, shared: &GpuShared, alpha: Option<&GpuShared>) -> Result<(), String> {
         let primary = GpuHandles::of(shared)?;
-        let target = match (self.alpha.is_some(), alpha) {
+        let target = match (rebuilt_alpha(self.alpha.is_some(), alpha.is_some(), crate::platform::IS_WINDOWS)?, alpha) {
             (true, Some(a)) => Some(GpuHandles::of(a)?),
-            (true, None) => return Err("no see-through instance".to_string()),
-            (false, _) => None,
+            _ => None,
         };
+        // A Linux window that loses its see-through handles draws opaque from now on.
+        let goes_opaque = self.alpha.is_some() && target.is_none();
         let on = target.as_ref().unwrap_or(&primary);
         let window = self.window.clone().ok_or("no window")?;
         // Made before the old surface goes: a failure leaves the window as it was.
@@ -856,7 +857,7 @@ impl WgpuWindow {
         // One swap chain per window: the old one goes before the new one is configured.
         drop(self.surface.take());
         let old = &self.config;
-        let alpha_mode = if caps.alpha_modes.contains(&old.alpha_mode) { old.alpha_mode } else { crate::transparency::pick_alpha_mode(&caps.alpha_modes, false) };
+        let alpha_mode = if caps.alpha_modes.contains(&old.alpha_mode) && !goes_opaque { old.alpha_mode } else { crate::transparency::pick_alpha_mode(&caps.alpha_modes, false) };
         let view_formats = if target.is_some() && format.is_srgb() && render_fx_gpu::view_formats_supported(&on.adapter) { vec![format.remove_srgb_suffix()] } else { vec![] };
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST);
         // A new surface starts SDR: the wide state goes, and the display is asked again.
@@ -876,6 +877,18 @@ impl WgpuWindow {
         self.alpha = target;
         self.primary = primary;
         Ok(())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Whether a rebuilt window stays on see-through handles: it `had` them and the recovery made new ones
+/// (`given`). Without them a Linux window is rebuilt opaque on the primary device; a Windows one (no
+/// redirection bitmap) cannot draw opaque, so its rebuild fails.
+fn rebuilt_alpha(had: bool, given: bool, windows: bool) -> Result<bool, String> {
+    match (had, given) {
+        (true, true) => Ok(true),
+        (true, false) if windows => Err("no see-through instance".to_string()),
+        _ => Ok(false),
     }
 }
 
@@ -1357,6 +1370,18 @@ pub(crate) mod tests {
         clock.frame(&mut u, t0, size, None, true);
         clock.frame(&mut u, t0 + Duration::from_millis(ms), size, None, true);
         u
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// Fix round 1, I2: a recovery that has no see-through handles rebuilds a Linux alpha window opaque on
+    /// the primary device; a Windows one (no redirection bitmap) cannot draw opaque and fails as before.
+    #[test]
+    fn a_recovery_without_alpha_rebuilds_linux_windows_opaque() {
+        assert_eq!(rebuilt_alpha(true, true, false), Ok(true));
+        assert_eq!(rebuilt_alpha(true, false, false), Ok(false));
+        assert_eq!(rebuilt_alpha(true, false, true), Err("no see-through instance".to_string()));
+        assert_eq!(rebuilt_alpha(false, true, true), Ok(false));
+        assert_eq!(rebuilt_alpha(false, false, false), Ok(false));
     }
 
     #[cfg(not(target_os = "macos"))]

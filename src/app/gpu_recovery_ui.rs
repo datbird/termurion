@@ -14,6 +14,21 @@ fn rebuild_window_gpu(g: &mut Gpu, primary: &GpuHandles, alpha: Option<&AlphaGpu
     Ok(())
 }
 
+/// The see-through handles a recovery rebuilds with, and why there are none when `make` refused them.
+/// Only Windows fails the attempt then (its see-through windows draw only on the DX12 instance);
+/// elsewhere the windows are rebuilt opaque, so a see-through window never ends a recovery at
+/// "Restart Termurion".
+fn recovery_alpha<T>(needs: bool, windows: bool, make: impl FnOnce() -> Result<T, String>) -> Result<(Option<T>, Option<String>), String> {
+    if !needs {
+        return Ok((None, None));
+    }
+    match make() {
+        Ok(a) => Ok((Some(a), None)),
+        Err(e) if windows => Err(e),
+        Err(e) => Ok((None, Some(e))),
+    }
+}
+
 /// What a window drops once its GPU side was made again.
 fn after_rebuild(g: &mut Gpu) {
     g.fx = None;
@@ -125,12 +140,8 @@ impl App {
         }
         let info = primary.adapter.get_info();
         let needs_alpha = self.gpu.iter().any(|g| g.win.has_alpha()) || self.windows.parked().any(|(_, s)| s.gpu.as_ref().is_some_and(|g| g.win.has_alpha()));
-        let alpha = if needs_alpha {
-            let w = self.gpu.iter().chain(self.windows.parked().filter_map(|(_, s)| s.gpu.as_ref())).find(|g| g.win.has_alpha()).map(|g| g.window.clone()).unwrap_or(probe);
-            Some(transparency_ui::make_alpha_gpu(&display, &w, &primary.shared())?)
-        } else {
-            None
-        };
+        let w = self.gpu.iter().chain(self.windows.parked().filter_map(|(_, s)| s.gpu.as_ref())).find(|g| g.win.has_alpha()).map(|g| g.window.clone()).unwrap_or(probe);
+        let (alpha, refused) = recovery_alpha(needs_alpha, crate::platform::IS_WINDOWS, || transparency_ui::make_alpha_gpu(&display, &w, &primary.shared()))?;
         let mut failure: Option<String> = None;
         let mut each = |slot: &mut Option<Gpu>| {
             if let Some(g) = slot.as_mut()
@@ -149,6 +160,11 @@ impl App {
         // None is made again on first use: on Linux the see-through handles are the primary ones, and
         // keeping the old ones would put the next see-through window on the lost device.
         self.alpha_gpu = alpha;
+        // The see-through windows came back opaque: one banner says why.
+        if let Some(why) = refused {
+            self.transparency_refused(&why);
+            self.tell_no_transparency();
+        }
         Ok(format!("{} ({})", info.name, gpu_pick::why(power::chosen(), &facts, &gpu_pick::Facts::of(&info))))
     }
 
@@ -195,5 +211,23 @@ impl App {
                 g.redraw();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recovery_alpha;
+
+    /// Fix round 1, I2: a see-through window never turns a recoverable loss into "Restart Termurion" off
+    /// Windows: the refusal is kept for the banner and the windows go opaque. On Windows the see-through
+    /// windows cannot draw without the DX12 instance, so the attempt fails as before.
+    #[test]
+    fn a_failing_alpha_gpu_recovers_onto_opaque_windows() {
+        let fail = || -> Result<u8, String> { Err("no compositing manager runs".to_string()) };
+        assert_eq!(recovery_alpha(true, false, fail), Ok((None, Some("no compositing manager runs".to_string()))));
+        assert_eq!(recovery_alpha(true, true, fail), Err("no compositing manager runs".to_string()));
+        assert_eq!(recovery_alpha(true, false, || Ok(7u8)), Ok((Some(7), None)));
+        let untouched = || -> Result<u8, String> { panic!("no see-through window: nothing to make") };
+        assert_eq!(recovery_alpha(false, false, untouched), Ok((None, None)));
     }
 }

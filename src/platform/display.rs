@@ -198,11 +198,19 @@ mod tests {
         }
     }
 
-    /// E4b: Windows (DWM) and macOS (the window server) always composite.
+    /// E4b: Windows (DWM), macOS (the window server) and a Wayland session always composite (X11 is
+    /// `linux::hotkey::tests::a_compositing_manager_is_seen_by_its_selection`).
     #[test]
     fn the_compositor_answer_is_true_where_it_always_composites() {
-        if cfg!(windows) || cfg!(target_os = "macos") {
-            assert!(compositor_alpha());
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use crate::platform::unix::global_keys::{force_session, SessionKind};
+            force_session(Some(SessionKind::Wayland));
+            let wayland = compositor_alpha();
+            force_session(None);
+            assert!(wayland);
         }
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        assert!(compositor_alpha());
     }
 }

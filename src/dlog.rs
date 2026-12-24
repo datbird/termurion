@@ -356,7 +356,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/tab.rs", 1),
     ("app/tmux_ui.rs", 3),
     ("app/tool_web_ui.rs", 2),
-    ("app/transparency_ui.rs", 3),
+    ("app/transparency_ui.rs", 5),
     ("app/triggers_ui.rs", 1),
     ("app/view_source_app.rs", 2),
     ("app/web_popover_app.rs", 4),
