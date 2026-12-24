@@ -1867,17 +1867,10 @@ impl App {
             }
     }
 
-    /// The answer of the open-links ask (`browser::link_answer`): the system, a pane, the
+    /// The answer of the open-links ask (`browser::answer_link`): the system, a pane, the
     /// clipboard, the Open With... list, or nothing.
     pub(super) fn open_link_answered(&mut self, url: &str, style: browser::Style, background: bool, pane: Option<PaneId>, file: bool, index: usize) {
-        use browser::LinkAnswer;
-        match browser::link_answer(index, file) {
-            LinkAnswer::System => self.open_link_system(url, background),
-            LinkAnswer::Pane => self.open_url_in_browser(url, style, pane),
-            LinkAnswer::Copy => self.set_clipboard_text(url.to_string()),
-            LinkAnswer::OpenWith => self.open_with_ask(url),
-            LinkAnswer::Nothing => {}
-        }
+        browser::answer_link(self, url, style, background, pane, file, index)
     }
 
     /// The answer of the upsell: Download (0) opens Microsoft's WebView2 page through `guard_open`,
@@ -2051,6 +2044,21 @@ pub(super) fn save_browser_zoom_to_profile(store: &mut crate::store::Store, guid
     }
     p.set("Browser Zoom", toml::Value::Integer(zoom));
     true
+}
+
+impl browser::LinkHost for App {
+    fn link_system(&mut self, url: &str, background: bool) {
+        self.open_link_system(url, background);
+    }
+    fn link_pane(&mut self, url: &str, style: browser::Style, near: Option<PaneId>) {
+        self.open_url_in_browser(url, style, near);
+    }
+    fn link_copy(&mut self, url: &str) {
+        self.set_clipboard_text(url.to_string());
+    }
+    fn link_open_with(&mut self, url: &str) {
+        self.open_with_ask(url);
+    }
 }
 
 #[cfg(test)]
@@ -2239,7 +2247,7 @@ mod tests {
         assert!(!into.contains("shell_open") && !into.contains("guard_open"));
         // A file ask is never answered by opening in a pane (no route for file:).
         let ans = &p[p.find("pub(super) fn open_link_answered").unwrap()..p.find("pub(super) fn upsell_answered").unwrap()];
-        assert!(ans.contains("LinkAnswer::Pane => self.open_url_in_browser"));
+        assert!(ans.contains("browser::answer_link(self, url, style, background, pane, file, index)"));
         // Download opens Microsoft's page through guard_open only.
         let up = &p[p.find("pub(super) fn upsell_answered").unwrap()..p.find("pub(super) fn open_url_in_browser").unwrap()];
         assert!(up.contains("guard_open(browser::PLUGIN_URL, false)"));
@@ -2252,20 +2260,6 @@ mod tests {
         assert!(!capped.contains("OpenLink") && !capped.contains("BrowserUpsell"));
         assert!(alerts.contains("Then::OpenLink { .. } => Answer::Button(4)") && alerts.contains("Then::BrowserUpsell { .. } => Answer::Button(2)"));
         assert!(alerts.contains("Then::OpenLink { url, style, background, pane, file } => self.open_link_answered(") && alerts.contains("Then::BrowserUpsell { url } => self.upsell_answered(&url, index)"));
-    }
-
-    /// Copy URL only copies: no pane, no system opener. So it works when the link's pane has closed.
-    #[test]
-    fn copy_url_works_after_the_pane_closes() {
-        let src = include_str!("browser_app.rs");
-        let p = &src[..src.find("#[cfg(test)]").unwrap()];
-        let ans = &p[p.find("pub(super) fn open_link_answered").unwrap()..p.find("pub(super) fn upsell_answered").unwrap()];
-        let arm = &ans[ans.find("LinkAnswer::Copy").unwrap()..ans.find("LinkAnswer::OpenWith").unwrap()];
-        assert!(arm.contains("set_clipboard_text(url.to_string())"), "{arm}");
-        assert!(!arm.contains("pane") && !arm.contains("open_"), "{arm}");
-        let with = &ans[ans.find("LinkAnswer::OpenWith").unwrap()..];
-        let with = &with[..with.find('\n').unwrap()];
-        assert!(!with.contains("pane"), "{with}");
     }
 
     /// Shift+Win-click splits before the plain Win-click opens, and both Advanced rows exist.

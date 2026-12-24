@@ -115,6 +115,9 @@ pub struct Spec {
     pub labels: Vec<String>,
     pub cancel: Option<usize>,
     pub never_remember: Vec<usize>,
+    /// A link shown under the text. It is kept out of `text`, so Suppressed Alerts never saves it
+    /// (it may hold a token).
+    pub link: Option<String>,
 }
 
 impl Spec {
@@ -122,6 +125,14 @@ impl Spec {
     /// nor a do-not-remember one (`shouldRememberAction:`, `iTermWarning.m:517-524`).
     pub fn rememberable(&self, i: usize) -> bool {
         i < self.labels.len() && self.cancel != Some(i) && !self.never_remember.contains(&i)
+    }
+
+    /// The text shown: with the link under it, when there is one.
+    pub fn shown_text(&self) -> String {
+        match &self.link {
+            Some(link) => format!("{}\n\n{link}", self.text),
+            None => self.text.clone(),
+        }
     }
 
     /// The heading shown: its own, else `DEFAULT_HEADING` (`iTermWarning.m:328-331`).
@@ -377,7 +388,7 @@ impl Catalog {
         };
         let entry = Entry {
             id: id.to_string(),
-            title: crate::browser::catalog_text(id, &spec.text).to_string(),
+            title: spec.text.clone(),
             heading: (!spec.heading.is_empty()).then(|| spec.heading.clone()),
             label: label.to_string(),
             last: now,
@@ -592,6 +603,7 @@ mod tests {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             cancel,
             never_remember: vec![],
+            link: None,
         }
     }
 

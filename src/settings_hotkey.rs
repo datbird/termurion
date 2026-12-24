@@ -134,6 +134,7 @@ pub fn create_warning_spec(names: &[String]) -> crate::warnings::Spec {
         labels: labels.iter().map(|l| l.to_string()).collect(),
         cancel: labels.iter().position(|l| *l == crate::api_auth::CANCEL),
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

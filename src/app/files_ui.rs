@@ -115,6 +115,7 @@ fn yes_no_spec(id: &str, heading: &str, text: String, labels: [&str; 2]) -> crat
         labels: labels.map(str::to_string).to_vec(),
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

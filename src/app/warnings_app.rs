@@ -42,7 +42,8 @@ pub(super) fn record_answer(spec: &Spec, index: usize, store: &dyn Store, catalo
 pub(super) fn open_warning(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, spec: &Spec, remembered: Option<&str>, underline: bool) -> Result<ConfirmWindow, String> {
     let labels: Vec<&str> = spec.labels.iter().map(String::as_str).collect();
     let heading = spec.shown_heading();
-    let text = remembered.map_or_else(|| spec.text.clone(), |saved| warnings::remembered_text(&spec.text, saved));
+    let shown = spec.shown_text();
+    let text = remembered.map_or_else(|| shown.clone(), |saved| warnings::remembered_text(&shown, saved));
     ConfirmWindow::actions(event_loop, gpu, heading, &text, &labels, warnings::checkbox_label(spec), &warnings::shortcuts_with(&spec.labels, warnings::has_text_field(spec)), underline, remembered.is_some())
 }
 
@@ -276,6 +277,7 @@ mod tests {
             labels: vec!["OK".into(), "Cancel".into()],
             cancel: Some(1),
             never_remember: vec![],
+            link: None,
         };
         let mut s = MapStore::default();
         let mut catalog = Catalog::default();

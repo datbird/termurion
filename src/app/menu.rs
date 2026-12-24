@@ -2389,6 +2389,7 @@ pub(super) fn restart_spec() -> crate::warnings::Spec {
         labels: vec![OK.to_string(), CANCEL.to_string()],
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

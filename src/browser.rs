@@ -1515,29 +1515,15 @@ const LINK_SHOWN: usize = 80;
 /// The warning for "open this link in Termurion?" (`WS:384-410`), with the link under the text
 /// and the Copy URL and Open With... buttons (TWEAKS 11), which are never remembered.
 pub fn open_link_spec(file: bool, url: &str) -> crate::warnings::Spec {
-    let base = open_link_text(file);
     crate::warnings::Spec {
         id: Some(if file { OPEN_FILE_LINKS_ID } else { OPEN_LINKS_ID }.to_string()),
         kind: crate::warnings::Kind::Permanent,
         heading: OPEN_HEADING.to_string(),
-        text: format!("{base}\n\n{}", shown_link(url)),
+        text: if file { OPEN_FILE_TEXT } else { OPEN_WEB_TEXT }.to_string(),
         labels: [if file { USE_DEFAULT_APP } else { USE_DEFAULT_BROWSER }, OPEN_IN_TERMURION, COPY_URL, OPEN_WITH, crate::api_auth::CANCEL].map(str::to_string).to_vec(),
         cancel: Some(4),
         never_remember: vec![2, 3],
-    }
-}
-
-fn open_link_text(file: bool) -> &'static str {
-    if file { OPEN_FILE_TEXT } else { OPEN_WEB_TEXT }
-}
-
-/// The text Suppressed Alerts keeps for a warning: the open-link questions drop their link, which
-/// may hold a token and is not kept in the settings.
-pub fn catalog_text<'a>(id: &str, text: &'a str) -> &'a str {
-    match id {
-        OPEN_LINKS_ID => open_link_text(false),
-        OPEN_FILE_LINKS_ID => open_link_text(true),
-        _ => text,
+        link: Some(shown_link(url)),
     }
 }
 
@@ -1582,6 +1568,26 @@ pub fn link_answer(index: usize, file: bool) -> LinkAnswer {
     }
 }
 
+/// What the answers of the open-link question act on. Only the pane answer is told the pane:
+/// Copy URL and Open With... work after it has closed.
+pub trait LinkHost {
+    fn link_system(&mut self, url: &str, background: bool);
+    fn link_pane(&mut self, url: &str, style: Style, near: Option<crate::layout::PaneId>);
+    fn link_copy(&mut self, url: &str);
+    fn link_open_with(&mut self, url: &str);
+}
+
+/// Does what button `index` of the question says.
+pub fn answer_link(host: &mut impl LinkHost, url: &str, style: Style, background: bool, pane: Option<crate::layout::PaneId>, file: bool, index: usize) {
+    match link_answer(index, file) {
+        LinkAnswer::System => host.link_system(url, background),
+        LinkAnswer::Pane => host.link_pane(url, style, pane),
+        LinkAnswer::Copy => host.link_copy(url),
+        LinkAnswer::OpenWith => host.link_open_with(url),
+        LinkAnswer::Nothing => {}
+    }
+}
+
 /// The runtime upsell (`GW:136-160`): only Use System Browser is remembered (remembering Download
 /// would ask again for ever; Cancel is never remembered).
 pub fn upsell_spec() -> crate::warnings::Spec {
@@ -1593,6 +1599,7 @@ pub fn upsell_spec() -> crate::warnings::Spec {
         labels: vec![DOWNLOAD.to_string(), USE_SYSTEM_BROWSER.to_string(), crate::api_auth::CANCEL.to_string()],
         cancel: Some(2),
         never_remember: vec![0],
+        link: None,
     }
 }
 
@@ -2658,12 +2665,12 @@ mod tests {
         assert_eq!(remembered, vec![1], "only Use System Browser is remembered (`GW:136-160`)");
         let o = open_link_spec(false, "https://a.test/x");
         assert_eq!((o.id.as_deref(), o.kind, o.heading.as_str()), (Some("NoSyncOpenLinksInApp"), crate::warnings::Kind::Permanent, "Open in Termurion?"));
-        assert!(o.text.starts_with(OPEN_WEB_TEXT));
+        assert_eq!((o.text.as_str(), o.link.as_deref()), (OPEN_WEB_TEXT, Some("https://a.test/x")));
         assert_eq!(o.labels, vec!["Use Default Browser", "Open in Termurion", "Copy URL", "Open With...", "Cancel"]);
         assert_eq!(o.cancel, Some(4));
         let f = open_link_spec(true, "file:///a.pdf");
         assert_eq!(f.id.as_deref(), Some("NoSyncOpenLinksInAppForFileURL"));
-        assert!(f.text.starts_with(OPEN_FILE_TEXT));
+        assert_eq!(f.text, OPEN_FILE_TEXT);
         assert_eq!(f.labels, vec!["Use Default App", "Open in Termurion", "Copy URL", "Open With...", "Cancel"]);
     }
 
@@ -2671,21 +2678,21 @@ mod tests {
     fn open_link_text_shows_the_link() {
         for file in [false, true] {
             let url = "https://a.test/x?y=1";
-            let t = open_link_spec(file, url).text;
+            let t = open_link_spec(file, url).shown_text();
             assert!(t.ends_with(&format!("\n\n{url}")), "{t}");
         }
         // Past 80 characters the middle goes: the start and the end stay.
         let long = format!("https://a.test/start/{}/the-end", "x".repeat(200));
-        let t = open_link_spec(false, &long).text;
+        let t = open_link_spec(false, &long).shown_text();
         let shown = t.rsplit('\n').next().unwrap();
         assert_eq!(shown.chars().count(), 80, "{shown}");
         assert!(shown.starts_with("https://a.test/start/") && shown.ends_with("/the-end") && shown.contains('\u{2026}'), "{shown}");
         // A long host is never cut: the part that says whose it is stays.
         let host = format!("https://www.paypal.com.{}.evil.test/{}", "a".repeat(60), "p".repeat(90));
-        let t = open_link_spec(false, &host).text;
+        let t = open_link_spec(false, &host).shown_text();
         assert!(t.contains(".evil.test/"), "{t}");
         // A non-ASCII host shows as punycode.
-        assert!(open_link_spec(false, "https://\u{430}pple.test/").text.contains("xn--"));
+        assert!(open_link_spec(false, "https://\u{430}pple.test/").shown_text().contains("xn--"));
     }
 
     #[test]
@@ -2697,6 +2704,40 @@ mod tests {
         assert_eq!(link_answer(2, true), LinkAnswer::Copy);
         assert_eq!(link_answer(3, false), LinkAnswer::OpenWith);
         assert_eq!(link_answer(4, false), LinkAnswer::Nothing);
+    }
+
+    /// Records what an answer did; no pane of it is alive.
+    #[derive(Default)]
+    struct Did(Vec<String>);
+
+    impl LinkHost for Did {
+        fn link_system(&mut self, url: &str, _background: bool) {
+            self.0.push(format!("system {url}"));
+        }
+        fn link_pane(&mut self, url: &str, _style: Style, _near: Option<crate::layout::PaneId>) {
+            self.0.push(format!("pane {url}"));
+        }
+        fn link_copy(&mut self, url: &str) {
+            self.0.push(format!("copy {url}"));
+        }
+        fn link_open_with(&mut self, url: &str) {
+            self.0.push(format!("open with {url}"));
+        }
+    }
+
+    #[test]
+    fn copy_url_works_after_the_pane_closes() {
+        let gone = Some(7);
+        for (file, index, want) in [(false, 2, "copy u"), (true, 2, "copy u"), (false, 3, "open with u"), (false, 0, "system u"), (false, 1, "pane u")] {
+            let mut did = Did::default();
+            answer_link(&mut did, "u", Style::Tab, false, gone, file, index);
+            assert_eq!(did.0, [want], "{file} {index}");
+        }
+        for (file, index) in [(true, 1), (false, 4), (false, 5)] {
+            let mut did = Did::default();
+            answer_link(&mut did, "u", Style::Tab, false, gone, file, index);
+            assert!(did.0.is_empty(), "{file} {index}: {:?}", did.0);
+        }
     }
 
     #[test]

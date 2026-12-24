@@ -6,7 +6,8 @@ use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetVal
 use crate::browser_list::{Browser, Launch};
 use crate::platform::Unsupported;
 
-const CLIENTS: &str = r"Software\Clients\StartMenuInternet";
+/// The native list and the one 32-bit programs register in.
+const CLIENTS: [&str; 2] = [r"Software\Clients\StartMenuInternet", r"Software\WOW6432Node\Clients\StartMenuInternet"];
 const MAX_CLIENTS: u32 = 200;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -27,9 +28,9 @@ fn default_value(root: HKEY, key: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// The names of the registered clients under `root`.
-fn clients(root: HKEY) -> Vec<String> {
-    let path = wide(CLIENTS);
+/// The names of the registered clients under `root`'s `path`.
+fn clients(root: HKEY, path: &str) -> Vec<String> {
+    let path = wide(path);
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: a key opened here, enumerated into a buffer of the stated length, and closed here.
     unsafe {
@@ -53,11 +54,13 @@ fn clients(root: HKEY) -> Vec<String> {
 pub fn installed() -> Result<Vec<Browser>, Unsupported> {
     let mut out = Vec::new();
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        for client in clients(root) {
-            let key = format!(r"{CLIENTS}\{client}");
-            let Some(argv) = default_value(root, &format!(r"{key}\shell\open\command")).and_then(|c| crate::browser_list::windows_command(&c)) else { continue };
-            let name = default_value(root, &key).filter(|n| !n.trim().is_empty()).unwrap_or(client);
-            out.push(Browser { name, launch: Launch::Command(argv) });
+        for list in CLIENTS {
+            for client in clients(root, list) {
+                let key = format!(r"{list}\{client}");
+                let Some(argv) = default_value(root, &format!(r"{key}\shell\open\command")).and_then(|c| crate::browser_list::windows_command(&c)) else { continue };
+                let name = default_value(root, &key).filter(|n| !n.trim().is_empty()).unwrap_or(client);
+                out.push(Browser { name, launch: Launch::Command(argv) });
+            }
         }
     }
     Ok(out)
@@ -83,6 +86,12 @@ pub fn open_with(b: &Browser, url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_with_reads_the_32_bit_clients_too() {
+        assert!(CLIENTS.contains(&r"Software\WOW6432Node\Clients\StartMenuInternet"));
+        assert!(CLIENTS.contains(&r"Software\Clients\StartMenuInternet"));
+    }
 
     /// Every Windows has Edge registered.
     #[test]

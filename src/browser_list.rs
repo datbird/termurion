@@ -1,7 +1,7 @@
 //! The browsers "Open With..." offers (TWEAKS 11): what each OS lists, read into one shape.
 //! Pure; finding and starting them is `platform::browsers`.
 
-use crate::platform::Unsupported;
+use std::sync::mpsc::Receiver;
 
 /// Where the link goes in a `Launch::Command`: a NUL, which no real argument can hold.
 pub const URL_SLOT: &str = "\0";
@@ -55,11 +55,37 @@ pub fn browser_url(url: &str) -> Option<String> {
     crate::browser::web_link(url).filter(|clean| clean == url).and_then(|clean| crate::semantic::shell_url(&clean))
 }
 
+/// Whether what `b` starts is still there: the app bundle, or the program when it is named by a
+/// path (a bare name is looked up on the PATH when it starts).
+pub fn present(b: &Browser) -> bool {
+    let at = |path: &str, is: fn(&crate::localfs::Stat) -> bool| crate::localfs::judge(path).is_some_and(|p| crate::localfs::stat(&p).is_ok_and(|s| is(&s)));
+    match &b.launch {
+        Launch::App(path) => at(path, |s| s.is_dir),
+        Launch::Command(argv) => argv.first().is_some_and(|program| !program.contains(['/', '\\']) || at(program, |s| s.is_file)),
+    }
+}
+
+/// The list to show: what is still there, one a launch target.
+pub fn available(mut found: Vec<Browser>) -> Vec<Browser> {
+    found.retain(present);
+    dedupe(found)
+}
+
+/// Runs `work` on its own thread; `wake` is called once the answer can be received.
+pub fn in_background<T: Send + 'static>(wake: impl FnOnce() + Send + 'static, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        wake();
+    });
+    rx
+}
+
 /// Starts the picked browser: only with a link `browser_url` passes, and only when that very
-/// browser is still installed. The error is the banner's text.
-pub fn open_picked(b: &Browser, url: &str, installed: Result<Vec<Browser>, Unsupported>, launch: impl FnOnce(&Browser, &str) -> Result<(), String>) -> Result<(), String> {
+/// browser is still there. The error is the banner's text.
+pub fn open_picked(b: &Browser, url: &str, present: impl FnOnce(&Browser) -> bool, launch: impl FnOnce(&Browser, &str) -> Result<(), String>) -> Result<(), String> {
     let url = browser_url(url).ok_or("Termurion does not open this link.")?;
-    if !installed?.contains(b) {
+    if !present(b) {
         return Err(format!("Could not open the link: {} is not installed any more.", b.name));
     }
     launch(b, &url).map_err(|e| format!("Could not open the link with {}: {e}", b.name))
@@ -89,12 +115,13 @@ fn unescape(value: &str) -> String {
     out
 }
 
-/// An `Exec` line as program and arguments (the Desktop Entry Specification's quoting and field
-/// codes). None for an unclosed quote, a link code inside quotes (a shell would read it) or no
-/// program.
-fn exec_argv(exec: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut slot = false;
+/// An `Exec` line as program and arguments, by the Desktop Entry Specification's quoting and field
+/// codes. None for an invalid line: an unclosed quote, a code in quotes, an unknown code, `%F`,
+/// `%U` or `%i` inside another argument, no program, or only a file code (`%f`, `%F`) where the
+/// link would go. A second link code adds nothing: the link goes once.
+fn exec_argv(exec: &str, name: &str, icon: Option<&str>) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let (mut slot, mut file_code) = (false, false);
     let mut chars = exec.chars().peekable();
     loop {
         while chars.next_if(|c| c.is_whitespace()).is_some() {}
@@ -109,16 +136,42 @@ fn exec_argv(exec: &str) -> Option<Vec<String>> {
                     kept = true;
                 }
                 '\\' if quoted => arg.push(chars.next()?),
-                '%' => match chars.next()? {
-                    '%' => arg.push('%'),
-                    'u' | 'U' | 'f' | 'F' if !quoted => {
-                        arg.push_str(URL_SLOT);
-                        slot = true;
+                '%' => {
+                    let code = chars.next()?;
+                    if code == '%' {
+                        arg.push('%');
+                        continue;
                     }
-                    'u' | 'U' | 'f' | 'F' => return None,
-                    // %i, %c, %k and the retired codes add nothing.
-                    _ => {}
-                },
+                    if quoted {
+                        return None;
+                    }
+                    let alone = arg.is_empty() && !kept && chars.peek().is_none_or(|c| c.is_whitespace());
+                    match code {
+                        'u' | 'U' | 'f' | 'F' => {
+                            if matches!(code, 'U' | 'F') && !alone {
+                                return None;
+                            }
+                            if matches!(code, 'f' | 'F') {
+                                file_code = true;
+                            } else if !slot {
+                                arg.push_str(URL_SLOT);
+                                slot = true;
+                            }
+                        }
+                        'i' => {
+                            if !alone {
+                                return None;
+                            }
+                            if let Some(icon) = icon.filter(|i| !i.is_empty()) {
+                                out.extend(["--icon".to_string(), icon.to_string()]);
+                            }
+                        }
+                        'c' => arg.push_str(name),
+                        // The entry's own path is not known here, and the rest are retired.
+                        'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
+                        _ => return None,
+                    }
+                }
                 c => arg.push(c),
             }
         }
@@ -129,7 +182,7 @@ fn exec_argv(exec: &str) -> Option<Vec<String>> {
             out.push(arg);
         }
     }
-    if out.first().is_none_or(|program| program.is_empty() || program.contains(URL_SLOT)) {
+    if out.first().is_none_or(|program| program.is_empty() || program.contains(URL_SLOT)) || (file_code && !slot) {
         return None;
     }
     if !slot {
@@ -138,8 +191,13 @@ fn exec_argv(exec: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The browser a `.desktop` file describes, or None when it is not a shown https handler.
-pub fn desktop_entry(text: &str) -> Option<Browser> {
+/// The browser a `.desktop` file describes, or None when it is not a shown https handler or its
+/// `TryExec` program does not run (`runs`).
+pub fn desktop_entry(text: &str, runs: &dyn Fn(&str) -> bool) -> Option<Browser> {
+    // A NUL is the link's place in the arguments: no entry may bring its own.
+    if text.contains(URL_SLOT) {
+        return None;
+    }
     let mut in_entry = false;
     let mut keys = std::collections::HashMap::new();
     for line in text.lines().map(str::trim) {
@@ -154,8 +212,12 @@ pub fn desktop_entry(text: &str) -> Option<Browser> {
     if !is("Type", "Application") || !handles || is("Hidden", "true") || is("NoDisplay", "true") {
         return None;
     }
+    if keys.get("TryExec").is_some_and(|program| !runs(&unescape(program))) {
+        return None;
+    }
     let name = unescape(keys.get("Name")?);
-    let argv = exec_argv(&unescape(keys.get("Exec")?))?;
+    let icon = keys.get("Icon").map(|i| unescape(i));
+    let argv = exec_argv(&unescape(keys.get("Exec")?), &name, icon.as_deref())?;
     Some(Browser { name, launch: Launch::Command(argv) })
 }
 
@@ -212,6 +274,19 @@ pub fn windows_command(line: &str) -> Option<Vec<String>> {
             }
         }
     }
+    // "All the arguments" and the second to ninth stand for nothing here: they go.
+    let others = ["%*", "%2", "%3", "%4", "%5", "%6", "%7", "%8", "%9"];
+    let mut args = out.split_off(1);
+    args.retain_mut(|a| {
+        if !others.iter().any(|code| a.contains(code)) {
+            return true;
+        }
+        for code in others {
+            *a = a.replace(code, "");
+        }
+        !a.is_empty()
+    });
+    out.append(&mut args);
     let mut slot = false;
     for a in out.iter_mut().skip(1) {
         for code in ["%1", "%L", "%l"] {
@@ -253,11 +328,11 @@ mod tests {
     fn open_with_goes_through_web_link() {
         let b = exe("Firefox", "/usr/bin/firefox");
         for bad in ["https://u:p@a.test/", "https://a.test/\nx", "https://a.test/\u{202e}x", "javascript:alert(1)", "file:///a.html", "-new-window", ""] {
-            let got = open_picked(&b, bad, Ok(vec![b.clone()]), |_, _| panic!("{bad:?} reached a browser"));
+            let got = open_picked(&b, bad, |_| true, |_, _| panic!("{bad:?} reached a browser"));
             assert!(got.is_err(), "{bad:?}");
         }
         let mut sent = String::new();
-        open_picked(&b, "https://a.test/x?q=1&r=\"2\"", Ok(vec![b.clone()]), |_, u| {
+        open_picked(&b, "https://a.test/x?q=1&r=\"2\"", |_| true, |_, u| {
             sent = u.to_string();
             Ok(())
         })
@@ -268,26 +343,54 @@ mod tests {
     #[test]
     fn open_with_a_missing_browser_reports_it() {
         let gone = exe("Zen", "/usr/bin/zen");
-        let other = exe("Firefox", "/usr/bin/firefox");
-        let got = open_picked(&gone, "https://a.test/", Ok(vec![other]), |_, _| panic!("another browser was started"));
+        let got = open_picked(&gone, "https://a.test/", |_| false, |_, _| panic!("a gone browser was started"));
         assert_eq!(got.unwrap_err(), "Could not open the link: Zen is not installed any more.");
-        let got = open_picked(&gone, "https://a.test/", Ok(vec![gone.clone()]), |_, _| Err("No such file".into()));
+        let got = open_picked(&gone, "https://a.test/", |_| true, |_, _| Err("No such file".into()));
         assert_eq!(got.unwrap_err(), "Could not open the link with Zen: No such file");
-        let none = crate::platform::Unsupported { feature: "Open With", plural: false };
-        let got = open_picked(&gone, "https://a.test/", Err(none.clone()), |_, _| panic!("no platform, no start"));
-        assert_eq!(got.unwrap_err(), none.to_string());
+    }
+
+    #[test]
+    fn open_with_lists_only_what_is_still_there() {
+        let dir = crate::test_tmp::TempDir::new("present");
+        let app = dir.file("Here.app");
+        std::fs::create_dir(&app).unwrap();
+        let program = dir.file("browser.bin");
+        std::fs::write(&program, "x").unwrap();
+        let bundle = |name: &str, p: &std::path::Path| Browser { name: name.into(), launch: Launch::App(p.to_str().unwrap().into()) };
+        let command = |name: &str, p: &std::path::Path| exe(name, p.to_str().unwrap());
+        let found = vec![
+            bundle("Here", &app),
+            bundle("Deleted", &dir.file("Gone.app")),
+            bundle("NotABundle", &program),
+            command("Program", &program),
+            command("NoProgram", &dir.file("nothing")),
+            // A bare name is looked up on the PATH when it starts.
+            exe("Bare", "flatpak"),
+        ];
+        let got: Vec<String> = available(found).into_iter().map(|b| b.name).collect();
+        assert_eq!(got, ["Bare", "Here", "Program"]);
+    }
+
+    #[test]
+    fn open_with_works_off_the_callers_thread() {
+        let (woke, waited) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        let got = in_background(move || woke.send(()).unwrap(), move || std::thread::current().id() != caller);
+        waited.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        // The answer is there by the time the loop is woken.
+        assert_eq!(got.try_recv(), Ok(true));
     }
 
     #[test]
     fn open_with_reads_desktop_entries() {
         let entry = "[Desktop Entry]\nType=Application\nName=Fire Fox\nName[de]=Feuerfuchs\nExec=\"/opt/fire fox/ff\" --new-tab %u --name=%c %% %i\nMimeType=text/html;x-scheme-handler/https;\n[Desktop Action w]\nName=Window\nExec=other\n";
-        let b = desktop_entry(entry).unwrap();
+        let b = desktop_entry(entry, &|_| true).unwrap();
         assert_eq!(b.name, "Fire Fox");
-        assert_eq!(b.launch, Launch::Command(["/opt/fire fox/ff", "--new-tab", URL_SLOT, "--name=", "%"].map(String::from).to_vec()));
+        assert_eq!(b.launch, Launch::Command(["/opt/fire fox/ff", "--new-tab", URL_SLOT, "--name=Fire Fox", "%"].map(String::from).to_vec()));
         assert_eq!(fill(&["ff".into(), format!("--url={URL_SLOT}")], "https://a.test/"), ["ff", "--url=https://a.test/"]);
         // No field code: the link is added.
         let plain = "[Desktop Entry]\nType=Application\nName=P\nExec=p\nMimeType=x-scheme-handler/https\n";
-        assert_eq!(desktop_entry(plain).unwrap().launch, Launch::Command(vec!["p".into(), URL_SLOT.into()]));
+        assert_eq!(desktop_entry(plain, &|_| true).unwrap().launch, Launch::Command(vec!["p".into(), URL_SLOT.into()]));
         for bad in [
             plain.replace("x-scheme-handler/https", "text/html"),
             plain.replace("Type=Application", "Type=Link"),
@@ -298,8 +401,37 @@ mod tests {
             plain.replace("Exec=p", "Exec=p \"unclosed"),
             plain.replace("Exec=p", "Exec=%u"),
         ] {
-            assert_eq!(desktop_entry(&bad), None, "{bad}");
+            assert_eq!(desktop_entry(&bad, &|_| true), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn open_with_follows_the_desktop_field_codes() {
+        let entry = |exec: &str, extra: &str| desktop_entry(&format!("[Desktop Entry]\nType=Application\nName=N\nExec={exec}\nMimeType=x-scheme-handler/https;\n{extra}"), &|p| p == "there");
+        let argv = |exec: &str, extra: &str| match entry(exec, extra).map(|b| b.launch) {
+            Some(Launch::Command(a)) => Some(a.join("|").replace(URL_SLOT, "URL")),
+            _ => None,
+        };
+        // %i is two arguments when there is an icon, none without; %c is the name, %k unknown.
+        assert_eq!(argv("p %i %u", "Icon=pic\n").as_deref(), Some("p|--icon|pic|URL"));
+        assert_eq!(argv("p %i %k %d %m %U", "").as_deref(), Some("p|URL"));
+        assert_eq!(argv("p --class=%c %u", "").as_deref(), Some("p|--class=N|URL"));
+        // The link goes once.
+        assert_eq!(argv("p %u --again %U %u", "").as_deref(), Some("p|URL|--again"));
+        // Unknown codes, a list code or %i inside another argument, a file-only program, a code
+        // in quotes and a NUL make the entry invalid.
+        for bad in ["p %x %u", "p --a=%U", "p --a=%F %u", "p x%i %u", "p %f", "p %F", "p \"%c\" %u", "p %u %", "p a\u{0}b"] {
+            assert_eq!(argv(bad, ""), None, "{bad:?}");
+        }
+        assert_eq!(argv("p %u", "TryExec=there\n").as_deref(), Some("p|URL"));
+        assert_eq!(argv("p %u", "TryExec=gone\n"), None);
+    }
+
+    #[test]
+    fn open_with_drops_the_other_windows_codes() {
+        let c = |s: &str| windows_command(s).unwrap();
+        assert_eq!(c(r#"C:\x\b.exe %* -- "%1" %2 %9"#), [r"C:\x\b.exe", "--", URL_SLOT]);
+        assert_eq!(c(r#""C:\x\b.exe" --rest=%*"#), [r"C:\x\b.exe", "--rest=", URL_SLOT]);
     }
 
     #[test]

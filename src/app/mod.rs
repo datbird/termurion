@@ -2066,7 +2066,7 @@ pub struct App {
     /// The alerts (iTerm2's warnings shown as windows) waiting to show, and the one showing.
     scripts_alerts: VecDeque<scripts_alerts::Ask>,
     /// "Open With..." asked for or showing.
-    open_with: Option<open_with_app::OpenWith>,
+    open_with: open_with_app::State,
     /// A terminal window has presented a frame; the questions raised at launch wait for it.
     terminal_presented: bool,
     /// Open site-permission questions and the tick's requests (app-wide, 13x6).
@@ -3531,7 +3531,7 @@ pub fn run() {
         backend_probes: Vec::new(),
         uv_installed: crate::script_runtime::uv_exe(&script_runtime_ui::uv_dir()).is_file(),
         scripts_alerts: VecDeque::new(),
-        open_with: None,
+        open_with: Default::default(),
         terminal_presented: false,
         perm_asks: Default::default(),
         web_note: Default::default(),

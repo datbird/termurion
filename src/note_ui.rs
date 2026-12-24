@@ -51,6 +51,7 @@ pub fn remove_spec() -> crate::warnings::Spec {
         labels: vec![OK.to_string(), CANCEL.to_string()],
         cancel: Some(1),
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

@@ -87,6 +87,7 @@ pub(super) fn reset_spec() -> crate::warnings::Spec {
         labels: vec![OK.to_string(), REVEAL_PREFERENCE.to_string()],
         cancel: None,
         never_remember: vec![1],
+        link: None,
     }
 }
 

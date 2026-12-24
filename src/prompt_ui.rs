@@ -813,10 +813,10 @@ mod tests {
         let shortcuts = crate::warnings::shortcuts(&actions);
         let ctx = egui::Context::default();
         // Inside the panel of the 480 point window, at the height a window that is not fitted opens at.
-        let height = window_height(&spec.text) as f32 - 16.0;
+        let height = window_height(&spec.shown_text()) as f32 - 16.0;
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(464.0, height))), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            confirm_body(ui, ConfirmBody { text: &spec.text, suppress: &mut suppress, checkbox: true, checkbox_label: ConfirmWindow::SUPPRESS, ok: &ok, cancel: &cancel, enter_cancels: false, actions: &actions, shortcuts: &shortcuts, underline: false, forget: false, close: &close, gated: None, read: &mut read, spaces: &mut spaces, guard: None, guard_armed: true });
+            confirm_body(ui, ConfirmBody { text: &spec.shown_text(), suppress: &mut suppress, checkbox: true, checkbox_label: ConfirmWindow::SUPPRESS, ok: &ok, cancel: &cancel, enter_cancels: false, actions: &actions, shortcuts: &shortcuts, underline: false, forget: false, close: &close, gated: None, read: &mut read, spaces: &mut spaces, guard: None, guard_armed: true });
         });
         out.textures_delta.clear();
         for label in &actions {

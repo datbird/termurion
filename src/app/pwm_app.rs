@@ -2540,6 +2540,7 @@ pub(super) fn adapter_warning_spec(id: &str, text: &str) -> crate::warnings::Spe
         labels: vec![crate::api_auth::OK.to_string()],
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

@@ -199,6 +199,7 @@ pub fn question_spec(q: Question, editing_dark: bool) -> Option<Spec> {
         labels: vec!["Update Both Modes".to_string(), only.to_string()],
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     })
 }
 

@@ -844,6 +844,8 @@ mod tests {
         ("platform/linux/browsers.rs", "open_with", "starts the program of the .desktop entry the person picked, the judged link one argument, no shell"),
         ("platform/macos/browsers.rs", "open_with", "`open -a` with the app the person picked and the judged link as arguments, no shell"),
         ("platform/windows/browsers.rs", "open_with", "starts the registered .exe of the browser the person picked, the judged link one argument, no shell"),
+        ("app/browser_app.rs", "link_system", "the Use Default Browser answer of the ask open_link raised (browser::answer_link, from open_link_answered only)"),
+        ("app/browser_app.rs", "link_pane", "the Open in Termurion answer of the ask open_link raised (browser::answer_link, from open_link_answered only)"),
         ("app/browser_app.rs", "open_link_answered", "the answer to the ask open_link raised for a link it had settled"),
         ("app/browser_app.rs", "upsell_answered", "the answer to the upsell open_link raised; opens the fixed plugin page or the link it settled"),
         ("app/browser_ctx_app.rs", "browser_ctx_picked", "Search with opens a URL built from the person's own selection through browser_page_open (nav_gate first); no other item opens anything"),

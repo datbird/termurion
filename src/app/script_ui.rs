@@ -439,6 +439,7 @@ impl Alert {
             labels: self.buttons().iter().map(|l| l.to_string()).collect(),
             cancel: None,
             never_remember: Vec::new(),
+            link: None,
         })
     }
 }

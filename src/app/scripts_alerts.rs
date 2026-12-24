@@ -39,6 +39,7 @@ pub(super) fn ask(heading: &str, text: &str, labels: &[&str], id: Option<&str>, 
         labels: labels.iter().map(|l| l.to_string()).collect(),
         cancel: labels.iter().position(|l| *l == crate::api_auth::CANCEL),
         never_remember: then.never_remember(),
+        link: None,
     };
     Ask::new(spec, then)
 }

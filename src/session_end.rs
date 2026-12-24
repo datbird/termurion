@@ -238,6 +238,7 @@ pub fn short_lived_spec(saved_guid: &str, profile_name: &str) -> crate::warnings
         labels: vec![crate::api_auth::OK.to_string()],
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     }
 }
 
@@ -366,6 +367,7 @@ pub fn restart_survivors_spec(names: &[String]) -> crate::warnings::Spec {
         labels: vec![crate::api_auth::OK.to_string(), crate::api_auth::CANCEL.to_string()],
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

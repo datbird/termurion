@@ -295,7 +295,7 @@ pub fn never_remember(silence: &str) -> &'static [usize] {
 pub fn silence_spec(alert: &Alert) -> Option<crate::warnings::Spec> {
     let id = alert.silence.clone()?;
     let never = never_remember(&id).to_vec();
-    Some(crate::warnings::Spec { id: Some(id), kind: crate::warnings::Kind::Permanent, heading: alert.heading.clone(), text: alert.text.clone(), labels: alert.buttons.iter().map(|b| b.to_string()).collect(), cancel: None, never_remember: never })
+    Some(crate::warnings::Spec { id: Some(id), kind: crate::warnings::Kind::Permanent, heading: alert.heading.clone(), text: alert.text.clone(), labels: alert.buttons.iter().map(|b| b.to_string()).collect(), cancel: None, never_remember: never, link: None })
 }
 
 pub const FEATURE_UNAVAILABLE: &str = "Feature Unavailable";

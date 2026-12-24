@@ -23,13 +23,13 @@ mod imp {
     }
 }
 
-/// The browsers installed now, one a launch target, by name.
+/// The browsers installed now, one a launch target, by name. Reads the disk: not for the UI thread.
 pub fn installed() -> Result<Vec<Browser>, Unsupported> {
-    imp::installed().map(browser_list::dedupe)
+    imp::installed().map(browser_list::available)
 }
 
 /// Starts `b` with `url` as an argument, never through a shell. The URL is one
-/// `browser_list::open_picked` judged.
+/// `browser_list::open_picked` judged. Waits to learn whether it started: not for the UI thread.
 pub fn open_with(b: &Browser, url: &str) -> Result<(), String> {
     imp::open_with(b, url)
 }

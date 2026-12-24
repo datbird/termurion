@@ -372,6 +372,7 @@ pub fn question(scheme: &str, app: &str) -> Spec {
         labels: vec!["Always".into(), "Once".into(), "Never".into()],
         cancel: None,
         never_remember: vec![0, 1, 2],
+        link: None,
     }
 }
 

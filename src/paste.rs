@@ -351,6 +351,7 @@ impl Warning {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             cancel: labels.iter().position(|l| *l == "Cancel"),
             never_remember: Vec::new(),
+            link: None,
         }
     }
 }

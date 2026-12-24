@@ -97,6 +97,7 @@ pub(super) fn signal_spec(count: usize, any_children: bool) -> crate::warnings::
         labels: labels.iter().map(|l| l.to_string()).collect(),
         cancel: Some(1),
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

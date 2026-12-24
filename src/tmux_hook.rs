@@ -34,7 +34,7 @@ pub fn start_in(gateway: bool, client: bool) -> Start {
 
 /// The warning as an alert: OK, permanently silenceable.
 pub fn nest_spec() -> crate::warnings::Spec {
-    crate::warnings::Spec { id: Some(CANNOT_NEST_ID.to_string()), kind: crate::warnings::Kind::Permanent, heading: String::new(), text: CANNOT_NEST.to_string(), labels: vec![crate::api_auth::OK.to_string()], cancel: None, never_remember: Vec::new() }
+    crate::warnings::Spec { id: Some(CANNOT_NEST_ID.to_string()), kind: crate::warnings::Kind::Permanent, heading: String::new(), text: CANNOT_NEST.to_string(), labels: vec![crate::api_auth::OK.to_string()], cancel: None, never_remember: Vec::new(), link: None }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1594,6 +1594,7 @@ fn settings_spec(id: &str, text: String, labels: &[&str]) -> crate::warnings::Sp
         labels: labels.iter().map(|l| l.to_string()).collect(),
         cancel: labels.iter().position(|l| *l == crate::api_auth::CANCEL),
         never_remember: Vec::new(),
+        link: None,
     }
 }
 
@@ -1635,6 +1636,7 @@ pub fn dynamic_profile_spec(profile: &crate::profile::Profile) -> Option<crate::
         cancel: Some(2),
         // "Reveal in Explorer" is a one-time navigation and is never remembered.
         never_remember: vec![1],
+        link: None,
     })
 }
 

@@ -417,6 +417,7 @@ pub fn eval_js_spec(origin: &str, script: &str) -> crate::warnings::Spec {
         labels: vec!["OK".to_string(), "Cancel".to_string()],
         cancel: None,
         never_remember: Vec::new(),
+        link: None,
     }
 }
 

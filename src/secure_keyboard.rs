@@ -39,6 +39,7 @@ pub fn warning_spec() -> Spec {
         labels: vec![crate::api_auth::OK.to_string(), crate::api_auth::CANCEL.to_string()],
         cancel: Some(1),
         never_remember: Vec::new(),
+        link: None,
     }
 }
 
