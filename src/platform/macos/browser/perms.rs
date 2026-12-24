@@ -1198,7 +1198,7 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
             mtm,
             Some(&held.frame),
             // Not into a document of another origin the frame has since moved to.
-            "if((location.origin===o||location.protocol==='about:')&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+            "if(window.origin===o&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
             json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin }),
         );
     }
@@ -1211,7 +1211,7 @@ fn may_call_note(perms: &PermsState, held: &HeldNote) -> bool {
 }
 
 /// The person clicked the banner: the posting frame's page runs its click listeners and `onclick`.
-/// The record stays, the page may still close it.
+/// The app releases the record right after.
 fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
     let call = {
         let i = inner.borrow();
@@ -1229,7 +1229,7 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
         wk,
         mtm,
         Some(&frame),
-        "if((location.origin===o||location.protocol==='about:')&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
+        "if(window.origin===o&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
         json!({ "s": secret, "id": js_id, "o": origin }),
     );
 }

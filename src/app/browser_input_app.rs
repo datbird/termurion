@@ -202,12 +202,13 @@ impl App {
 
     pub(super) fn browser_gate_refresh(&mut self, pane: PaneId) {
         let Some(state) = self.browser_gate_state(pane) else { return };
-        let switcher = self.tab_switcher.is_some();
-        let sig = (state.editing, state.bar.as_ref().map(|b| b.id.clone()), state.leader_on, state.copy_mode, state.workgroup_keys.iter().map(|k| k.serialized.clone()).collect(), switcher);
+        let switcher = self.tab_switcher_gate();
+        let highlight = self.tab_switcher_highlight();
+        let sig = (state.editing, state.bar.as_ref().map(|b| b.id.clone()), state.leader_on, state.copy_mode, state.workgroup_keys.iter().map(|k| k.serialized.clone()).collect(), highlight);
         let Some(bv) = self.browser_views.get_mut(&pane) else { return };
         bv.gate_sig = Some(sig);
         // The closure holds copies only: it runs inside the COM handler, with no App borrow.
-        bv.gate.0.replace(webhost::KeyTable { take: Box::new(move |vk, mods| crate::tab_switcher::page_key_taken(switcher, state.owner(vk, mods).taken(), vk)) });
+        bv.gate.0.replace(webhost::KeyTable { take: Box::new(move |vk, mods| state.owner(vk, mods).taken() || switcher.as_ref().is_some_and(|s| s.takes(vk, mods))) });
     }
 
     /// Editing, the front bar and the Leader change without a settings change: the gate follows them.
@@ -218,7 +219,7 @@ impl App {
             .filter(|(p, bv)| {
                 self.panes.contains_key(*p) && {
                     // A member's keys change with entering, peer swaps and edits (13y1 seam S3).
-                    let sig = (bv.editing, self.bars.get(*p).and_then(|b| b.front()).map(|b| b.id.clone()), self.leader_on, bv.copy_mode.is_some() && crate::browser_world::client_gate(&bv.client_world), self.workgroup_gate_keys(**p).into_iter().map(|k| k.serialized).collect(), self.tab_switcher.is_some());
+                    let sig = (bv.editing, self.bars.get(*p).and_then(|b| b.front()).map(|b| b.id.clone()), self.leader_on, bv.copy_mode.is_some() && crate::browser_world::client_gate(&bv.client_world), self.workgroup_gate_keys(**p).into_iter().map(|k| k.serialized).collect(), self.tab_switcher_highlight());
                     bv.gate_sig.as_ref() != Some(&sig)
                 }
             })
@@ -254,13 +255,13 @@ impl App {
     }
 
     fn browser_accel_run(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, event_loop: &ActiveEventLoop) {
-        // The open switcher's keys are its own, not the page's.
-        if taken
-            && self.tab_switcher.is_some()
-            && let Some(key) = crate::tab_switcher::switcher_key_of_vk(vk)
-        {
-            self.in_pane_window(pane, |a| a.run_switcher_key(key, event_loop));
-            return;
+        // The open switcher's keys, and the destination tab's bindings, are not the page's.
+        if taken && self.tab_switcher.is_some() {
+            let mut handled = false;
+            self.in_pane_window(pane, |a| handled = a.tab_switcher_page_key(vk, mods, event_loop));
+            if handled {
+                return;
+            }
         }
         // A key the page kept ends a pending Leader (`IA:552-572`); a modifier alone is not a key.
         if !taken && self.leader_on && !matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
@@ -924,7 +925,7 @@ mod tests {
     fn browser_keys_run_as_iterm2() {
         let p = prod();
         let gate = &p[p.find("fn browser_gate_refresh").unwrap()..p.find("fn browser_gates_sync").unwrap()];
-        assert!(gate.contains("move |vk, mods| crate::tab_switcher::page_key_taken(switcher, state.owner(vk, mods).taken(), vk)"), "the closure owns copies only");
+        assert!(gate.contains("move |vk, mods| state.owner(vk, mods).taken() || switcher.as_ref().is_some_and(|s| s.takes(vk, mods))"), "the closure owns copies only");
         let key = &p[p.find("pub(super) fn browser_accel_key(").unwrap()..p.find("fn browser_bar_press").unwrap()];
         assert!(key.find("self.browser_page_key(").unwrap() < key.find("state.owner(").unwrap(), "13x's accelerators first");
         assert!(key.contains("mods & browser_keys::WIN != 0") && key.contains("CMD_IS_A_KEY") && key.contains("!taken"), "Win chords are skipped except Cmd on macOS, and kept keys are not ours");

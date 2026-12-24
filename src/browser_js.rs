@@ -1416,6 +1416,15 @@ mod tests {
         assert!(geo.contains("for (const holder of [iTermPositionError, iTermPositionError.prototype])"));
     }
 
+    /// M8: a call into a frame about its notification runs only where the document still has the
+    /// posting origin, `about:` documents included (they have their maker's).
+    #[test]
+    fn frame_calls_check_the_documents_origin() {
+        let perms = include_str!("platform/macos/browser/perms.rs");
+        assert_eq!(perms.matches("if(window.origin===o&&window.iTermNotificationHandler)").count(), 2, "click and close");
+        assert!(!perms.contains("location.protocol==='about:'"));
+    }
+
     #[test]
     fn the_post_scan_wants_a_null_prototype_first() {
         assert!(posts_without_null_proto("post({ __proto__: null, a: 1 });\npost({\n    __proto__: null,\n    b: 2 });").is_empty());

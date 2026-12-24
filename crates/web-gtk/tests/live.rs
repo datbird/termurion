@@ -3294,6 +3294,93 @@ mod linux {
         res
     }
 
+    /// An about:blank child (and a srcdoc one) made by a cross-origin frame is refused like the
+    /// frame itself, and a same-origin frame still asks the app.
+    fn test_cross_origin_frame_children_are_refused() -> Result<(), String> {
+        let cross = r#"<!doctype html><body style="margin:0"><button style="width:320px;height:120px" onclick="go()">go</button><script>
+var out=[];
+function report(s){out.push(s);if(out.length===6){out.sort();top.postMessage(out.join(';'),'*')}}
+function probe(w,tag){
+  report(tag+' perm='+w.Notification.permission);
+  w.Notification.requestPermission().then(function(r){report(tag+' asked='+r)});
+  new w.Notification('from '+tag);
+  w.navigator.geolocation.getCurrentPosition(function(){report(tag+' geo=position')},function(e){report(tag+' geo='+e.code)});
+}
+function go(){
+  var f=document.body.appendChild(document.createElement('iframe'));
+  probe(f.contentWindow,'blank');
+  var s=document.createElement('iframe');
+  s.srcdoc='<script>parent.probe(window,"srcdoc")<\/script>';
+  document.body.appendChild(s);
+}
+</script>"#;
+        let (cross_url, stop_c, srv_c) = start_test_http(cross.to_string())?;
+        let main = format!(r#"<!doctype html><body style="margin:0"><script>
+if(location.search){{
+  navigator.geolocation.getCurrentPosition(function(){{}},function(e){{top.postMessage('same geo='+e.code+' perm='+Notification.permission,'*')}});
+}}else{{
+  addEventListener('message',function(e){{
+    document.title=e.data;
+    if(e.data.indexOf('same')!==0){{var f=document.createElement('iframe');f.src='?same';document.body.appendChild(f)}}
+  }});
+  var f=document.createElement('iframe');f.setAttribute('allow','geolocation');f.style.cssText='width:320px;height:200px;border:0';f.src='{cross_url}';
+  f.onload=function(){{document.title='loaded'}};document.body.appendChild(f);
+}}
+</script>"#);
+        let (url, stop_m, srv_m) = start_test_http(main)?;
+        let res = (|| {
+            let h = HelperProc::spawn()?;
+            h.handshake()?;
+            let data_dir = std::env::temp_dir().join(format!("termurion-live-children-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data_dir);
+            h.send_msg(&ToHelper::CreateEnv { env: 1, store: StoreWire::Browser, data_dir: data_dir.to_str().map(str::to_string), ephemeral: false, proxy: None, scale: 1 })?;
+            h.send_msg(&ToHelper::CreateView { env: 1, view: 1, setup: ViewSetupWire { permissions: true, ..Default::default() }, w: 320, h: 240 })?;
+            h.send_msg(&ToHelper::Call { view: 1, token: 1, op: Op::Navigate { url: url.clone() } })?;
+            let seen = std::cell::RefCell::new(Vec::new());
+            let next = |stage: &str, want: &mut dyn FnMut(&EventWire) -> Result<bool, String>| -> Result<EventWire, String> {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let (msg, _) = h.recv_msg(deadline.saturating_duration_since(Instant::now())).map_err(|e| format!("{stage}: {e}; titles={:?}", seen.borrow()))?;
+                    h.ack_frame_if_needed(&msg)?;
+                    let FromHelper::Event { view: 1, ev } = msg else { continue };
+                    if let EventWire::Title { title } = &ev {
+                        seen.borrow_mut().push(title.clone());
+                    }
+                    if let EventWire::Policy { token, .. } = ev {
+                        h.send_msg(&ToHelper::Answer { view: 1, token, answer: AnswerWire::Policy { act: PolicyActWire::Use } })?;
+                    } else if want(&ev)? {
+                        return Ok(ev);
+                    }
+                }
+            };
+            next("load", &mut |ev| Ok(matches!(ev, EventWire::Title { title } if title == "loaded")))?;
+            // A person's click inside the cross-origin frame.
+            for kind in [MouseKindWire::Pressed, MouseKindWire::Released] {
+                h.send_msg(&ToHelper::Input { view: 1, ev: InputWire::Mouse { kind, x: 160.0, y: 50.0, button: MouseButtonWire::Left, clicks: 1, mods: 0 } })?;
+            }
+            let want = "blank asked=denied;blank geo=1;blank perm=denied;srcdoc asked=denied;srcdoc geo=1;srcdoc perm=denied";
+            next("the children", &mut |ev| match ev {
+                EventWire::Permission { kind, uri, .. } => Err(format!("the app was asked: kind={kind} uri={uri}")),
+                EventWire::NotificationShown { title, .. } => Err(format!("a notification was shown: {title}")),
+                EventWire::Title { title } if title.contains(';') => {
+                    if title == want { Ok(true) } else { Err(format!("the children got {title}")) }
+                }
+                _ => Ok(false),
+            })?;
+            let EventWire::Permission { token, .. } = next("the same-origin frame", &mut |ev| Ok(matches!(ev, EventWire::Permission { kind: 3, .. })))? else { unreachable!() };
+            h.send_msg(&ToHelper::Answer { view: 1, token, answer: AnswerWire::Permission { allow: false } })?;
+            next("its answer", &mut |ev| Ok(matches!(ev, EventWire::Title { title } if title == "same geo=1 perm=default")))?;
+            h.send_msg(&ToHelper::Quit)?;
+            let _ = std::fs::remove_dir_all(&data_dir);
+            Ok(())
+        })();
+        stop_m.store(true, Ordering::Relaxed);
+        stop_c.store(true, Ordering::Relaxed);
+        let _ = srv_m.join();
+        let _ = srv_c.join();
+        res
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
@@ -3303,8 +3390,9 @@ mod linux {
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 32] = [
+        let tests: [(&str, fn() -> Result<(), String>); 33] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
+            ("web_gtk::live::cross_origin_frame_children_are_refused", test_cross_origin_frame_children_are_refused),
             ("web_gtk::live::cross_origin_frame_is_refused_and_click_runs", test_cross_origin_frame_is_refused_and_click_runs),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),

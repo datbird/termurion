@@ -1053,12 +1053,10 @@ impl App {
         }
     }
 
-    fn destination_tab_has_binding(&self, tab_id: u64, stroke: &keystroke::Keystroke) -> bool {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-            return false;
-        };
-        let Some(profile_map) = self
-            .panes
+    /// The profile key map of tab `tab_id`'s session.
+    fn tab_key_map(&self, tab_id: u64) -> Option<&toml::Table> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        self.panes
             .get(&tab.focused())
             .and_then(|p| self.store.get(&p.profile))
             .and_then(|pr| {
@@ -1067,14 +1065,41 @@ impl App {
                     .or_else(|| crate::schema::find("Keyboard Map").and_then(|s| s.default.as_ref()))
             })
             .and_then(|v| v.as_table())
-        else {
-            return false;
-        };
+    }
+
+    pub(super) fn destination_tab_has_binding(&self, tab_id: u64, stroke: &keystroke::Keystroke) -> bool {
         let agnostic = self.globals.bool("LanguageAgnosticKeyBindings");
-        stroke
-            .find(profile_map, agnostic)
-            .and_then(|k| crate::keyaction::Binding::from_value(profile_map.get(k)?))
-            .is_some_and(|b| !matches!(b.action, 22 | 24))
+        self.tab_key_map(tab_id).is_some_and(|map| tab_switcher::binding_in(map, stroke, agnostic).is_some())
+    }
+
+    /// The highlighted tab, while the switcher is open (the web key gate follows it).
+    pub(super) fn tab_switcher_highlight(&self) -> Option<u64> {
+        self.tab_switcher.as_ref().and_then(|ui| ui.switcher.highlighted_id())
+    }
+
+    pub(super) fn tab_switcher_gate(&self) -> Option<tab_switcher::SwitcherGate> {
+        let switcher = &self.tab_switcher.as_ref()?.switcher;
+        let map = switcher.highlighted_id().and_then(|id| self.tab_key_map(id)).cloned().unwrap_or_default();
+        Some(tab_switcher::SwitcherGate::new(switcher, map, self.globals.bool("LanguageAgnosticKeyBindings")))
+    }
+
+    /// A key a web page raised while the switcher is open. True when it was the switcher's to
+    /// handle; false for Cycle Tabs and for keys it leaves to the usual route.
+    pub(super) fn tab_switcher_page_key(&mut self, vk: u32, mods: u8, event_loop: &ActiveEventLoop) -> bool {
+        let Some(highlighted) = self.tab_switcher_highlight() else { return false };
+        let chord = crate::browser_keys::chord_of(vk, mods);
+        let press = chord.as_ref().map(crate::keyroute::press_from_chord);
+        let cycles = press.as_ref().is_some_and(|p| matches!(self.with_route(|ctx| keyroute::route(ctx, p)), keyroute::Route::Binding(b) if b.action == 32 || b.action == 39));
+        let binds = press.as_ref().is_some_and(|p| self.destination_tab_has_binding(highlighted, &p.stroke));
+        match (tab_switcher::page_switcher_act(cycles, binds, vk), chord) {
+            (Some(tab_switcher::PageAct::PassOn), Some(chord)) => {
+                self.commit_tab_switcher();
+                self.run_chord(&chord, event_loop);
+            }
+            (Some(tab_switcher::PageAct::Key(key)), _) => self.run_switcher_key(key, event_loop),
+            _ => return false,
+        }
+        true
     }
 
     /// Window events targeting either floating switcher window (`SwitcherWin` or `PreviewWindow`).

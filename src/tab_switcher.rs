@@ -106,10 +106,55 @@ pub fn switcher_key_of_vk(vk: u32) -> Option<SwitcherKey> {
     })
 }
 
-/// Whether a web page is kept from seeing key `vk`: Termurion takes it anyway, or the switcher is
-/// open and answers it (iTerm2 catches these app-wide).
-pub fn page_key_taken(switcher_open: bool, termurion_takes: bool, vk: u32) -> bool {
-    termurion_takes || (switcher_open && switcher_key_of_vk(vk).is_some())
+/// The binding of `stroke` in a profile's key map that acts on the tab switched to (not an ignore
+/// or "do nothing" row).
+pub fn binding_in(map: &toml::Table, stroke: &crate::keystroke::Keystroke, agnostic: bool) -> Option<crate::keyaction::Binding> {
+    stroke
+        .find(map, agnostic)
+        .and_then(|k| crate::keyaction::Binding::from_value(map.get(k)?))
+        .filter(|b| !matches!(b.action, 22 | 24))
+}
+
+/// What the web key gate knows of an open switcher: its own keys and the highlighted tab's bindings
+/// are kept from the page (iTerm2 catches them app-wide). It takes nothing once the switcher is gone.
+pub struct SwitcherGate {
+    open: std::sync::Weak<()>,
+    /// The highlighted tab's profile key map, and Language Agnostic Key Bindings.
+    map: toml::Table,
+    agnostic: bool,
+}
+
+impl SwitcherGate {
+    pub fn new(switcher: &Switcher, map: toml::Table, agnostic: bool) -> Self {
+        Self { open: std::sync::Arc::downgrade(&switcher.alive), map, agnostic }
+    }
+
+    pub fn takes(&self, vk: u32, mods: u8) -> bool {
+        self.open.upgrade().is_some()
+            && (switcher_key_of_vk(vk).is_some()
+                || crate::browser_keys::chord_of(vk, mods)
+                    .is_some_and(|c| binding_in(&self.map, &crate::keyroute::press_from_chord(&c).stroke, self.agnostic).is_some()))
+    }
+}
+
+/// What the open switcher does with a key a web page raised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageAct {
+    /// Commit, then the key acts on the tab switched to.
+    PassOn,
+    Key(SwitcherKey),
+}
+
+/// `switcherHandleKeyDown`'s order: Cycle Tabs goes on as ever (None), then the destination tab's
+/// binding, then the switcher's own keys.
+pub fn page_switcher_act(cycles: bool, destination_binds: bool, vk: u32) -> Option<PageAct> {
+    if cycles {
+        None
+    } else if destination_binds {
+        Some(PageAct::PassOn)
+    } else {
+        switcher_key_of_vk(vk).map(PageAct::Key)
+    }
 }
 
 /// Whether any modifier from `cycle` is still held in `current`
@@ -245,6 +290,8 @@ pub struct Switcher {
     cycle_mods: Mods,
     opened_at: Instant,
     visible: bool,
+    /// Dropped with the switcher, so the web key gate knows at once that it closed.
+    alive: std::sync::Arc<()>,
 }
 
 impl Switcher {
@@ -268,6 +315,7 @@ impl Switcher {
             cycle_mods: mods,
             opened_at: now,
             visible: false,
+            alive: Default::default(),
         };
         switcher.step(forward);
         Some(switcher)
@@ -598,14 +646,43 @@ mod tests {
     #[test]
     fn the_switcher_takes_its_keys_from_a_web_page() {
         use SwitcherKey::*;
+        let now = Instant::now();
+        let mut mru = Mru::default();
+        mru.touch(2);
+        mru.touch(1);
+        let sw = Switcher::try_open(true, mru_items(&mru, now, 1), 1, true, ctrl(), now).unwrap();
+        let gate = SwitcherGate::new(&sw, toml::Table::new(), false);
         for (vk, want) in [(0x1B, Cancel), (0x0D, Commit), (0x28, Next), (0x26, Previous), (0x25, Commit), (0x27, Commit), (0x57, Close), (0x08, Close), (0x2E, Close)] {
-            assert_eq!(switcher_key_of_vk(vk), Some(want), "vk {vk:#x}");
-            assert!(page_key_taken(true, false, vk), "vk {vk:#x}");
-            assert!(!page_key_taken(false, false, vk), "closed: the page's own");
+            assert_eq!(page_switcher_act(false, false, vk), Some(PageAct::Key(want)), "vk {vk:#x}");
+            assert!(gate.takes(vk, crate::browser_keys::CTRL), "vk {vk:#x}");
         }
-        assert_eq!(switcher_key_of_vk(0x43), None, "Control-C is not the switcher's");
-        assert!(page_key_taken(true, true, 0x09) && page_key_taken(false, true, 0x43), "what Termurion takes stays taken");
-        assert!(!page_key_taken(true, false, 0x43));
+        assert_eq!(page_switcher_act(false, false, 0x43), None, "Control-C is not the switcher's");
+        assert!(!gate.takes(0x43, crate::browser_keys::CTRL));
+        // Closed: the very next key is the page's, before any gate refresh.
+        drop(sw);
+        assert!(!gate.takes(0x1B, crate::browser_keys::CTRL));
+    }
+
+    /// N2: a key the tab being switched to binds is taken from the page and passed on to that tab
+    /// (`commitSwitcherSelectionPassingEvent`), ahead of the switcher's own use of it.
+    #[test]
+    fn the_destination_tabs_binding_beats_the_switcher_over_a_page() {
+        let now = Instant::now();
+        let mut mru = Mru::default();
+        mru.touch(2);
+        mru.touch(1);
+        let sw = Switcher::try_open(true, mru_items(&mru, now, 1), 1, true, ctrl(), now).unwrap();
+        let chord = crate::browser_keys::chord_of(0x28, crate::browser_keys::CTRL).unwrap();
+        let stroke = crate::keyroute::press_from_chord(&chord).stroke;
+        let row: toml::Table = toml::from_str("Action = 11\nText = \"0x0a\"").unwrap();
+        let mut map = toml::Table::new();
+        map.insert(stroke.legacy(), toml::Value::Table(row));
+        assert!(binding_in(&map, &stroke, false).is_some());
+        assert_eq!(page_switcher_act(false, true, 0x28), Some(PageAct::PassOn), "Ctrl+Down bound there");
+        assert_eq!(page_switcher_act(false, true, 0x4A), Some(PageAct::PassOn), "any bound key");
+        assert_eq!(page_switcher_act(true, true, 0x09), None, "Cycle Tabs steps as before");
+        assert!(!SwitcherGate::new(&sw, toml::Table::new(), false).takes(0x4A, crate::browser_keys::CTRL));
+        assert!(SwitcherGate::new(&sw, map, false).takes(0x28, crate::browser_keys::CTRL));
     }
 
     #[test]

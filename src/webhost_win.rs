@@ -7413,6 +7413,23 @@ window.addEventListener('message', function (e) {
         p.finish();
     }
 
+    /// A cross-origin frame and its `about:blank` child: the guard script reaches both, and a
+    /// location request from the child never names the top page's origin. Needs the console session.
+    #[test]
+    #[ignore]
+    fn cross_origin_frame_children_name_their_own_origin() {
+        const OTHER: &str = "https://other.termurion-probe.invalid/";
+        let top = perm_page(&format!("<script>addEventListener('message', function (e) {{ window.__r = e.data; }});</script><iframe allow=\"geolocation\" src=\"{OTHER}\"></iframe>"));
+        let frame = "<!doctype html><body><script>onload = function () { var w = document.body.appendChild(document.createElement('iframe')).contentWindow; w.navigator.geolocation.getCurrentPosition(function () {}, function () {}); top.postMessage([w.origin, w.Notification.permission, String(w.Notification).indexOf('[native code]') < 0].join(), '*'); };</script>".to_string();
+        let Some(mut p) = Probe::start_perms(&[(PERM_PAGE, top), (OTHER, frame)], Vec::new(), false, &[], true) else { return };
+        p.load(PERM_PAGE);
+        assert!(p.page_becomes(10, "window.__r", false, "https://other.termurion-probe.invalid,denied,true"), "the guard reached the child: {:?}", p.page_string("window.__r"));
+        p.settle(1000);
+        println!("probe: permission requests from the child: {:?}", p.perm_reqs);
+        assert!(p.perm_reqs.iter().all(|r| !r.2.starts_with(PERM_HOST)), "no request under the top page's name: {:?}", p.perm_reqs);
+        p.finish();
+    }
+
     /// Review I1 and ruling A: a saved Allow is mirrored into the profile (SetPermissionState)
     /// BEFORE the request completes, so a `new Notification` in the `then` is raised at once. An
     /// unsaved Allow is WebView2's for the document only (probe run 2026-10-10: it raises

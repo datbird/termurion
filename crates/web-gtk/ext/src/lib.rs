@@ -26,6 +26,7 @@ mod linux {
     };
 
     const PROMISE_TIMEOUT_SECS: u32 = 8;
+    const CROSS_ORIGIN_GUARD: &str = include_str!("../../../../resources/browser/cross-origin-guard.js");
 
     #[derive(Clone, Copy)]
     enum FrameKind {
@@ -1181,6 +1182,24 @@ mod linux {
         unsafe { setup_client_frame(page, frame) };
     }
 
+    /// A permission request names no frame, so a frame of another origin than the top page is
+    /// refused here, on every new window object (an `about:blank` child's too), before any script
+    /// can reach it. The script itself compares the two origins.
+    unsafe fn refuse_cross_origin_frame(frame: *mut ffi::WebKitFrame) {
+        let ctx = unsafe { ffi::webkit_frame_get_js_context(frame) };
+        if ctx.is_null() {
+            return;
+        }
+        unsafe {
+            let val = ffi::jsc_context_evaluate(ctx, CROSS_ORIGIN_GUARD.as_ptr().cast(), CROSS_ORIGIN_GUARD.len() as isize);
+            if !val.is_null() {
+                ffi::g_object_unref(val.cast());
+            }
+            let _ = take_exception_text(ctx);
+            ffi::g_object_unref(ctx.cast());
+        }
+    }
+
     unsafe extern "C" fn on_page_window_cleared(
         _world: *mut ffi::WebKitScriptWorld,
         page: *mut ffi::WebKitWebPage,
@@ -1191,6 +1210,9 @@ mod linux {
             return;
         }
         let is_main = unsafe { ffi::webkit_frame_is_main_frame(frame) != 0 };
+        if !is_main {
+            unsafe { refuse_cross_origin_frame(frame) };
+        }
         let res = STATE.with(|cell| {
             let mut opt = cell.borrow_mut();
             let st = opt.as_mut()?;

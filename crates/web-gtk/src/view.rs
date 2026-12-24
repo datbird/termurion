@@ -269,7 +269,8 @@ impl View {
                 ucm.add_script(&shim);
             }
             // Every frame: one of another origin gets no notifications and no location. WebKitGTK
-            // names no frame in a permission request, so the app cannot refuse it there.
+            // names no frame in a permission request, so the app cannot refuse it there. The web
+            // extension applies the same refusal on each new window object; this is the second layer.
             if setup.permissions {
                 ucm.add_script(&UserScript::new(
                     CROSS_ORIGIN_GUARD,
