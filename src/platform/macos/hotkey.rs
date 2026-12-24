@@ -6,18 +6,24 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::string::CFString;
 use core_foundation_sys::base::CFRelease;
+use core_foundation_sys::dictionary::CFDictionaryRef;
 use core_foundation_sys::mach_port::{CFMachPortCreateRunLoopSource, CFMachPortInvalidate, CFMachPortRef};
 use core_foundation_sys::runloop::{CFRunLoopAddSource, CFRunLoopGetMain, CFRunLoopRemoveSource, CFRunLoopSourceRef, kCFRunLoopCommonModes};
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification};
 
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_foundation::NSRect;
+use objc2_foundation::{NSNotification, NSRect};
 use objc2_app_kit::{NSScreen, NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWindow, NSWindowCollectionBehavior, NSWorkspace};
 
 use crate::layout::Rect;
@@ -187,7 +193,7 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventGetFlags(event: *mut c_void) -> u64;
     fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
-    fn CGEventGetTimestamp(event: *mut c_void) -> u64;
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
 }
 
 type TapCallback = extern "C" fn(*const c_void, u32, *mut c_void, *mut c_void) -> *mut c_void;
@@ -202,25 +208,67 @@ const DISABLED_BY_USER: u32 = 0xFFFF_FFFF;
 /// kCGKeyboardEventKeycode.
 const KEYCODE_FIELD: u32 = 9;
 
-const NEEDS_PERMISSION: &str = "Double-tap hotkeys work only while Termurion is active. To use them everywhere, allow Termurion in System Settings > Privacy & Security > Input Monitoring, then restart it.";
-
 /// What watches the keys: the tap (every app's keys), or without Input Monitoring a monitor of
 /// our own events.
 enum Watch {
     Tap(CFMachPortRef, CFRunLoopSourceRef),
-    Own(Retained<AnyObject>),
+    /// The monitor, and why it is not the tap (`tap_note_for`).
+    Own(Retained<AnyObject>, Option<&'static str>),
 }
 
 thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
-fn key(flags_changed: bool, key_code: u16, flags: u64, seconds: f64) {
+/// Seconds since boot as iTerm2 reads them when it handles an event (NSDate it_timeSinceBoot:
+/// mach_absolute_time, which CLOCK_UPTIME_RAW gives in nanoseconds).
+fn uptime() -> f64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: fills the struct it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut t) };
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+}
+
+fn key(flags_changed: bool, key_code: u16, flags: u64) {
+    let now = uptime();
     if !flags_changed {
-        global_keys::tap_other_key(Duration::from_secs_f64(seconds.max(0.0)));
-    } else if let Some(e) = crate::macinput::mac_tap_event(key_code, flags, seconds) {
+        global_keys::tap_other_key(Duration::from_secs_f64(now));
+    } else if let Some(e) = crate::macinput::mac_tap_event(key_code, flags, now) {
         global_keys::tap_event(e);
     }
+}
+
+/// Cleared while the person has switched to another login session (`watch_session`).
+static SESSION_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+/// NSWorkspace's session notifications, observed once for the process.
+fn watch_session() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        // SAFETY: constants the framework defines.
+        let names = unsafe { [(NSWorkspaceSessionDidResignActiveNotification, false), (NSWorkspaceSessionDidBecomeActiveNotification, true)] };
+        for (name, active) in names {
+            let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| SESSION_ACTIVE.store(active, Ordering::Relaxed));
+            // SAFETY: the block takes the notification; the observer lives as long as the app.
+            let observer = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
+            std::mem::forget(observer);
+        }
+    });
+}
+
+/// Whether this user's session is on the console; None when the system does not say.
+fn on_console() -> Option<bool> {
+    // SAFETY: a new dictionary we own, or null.
+    let raw = unsafe { CGSessionCopyCurrentDictionary() };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the Copy gave one reference.
+    let session: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_create_rule(raw) };
+    // kCGSessionOnConsoleKey.
+    let value = session.find(CFString::new("kCGSSessionOnConsoleKey"))?;
+    value.downcast::<CFBoolean>().map(bool::from)
 }
 
 extern "C" fn tapped(_proxy: *const c_void, kind: u32, event: *mut c_void, _info: *mut c_void) -> *mut c_void {
@@ -231,10 +279,10 @@ extern "C" fn tapped(_proxy: *const c_void, kind: u32, event: *mut c_void, _info
                 unsafe { CGEventTapEnable(*port, true) };
             }
         }),
-        KEY_DOWN | FLAGS_CHANGED => {
+        KEY_DOWN | FLAGS_CHANGED if crate::macinput::tap_handles(SESSION_ACTIVE.load(Ordering::Relaxed), on_console()) => {
             // SAFETY: the system hands the callback a live event.
-            let (code, flags, nanos) = unsafe { (CGEventGetIntegerValueField(event, KEYCODE_FIELD), CGEventGetFlags(event), CGEventGetTimestamp(event)) };
-            key(kind == FLAGS_CHANGED, code as u16, flags, nanos as f64 / 1e9);
+            let (code, flags) = unsafe { (CGEventGetIntegerValueField(event, KEYCODE_FIELD), CGEventGetFlags(event)) };
+            key(kind == FLAGS_CHANGED, code as u16, flags);
         }
         _ => {}
     }
@@ -242,12 +290,12 @@ extern "C" fn tapped(_proxy: *const c_void, kind: u32, event: *mut c_void, _info
     event
 }
 
-/// A listen-only tap on the main run loop (iTermEventTap.m), None when the system refuses it.
-fn make_tap() -> Option<Watch> {
+/// A listen-only tap on the main run loop (iTermEventTap.m); Err names the call that failed.
+fn make_tap() -> Result<Watch, &'static str> {
     // SAFETY: the callback matches the type and lives as long as the program.
     let port = unsafe { CGEventTapCreate(HID_EVENT_TAP, TAIL_APPEND, crate::macinput::TAP_OPTION_LISTEN_ONLY, crate::macinput::TAP_EVENT_MASK, tapped, std::ptr::null_mut()) };
     if port.is_null() {
-        return None;
+        return Err("CGEventTapCreate");
     }
     // SAFETY: a new port; the source is added to the main run loop and both are kept.
     unsafe {
@@ -255,23 +303,23 @@ fn make_tap() -> Option<Watch> {
         if source.is_null() {
             CFMachPortInvalidate(port);
             CFRelease(port.cast());
-            return None;
+            return Err("CFMachPortCreateRunLoopSource");
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-        Some(Watch::Tap(port, source))
+        Ok(Watch::Tap(port, source))
     }
 }
 
-fn own_monitor() -> Option<Watch> {
+fn own_monitor(note: Option<&'static str>) -> Option<Watch> {
     let handler = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit hands the monitor a live event.
         let e = unsafe { event.as_ref() };
         let changed = e.r#type() == NSEventType::FlagsChanged;
-        key(changed, e.keyCode(), e.modifierFlags().bits() as u64, e.timestamp());
+        key(changed, e.keyCode(), e.modifierFlags().bits() as u64);
         event.as_ptr()
     });
     // SAFETY: the block returns the event it was given.
-    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged | NSEventMask::KeyDown, &handler) }.map(Watch::Own)
+    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged | NSEventMask::KeyDown, &handler) }.map(|m| Watch::Own(m, note))
 }
 
 fn unwatch(watch: Watch) {
@@ -285,7 +333,7 @@ fn unwatch(watch: Watch) {
             CFRelease(port.cast());
         },
         // SAFETY: the token the monitor gave.
-        Watch::Own(monitor) => unsafe { NSEvent::removeMonitor(&monitor) },
+        Watch::Own(monitor, _) => unsafe { NSEvent::removeMonitor(&monitor) },
     }
 }
 
@@ -297,24 +345,39 @@ pub fn stop_taps() {
 }
 
 pub fn tap_note() -> Option<&'static str> {
-    WATCH.with_borrow(|w| matches!(w, Some(Watch::Own(_))).then_some(NEEDS_PERMISSION))
+    WATCH.with_borrow(|w| match w {
+        Some(Watch::Own(_, note)) => *note,
+        _ => None,
+    })
 }
 
-/// Watches the keys, asking for Input Monitoring when it is missing. Without it our own
-/// events are still watched (`tap_note` says so). Main thread.
+/// Watches the keys, asking for Input Monitoring when it is missing. Without the tap our own
+/// events are still watched (`tap_note` says why). Main thread.
 pub fn watch_taps() -> Result<(), String> {
+    watch_session();
     // SAFETY: no arguments; the request shows the system's prompt once and returns at once.
     let allowed = unsafe { CGPreflightListenEventAccess() || CGRequestListenEventAccess() };
-    let have_tap = WATCH.with_borrow(|w| matches!(w, Some(Watch::Tap(..))));
-    if have_tap {
+    if WATCH.with_borrow(|w| matches!(w, Some(Watch::Tap(..)))) {
         return Ok(());
     }
-    let new = allowed.then(make_tap).flatten();
-    if new.is_none() && WATCH.with_borrow(Option::is_some) {
+    let tap = allowed.then(make_tap).and_then(|made| {
+        made.inspect_err(|call| crate::dlog!("double tap: {} failed although listening is allowed", *call)).ok()
+    });
+    let note = crate::macinput::tap_note_for(allowed, tap.is_some());
+    // The monitor that runs already stays; only the reason may have changed.
+    if tap.is_none()
+        && WATCH.with_borrow_mut(|w| match w {
+            Some(Watch::Own(_, old)) => {
+                *old = note;
+                true
+            }
+            _ => false,
+        })
+    {
         return Ok(());
     }
     stop_taps();
-    let watch = new.or_else(own_monitor).ok_or_else(|| "Double-tap hotkeys cannot watch the keyboard".to_string())?;
+    let watch = tap.or_else(|| own_monitor(note)).ok_or_else(|| "Double-tap hotkeys cannot watch the keyboard".to_string())?;
     WATCH.set(Some(watch));
     Ok(())
 }
@@ -322,6 +385,28 @@ pub fn watch_taps() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The machine timed by the clock the tap reads, with real waits between the changes.
+    #[test]
+    fn double_tap_is_timed_by_the_uptime_clock() {
+        const CTRL: u64 = 1 << 18;
+        let ms = Duration::from_millis;
+        let mut taps = crate::macinput::Taps::new(&[(1, 0)], crate::doubletap::MIN_DELAY, crate::doubletap::MAX_DELAY);
+        let mut tap_with_gap = |gap: Duration| {
+            let mut fired = Vec::new();
+            for flags in [CTRL, 0, CTRL, 0] {
+                std::thread::sleep(gap);
+                fired.extend(crate::macinput::mac_tap_event(0x3B, flags, uptime()).map_or(Vec::new(), |e| taps.feed(e)));
+            }
+            fired
+        };
+        assert_eq!(tap_with_gap(ms(40)), vec![1]);
+        assert!(tap_with_gap(ms(400)).is_empty(), "too slow");
+        let before = uptime();
+        std::thread::sleep(ms(100));
+        let passed = uptime() - before;
+        assert!((0.1..5.0).contains(&passed), "seconds: {passed}");
+    }
 
     #[test]
     fn foreground_tokens_name_apps_or_views() {

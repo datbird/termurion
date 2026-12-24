@@ -392,6 +392,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/macos/blur.rs", 1),
     ("platform/macos/browser/adblock.rs", 1),
     ("platform/macos/browser/store.rs", 2),
+    // The event tap call that failed (a fixed name).
+    ("platform/macos/hotkey.rs", 1),
     // A missing private framework (fixed words).
     ("platform/macos/input_extras.rs", 1),
     ("platform/macos/notify.rs", 1),

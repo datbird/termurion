@@ -327,6 +327,22 @@ pub fn fn_translation(key_code: u16) -> Option<(u16, char)> {
 pub const TAP_EVENT_MASK: u64 = (1 << 10) | (1 << 12);
 pub const TAP_OPTION_LISTEN_ONLY: u32 = 1;
 
+/// Why only our own keys are watched: Input Monitoring is missing, or the system refused the
+/// tap although it is allowed. None when the tap runs.
+pub fn tap_note_for(allowed: bool, tapped: bool) -> Option<&'static str> {
+    match (tapped, allowed) {
+        (true, _) => None,
+        (false, false) => Some("Double-tap hotkeys work only while Termurion is active. To use them everywhere, allow Termurion in System Settings > Privacy & Security > Input Monitoring, then restart it."),
+        (false, true) => Some("Double-tap hotkeys work only while Termurion is active: Input Monitoring is allowed, but macOS refused the keyboard event tap. Restarting Termurion may help."),
+    }
+}
+
+/// Tapped events count only while our login session is the active one, on the console
+/// (iTermEventTap.m shouldHandleEvents). A session that does not say is taken to be.
+pub fn tap_handles(session_active: bool, on_console: Option<bool>) -> bool {
+    session_active && on_console != Some(false)
+}
+
 /// The Windows virtual key of a macOS modifier key code.
 fn mac_modifier_vk(key_code: u16) -> Option<u32> {
     Some(match key_code {
@@ -530,6 +546,21 @@ mod tests {
         assert!(!k.flags_changed(0x38, 0), "a release that was missed");
         assert!(k.flags_changed(0x3F, 1 << 23));
         assert!(!k.flags_changed(0x3F, 0));
+    }
+
+    #[test]
+    fn double_tap_note_tells_the_two_failures_apart() {
+        assert_eq!(tap_note_for(true, true), None);
+        assert!(tap_note_for(false, false).unwrap().contains("allow Termurion"));
+        let refused = tap_note_for(true, false).unwrap();
+        assert!(refused.contains("is allowed") && !refused.contains("allow Termurion"), "{refused}");
+    }
+
+    #[test]
+    fn double_tap_skips_an_inactive_session() {
+        assert!(tap_handles(true, Some(true)) && tap_handles(true, None));
+        assert!(!tap_handles(false, Some(true)), "switched away");
+        assert!(!tap_handles(true, Some(false)), "another user has the console");
     }
 
     #[test]

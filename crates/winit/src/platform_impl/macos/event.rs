@@ -89,9 +89,6 @@ fn get_logical_key_char(ns_event: &NSEvent, modifierless_chars: &str) -> Key {
     Key::Character(SmolStr::new(string))
 }
 
-/// Create `KeyEvent` for the given `NSEvent`.
-///
-/// This function shouldn't be called when the IME input is in process.
 // Termurion patch: see `platform::macos::set_key_translator`.
 static KEY_TRANSLATOR: std::sync::OnceLock<fn(u16) -> Option<(u16, char)>> =
     std::sync::OnceLock::new();
@@ -120,6 +117,9 @@ fn translated(event: &NSEvent) -> Option<Retained<NSEvent>> {
     }
 }
 
+/// Create `KeyEvent` for the given `NSEvent`.
+///
+/// This function shouldn't be called when the IME input is in process.
 pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bool) -> KeyEvent {
     use ElementState::{Pressed, Released};
     let state = if is_press { Pressed } else { Released };

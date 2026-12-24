@@ -17,6 +17,7 @@ mod window_delegate;
 
 use std::fmt;
 
+// Termurion patch: `set_key_translator` is re-exported for `platform::macos`.
 pub(crate) use self::event::{
     physicalkey_to_scancode, scancode_to_physicalkey, set_key_translator, KeyEventExtra,
 };

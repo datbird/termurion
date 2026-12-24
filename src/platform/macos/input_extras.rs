@@ -318,7 +318,11 @@ thread_local! {
 
 /// Clicks the trackpad through its actuator. False when there is none to click.
 fn actuate() -> bool {
-    let Some(mt) = multitouch() else { return false };
+    actuate_with(multitouch())
+}
+
+fn actuate_with(mt: Option<&Multitouch>) -> bool {
+    let Some(mt) = mt else { return false };
     // A second go with a fresh actuator, as iTerm2 does when one has gone stale.
     for _ in 0..2 {
         let mut actuator = ACTUATOR.get();
@@ -435,10 +439,14 @@ mod tests {
         }
     }
 
-    /// The private actuator calls resolve here; a system without them falls back.
+    /// The private calls may go away in a later macOS: without them nothing is actuated, so
+    /// `haptic` takes the system's performer.
     #[test]
-    fn esc_feedback_finds_the_haptic_actuator() {
-        assert!(multitouch().is_some());
+    fn esc_feedback_falls_back_without_the_haptic_actuator() {
+        assert!(!actuate_with(None));
+        if multitouch().is_none() {
+            assert!(!actuate());
+        }
     }
 
     /// The CGEvent read matches AppKit's own type (a debug build checks it on every send).
