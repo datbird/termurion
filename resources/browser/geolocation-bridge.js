@@ -49,6 +49,11 @@
         // Track all PermissionStatus objects for change notifications
         const permissionStatusObjects = new Set();
 
+        // Names this run of the script (one a frame a page load). Watches and requests are numbered
+        // from 1 in every run, so every message and answer carries the token.
+        const scriptToken = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                                       b => b.toString(16).padStart(2, '0')).join('');
+
         // Active watch operations
         const activeWatches = new Map();
         let watchCounter = 0;
@@ -112,11 +117,15 @@
                     enumerable: true
                 });
             }
-            
-            // Static constants as per spec
-            static get PERMISSION_DENIED() { return 1; }
-            static get POSITION_UNAVAILABLE() { return 2; }
-            static get TIMEOUT() { return 3; }
+        }
+
+        // The error codes are constants on the class and its prototype, so every error has them.
+        for (const holder of [iTermPositionError, iTermPositionError.prototype]) {
+            Object.defineProperties(holder, {
+                PERMISSION_DENIED: { value: 1, writable: false, enumerable: true, configurable: false },
+                POSITION_UNAVAILABLE: { value: 2, writable: false, enumerable: true, configurable: false },
+                TIMEOUT: { value: 3, writable: false, enumerable: true, configurable: false }
+            });
         }
         
         // Create GeolocationPositionError object
@@ -185,7 +194,7 @@
                 // assigning it to `message` would run a setter the page put on Object.prototype.
                 // The object has no prototype, so WebKit's conversion of the message runs no
                 // enumerable getter the page put on Object.prototype.
-                post({ __proto__: null, ...message, sessionSecret: sessionSecret });
+                post({ __proto__: null, ...message, scriptToken: scriptToken, sessionSecret: sessionSecret });
             } catch (error) {
                 throw createPositionError(2, 'Failed to communicate with geolocation service: ' + error.message);
             }
@@ -379,6 +388,28 @@
             enumerable: true
         });
 
+        // The app forgets a page's watches and requests when the main frame commits the next one.
+        // A page shown again from the back-forward cache registers them again.
+        window.addEventListener('pageshow', event => {
+            if (!event.persisted) {
+                return;
+            }
+            for (const [watchId, watch] of activeWatches) {
+                try {
+                    sendMessage({ type: 'watchPosition', watchId: watchId, options: watch.options });
+                } catch (error) {
+                    console.warn('Failed to register a watch again:', error);
+                }
+            }
+            for (const [operationId, operation] of pendingOperations) {
+                try {
+                    sendMessage({ type: 'getCurrentPosition', operationId: operationId, options: operation.options });
+                } catch (error) {
+                    console.warn('Failed to send a request again:', error);
+                }
+            }
+        });
+
         // Expose PositionError globally for instanceof checks
         if (!window.PositionError) {
             Object.defineProperty(window, 'PositionError', {
@@ -477,6 +508,22 @@
             };
         }
 
+        // As createSecureHandler, for an answer to a request or watch: the app passes the token of
+        // the run that asked. False tells the app to forget it.
+        function createSecureAnswerHandler(methodName, implementation) {
+            return function(providedSecret, token, first, second, third) {
+                if (providedSecret !== sessionSecret) {
+                    console.error('iTermGeolocationHandler: Invalid session secret for', methodName);
+                    return false;
+                }
+                if (token !== scriptToken) {
+                    return false;
+                }
+                implementation(first, second, third);
+                return true;
+            };
+        }
+
         // Handler methods for native code callbacks
         const handlerMethods = {
             // Update permission state
@@ -524,7 +571,7 @@
             }),
 
             // Handle successful position response
-            handlePositionSuccess: createSecureHandler('handlePositionSuccess', function(operationId, coords, timestamp) {
+            handlePositionSuccess: createSecureAnswerHandler('handlePositionSuccess', function(operationId, coords, timestamp) {
                 console.debug("handlePositionSuccess called", coords);
                 try {
                     const position = createPosition(coords, timestamp);
@@ -550,7 +597,7 @@
             }),
 
             // Handle position error
-            handlePositionError: createSecureHandler('handlePositionError', function(operationId, code, message) {
+            handlePositionError: createSecureAnswerHandler('handlePositionError', function(operationId, code, message) {
                 const operation = pendingOperations.get(operationId);
                 if (operation && operation.errorCallback) {
                     pendingOperations.delete(operationId);
@@ -559,7 +606,7 @@
             }),
 
             // Handle watch position update
-            handleWatchPositionUpdate: createSecureHandler('handleWatchPositionUpdate', function(watchId, coords, timestamp) {
+            handleWatchPositionUpdate: createSecureAnswerHandler('handleWatchPositionUpdate', function(watchId, coords, timestamp) {
                 try {
                     const position = createPosition(coords, timestamp);
                     
@@ -582,7 +629,7 @@
             }),
 
             // Handle watch error
-            handleWatchError: createSecureHandler('handleWatchError', function(watchId, code, message) {
+            handleWatchError: createSecureAnswerHandler('handleWatchError', function(watchId, code, message) {
                 const watch = activeWatches.get(watchId);
                 if (watch && watch.errorCallback) {
                     watch.errorCallback(createPositionError(code, message));

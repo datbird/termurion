@@ -160,13 +160,22 @@ pub fn clear_if_shown(at: u64) -> bool {
     if !super::super::notify::still_shown(at, shown_count()) {
         return false;
     }
+    clear_shown(at);
+    true
+}
+
+/// Takes `termurion-<at>` out of Notification Center, older ones too.
+pub fn clear_shown(at: u64) {
     if has_bundle() {
         let ids = NSArray::from_retained_slice(&[NSString::from_str(&request_id(at))]);
         let center = UNUserNotificationCenter::currentNotificationCenter();
         center.removeDeliveredNotificationsWithIdentifiers(&ids);
         center.removePendingNotificationRequestsWithIdentifiers(&ids);
     }
-    true
+}
+
+pub fn clear_on_exit(ats: &[u64]) {
+    ats.iter().for_each(|&at| clear_shown(at));
 }
 
 fn has_bundle() -> bool {

@@ -459,6 +459,22 @@ mod tests {
         assert!(!sw.reload(vec![items[0].clone()]));
     }
 
+    /// iTerm2 9a61dea7c: a web view takes the modifier's release, so the app reads the modifiers
+    /// from the system while cycling; the switcher stays open only while Control is really held.
+    #[test]
+    fn control_tab_switcher_stays_open_in_browser() {
+        let input = include_str!("app/browser_input_app.rs");
+        let key = &input[input.find("pub(super) fn browser_accel_key(").unwrap()..];
+        let key = &key[..key.find("\n    }\n").unwrap()];
+        assert!(key.find("a.flush_cycle_release()").unwrap() < key.find("a.browser_accel_run(").unwrap(), "a release before this key is handled first");
+        assert!(key.find("a.phys_mods = Mods").unwrap() < key.find("a.browser_accel_run(").unwrap(), "the chord's modifiers are the held ones");
+        let ui = include_str!("app/tab_switcher_ui.rs");
+        assert!(ui.contains("crate::platform::keys::live_mods()"));
+        assert!(include_str!("app/mod.rs").contains("self.tick_cycle_release()"));
+        let keys = include_str!("platform/keys.rs");
+        assert!(keys.contains("pub fn live_mods()"));
+    }
+
     #[test]
     fn only_bindings_with_a_modifier_show_it() {
         let now = Instant::now();

@@ -229,6 +229,8 @@ pub(super) struct MenuBar {
     /// Window > Tab > Move Tab > Move Selected Tabs to New Window (`sync_checks`).
     pub(super) move_selected_tabs_to_window: Option<MenuItem>,
     pub(super) float_items: FloatMenuItems,
+    /// The items greyed while a browser pane has the focus (`browser_find::menu_enabled_on`).
+    pub(super) browser_greyed: Vec<(String, MenuItem)>,
     /// Shell > ssh > Disconnect, retitled and enabled for the focused session (`refresh_ssh_menu`).
     pub(super) ssh_disconnect: Option<MenuItem>,
     /// Shell > ssh > Download Files, enabled while any host is connected (`refresh_download_files_menu`, P21).
@@ -355,6 +357,7 @@ impl MenuBar {
             move_to_window: None,
             move_to_tab: None,
             move_selected_tabs_to_window: None,
+            browser_greyed: Vec::new(),
             float_items: FloatMenuItems::default(),
             ssh_disconnect: None,
             ssh_download_files: None,
@@ -484,6 +487,7 @@ impl App {
         let mut web_forward = None;
         let mut web_reload = None;
         let mut web_history = None;
+        let mut browser_greyed = Vec::new();
         let llm = crate::ai_gate::llm_allowed(&self.globals);
         self.llm_seen = Some(llm);
         for item in menus::shown_items_llm(llm) {
@@ -520,6 +524,9 @@ impl App {
                     (parent, Box::new(c))
                 } else {
                     let m = MenuItem::with_id(item.id(), menu_text(item), enabled, item_accelerator(item));
+                    if !crate::browser_find::menu_enabled_on(&item.selector, true) {
+                        browser_greyed.push((item.selector.clone(), m.clone()));
+                    }
                     if item.selector == "installPythonRuntime:" {
                         install_runtime = Some(m.clone());
                     }
@@ -692,7 +699,7 @@ impl App {
         });
         let id = next_bar_id();
         let web_conflicts_guard = WebConflictGuard(menu.clone());
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, move_tab_items, cascade_item, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, move_selected_tabs_to_window, float_items, ssh_disconnect, ssh_download_files, ssh_remote_control, claude_items: claude, llm, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, move_tab_items, cascade_item, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, move_selected_tabs_to_window, float_items, browser_greyed, ssh_disconnect, ssh_download_files, ssh_remote_control, claude_items: claude, llm, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -1176,7 +1183,11 @@ impl App {
                 item.set_enabled(is_browser);
             }
         }
+        let in_browser = self.focused_is_browser();
         let Some(bar) = &self.menu_bar else { return };
+        for (selector, item) in &bar.browser_greyed {
+            item.set_enabled(crate::browser_find::menu_enabled_on(selector, in_browser));
+        }
         if let Some(item) = &bar.float_items.new_float {
             item.set_enabled(can_new_float);
         }

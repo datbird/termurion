@@ -614,6 +614,12 @@ pub fn claims_without_session(selector: &str) -> bool {
     is_find_family(selector) && selector != "findGlobally:"
 }
 
+/// Whether the menu bar item of `selector` is live for the focused pane: Filter and Find Cursor
+/// are greyed in a browser session (`PT` validateMenuItem).
+pub fn menu_enabled_on(selector: &str, browser: bool) -> bool {
+    !(browser && matches!(selector, "filter:" | "findCursor:"))
+}
+
 /// The find family on a browser pane. Filter and Find Cursor are disabled for a browser session
 /// (`PT:14162-14175`); Select Matches, Zoom, Open Selection and Find All Smart Selection Matches
 /// are text-view actions the web view never gets. Use Selection for Find and Pick Result to Open
@@ -743,6 +749,18 @@ mod tests {
             "find-nav.js" => type_nav_keys(&t).and_then(|t| type_nav_engine(&t)).unwrap(),
             _ => t,
         }
+    }
+
+    /// iTerm2 (`PT` validateMenuItem): Filter and Find Cursor are greyed in a browser session.
+    #[test]
+    fn filter_greys_a_browser_pane() {
+        for selector in ["filter:", "findCursor:"] {
+            assert!(!menu_enabled_on(selector, true), "{selector}");
+            assert!(menu_enabled_on(selector, false), "{selector}");
+        }
+        assert!(menu_enabled_on("findNext:", true));
+        let menu = include_str!("app/menu.rs");
+        assert!(menu.contains("item.set_enabled(crate::browser_find::menu_enabled_on("), "the menu bar follows the focused pane");
     }
 
     #[test]

@@ -1372,6 +1372,13 @@ impl WebView {
             }
             return;
         }
+        if r == NoteReport::Clicked {
+            let note = self.inner.borrow().notes.get(&token).map(|h| h.note.clone());
+            if let Some(note) = note {
+                let _ = unsafe { note.ReportClicked() };
+            }
+            return;
+        }
         let held = self.inner.borrow_mut().notes.remove(&token);
         let Some(h) = held else { return };
         let _ = unsafe { h.note.remove_CloseRequested(h.close_token) };
@@ -7598,7 +7605,7 @@ window.addEventListener('message', function (e) {
     #[ignore]
     fn permission_and_notification_floods_are_bounded() {
         use crate::browser_perms::STATE_ALLOW;
-        use crate::webhost::{MAX_HELD_NOTES, MAX_PENDING_PERMISSIONS, PermAnswer};
+        use crate::webhost::{MAX_HELD_NOTES, MAX_PENDING_PERMISSIONS, NOTES_PER_MINUTE, PermAnswer};
         let page = perm_page("<script>for (var i = 0; i < 5000; i++) { try { navigator.geolocation.getCurrentPosition(function () {}, function () {}); Notification.requestPermission(); } catch (e) {} }</script>");
         let Some(mut p) = Probe::start_perms(&[(PERM_PAGE, page)], Vec::new(), false, &[], true) else { return };
         p.load(PERM_PAGE);
@@ -7617,7 +7624,8 @@ window.addEventListener('message', function (e) {
         p.page_eval("for (var i = 0; i < 5000; i++) { try { new Notification('n' + i); } catch (e) {} } 1").expect("the flood runs");
         p.settle(3000);
         // Review I2: the flood is held AT the cap, so a grant that raised nothing fails here.
-        assert_eq!(p.notes.len(), MAX_HELD_NOTES, "the flood fills the cap of {MAX_HELD_NOTES} and no more: {}", p.notes.len());
+        let cap = MAX_HELD_NOTES.min(NOTES_PER_MINUTE);
+        assert_eq!(p.notes.len(), cap, "the flood fills the cap of {cap} and no more: {}", p.notes.len());
         assert_eq!(p.page_eval("1"), Ok("1".into()), "still responsive after the flood");
         p.finish();
     }

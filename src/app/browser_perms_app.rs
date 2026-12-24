@@ -801,8 +801,8 @@ impl App {
     /// A revoked or reset Notification row: the origin's notification on the balloon goes too (Task 6
     /// review minor 3, final review M1), whichever of Reset, Revoke, Revoke All or Clear All did it.
     fn drop_origin_note(&mut self, origin: &str) {
-        if let Some(gone) = self.web_note.take_origin(origin) {
-            crate::platform::notify::clear_if_shown(gone.shown_at);
+        for gone in self.web_note.take_origin(origin) {
+            crate::platform::notify::clear_shown(gone.shown_at);
             self.note_report(gone.pane, gone.token, NoteReport::Closed);
         }
     }
@@ -938,8 +938,13 @@ impl App {
         let kind = crate::alerts::AlertKind::Web { origin: origin.clone(), title: title.to_string(), body: body.to_string() };
         if self.post_alert(pane, kind) {
             // `post_alert` took the balloon from any older web notification; this one is on screen now.
-            self.web_note.shown(pane, token, &origin, crate::platform::notify::shown_count());
+            let gone = self.web_note.shown(pane, token, &origin, crate::platform::notify::shown_count(), crate::platform::notify::KEEPS_OLDER);
             self.note_report(pane, token, NoteReport::Shown);
+            // Past the page's limit the oldest is forgotten and leaves the screen (no close event).
+            for gone in gone {
+                crate::platform::notify::clear_shown(gone.shown_at);
+                self.note_report(gone.pane, gone.token, NoteReport::Release);
+            }
         } else {
             self.note_report(pane, token, NoteReport::Release);
         }
@@ -952,24 +957,45 @@ impl App {
         if !bp::close_honored(self.saved_notification(pane, &origin)) {
             return;
         }
-        // Only its own balloon: anything shown since is not the page's to clear (Task 6 I1).
-        if let Some(gone) = self.web_note.take() {
-            crate::platform::notify::clear_if_shown(gone.shown_at);
+        // Only its own: anything else shown is not the page's to clear (Task 6 I1).
+        if let Some(gone) = self.web_note.close(pane, token) {
+            crate::platform::notify::clear_shown(gone.shown_at);
         }
         self.note_report(pane, token, NoteReport::Closed);
     }
 
     /// Another alert took the balloon: the web notification on it, if any, is reported closed.
     pub(super) fn web_note_replaced(&mut self) {
-        if let Some(gone) = self.web_note.take() {
+        if crate::platform::notify::KEEPS_OLDER {
+            return;
+        }
+        for gone in self.web_note.take_all() {
             self.note_report(gone.pane, gone.token, NoteReport::Closed);
         }
     }
 
-    /// A navigation or a closed pane: that pane's notification on the balloon goes.
+    /// A click on the banner shown as `shown`: the page's own click handler runs (iTerm2
+    /// 32127a1f9). The session is revealed by the alert's click, as any other.
+    pub(super) fn web_note_clicked(&mut self, shown: u64) {
+        let Some(gone) = self.web_note.at(shown) else { return };
+        let Some(origin) = self.web_note.origin_of(gone.pane, gone.token).map(str::to_string) else { return };
+        self.in_pane_window(gone.pane, |a| {
+            if bp::show_notification(a.saved_notification(gone.pane, &origin)) {
+                a.note_report(gone.pane, gone.token, NoteReport::Clicked);
+            }
+        });
+    }
+
+    /// The app quits: no page's banner stays to be clicked.
+    pub(super) fn web_notes_cleared_on_exit(&mut self) {
+        let shown: Vec<u64> = self.web_note.take_all().iter().map(|g| g.shown_at).collect();
+        crate::platform::notify::clear_on_exit(&shown);
+    }
+
+    /// A navigation or a closed pane: that pane's notifications go.
     pub(super) fn browser_web_note_dropped(&mut self, pane: PaneId) {
-        if let Some(gone) = self.web_note.take_pane(pane) {
-            crate::platform::notify::clear_if_shown(gone.shown_at);
+        for gone in self.web_note.take_pane(pane) {
+            crate::platform::notify::clear_shown(gone.shown_at);
             self.note_report(gone.pane, gone.token, NoteReport::Closed);
         }
     }
@@ -1359,16 +1385,34 @@ mod tests {
         assert!(body.contains("NoteReport::Release") && body.contains("NoteReport::Shown"));
         assert!(body.contains("web_note_limits.allow"), "a per-origin cap");
         let closed = me.split("pub(super) fn browser_notification_closed").nth(1).unwrap().split("pub(super) fn web_note_replaced").next().unwrap();
-        assert!(closed.contains("bp::close_honored(") && closed.contains("clear_if_shown(gone.shown_at)") && closed.contains("NoteReport::Closed"));
+        assert!(closed.contains("bp::close_honored(") && closed.contains("clear_shown(gone.shown_at)") && closed.contains("NoteReport::Closed"));
         let prod = me.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(!prod.contains(concat!("clear_", "info(")) && prod.matches("clear_if_shown(gone.shown_at)").count() >= 2, "a page clears only its own balloon (Task 6 I1)");
-        assert!(prod.contains("self.web_note.shown(pane, token, &origin, crate::platform::notify::shown_count())"), "the count right after it was shown");
+        assert!(!prod.contains(concat!("clear_", "info(")) && prod.matches("clear_shown(gone.shown_at)").count() >= 2, "a page clears only its own balloon (Task 6 I1)");
+        assert!(prod.contains("self.web_note.shown(pane, token, &origin, crate::platform::notify::shown_count(), crate::platform::notify::KEEPS_OLDER)"), "the count right after it was shown");
         let ev = include_str!("browser_app.rs");
         assert!(ev.contains("self.browser_notification(pane, *token, origin, title, body)") && ev.contains("self.browser_notification_closed(pane, *token)"));
         let alerts = include_str!("alerts_ui.rs");
         assert!(alerts.contains("self.web_note_replaced()"), "another alert reports the web notification closed");
         assert!(include_str!("browser_reader_app.rs").contains("self.browser_web_note_dropped(pane)"), "a navigation drops it");
         assert!(ev.contains("self.browser_web_note_dropped(pane)"), "a closed pane drops it");
+    }
+
+    /// iTerm2 32127a1f9: a click on a page's banner reveals the session, then the engine runs the
+    /// page's own click handler.
+    #[test]
+    fn notification_click_reveals_the_session() {
+        let mut n = bp::NoteScreen::default();
+        n.shown(3, 9, "https://a.b", 12, true);
+        n.shown(3, 10, "https://a.b", 13, true);
+        assert_eq!(n.at(12).map(|g| (g.pane, g.token)), Some((3, 9)), "an older banner is found by its show");
+        assert_eq!(n.at(12).map(|g| g.token), Some(9), "a click leaves it on record");
+        assert_eq!(n.at(14), None);
+        let app = include_str!("mod.rs");
+        let arm = &app[app.find("UserEvent::NotificationClicked(click) =>").unwrap()..];
+        assert!(arm.find("self.reveal_notified(click)").unwrap() < arm.find("self.web_note_clicked(shown)").unwrap(), "reveal, then the page");
+        assert!(include_str!("../platform/macos/browser/perms.rs").contains("handleNotificationClick(s,id)"));
+        assert!(include_str!("../../crates/web-gtk/src/perms.rs").contains("n.clicked()"));
+        assert!(include_str!("../webhost_win.rs").contains("note.ReportClicked()"));
     }
 
     #[test]

@@ -4028,6 +4028,105 @@ srv.serve_forever()
         res
     }
 
+    /// iTerm2 476467213, 1b7b50018, 32127a1f9, 7383bf467: a same-origin iframe asks, posts and hears
+    /// the click; a cross-origin iframe is denied with no prompt; IDs carry a per-run token; the
+    /// standard attributes and error event are there.
+    fn test_notifications_in_frames_and_clicks(mtm: MainThreadMarker) -> Result<(), String> {
+        const PAGE: &str = "<!doctype html><html><body><script>\
+            if (window !== top) { \
+                Notification.requestPermission().then(function(r) { \
+                    if (r === 'granted') { \
+                        var n = new Notification('from frame'); \
+                        n.onclick = function() { parent.postMessage('frameclick', '*'); }; \
+                    } \
+                    parent.postMessage('perm:' + r, '*'); \
+                }); \
+            } else { \
+                window.__msgs = []; window.__ev = []; \
+                addEventListener('message', function(e) { window.__msgs.push(e.data); }); \
+                window.__add = function(src) { var f = document.createElement('iframe'); f.src = src; document.body.appendChild(f); return 'ok'; }; \
+                var x = new Notification('refused'); \
+                x.onerror = function(e) { window.__ev.push('error:' + (e.target === x)); }; \
+            } \
+        </script></body></html>";
+        let (url, stop, srv) = start_http_server(PAGE);
+        let (other, stop2, srv2) = start_http_server(PAGE);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let view = WebView::create(&env, parent, 58, (0, 0, 800, 600), plain_view_setup(), tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            h.main_ready = false;
+            view.navigate(&url);
+            if !h.wait(Duration::from_secs(10), |h| {
+                h.main_ready && h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))
+            }) {
+                return Err("page did not load".to_string());
+            }
+            fn until(h: &mut ProbeHarness, script: &str, want: &str) -> Result<(), String> {
+                let mut got = json!(null);
+                for _ in 0..60 {
+                    let _ = h.wait(Duration::from_millis(50), |_| false);
+                    got = h.eval_page(script)?;
+                    if got.as_str().is_some_and(|s| s.contains(want)) {
+                        return Ok(());
+                    }
+                }
+                Err(format!("{script}: wanted {want}, got {got}"))
+            }
+            until(&mut h, "window.__ev.join()", "error:true")?;
+            let _ = h.eval_page(&format!("window.__add('{other}')"))?;
+            until(&mut h, "window.__msgs.join()", "perm:denied")?;
+            if h.events.iter().any(|e| matches!(e, Event::Permission { kind: 4, .. })) {
+                return Err("a cross-origin iframe was prompted".to_string());
+            }
+            let _ = h.eval_page(&format!("window.__msgs = []; window.__add('{url}')"))?;
+            if !h.wait(Duration::from_secs(5), |h| h.events.iter().any(|e| matches!(e, Event::Permission { kind: 4, .. }))) {
+                return Err(format!("the same-origin iframe's ask never came: {:?}", h.events));
+            }
+            let tok = h.events.iter().find_map(|e| match e {
+                Event::Permission { token, kind: 4, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.answer_permission(tok, PermAnswer::State { state: browser_perms::STATE_ALLOW, saves: true });
+            until(&mut h, "window.__msgs.join()", "perm:granted")?;
+            if !h.wait(Duration::from_secs(5), |h| h.events.iter().any(|e| matches!(e, Event::NotificationShown { .. }))) {
+                return Err(format!("the iframe's notification never came: {:?}", h.events));
+            }
+            let note = h.events.iter().find_map(|e| match e {
+                Event::NotificationShown { token, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.notification_report(note, NoteReport::Shown);
+            view.notification_report(note, NoteReport::Clicked);
+            until(&mut h, "window.__msgs.join()", "frameclick")?;
+            // The main frame: its own permission, the ID's token and the standard attributes.
+            view.set_permission_state(5, 4, &origin_of_url(&url), browser_perms::STATE_ALLOW);
+            until(&mut h, "Notification.permission", "granted")?;
+            let details = h.eval_page("window.__n = new Notification('d', { data: { k: 1 }, dir: 'rtl' }); window.__n.addEventListener('click', function() { window.__ev.push('listener'); }); window.__n.onclick = function(e) { window.__ev.push('onclick:' + (e.target === window.__n)); }; [window.__n.data.k, window.__n.dir, window.__n instanceof EventTarget, /^iterm_notification_[0-9a-f]{32}_1$/.test(window.__n._iTermNotificationId), PositionError.prototype.TIMEOUT].join()")?;
+            if details != json!("1,rtl,true,true,3") {
+                return Err(format!("unexpected details {details}"));
+            }
+            if !h.wait(Duration::from_secs(5), |h| h.events.iter().filter(|e| matches!(e, Event::NotificationShown { .. })).count() == 2) {
+                return Err("the main frame's notification never came".to_string());
+            }
+            let note = h.events.iter().rev().find_map(|e| match e {
+                Event::NotificationShown { token, .. } => Some(*token),
+                _ => None,
+            }).unwrap();
+            view.notification_report(note, NoteReport::Clicked);
+            until(&mut h, "window.__ev.join()", "listener,onclick:true")?;
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        stop2.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = srv2.join();
+        res
+    }
+
     pub fn run() -> i32 {
         let Some(mtm) = MainThreadMarker::new() else {
             println!("SKIP webkit_probe: not running on main thread");
@@ -4037,8 +4136,9 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 49] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 50] = [
             ("webkit_probe::hello", test_hello),
+            ("webkit_probe::notifications_in_frames_and_clicks", test_notifications_in_frames_and_clicks),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
             ("webkit_probe::refused_navigation_is_cancelled", test_refused_navigation_is_cancelled),
             ("webkit_probe::parked_navigation_waits_for_the_gate", test_parked_navigation_waits_for_the_gate),

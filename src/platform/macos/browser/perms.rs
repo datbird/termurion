@@ -12,7 +12,7 @@ use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol, ProtocolOb
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_foundation::{
     NSArray, NSData, NSDate, NSDictionary, NSError, NSJSONReadingOptions, NSJSONSerialization,
-    NSString,
+    NSNumber, NSString,
 };
 use objc2_web_kit::{
     WKContentWorld, WKFrameInfo, WKMediaCaptureType, WKPermissionDecision, WKScriptMessageHandlerWithReply,
@@ -113,6 +113,27 @@ pub enum GeoAskKind {
     WatchPosition,
 }
 
+/// A request or watch as one run of the page script numbered it (iTerm2 2bc844723): every run
+/// counts from 1, so its random token is part of the name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GeoId {
+    pub token: String,
+    pub id: i64,
+}
+
+/// The longest script token taken (the script sends 32 hex characters).
+const MAX_SCRIPT_TOKEN: usize = 64;
+
+impl GeoId {
+    fn from_message(obj: &serde_json::Map<String, Value>, key: &str) -> Option<GeoId> {
+        let token = obj.get("scriptToken").and_then(Value::as_str)?;
+        if token.is_empty() || token.len() > MAX_SCRIPT_TOKEN {
+            return None;
+        }
+        Some(GeoId { token: token.to_string(), id: obj.get(key).and_then(Value::as_i64)? })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GeoOptions {
     pub enable_high_accuracy: bool,
@@ -186,10 +207,12 @@ pub enum PendingPerm {
     },
     Geolocation {
         kind: GeoAskKind,
-        id: i64,
+        id: GeoId,
         options: GeoOptions,
         frame: Retained<WKFrameInfo>,
         commit_seq: u64,
+        /// The page stopped or cancelled it while the permission was being asked.
+        cancelled: bool,
     },
 }
 
@@ -263,20 +286,20 @@ impl GeoCoords {
 }
 
 struct GeoPendingOp {
-    id: i64,
+    id: GeoId,
     options: GeoOptions,
     frame: Retained<WKFrameInfo>,
 }
 
 struct GeoWatch {
-    id: i64,
+    id: GeoId,
     options: GeoOptions,
     frame: Retained<WKFrameInfo>,
 }
 
 struct GeoAuthorizedWait {
     kind: GeoAskKind,
-    id: i64,
+    id: GeoId,
     options: GeoOptions,
     frame: Retained<WKFrameInfo>,
 }
@@ -286,8 +309,8 @@ struct GeoState {
     manager: Option<Retained<AnyObject>>,
     delegate: Option<Retained<GeoDelegate>>,
     pending_auth: Vec<GeoAuthorizedWait>,
-    pending_ops: HashMap<i64, GeoPendingOp>,
-    active_watches: HashMap<i64, GeoWatch>,
+    pending_ops: HashMap<GeoId, GeoPendingOp>,
+    active_watches: HashMap<GeoId, GeoWatch>,
     last_location: Option<(GeoCoords, Instant)>,
 }
 
@@ -366,6 +389,7 @@ fn call_js_in_world(
     frame: Option<&WKFrameInfo>,
     body: &str,
     args: Value,
+    on_result: Option<Box<dyn Fn(bool)>>,
 ) {
     let ns_body = NSString::from_str(body);
     let ns_args = json_to_ns_dict(&args);
@@ -374,7 +398,13 @@ fn call_js_in_world(
     } else {
         unsafe { WKContentWorld::pageWorld(mtm) }
     };
-    let block = RcBlock::new(move |_val: *mut AnyObject, _err: *mut NSError| {});
+    let block = RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
+        if let Some(f) = &on_result {
+            // A script error or a frame that is gone leaves no value: not taken.
+            let taken = unsafe { val.as_ref() }.and_then(|v| v.downcast_ref::<NSNumber>()).is_some_and(|n| n.boolValue());
+            f(taken);
+        }
+    });
     unsafe {
         wv.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
             &ns_body,
@@ -393,7 +423,7 @@ fn call_page_js(
     body: &str,
     args: Value,
 ) {
-    call_js_in_world(wv, mtm, false, frame, body, args);
+    call_js_in_world(wv, mtm, false, frame, body, args, None);
 }
 
 pub fn install_handlers(
@@ -436,7 +466,8 @@ pub fn install_user_scripts(
 
     let fill = |name: &str, secret: &str| -> String {
         let src = browser_js::resource(name).unwrap_or_default();
-        browser_js::fill_template(src, &[("SECRET", secret)])
+        let limit = browser_perms::MAX_PAGE_NOTES.to_string();
+        browser_js::fill_template(src, &[("SECRET", secret), ("MAXIMUM_NOTIFICATIONS", &limit)])
     };
 
     if cfg.enabled {
@@ -548,6 +579,36 @@ pub fn handle_script_message(
 /// counts, and only with the session secret, which the script holds in its own scope. When the
 /// script installed, the permission the app already mirrors for this page is passed on now: the
 /// commit that came first could not, because nothing had reported yet.
+/// Forgets the caller's own request or watch, in every stage, and stops the location manager when
+/// none is left.
+fn forget_geo(inner: &Rc<RefCell<Inner>>, kind: GeoAskKind, id: &GeoId) {
+    let watch = matches!(kind, GeoAskKind::WatchPosition);
+    let stop_mgr = {
+        let mut i = inner.borrow_mut();
+        if watch {
+            i.perms.geo.active_watches.remove(id);
+        } else {
+            i.perms.geo.pending_ops.remove(id);
+        }
+        i.perms.geo.pending_auth.retain(|w| !(matches!(w.kind, GeoAskKind::WatchPosition) == watch && w.id == *id));
+        // One stopped while its permission is being asked never starts.
+        i.perms.held_perms.find_mut(|p| match p {
+            PendingPerm::Geolocation { kind: k, id: other, cancelled, .. }
+                if matches!(k, GeoAskKind::WatchPosition) == watch && other == id && !*cancelled =>
+            {
+                *cancelled = true;
+                true
+            }
+            _ => false,
+        });
+        let idle = i.perms.geo.active_watches.is_empty() && i.perms.geo.pending_ops.is_empty() && i.perms.geo.pending_auth.is_empty();
+        if idle { i.perms.geo.manager.clone() } else { None }
+    };
+    if let Some(mgr) = stop_mgr {
+        let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
+    }
+}
+
 fn on_script_loaded(
     inner: &Rc<RefCell<Inner>>,
     bridge: Bridge,
@@ -658,6 +719,21 @@ fn handle_audio_message(
     }
 }
 
+/// `frame_may_use_notifications` for the frame that posted, against the page in the view.
+fn frame_may_notify(inner: &Rc<RefCell<Inner>>, frame_info: &WKFrameInfo, origin: &str) -> bool {
+    let main = unsafe { frame_info.isMainFrame() };
+    // Cloned out: no RefCell borrow is held across a WebKit call.
+    let wv = {
+        let i = inner.borrow();
+        i.web_view.clone()
+    };
+    let page = wv
+        .and_then(|wv| unsafe { wv.URL() }.and_then(|u| u.absoluteString()))
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    browser_perms::frame_may_use_notifications(main, origin, &page)
+}
+
 fn handle_notification_message(
     inner: &Rc<RefCell<Inner>>,
     obj: &serde_json::Map<String, Value>,
@@ -680,12 +756,15 @@ fn handle_notification_message(
                 Post(Poster, Event),
             }
             let frame_clone = frame_info.clone();
+            // A cross-origin iframe is denied with no prompt.
+            let refused = !frame_may_notify(inner, &frame_info, &origin);
             let action = {
                 let mut i = inner.borrow_mut();
                 let pending = i.perms.held_perms.len() + i.held_auths.len();
                 if !secret_matches(&i.perms.note_secret, provided_secret) {
                     Action::Ignore
-                } else if !i.perms.enabled
+                } else if refused
+                    || !i.perms.enabled
                     || !i.perms.perm_limit.allow(Instant::now(), pending)
                 {
                     match i.web_view.clone() {
@@ -751,10 +830,11 @@ fn handle_notification_message(
                 Post(Poster, Event),
             }
             let frame_clone = frame_info.clone();
+            let refused = !frame_may_notify(inner, &frame_info, &origin);
             let action = {
                 let mut i = inner.borrow_mut();
                 let held = i.perms.held_notes.len();
-                if !i.perms.enabled || !secret_matches(&i.perms.note_secret, provided_secret) {
+                if refused || !i.perms.enabled || !secret_matches(&i.perms.note_secret, provided_secret) {
                     ShowAction::Ignore
                 } else if !i.perms.note_limit.allow(Instant::now(), held)
                 {
@@ -850,61 +930,19 @@ fn handle_geolocation_message(
     };
     match msg_type {
         "scriptLoaded" => on_script_loaded(inner, Bridge::Geolocation, obj, provided_secret, &frame_info),
-        "clearWatch" => {
-            let Some(watch_id) = obj.get("watchId").and_then(Value::as_i64) else {
+        "clearWatch" | "cancelOperation" => {
+            let (kind, key) = if msg_type == "clearWatch" {
+                (GeoAskKind::WatchPosition, "watchId")
+            } else {
+                (GeoAskKind::GetCurrentPosition, "operationId")
+            };
+            let Some(id) = GeoId::from_message(obj, key) else {
                 return;
             };
-            let stop_mgr = {
-                let mut i = inner.borrow_mut();
-                if !secret_matches(&i.perms.geo_secret, provided_secret) {
-                    None
-                } else {
-                    i.perms.geo.active_watches.remove(&watch_id);
-                    i.perms
-                        .geo
-                        .pending_auth
-                        .retain(|w| !(matches!(w.kind, GeoAskKind::WatchPosition) && w.id == watch_id));
-                    if i.perms.geo.active_watches.is_empty()
-                        && i.perms.geo.pending_ops.is_empty()
-                        && i.perms.geo.pending_auth.is_empty()
-                    {
-                        i.perms.geo.manager.clone()
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(mgr) = stop_mgr {
-                let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
-            }
-        }
-        "cancelOperation" => {
-            let Some(op_id) = obj.get("operationId").and_then(Value::as_i64) else {
+            if !secret_matches(&inner.borrow().perms.geo_secret, provided_secret) {
                 return;
-            };
-            let stop_mgr = {
-                let mut i = inner.borrow_mut();
-                if !secret_matches(&i.perms.geo_secret, provided_secret) {
-                    None
-                } else {
-                    i.perms.geo.pending_ops.remove(&op_id);
-                    i.perms
-                        .geo
-                        .pending_auth
-                        .retain(|w| !(matches!(w.kind, GeoAskKind::GetCurrentPosition) && w.id == op_id));
-                    if i.perms.geo.active_watches.is_empty()
-                        && i.perms.geo.pending_ops.is_empty()
-                        && i.perms.geo.pending_auth.is_empty()
-                    {
-                        i.perms.geo.manager.clone()
-                    } else {
-                        None
-                    }
-                }
-            };
-            if let Some(mgr) = stop_mgr {
-                let _: () = unsafe { msg_send![&mgr, stopUpdatingLocation] };
             }
+            forget_geo(inner, kind, &id);
         }
         "getCurrentPosition" | "watchPosition" => {
             let kind = if msg_type == "getCurrentPosition" {
@@ -917,7 +955,7 @@ fn handle_geolocation_message(
             } else {
                 "watchId"
             };
-            let Some(req_id) = obj.get(id_key).and_then(Value::as_i64) else {
+            let Some(req_id) = GeoId::from_message(obj, id_key) else {
                 return;
             };
             let options = GeoOptions::from_value(obj.get("options"));
@@ -944,10 +982,11 @@ fn handle_geolocation_message(
                     let tok = i.perms.held_perms.insert(
                         PendingPerm::Geolocation {
                             kind,
-                            id: req_id,
+                            id: req_id.clone(),
                             options,
                             frame: frame_clone,
                             commit_seq,
+                            cancelled: false,
                         },
                         |_| {},
                     );
@@ -967,7 +1006,7 @@ fn handle_geolocation_message(
             match action {
                 GeoAskAction::Ignore => {}
                 GeoAskAction::DenyNow(wv, secret) => {
-                    send_geo_denial(&wv, &frame_info, &secret, kind, req_id);
+                    send_geo_denial(&wv, &frame_info, &secret, kind, &req_id);
                 }
                 GeoAskAction::Post(poster, ev) => poster.post(ev),
             }
@@ -1098,6 +1137,7 @@ pub fn answer_permission(inner: &Rc<RefCell<Inner>>, token: u64, answer: PermAns
             id,
             options,
             frame,
+            cancelled,
             ..
         } => {
             if let Some(ref wv) = wv_opt
@@ -1113,9 +1153,12 @@ pub fn answer_permission(inner: &Rc<RefCell<Inner>>, token: u64, answer: PermAns
                     json!({ "s": geo_secret, "p": perm }),
                 );
             }
+            if cancelled {
+                return;
+            }
             if !allow {
                 if let Some(ref wv) = wv_opt {
-                    send_geo_denial(wv, &frame, &geo_secret, kind, id);
+                    send_geo_denial(wv, &frame, &geo_secret, kind, &id);
                 }
                 return;
             }
@@ -1128,6 +1171,9 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
     if r == NoteReport::Shown {
         return;
     }
+    if r == NoteReport::Clicked {
+        return notification_clicked(inner, token);
+    }
     let (held, wv_opt, secret, may_call) = {
         let mut i = inner.borrow_mut();
         let mut removed = None;
@@ -1135,10 +1181,7 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
         // Only a note of the document that is still in the main frame, and for a main-frame note
         // only while its script is known to be installed: the same frame can hold a later document
         // that left our scripts alone, and it would be handed the secret.
-        let may_call = removed.as_ref().is_some_and(|h| {
-            h.commit_seq == i.perms.commit_seq
-                && (!h.frame_key.is_main || i.perms.bridges.may_call(Bridge::Notification))
-        });
+        let may_call = removed.as_ref().is_some_and(|h| may_call_note(&i.perms, h));
         (removed, i.web_view.clone(), i.perms.note_secret.clone(), may_call)
     };
     let Some(held) = held else {
@@ -1158,6 +1201,36 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
             json!({ "s": secret, "id": held.js_id }),
         );
     }
+}
+
+/// Whether the app may still call the frame that posted `held`: its document is still in the main
+/// frame, and for a main-frame note only while its script is known to be installed.
+fn may_call_note(perms: &PermsState, held: &HeldNote) -> bool {
+    held.commit_seq == perms.commit_seq && (!held.frame_key.is_main || perms.bridges.may_call(Bridge::Notification))
+}
+
+/// The person clicked the banner: the posting frame's page runs its click listeners and `onclick`.
+/// The record stays, the page may still close it.
+fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
+    let call = {
+        let i = inner.borrow();
+        i.perms
+            .held_notes
+            .get(token)
+            .filter(|h| !h.closed_posted && may_call_note(&i.perms, h))
+            .and_then(|h| Some((i.web_view.clone()?, i.perms.note_secret.clone(), h.frame.clone(), h.js_id.clone())))
+    };
+    let (Some((wv, secret, frame, js_id)), Some(mtm)) = (call, MainThreadMarker::new()) else {
+        return;
+    };
+    let wk: &objc2_web_kit::WKWebView = &wv;
+    call_page_js(
+        wk,
+        mtm,
+        Some(&frame),
+        "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
+        json!({ "s": secret, "id": js_id }),
+    );
 }
 
 pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
@@ -1405,7 +1478,7 @@ fn send_geo_denial(
     frame: &WKFrameInfo,
     secret: &str,
     kind: GeoAskKind,
-    id: i64,
+    id: &GeoId,
 ) {
     send_geo_error(
         wv,
@@ -1423,7 +1496,7 @@ fn send_geo_error(
     frame: &WKFrameInfo,
     secret: &str,
     kind: GeoAskKind,
-    id: i64,
+    id: &GeoId,
     code: i32,
     message: &str,
 ) {
@@ -1433,10 +1506,10 @@ fn send_geo_error(
     let wk: &objc2_web_kit::WKWebView = wv;
     let body = match kind {
         GeoAskKind::GetCurrentPosition => {
-            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handlePositionError(s,id,code,msg);"
+            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handlePositionError(s,t,id,code,msg);"
         }
         GeoAskKind::WatchPosition => {
-            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handleWatchError(s,id,code,msg);"
+            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handleWatchError(s,t,id,code,msg);"
         }
     };
     call_page_js(
@@ -1444,7 +1517,7 @@ fn send_geo_error(
         mtm,
         Some(frame),
         body,
-        json!({ "s": secret, "id": id, "code": code, "msg": message }),
+        json!({ "s": secret, "t": id.token, "id": id.id, "code": code, "msg": message }),
     );
 }
 
@@ -1453,8 +1526,9 @@ fn send_geo_success(
     frame: &WKFrameInfo,
     secret: &str,
     kind: GeoAskKind,
-    id: i64,
+    id: &GeoId,
     coords: &GeoCoords,
+    on_result: Option<Box<dyn Fn(bool)>>,
 ) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -1462,24 +1536,39 @@ fn send_geo_success(
     let wk: &objc2_web_kit::WKWebView = wv;
     let body = match kind {
         GeoAskKind::GetCurrentPosition => {
-            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handlePositionSuccess(s,id,coords,ts);"
+            "return !!window.iTermGeolocationHandler && window.iTermGeolocationHandler.handlePositionSuccess(s,t,id,coords,ts);"
         }
         GeoAskKind::WatchPosition => {
-            "if(window.iTermGeolocationHandler)window.iTermGeolocationHandler.handleWatchPositionUpdate(s,id,coords,ts);"
+            "return !!window.iTermGeolocationHandler && window.iTermGeolocationHandler.handleWatchPositionUpdate(s,t,id,coords,ts);"
         }
     };
-    call_page_js(
+    call_js_in_world(
         wk,
         mtm,
+        false,
         Some(frame),
         body,
         json!({
             "s": secret,
-            "id": id,
+            "t": id.token,
+            "id": id.id,
             "coords": coords.to_json(),
             "ts": coords.timestamp_ms,
         }),
+        on_result,
     );
+}
+
+/// Forgets a watch no script took (its frame moved on to another document).
+fn drop_dead_watch(inner: &Rc<RefCell<Inner>>, id: &GeoId) -> Box<dyn Fn(bool)> {
+    let (weak, id) = (Rc::downgrade(inner), id.clone());
+    Box::new(move |taken| {
+        if !taken
+            && let Some(inner) = weak.upgrade()
+        {
+            forget_geo(&inner, GeoAskKind::WatchPosition, &id);
+        }
+    })
 }
 
 fn ensure_location_manager(
@@ -1523,7 +1612,7 @@ fn cl_authorization_status(mgr: &AnyObject) -> i32 {
 fn start_authorized_geolocation(
     inner: &Rc<RefCell<Inner>>,
     kind: GeoAskKind,
-    id: i64,
+    id: GeoId,
     options: GeoOptions,
     frame: Retained<WKFrameInfo>,
 ) {
@@ -1541,7 +1630,7 @@ fn start_authorized_geolocation(
                 &frame,
                 &secret,
                 kind,
-                id,
+                &id,
                 2,
                 "Location information is unavailable.",
             );
@@ -1556,7 +1645,7 @@ fn start_authorized_geolocation(
             (i.web_view.clone(), i.perms.geo_secret.clone())
         };
         if let Some(wv) = wv_opt {
-            send_geo_denial(&wv, &frame, &secret, kind, id);
+            send_geo_denial(&wv, &frame, &secret, kind, &id);
         }
         return;
     }
@@ -1592,7 +1681,7 @@ fn run_authorized_geo_request(
     inner: &Rc<RefCell<Inner>>,
     mgr: &AnyObject,
     kind: GeoAskKind,
-    id: i64,
+    id: GeoId,
     options: GeoOptions,
     frame: Retained<WKFrameInfo>,
 ) {
@@ -1615,9 +1704,9 @@ fn run_authorized_geo_request(
             GeoAskKind::GetCurrentPosition => {
                 if cached.is_none() {
                     i.perms.geo.pending_ops.insert(
-                        id,
+                        id.clone(),
                         GeoPendingOp {
-                            id,
+                            id: id.clone(),
                             options,
                             frame: frame.clone(),
                         },
@@ -1626,9 +1715,9 @@ fn run_authorized_geo_request(
             }
             GeoAskKind::WatchPosition => {
                 i.perms.geo.active_watches.insert(
-                    id,
+                    id.clone(),
                     GeoWatch {
-                        id,
+                        id: id.clone(),
                         options,
                         frame: frame.clone(),
                     },
@@ -1639,7 +1728,8 @@ fn run_authorized_geo_request(
     };
 
     if let (Some(coords), Some(wv)) = (&cached, &wv_opt) {
-        send_geo_success(wv, &frame, &secret, kind, id, coords);
+        let dead = matches!(kind, GeoAskKind::WatchPosition).then(|| drop_dead_watch(inner, &id));
+        send_geo_success(wv, &frame, &secret, kind, &id, coords, dead);
         if matches!(kind, GeoAskKind::GetCurrentPosition) {
             return;
         }
@@ -1681,7 +1771,7 @@ fn on_geo_auth_changed(weak: &Weak<RefCell<Inner>>) {
         }
     } else if let Some(wv) = wv_opt {
         for req in waiting {
-            send_geo_denial(&wv, &req.frame, &secret, req.kind, req.id);
+            send_geo_denial(&wv, &req.frame, &secret, req.kind, &req.id);
         }
     }
 }
@@ -1759,12 +1849,12 @@ fn on_geo_locations(weak: &Weak<RefCell<Inner>>, locations: &NSArray<AnyObject>)
         let mut i = inner.borrow_mut();
         i.perms.geo.last_location = Some((coords.clone(), Instant::now()));
         let ops: Vec<GeoPendingOp> = i.perms.geo.pending_ops.drain().map(|(_, v)| v).collect();
-        let watches: Vec<(i64, Retained<WKFrameInfo>)> = i
+        let watches: Vec<(GeoId, Retained<WKFrameInfo>)> = i
             .perms
             .geo
             .active_watches
             .values()
-            .map(|w| (w.id, w.frame.clone()))
+            .map(|w| (w.id.clone(), w.frame.clone()))
             .collect();
         let stop_mgr = if watches.is_empty() {
             i.perms.geo.manager.clone()
@@ -1788,8 +1878,9 @@ fn on_geo_locations(weak: &Weak<RefCell<Inner>>, locations: &NSArray<AnyObject>)
                 &op.frame,
                 &secret,
                 GeoAskKind::GetCurrentPosition,
-                op.id,
+                &op.id,
                 &coords,
+                None,
             );
         }
         for (watch_id, frame) in watches {
@@ -1798,8 +1889,9 @@ fn on_geo_locations(weak: &Weak<RefCell<Inner>>, locations: &NSArray<AnyObject>)
                 &frame,
                 &secret,
                 GeoAskKind::WatchPosition,
-                watch_id,
+                &watch_id,
                 &coords,
+                Some(drop_dead_watch(&inner, &watch_id)),
             );
         }
     }
@@ -1841,7 +1933,7 @@ fn on_geo_error(weak: &Weak<RefCell<Inner>>, error: &NSError) {
                 &op.frame,
                 &secret,
                 GeoAskKind::GetCurrentPosition,
-                op.id,
+                &op.id,
                 code,
                 &msg,
             );
@@ -1853,7 +1945,7 @@ fn on_geo_error(weak: &Weak<RefCell<Inner>>, error: &NSError) {
                 &watch.frame,
                 &secret,
                 GeoAskKind::WatchPosition,
-                watch.id,
+                &watch.id,
                 code,
                 &msg,
             );

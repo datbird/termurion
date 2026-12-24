@@ -17,7 +17,11 @@ pub struct Click {
     pub activation: Option<String>,
 }
 
-pub use imp::{clear_if_shown, icon_state, on_click, on_icon_lost, on_taskbar_created, on_tray, on_tray_pick, remove, set_resident, show_with, shown_count, take_tray_token, window_handle};
+pub use imp::{clear_if_shown, clear_on_exit, clear_shown, icon_state, on_click, on_icon_lost, on_taskbar_created, on_tray, on_tray_pick, remove, set_resident, show_with, shown_count, take_tray_token, window_handle};
+
+/// Whether an older notification stays up after a newer one is shown (macOS and Linux keep a
+/// list; Windows' balloon holds one).
+pub const KEEPS_OLDER: bool = !cfg!(windows);
 
 /// Whether the tray menu opens at the icon itself (the macOS menu bar status item) rather than on
 /// a window of Termurion's.

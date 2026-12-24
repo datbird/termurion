@@ -154,6 +154,7 @@ pub enum NoteReportWire {
     Shown,
     Closed,
     Release,
+    Clicked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

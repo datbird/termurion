@@ -1483,7 +1483,8 @@ impl PermissionLimiter {
 
 /// Notifications a view may raise per minute, and the objects it may hold (each is a COM object).
 pub const NOTES_PER_MINUTE: usize = 30;
-pub const MAX_HELD_NOTES: usize = 16;
+/// Above the app's `MAX_PAGE_NOTES`, so the app's oldest is forgotten before this refuses one.
+pub const MAX_HELD_NOTES: usize = crate::browser_perms::MAX_PAGE_NOTES + 8;
 
 /// `NotificationReceived` limiter: what it refuses is reported closed to the page and released.
 #[derive(Debug, Default)]

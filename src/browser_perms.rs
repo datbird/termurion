@@ -528,44 +528,81 @@ pub struct NoteGone {
     pub shown_at: u64,
 }
 
-/// The one web notification on Termurion's balloon: the pane, the page's token, the origin and the
-/// show count it was shown at. The balloon holds one notification, so a newer one (or any other
-/// Termurion alert) replaces it, and the page is told the old one closed.
+/// The most notifications of one page Termurion keeps on record; one more forgets the oldest
+/// (iTerm2 db075165a; the page script keeps the same limit).
+pub const MAX_PAGE_NOTES: usize = 100;
+
+/// Whether a frame may ask for and post notifications (iTerm2 1b7b50018): the main frame always,
+/// an iframe only with the page's own origin.
+pub fn frame_may_use_notifications(is_main: bool, frame_origin: &str, page_url: &str) -> bool {
+    is_main || normalize_origin(frame_origin).is_some_and(|f| normalize_origin(page_url) == Some(f))
+}
+
+/// The web notifications on record, oldest first: the pane, the page's token, the origin and the
+/// show count each was shown at. Windows' balloon holds one, so a newer one replaces it; the
+/// other systems keep each until the person clears it or the page closes it.
 #[derive(Debug, Default)]
 pub struct NoteScreen {
-    on: Option<(NoteGone, String)>,
+    on: Vec<(NoteGone, String)>,
 }
 
 impl NoteScreen {
-    /// A web notification is now on the balloon (shown at `shown_at`); returns the one it replaced.
-    pub fn shown(&mut self, pane: crate::layout::PaneId, token: u64, origin: &str, shown_at: u64) -> Option<NoteGone> {
-        self.on.replace((NoteGone { pane, token, shown_at }, origin.to_string())).map(|(g, _)| g)
+    /// A web notification is now shown (at `shown_at`). Returns what it pushed out: everything
+    /// when older banners do not stay, else the pane's oldest past `MAX_PAGE_NOTES`.
+    pub fn shown(&mut self, pane: crate::layout::PaneId, token: u64, origin: &str, shown_at: u64, keeps_older: bool) -> Vec<NoteGone> {
+        let mut gone = if keeps_older { Vec::new() } else { self.take_all() };
+        self.on.push((NoteGone { pane, token, shown_at }, origin.to_string()));
+        if self.on.iter().filter(|(g, _)| g.pane == pane).count() > MAX_PAGE_NOTES
+            && let Some(i) = self.on.iter().position(|(g, _)| g.pane == pane)
+        {
+            gone.push(self.on.remove(i).0);
+        }
+        gone
     }
 
-    /// Another alert took the balloon (or the person navigated away): the one on record, taken.
-    pub fn take(&mut self) -> Option<NoteGone> {
-        self.on.take().map(|(g, _)| g)
+    fn take_where(&mut self, pred: impl Fn(&NoteGone, &str) -> bool) -> Vec<NoteGone> {
+        let mut gone = Vec::new();
+        self.on.retain(|(g, o)| {
+            let hit = pred(g, o);
+            if hit {
+                gone.push(*g);
+            }
+            !hit
+        });
+        gone
+    }
+
+    /// Everything on record, taken (another alert took the balloon, or the app quits).
+    pub fn take_all(&mut self) -> Vec<NoteGone> {
+        self.take_where(|_, _| true)
     }
 
     /// The origin of the notification on record under `token`, when it is that one.
     pub fn origin_of(&self, pane: crate::layout::PaneId, token: u64) -> Option<&str> {
-        self.on.as_ref().filter(|(g, _)| g.pane == pane && g.token == token).map(|(_, o)| o.as_str())
+        self.on.iter().find(|(g, _)| g.pane == pane && g.token == token).map(|(_, o)| o.as_str())
     }
 
-    /// The pane's notification, taken, when it is the one on record.
-    pub fn take_pane(&mut self, pane: crate::layout::PaneId) -> Option<NoteGone> {
-        if self.on.as_ref().is_some_and(|(g, _)| g.pane == pane) { self.take() } else { None }
+    /// The one the page closed, taken.
+    pub fn close(&mut self, pane: crate::layout::PaneId, token: u64) -> Option<NoteGone> {
+        self.take_where(|g, _| g.pane == pane && g.token == token).pop()
     }
 
-    /// The notification of `origin`, taken, when it is the one on record (its row was reset).
-    pub fn take_origin(&mut self, origin: &str) -> Option<NoteGone> {
-        if self.on.as_ref().is_some_and(|(_, o)| o == origin) { self.take() } else { None }
+    /// The one shown as `shown_at`, for a click. It stays on record.
+    pub fn at(&self, shown_at: u64) -> Option<NoteGone> {
+        self.on.iter().find(|(g, _)| g.shown_at == shown_at).map(|(g, _)| *g)
+    }
+
+    /// The pane's notifications, taken (it navigated or closed).
+    pub fn take_pane(&mut self, pane: crate::layout::PaneId) -> Vec<NoteGone> {
+        self.take_where(|g, _| g.pane == pane)
+    }
+
+    /// The notifications of `origin`, taken (its row was reset).
+    pub fn take_origin(&mut self, origin: &str) -> Vec<NoteGone> {
+        self.take_where(|_, o| o == origin)
     }
 }
 
-// ---- Audio (Task 7, `BM:2058-2122`, `BAH`) ----
-
-/// The question bar's buttons (`BM:2092-2095`); `_X` marks Alt+X.
 pub const ALLOW_ONCE: &str = "Allow _Once";
 pub const ALLOW_ALWAYS: &str = "Allow _Always";
 pub const DENY_ONCE: &str = "_Deny Once";
@@ -1211,21 +1248,56 @@ mod tests {
         assert_eq!(b, "Tandem: xy");
     }
 
+    /// iTerm2 db075165a: no timer closes a page's notification; the page script and the app keep
+    /// at most 100 a page and forget the oldest.
+    #[test]
+    fn banner_stays_until_cleared() {
+        let js = crate::browser_js::resource("notification-bridge.js").unwrap();
+        assert!(!js.contains("30000"), "no auto close");
+        assert!(js.contains("const maximumNumberOfNotifications = {{MAXIMUM_NOTIFICATIONS}};"));
+        assert_eq!(MAX_PAGE_NOTES, 100);
+        let mut n = NoteScreen::default();
+        for t in 1..=MAX_PAGE_NOTES as u64 {
+            assert!(n.shown(1, t, "https://a.b", t, true).is_empty(), "an older banner stays");
+        }
+        assert!(n.shown(2, 1, "https://a.b", 500, true).is_empty(), "the limit is per page");
+        let gone = n.shown(1, 101, "https://a.b", 501, true);
+        assert_eq!(gone, vec![NoteGone { pane: 1, token: 1, shown_at: 1 }], "the oldest is forgotten");
+        assert_eq!(n.origin_of(1, 2), Some("https://a.b"));
+        assert_eq!(n.close(1, 2), Some(NoteGone { pane: 1, token: 2, shown_at: 2 }));
+        assert_eq!(n.take_pane(1).len(), MAX_PAGE_NOTES - 1);
+        assert_eq!(n.take_all().len(), 1);
+    }
+
+    /// iTerm2 1b7b50018: the main frame and iframes of the page's own origin post notifications;
+    /// a cross-origin iframe is denied without a prompt.
+    #[test]
+    fn iframe_notifications_are_delivered() {
+        let page = "https://a.b/x";
+        assert!(frame_may_use_notifications(true, "https://z.z", page), "the main frame always may");
+        assert!(frame_may_use_notifications(false, "https://a.b", page), "a same-origin iframe");
+        assert!(!frame_may_use_notifications(false, "https://c.d", page), "a cross-origin iframe");
+        assert!(!frame_may_use_notifications(false, "http://a.b", page), "the scheme counts");
+        assert!(!frame_may_use_notifications(false, "", ""), "nothing matches nothing");
+        let mac = include_str!("platform/macos/browser/perms.rs");
+        assert_eq!(mac.matches("!frame_may_notify(").count(), 2, "requestPermission and show both ask");
+    }
+
     #[test]
     fn one_web_note_is_on_screen() {
         let mut n = NoteScreen::default();
         let g = |pane, token, shown_at| NoteGone { pane, token, shown_at };
-        assert_eq!(n.shown(1, 1, "https://a.b", 4), None);
+        assert_eq!(n.shown(1, 1, "https://a.b", 4, false), vec![]);
         assert_eq!(n.origin_of(1, 1), Some("https://a.b"));
         assert_eq!(n.origin_of(1, 2), None, "an older or other token is not on screen");
-        assert_eq!(n.shown(1, 2, "https://c.d", 5), Some(g(1, 1, 4)), "the replaced one is returned to be reported closed");
-        assert_eq!(n.take_pane(9), None);
-        assert_eq!(n.take_origin("https://a.b"), None);
-        assert_eq!(n.take_origin("https://c.d"), Some(g(1, 2, 5)), "a reset origin's note is taken");
-        assert_eq!(n.take(), None);
-        n.shown(1, 3, "https://c.d", 6);
-        assert_eq!(n.take_pane(1), Some(g(1, 3, 6)));
-        assert_eq!(n.take(), None);
+        assert_eq!(n.shown(1, 2, "https://c.d", 5, false), vec![g(1, 1, 4)], "the replaced one is returned to be reported closed");
+        assert_eq!(n.take_pane(9), vec![]);
+        assert_eq!(n.take_origin("https://a.b"), vec![]);
+        assert_eq!(n.take_origin("https://c.d"), vec![g(1, 2, 5)], "a reset origin's note is taken");
+        assert_eq!(n.take_all(), vec![]);
+        n.shown(1, 3, "https://c.d", 6, false);
+        assert_eq!(n.take_pane(1), vec![g(1, 3, 6)]);
+        assert_eq!(n.take_all(), vec![]);
     }
 
     /// Task 6 review I1: a page can close only its OWN notification. A Termurion alert shown after it
@@ -1234,9 +1306,9 @@ mod tests {
     #[test]
     fn a_web_note_closes_only_itself() {
         let mut n = NoteScreen::default();
-        n.shown(1, 7, "https://a.b", 10);
+        n.shown(1, 7, "https://a.b", 10, false);
         // A Termurion alert ("debug logging was turned on") is shown: the count is 11 now.
-        let gone = n.take().unwrap();
+        let gone = n.take_all()[0];
         assert!(!crate::platform::notify::still_shown(gone.shown_at, 11), "the Termurion alert is not the page's to clear");
         assert!(crate::platform::notify::still_shown(gone.shown_at, 10), "its own still is");
     }

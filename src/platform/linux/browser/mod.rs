@@ -978,6 +978,7 @@ impl WebEngine for WebView {
             NoteReport::Shown => NoteReportWire::Shown,
             NoteReport::Closed => NoteReportWire::Closed,
             NoteReport::Release => NoteReportWire::Release,
+            NoteReport::Clicked => NoteReportWire::Clicked,
         };
         self.send_call_op(
             0,
@@ -1783,7 +1784,9 @@ mod tests {
             ));
         }
 
-        // NotificationShown: duplicate token=1 auto-released without taking cap, then MAX_HELD_NOTES cap.
+        // NotificationShown: duplicate token=1 auto-released without taking cap, then the
+        // cap a burst meets (the per-minute limit comes before MAX_HELD_NOTES).
+        let cap = webhost::MAX_HELD_NOTES.min(webhost::NOTES_PER_MINUTE);
         for tok in [1u64, 1u64] {
             assert!(helper::process_helper_packet(
                 &helper,
@@ -1814,7 +1817,7 @@ mod tests {
                 ..
             }
         ));
-        for tok in 2..=(webhost::MAX_HELD_NOTES as u64 + 1) {
+        for tok in 2..=(cap as u64 + 1) {
             assert!(helper::process_helper_packet(
                 &helper,
                 &mut hello_ok,
@@ -1836,7 +1839,7 @@ mod tests {
                 queued_notes += 1;
             }
         }
-        assert_eq!(queued_notes, webhost::MAX_HELD_NOTES);
+        assert_eq!(queued_notes, cap);
         let note_over = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf)
             .expect("recv over note")
             .expect("auto-release over-cap note");

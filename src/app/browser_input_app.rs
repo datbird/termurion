@@ -232,6 +232,27 @@ impl App {
     /// the key); the route is repeated here with the state of now, and a key the gate took that no
     /// longer routes to anything does nothing (P16).
     pub(super) fn browser_accel_key(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, event_loop: &ActiveEventLoop) {
+        if !taken || crate::platform::keys::live_mods().is_none() {
+            return self.browser_accel_run(pane, vk, mods, taken, event_loop);
+        }
+        self.in_pane_window(pane, |a| {
+            // A release before this key is handled first, so the key starts a new cycle.
+            a.flush_cycle_release();
+            let before = a.phys_mods;
+            // Winit heard nothing of the keys held over a page; the chord says which are.
+            a.phys_mods = Mods { shift: mods & browser_keys::SHIFT != 0, ctrl: mods & browser_keys::CTRL != 0, alt: mods & browser_keys::ALT != 0, cmd: crate::platform::keys::CMD_IS_A_KEY && mods & browser_keys::WIN != 0 };
+            a.apply_remapped_mods();
+            a.browser_accel_run(pane, vk, mods, taken, event_loop);
+            if a.tab_switcher_active() || a.mru_mods.is_some() {
+                a.cycle_from_page = true;
+            } else {
+                a.phys_mods = before;
+                a.apply_remapped_mods();
+            }
+        });
+    }
+
+    fn browser_accel_run(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, event_loop: &ActiveEventLoop) {
         // A key the page kept ends a pending Leader (`IA:552-572`); a modifier alone is not a key.
         if !taken && self.leader_on && !matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
             self.in_pane_window(pane, |a| {

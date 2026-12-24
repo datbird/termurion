@@ -68,6 +68,10 @@ impl<T> Held<T> {
             .collect()
     }
 
+    pub fn get(&self, token: u64) -> Option<&T> {
+        self.entries.get(&token).map(|e| &e.value)
+    }
+
     pub fn contains(&self, token: u64) -> bool {
         self.entries.contains_key(&token)
     }

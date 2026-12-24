@@ -32,6 +32,8 @@ pub enum NoteReport {
     Closed,
     /// Termurion will not show it: released without a report.
     Release,
+    /// The person clicked its banner: the page's click handler runs, the object stays held.
+    Clicked,
 }
 
 /// How one view is made. Always built with `..Default::default()`: later plans add fields.

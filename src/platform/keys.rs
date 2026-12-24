@@ -35,6 +35,17 @@ pub fn held_mods() -> winit::keyboard::ModifiersState {
     winit::keyboard::ModifiersState::empty()
 }
 
+/// The modifiers held right now, read from the system: a web view with the keyboard takes their
+/// release, so winit never hears it. None where Termurion's own window keeps the keyboard (Linux).
+pub fn live_mods() -> Option<winit::keyboard::ModifiersState> {
+    #[cfg(windows)]
+    return Some(imp::live_mods());
+    #[cfg(target_os = "macos")]
+    return Some(held_mods());
+    #[cfg(target_os = "linux")]
+    None
+}
+
 /// Double-tap hotkeys work only on Windows, whose keyboard hook watches them (macOS and Linux
 /// refuse them as not available yet).
 pub const DOUBLE_TAPS_WORK: bool = cfg!(windows);

@@ -25,7 +25,7 @@ const CALL_BOUND: Duration = Duration::from_secs(5);
 /// Shows waiting for the sender thread; a full queue means the service is not answering.
 const QUEUE_CAP: usize = 32;
 /// Notifications whose clicks are still routed; older ones are forgotten.
-const LIVE_CAP: usize = 64;
+const LIVE_CAP: usize = 256;
 
 /// The number of the newest show queued; each show gets the next one, and a failed show keeps
 /// its number, so a number never names two notifications.
@@ -381,6 +381,18 @@ pub fn clear_if_shown(at: u64) -> bool {
         return false;
     }
     queue().is_ok_and(|q| q.try_send(Cmd::Close { shown: at }).is_ok())
+}
+
+/// Closes show `at`, older ones too.
+pub fn clear_shown(at: u64) {
+    if let Ok(q) = queue() {
+        let _ = q.try_send(Cmd::Close { shown: at });
+    }
+}
+
+/// As `clear_shown`, on this thread: the sender thread ends with the process.
+pub fn clear_on_exit(ats: &[u64]) {
+    ats.iter().for_each(|&at| close(at));
 }
 
 pub fn show(_owner: isize, title: &str, body: &str) -> Result<(), String> {

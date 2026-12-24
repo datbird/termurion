@@ -40,6 +40,12 @@
         // Store original Notification if it exists
         const originalNotification = window.Notification;
 
+        // The constructor uses these three as they were before any page script ran. A page that
+        // replaces any other built-in changes only how its own notifications behave.
+        const NativeEventTarget = window.EventTarget;
+        const constructObject = Reflect.construct;
+        const cloneStructured = window.structuredClone || (value => value);
+
         // Permission state - will be updated by native code
         let permissionState = 'default';
 
@@ -47,14 +53,31 @@
         const pendingPermissionRequests = new Map();
         let requestId = 0;
 
-        // Active notifications - keyed by ID, with tag tracking
+        // Active notifications - keyed by ID, with tag tracking. A Map keeps the order they were
+        // added in, so the first entry is the oldest.
         const activeNotifications = new Map();
         const notificationsByTag = new Map();
 
-        // Unique ID generator
+        // The most kept; posting one more forgets the oldest (the app removes its banner).
+        const maximumNumberOfNotifications = {{MAXIMUM_NOTIFICATIONS}};
+
+        // Forgets the oldest without telling the app or firing its close event.
+        function forgetOldestNotification() {
+            const oldestId = activeNotifications.keys().next().value;
+            const oldest = activeNotifications.get(oldestId);
+            activeNotifications.delete(oldestId);
+            if (oldest.tag && notificationsByTag.get(oldest.tag) === oldestId) {
+                notificationsByTag.delete(oldest.tag);
+            }
+        }
+
+        // IDs must not repeat across tabs, frames or page loads: each run of this script picks a
+        // random token that prefixes them.
+        const notificationIdToken = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                                               b => b.toString(16).padStart(2, '0')).join('');
         let notificationCounter = 0;
         function generateNotificationId() {
-            return 'iterm_notification_' + (++notificationCounter);
+            return 'iterm_notification_' + notificationIdToken + '_' + (++notificationCounter);
         }
 
         // Validate permission string
@@ -62,43 +85,43 @@
             return ['default', 'denied', 'granted'].includes(permission) ? permission : 'denied';
         }
 
-        // Create a basic EventTarget implementation
-        function createEventTarget() {
-            const listeners = new Map();
-
-            return {
-                addEventListener: function(type, listener) {
-                    if (!listeners.has(type)) {
-                        listeners.set(type, new Set());
-                    }
-                    listeners.get(type).add(listener);
-                },
-
-                removeEventListener: function(type, listener) {
-                    if (listeners.has(type)) {
-                        listeners.get(type).delete(listener);
-                    }
-                },
-
-                dispatchEvent: function(event) {
-                    if (listeners.has(event.type)) {
-                        for (const listener of listeners.get(event.type)) {
-                            try {
-                                listener.call(this, event);
-                            } catch (e) {
-                                console.error('Error in event listener:', e);
-                            }
-                        }
-                    }
-                    return true;
-                }
-            };
+        // The absolute form of a URL, or '' when it is not given or not valid.
+        function resolvedURL(value) {
+            if (value === undefined) {
+                return '';
+            }
+            try {
+                return new URL(String(value), document.baseURI).href;
+            } catch (e) {
+                return '';
+            }
         }
 
-        // Custom Notification constructor
+        function vibrationPattern(value) {
+            if (value === undefined) {
+                return [];
+            }
+            if (value !== null && typeof value === 'object') {
+                return Array.from(value, duration => Number(duration) >>> 0);
+            }
+            return [Number(value) >>> 0];
+        }
+
+        function notificationTimestamp(value) {
+            if (value === undefined) {
+                return Date.now();
+            }
+            const number = Number(value);
+            return Number.isFinite(number) ? Math.trunc(number) : 0;
+        }
+
+        const notificationEventTypes = ['show', 'click', 'close', 'error'];
+
+        // Custom Notification constructor. Each notification is a real EventTarget, so the events
+        // it dispatches have it as their target.
         function iTermNotification(title, options = {}) {
             // Enforce 'new' usage
-            if (!(this instanceof iTermNotification)) {
+            if (!new.target) {
                 throw new TypeError("Failed to construct 'Notification': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
             }
 
@@ -107,46 +130,94 @@
                 throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
             }
 
-            // Check permission - throw if not granted (per spec)
-            if (iTermNotification.permission !== 'granted') {
-                throw new DOMException("Failed to construct 'Notification': permission denied.", 'NotAllowedError');
+            // Everything that can make the constructor throw comes before anything is posted.
+            const direction = options.dir === undefined ? 'auto' : String(options.dir);
+            if (!['auto', 'ltr', 'rtl'].includes(direction)) {
+                throw new TypeError("Failed to construct 'Notification': The provided value '" + direction +
+                                    "' is not a valid enum value of type NotificationDirection.");
             }
+            const data = cloneStructured(options.data === undefined ? null : options.data);
 
-            // Set up EventTarget functionality
-            const eventTarget = createEventTarget();
-            Object.assign(this, eventTarget);
+            const notification = constructObject(NativeEventTarget, [], new.target);
 
             // Store notification properties
-            this.title = String(title);
-            this.body = options.body ? String(options.body).substring(0, 1000) : ''; // Limit length
-            this.icon = options.icon ? String(options.icon).substring(0, 500) : '';
-            this.tag = options.tag ? String(options.tag).substring(0, 100) : '';
-            this.silent = Boolean(options.silent);
+            notification.title = String(title);
+            notification.body = options.body ? String(options.body).substring(0, 1000) : ''; // Limit length
+            notification.icon = options.icon ? String(options.icon).substring(0, 500) : '';
+            notification.tag = options.tag ? String(options.tag).substring(0, 100) : '';
+            notification.silent = Boolean(options.silent);
 
-            // Event handlers (legacy support)
-            this.onclick = null;
-            this.onshow = null;
-            this.onerror = null;
-            this.onclose = null;
+            // The other standard attributes are read-only. The descriptors have no prototype, so
+            // nothing the page put on Object.prototype is read from them.
+            const readOnly = value => ({ __proto__: null, value: value, writable: false, enumerable: true, configurable: false });
+            Object.defineProperties(notification, {
+                __proto__: null,
+                dir: readOnly(direction),
+                lang: readOnly(options.lang === undefined ? '' : String(options.lang)),
+                image: readOnly(resolvedURL(options.image)),
+                badge: readOnly(resolvedURL(options.badge)),
+                vibrate: readOnly(Object.freeze(vibrationPattern(options.vibrate))),
+                timestamp: readOnly(notificationTimestamp(options.timestamp)),
+                renotify: readOnly(Boolean(options.renotify)),
+                requireInteraction: readOnly(Boolean(options.requireInteraction)),
+                data: readOnly(data),
+                actions: readOnly(Object.freeze([]))
+            });
+
+            // Each on-event property runs its handler as a listener, added when first set and
+            // removed when set to null, so listeners added earlier still run first.
+            for (const type of notificationEventTypes) {
+                let handler = null;
+                let listener = null;
+                Object.defineProperty(notification, 'on' + type, {
+                    __proto__: null,
+                    get: () => handler,
+                    set: value => {
+                        const isObject = value !== null && (typeof value === 'object' || typeof value === 'function');
+                        handler = isObject ? value : null;
+                        if (handler === null && listener) {
+                            notification.removeEventListener(type, listener);
+                            listener = null;
+                        } else if (handler !== null && !listener) {
+                            listener = event => {
+                                if (typeof handler === 'function') {
+                                    handler.call(notification, event);
+                                }
+                            };
+                            notification.addEventListener(type, listener);
+                        }
+                    },
+                    enumerable: true,
+                    configurable: false
+                });
+            }
+
+            // Without permission nothing is shown: an error event fires instead. The app checks
+            // the permission again for every notification it is asked to show.
+            if (permissionState !== 'granted') {
+                setTimeout(() => {
+                    notification.dispatchEvent(new Event('error'));
+                }, 0);
+                return notification;
+            }
 
             // Generate unique ID for this notification
             const notificationId = generateNotificationId();
 
             // Handle tag replacement
-            if (this.tag) {
-                const existingId = notificationsByTag.get(this.tag);
+            if (notification.tag) {
+                const existingId = notificationsByTag.get(notification.tag);
                 if (existingId && activeNotifications.has(existingId)) {
                     // Close existing notification with same tag
-                    const existingNotification = activeNotifications.get(existingId);
-                    existingNotification.close();
+                    activeNotifications.get(existingId).close();
                 }
-                notificationsByTag.set(this.tag, notificationId);
+                notificationsByTag.set(notification.tag, notificationId);
             }
 
-            activeNotifications.set(notificationId, this);
+            activeNotifications.set(notificationId, notification);
 
             // Store ID for cleanup
-            this._iTermNotificationId = notificationId;
+            notification._iTermNotificationId = notificationId;
 
             // Send notification request to native code
             if (!post) {
@@ -158,39 +229,29 @@
                     __proto__: null,
                     type: 'show',
                     id: notificationId,
-                    title: this.title,
-                    body: this.body,
-                    icon: this.icon,
-                    silent: this.silent,
+                    title: notification.title,
+                    body: notification.body,
+                    icon: notification.icon,
+                    silent: notification.silent,
                     sessionSecret: sessionSecret
                 });
             } catch (error) {
                 activeNotifications.delete(notificationId);
-                if (this.tag) {
-                    notificationsByTag.delete(this.tag);
+                if (notification.tag) {
+                    notificationsByTag.delete(notification.tag);
                 }
                 throw new DOMException("Failed to show notification: " + error.message, 'AbortError');
+            }
+            if (activeNotifications.size > maximumNumberOfNotifications) {
+                forgetOldestNotification();
             }
 
             // Dispatch show event asynchronously
             setTimeout(() => {
-                const showEvent = new Event('show');
-                this.dispatchEvent(showEvent);
-                if (this.onshow) {
-                    try {
-                        this.onshow.call(this, showEvent);
-                    } catch (e) {
-                        console.error('Error in onshow handler:', e);
-                    }
-                }
+                notification.dispatchEvent(new Event('show'));
             }, 0);
 
-            // Auto-cleanup after 30 seconds to prevent memory leaks
-            setTimeout(() => {
-                if (activeNotifications.has(notificationId)) {
-                    this.close();
-                }
-            }, 30000);
+            return notification;
         }
 
         // Static permission property
@@ -202,15 +263,14 @@
             enumerable: true
         });
 
-        // Static requestPermission method
-        iTermNotification.requestPermission = function(callback) {
+        // Static requestPermission method. The deprecated callback, if given, runs once.
+        iTermNotification.requestPermission = function(deprecatedCallback) {
             // Return a Promise
             const promise = new Promise((resolve, reject) => {
                 // If permission is already determined, resolve immediately
                 if (permissionState !== 'default') {
                     const result = permissionState;
                     resolve(result);
-                    if (callback) callback(result);
                     return;
                 }
 
@@ -221,17 +281,15 @@
                     const result = 'default';
                     permissionState = result;
                     resolve(result);
-                    if (callback) callback(result);
                     return;
                 }
 
                 // Generate request ID
                 const currentRequestId = ++requestId;
 
-                // Store the resolve function and callback
+                // Store the resolve function
                 pendingPermissionRequests.set(currentRequestId, {
-                    resolve: resolve,
-                    callback: callback
+                    resolve: resolve
                 });
 
                 try {
@@ -247,13 +305,17 @@
                     pendingPermissionRequests.delete(currentRequestId);
                     const result = 'denied';
                     resolve(result);
-                    if (callback) callback(result);
                 }
             });
 
-            // For compatibility with older callback-based usage
-            if (callback && typeof callback === 'function') {
-                promise.then(callback).catch(() => callback('denied'));
+            if (typeof deprecatedCallback === 'function') {
+                promise.then(permission => {
+                    try {
+                        deprecatedCallback(permission);
+                    } catch (e) {
+                        console.error('Error in requestPermission callback:', e);
+                    }
+                });
             }
 
             return promise;
@@ -287,15 +349,7 @@
             }
 
             // Dispatch close event
-            const closeEvent = new Event('close');
-            this.dispatchEvent(closeEvent);
-            if (this.onclose) {
-                try {
-                    this.onclose.call(this, closeEvent);
-                } catch (e) {
-                    console.error('Error in onclose handler:', e);
-                }
-            }
+            this.dispatchEvent(new Event('close'));
         };
 
         // Copy static properties from original Notification (excluding ones we override)
@@ -315,6 +369,10 @@
                 }
             }
         }
+
+        // Notification inherits from EventTarget, as the standard says.
+        Object.setPrototypeOf(iTermNotification, NativeEventTarget);
+        Object.setPrototypeOf(iTermNotification.prototype, NativeEventTarget.prototype);
 
         // Freeze the constructor to prevent tampering
         Object.freeze(iTermNotification);
@@ -357,7 +415,6 @@
                 const pending = pendingPermissionRequests.get(requestId);
                 if (pending) {
                     pending.resolve(validatedPermission);
-                    if (pending.callback) pending.callback(validatedPermission);
                     pendingPermissionRequests.delete(requestId);
                 }
             }),
@@ -366,15 +423,7 @@
             handleNotificationClick: createSecureHandler('handleNotificationClick', function(notificationId) {
                 const notification = activeNotifications.get(notificationId);
                 if (notification) {
-                    const clickEvent = new Event('click');
-                    notification.dispatchEvent(clickEvent);
-                    if (notification.onclick) {
-                        try {
-                            notification.onclick.call(notification, clickEvent);
-                        } catch (e) {
-                            console.error('Error in onclick handler:', e);
-                        }
-                    }
+                    notification.dispatchEvent(new Event('click'));
                 }
             }),
 

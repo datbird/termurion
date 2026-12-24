@@ -1384,6 +1384,37 @@ mod tests {
         bad
     }
 
+    /// iTerm2 476467213, 2bc844723: every run of a bridge script (one a frame a page load) picks its
+    /// own random token, so no two tabs, frames or loads share a notification or request ID.
+    #[test]
+    fn notification_ids_are_per_frame_and_tab() {
+        let note = resource("notification-bridge.js").unwrap();
+        assert!(note.contains("const notificationIdToken = Array.from(crypto.getRandomValues(new Uint8Array(16))"));
+        assert!(note.contains("'iterm_notification_' + notificationIdToken + '_' + (++notificationCounter)"));
+        let geo = resource("geolocation-bridge.js").unwrap();
+        assert!(geo.contains("const scriptToken = Array.from(crypto.getRandomValues(new Uint8Array(16))"));
+        assert!(geo.contains("post({ __proto__: null, ...message, scriptToken: scriptToken, sessionSecret: sessionSecret });"));
+        assert!(geo.contains("if (token !== scriptToken) {"), "an answer for an earlier document is ignored");
+        for answer in ["handlePositionSuccess", "handlePositionError", "handleWatchPositionUpdate", "handleWatchError"] {
+            assert!(geo.contains(&format!("createSecureAnswerHandler('{answer}'")), "{answer}");
+        }
+        assert!(geo.contains("window.addEventListener('pageshow'"), "a page back from the cache registers again");
+    }
+
+    /// iTerm2 7383bf467: the standard attributes, events and error codes.
+    #[test]
+    fn bridges_give_the_standard_details() {
+        let note = resource("notification-bridge.js").unwrap();
+        for attr in ["dir", "lang", "image", "badge", "vibrate", "timestamp", "renotify", "requireInteraction", "data", "actions"] {
+            assert!(note.contains(&format!("{attr}: readOnly(")), "{attr}");
+        }
+        assert!(!note.contains("'NotAllowedError'"), "no permission fires an error event, it does not throw");
+        assert!(note.contains("Object.setPrototypeOf(iTermNotification.prototype, NativeEventTarget.prototype)"));
+        assert!(!note.contains("pending.callback"), "the deprecated callback runs once");
+        let geo = resource("geolocation-bridge.js").unwrap();
+        assert!(geo.contains("for (const holder of [iTermPositionError, iTermPositionError.prototype])"));
+    }
+
     #[test]
     fn the_post_scan_wants_a_null_prototype_first() {
         assert!(posts_without_null_proto("post({ __proto__: null, a: 1 });\npost({\n    __proto__: null,\n    b: 2 });").is_empty());

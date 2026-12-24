@@ -935,6 +935,8 @@ pub struct App {
     next_tab_id: u64,
     /// The modifiers of a Cycle Tabs chord; letting go of them ends the cycle.
     mru_mods: Option<Mods>,
+    /// A tab cycle began from a key a web page reported (`flush_cycle_release`).
+    cycle_from_page: bool,
     /// Control-Tab switcher state and floating overlay windows (`swap_live`).
     tab_switcher: Option<tab_switcher_ui::TabSwitcherUi>,
     alt_side: AltSide,
@@ -2997,6 +2999,7 @@ pub fn run() {
         mru: Mru::default(),
         next_tab_id: 1,
         mru_mods: None,
+        cycle_from_page: false,
         tab_switcher: None,
         alt_side: AltSide::Left,
         sides: crate::keyproto::Sides::default(),
@@ -9234,6 +9237,7 @@ impl ApplicationHandler<UserEvent> for App {
         // While winit's display still lives (the process exit is too late for it).
         crate::platform::window::forget_activation();
         let stuck = crate::platform::clipboard::detach();
+        self.web_notes_cleared_on_exit();
         // No panes: an idle embedding start or an already emptied app has nothing to save, and an empty state would wipe the last one.
         if !self.panes.is_empty() && crate::restore_state::exit_saves(self.quitting, self.state_frozen) {
             crate::rlog!("the loop ended without a quit: saving the windows");
@@ -9684,7 +9688,8 @@ impl ApplicationHandler<UserEvent> for App {
         let notes_due = self.tick_notes();
         let jobs_due = self.tick_jobs_tool();
         let quickly_due = self.tick_quickly();
-        let tab_switcher_due = self.tick_tab_switcher(event_loop);
+        let cycle_due = self.tick_cycle_release();
+        let tab_switcher_due = [self.tick_tab_switcher(event_loop), cycle_due].into_iter().flatten().min();
         let composer_due = self.tick_composer();
         self.record_replay_frames();
         let replay_due = self.replay_frame_due();
@@ -9873,7 +9878,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return self.run_menu_id(&id, event_loop);
             }
-            UserEvent::NotificationClicked(click) => return self.reveal_notified(click),
+            UserEvent::NotificationClicked(click) => {
+                let shown = click.shown;
+                self.reveal_notified(click);
+                return self.web_note_clicked(shown);
+            }
             UserEvent::CloseWindow(id) => return self.window_event(event_loop, id, WindowEvent::CloseRequested),
             UserEvent::DialogFirstFrame(id) => return self.window_event(event_loop, id, WindowEvent::RedrawRequested),
             UserEvent::Tray(right) => return self.tray_clicked(right, event_loop),

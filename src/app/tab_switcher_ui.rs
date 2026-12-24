@@ -414,6 +414,9 @@ fn draw_tmux_badge(painter: &egui::Painter, r: egui::Rect, badge: TmuxBadge, col
     }
 }
 
+/// How often the modifiers are read while a page has the keyboard during a cycle.
+const CYCLE_POLL: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// Per-window Control-Tab switcher state and floating overlay windows (`swap_live`).
 pub(super) struct TabSwitcherUi {
     switcher: Switcher,
@@ -946,6 +949,31 @@ impl App {
         if self.tab_switcher.as_ref().is_some_and(|ui| ui.switcher.modifiers_released(self.mods)) {
             self.commit_tab_switcher();
         }
+    }
+
+    /// Reads the modifiers from the system while a cycle that began in a web page is under way:
+    /// the page takes their release (iTerm2 9a61dea7c). A release seen here ends the cycle.
+    pub(super) fn flush_cycle_release(&mut self) {
+        if !self.cycle_from_page {
+            return;
+        }
+        let Some(s) = crate::platform::keys::live_mods() else { return };
+        self.phys_mods = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+        self.apply_remapped_mods();
+        self.tab_switcher_modifiers_changed();
+        if let Some(c) = self.mru_mods
+            && !tab_switcher::modifiers_still_held(c, self.mods)
+        {
+            self.mru_mods = None;
+            self.mru.commit();
+        }
+        // Over once nothing cycles and nothing is held.
+        self.cycle_from_page = self.tab_switcher.is_some() || self.mru_mods.is_some() || !s.is_empty();
+    }
+
+    pub(super) fn tick_cycle_release(&mut self) -> Option<Instant> {
+        self.flush_cycle_release();
+        self.cycle_from_page.then(|| Instant::now() + CYCLE_POLL)
     }
 
     fn close_switcher_highlighted_tab(&mut self, event_loop: &ActiveEventLoop) {

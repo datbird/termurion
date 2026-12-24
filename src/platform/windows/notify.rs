@@ -375,6 +375,15 @@ pub fn show_with(title: &str, body: &str, silent: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The balloon holds one notification: only the newest can still be up.
+pub fn clear_shown(at: u64) {
+    clear_if_shown(at);
+}
+
+pub fn clear_on_exit(ats: &[u64]) {
+    ats.iter().for_each(|&at| clear_shown(at));
+}
+
 /// Dismisses the balloon (an empty `szInfo` removes it), but only while it is still the one shown
 /// when `shown_count()` was `at`: a web notification can only ever close ITSELF, never a Termurion
 /// alert (or another site's) shown after it. True when it was cleared. Nothing when no icon was

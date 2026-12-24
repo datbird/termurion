@@ -24,7 +24,8 @@ pub const PERMISSION_KIND_GEOLOCATION: i32 = 3;
 pub const PERMISSION_KIND_NOTIFICATIONS: i32 = 4;
 
 const MAX_HELD_PERMS: usize = 64;
-const MAX_HELD_NOTES: usize = 64;
+/// As `webhost::MAX_HELD_NOTES`.
+const MAX_HELD_NOTES: usize = 108;
 const MAX_HELD_AUTHS: usize = 64;
 
 struct MediaJoin {
@@ -451,6 +452,13 @@ pub fn notification_report(
 ) {
     match report {
         NoteReportWire::Shown => {}
+        NoteReportWire::Clicked => {
+            // Not under the borrow: the click runs the page's handler, which may close it.
+            let note = state.borrow().held_notes.get(&report_token).cloned();
+            if let Some(n) = note {
+                n.clicked();
+            }
+        }
         NoteReportWire::Closed => {
             let note = state.borrow_mut().held_notes.remove(&report_token);
             if let Some(n) = note {
