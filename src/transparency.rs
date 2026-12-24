@@ -265,6 +265,66 @@ pub fn minimize_after_show(has_handle: bool, c: &Carry) -> bool {
     c.minimized && !has_handle
 }
 
+/// What a recreate does to its new window's state, in an order a test can follow.
+pub trait Remade {
+    /// The window has a native handle that shows it minimized (Windows).
+    fn has_handle(&self) -> bool;
+    fn on_top(&mut self);
+    /// Takes the old window's normal frame (`restores_frame`).
+    fn frame(&mut self);
+    fn maximize(&mut self);
+    fn show(&mut self);
+    /// Shows it minimized without activation through its handle. False: no handle.
+    fn show_minimized(&mut self) -> bool;
+    fn minimize(&mut self);
+}
+
+/// The state set on the hidden new window. Windows takes all of it there (a shown window would flash
+/// from normal to maximized); elsewhere only the frame, because a window manager ignores state asked
+/// of an unmapped X11 window (`show_and_after` asks for it once the window shows).
+pub fn before_show(w: &mut dyn Remade, c: &Carry, restore_frame: bool) {
+    let handle = w.has_handle();
+    if handle && c.on_top {
+        w.on_top();
+    }
+    if restore_frame {
+        w.frame();
+    }
+    if handle && c.maximized {
+        w.maximize();
+    }
+}
+
+/// Shows the new window (a minimized one through its handle where it has one), then, without a
+/// handle, asks the window manager for on top, maximized and minimized.
+pub fn show_and_after(w: &mut dyn Remade, c: &Carry) {
+    if !c.show {
+        return;
+    }
+    let handle = w.has_handle();
+    if !(c.minimized && handle && w.show_minimized()) {
+        w.show();
+    }
+    if handle {
+        return;
+    }
+    if c.on_top {
+        w.on_top();
+    }
+    if c.maximized {
+        w.maximize();
+    }
+    if minimize_after_show(handle, c) {
+        w.minimize();
+    }
+}
+
+/// A window a recovery rebuilt without see-through handles counts as opaque again (`has_alpha` false),
+/// so a later retry makes it again for alpha rather than drawing see-through on an opaque surface.
+pub fn kind_after_rebuild(kind: SurfaceKind, has_alpha: bool) -> SurfaceKind {
+    if has_alpha { kind } else { SurfaceKind::Opaque }
+}
+
 /// What a recreated window takes over from the one it replaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Carry {
@@ -378,6 +438,84 @@ mod tests {
         assert!(minimize_after_show(false, &c));
         assert!(!minimize_after_show(true, &c), "Windows shows it minimized through its handle");
         assert!(!minimize_after_show(false, &carry(false, false, false, true, true, &max)));
+    }
+
+    /// A remade window that records what is done to it. A window manager ignores state asked of an
+    /// unmapped X11 window, so asking for it before the window shows fails the test there.
+    #[derive(Default)]
+    struct FakeWindow {
+        handle: bool,
+        visible: bool,
+        calls: Vec<&'static str>,
+    }
+
+    impl FakeWindow {
+        fn state(&mut self, what: &'static str) {
+            assert!(self.handle || self.visible, "{what} asked of an unmapped window: the window manager ignores it");
+            self.calls.push(what);
+        }
+    }
+
+    impl Remade for FakeWindow {
+        fn has_handle(&self) -> bool {
+            self.handle
+        }
+        fn on_top(&mut self) {
+            self.state("on top");
+        }
+        fn frame(&mut self) {
+            self.calls.push("frame");
+        }
+        fn maximize(&mut self) {
+            self.state("maximize");
+        }
+        fn show(&mut self) {
+            self.visible = true;
+            self.calls.push("show");
+        }
+        fn show_minimized(&mut self) -> bool {
+            if self.handle {
+                self.visible = true;
+                self.calls.push("show minimized");
+            }
+            self.handle
+        }
+        fn minimize(&mut self) {
+            self.state("minimize");
+        }
+    }
+
+    fn remade(handle: bool, c: &Carry, restore: bool) -> Vec<&'static str> {
+        let mut w = FakeWindow { handle, ..Default::default() };
+        before_show(&mut w, c, restore);
+        show_and_after(&mut w, c);
+        w.calls
+    }
+
+    /// Fix round 2, I1: off Windows the window manager state (maximized, on top, minimized) is asked for
+    /// after the remade window shows; Windows keeps its order (the state on the hidden window, then the
+    /// show, minimized through the handle).
+    #[test]
+    fn window_manager_state_follows_the_show_off_windows() {
+        let max = Carry { fullscreen: false, on_top: true, show: true, activate: true, minimized: false, maximized: true };
+        assert_eq!(remade(false, &max, false), ["show", "on top", "maximize"]);
+        assert_eq!(remade(true, &max, true), ["on top", "frame", "maximize", "show"]);
+        let min = Carry { minimized: true, maximized: false, on_top: false, activate: false, ..max };
+        assert_eq!(remade(false, &min, false), ["show", "minimize"]);
+        assert_eq!(remade(true, &min, true), ["frame", "show minimized"]);
+        let hidden = Carry { show: false, ..max };
+        assert!(remade(false, &hidden, false).is_empty(), "a hidden window gets its state when it shows");
+    }
+
+    /// Fix round 2, minor 3: after a recovery rebuilt a see-through window opaque, it counts as opaque
+    /// again, so a later retry makes it again for alpha instead of drawing see-through on an opaque surface.
+    #[test]
+    fn a_window_rebuilt_opaque_is_opaque_again() {
+        assert_eq!(kind_after_rebuild(SurfaceKind::Alpha, false), SurfaceKind::Opaque);
+        assert_eq!(kind_after_rebuild(SurfaceKind::Alpha, true), SurfaceKind::Alpha);
+        assert_eq!(kind_after_rebuild(SurfaceKind::Opaque, false), SurfaceKind::Opaque);
+        let want = [(0.3, false)];
+        assert!(recreate_due(kind_after_rebuild(SurfaceKind::Alpha, false), &want, false), "the retry remakes it");
     }
 
     /// Fix round 1, M1: only a missing compositing manager can pass; it is looked at again, and only

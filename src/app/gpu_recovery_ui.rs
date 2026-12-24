@@ -18,6 +18,7 @@ fn rebuild_window_gpu(g: &mut Gpu, primary: &GpuHandles, alpha: Option<&AlphaGpu
 /// Only Windows fails the attempt then (its see-through windows draw only on the DX12 instance);
 /// elsewhere the windows are rebuilt opaque, so a see-through window never ends a recovery at
 /// "Restart Termurion".
+#[cfg(not(target_os = "macos"))]
 fn recovery_alpha<T>(needs: bool, windows: bool, make: impl FnOnce() -> Result<T, String>) -> Result<(Option<T>, Option<String>), String> {
     if !needs {
         return Ok((None, None));
@@ -160,7 +161,13 @@ impl App {
         // None is made again on first use: on Linux the see-through handles are the primary ones, and
         // keeping the old ones would put the next see-through window on the lost device.
         self.alpha_gpu = alpha;
-        // The see-through windows came back opaque: one banner says why.
+        // The see-through windows came back opaque: one banner says why, and they count as opaque, so a
+        // retry makes them again for alpha.
+        let kind = |k: crate::transparency::SurfaceKind, g: &Option<Gpu>| crate::transparency::kind_after_rebuild(k, g.as_ref().is_some_and(|g| g.win.has_alpha()));
+        self.win_alpha_surface = kind(self.win_alpha_surface, &self.gpu);
+        for (_, slot) in self.windows.parked_mut() {
+            slot.win_alpha_surface = kind(slot.win_alpha_surface, &slot.gpu);
+        }
         if let Some(why) = refused {
             self.transparency_refused(&why);
             self.tell_no_transparency();
@@ -214,7 +221,7 @@ impl App {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::recovery_alpha;
 

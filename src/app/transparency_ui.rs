@@ -462,15 +462,10 @@ impl App {
         }
         // After full screen, so the border rule sees the state the window ends in.
         self.apply_border();
-        if carried.on_top {
-            window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-        }
-        if restore_frame {
-            super::chrome_ui::set_outer_frame(&window, crate::layout::Rect { x: pl as f32, y: pt as f32, w: (pr - pl) as f32, h: (pb - pt) as f32 });
-        }
-        if carried.maximized {
-            window.set_maximized(true);
-        }
+        // Windows takes on top, the frame and maximized on the hidden window; elsewhere only the frame
+        // here, and the window manager state once the window shows (`show_and_after`).
+        let mut state = NewWindowState { window: &window, frame: crate::layout::Rect { x: pl as f32, y: pt as f32, w: (pr - pl) as f32, h: (pb - pt) as f32 } };
+        transparency::before_show(&mut state, &carried, restore_frame);
         // Before the window shows, so it never appears on the wrong desktop (P18b: our own window).
         if let Some(h) = Self::window_desktop_handle(&window)
             && let Some(m) = self.desktops()
@@ -489,18 +484,7 @@ impl App {
                 eprintln!("transparency: could not move the new window to its desktop: {e}");
             }
         }
-        if carried.show {
-            match menu::hwnd_of(&window) {
-                // Minimized shows without activation, over the frame set above.
-                Some(h) if carried.minimized => crate::platform::window::show(h, crate::platform::window::Show::ShowMinimizedNoActivate),
-                h => {
-                    window.set_visible(true);
-                    if transparency::minimize_after_show(h.is_some(), &carried) {
-                        window.set_minimized(true);
-                    }
-                }
-            }
-        }
+        transparency::show_and_after(&mut state, &carried);
         if carried.activate {
             window.focus_window();
         }
@@ -542,6 +526,40 @@ impl App {
         if let Some(n) = self.jobs_wanted.remove(&old) {
             self.jobs_wanted.insert(new, n);
         }
+    }
+}
+
+/// A recreate's new window, as `transparency::before_show` and `show_and_after` drive it.
+struct NewWindowState<'a> {
+    window: &'a Window,
+    /// The old window's normal frame, for `frame`.
+    frame: crate::layout::Rect,
+}
+
+impl transparency::Remade for NewWindowState<'_> {
+    fn has_handle(&self) -> bool {
+        menu::hwnd_of(self.window).is_some()
+    }
+    fn on_top(&mut self) {
+        self.window.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+    }
+    fn frame(&mut self) {
+        super::chrome_ui::set_outer_frame(self.window, self.frame);
+    }
+    fn maximize(&mut self) {
+        self.window.set_maximized(true);
+    }
+    fn show(&mut self) {
+        self.window.set_visible(true);
+    }
+    fn show_minimized(&mut self) -> bool {
+        let Some(h) = menu::hwnd_of(self.window) else { return false };
+        // Minimized shows without activation, over the frame set before.
+        crate::platform::window::show(h, crate::platform::window::Show::ShowMinimizedNoActivate);
+        true
+    }
+    fn minimize(&mut self) {
+        self.window.set_minimized(true);
     }
 }
 
@@ -609,7 +627,7 @@ mod watch_tests {
         let read = body.find("window_desktop(").expect("the old window's desktop is read");
         let made = body.find("create_window(").expect("the new window is created");
         let moved = body.find("move_window(").expect("the new window is moved to that desktop");
-        let shown = body.find("set_visible(true)").expect("the new window is shown");
+        let shown = body.find("show_and_after(").expect("the new window is shown");
         assert!(read < made && made < moved && moved < shown, "read, create, move, then show");
     }
 
@@ -665,7 +683,7 @@ mod watch_tests {
         let check = body.find("is_pinned_all_spaces(").expect("checks native all-spaces pinning");
         let made = body.find("create_window(").expect("creates window");
         let pin = body.find("pin_all_spaces(").expect("restores native all-spaces pinning");
-        let shown = body.find("set_visible(true)").expect("shows window");
+        let shown = body.find("show_and_after(").expect("shows window");
         assert!(check < made && made < pin && pin < shown);
     }
 }
