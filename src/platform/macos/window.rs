@@ -11,13 +11,13 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions, NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
-    NSStringDrawing, NSTextAlignment, NSView,
+    NSScreen, NSStringDrawing, NSTextAlignment, NSView, NSWindow,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string};
 use winit::platform::macos::WindowExtMacOS;
 use winit::window::{Window, WindowId};
 
-use crate::platform::window::{Presentation, SimpleFullScreen, presentation};
+use crate::platform::window::{AUTO_HIDE_DOCK, ScreenHas, SimpleFullScreen, presentation, presentation_options};
 
 thread_local! {
     static ORIGINAL_ICON: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
@@ -164,6 +164,8 @@ struct Simple {
     views: Vec<(WindowId, isize)>,
     /// Wanted full screen while on no screen: entered once they hold the keyboard.
     waiting: Vec<WindowId>,
+    /// The screen whose Dock was hidden last: a hidden Dock leaves no trace on its screen.
+    dock_screen: Option<NSRect>,
 }
 
 thread_local! {
@@ -173,7 +175,9 @@ thread_local! {
 }
 
 pub fn set_hide_menu_bar(on: bool) {
-    HIDE_MENU.set(on);
+    if HIDE_MENU.replace(on) != on && SIMPLE.with_borrow(|s| !s.views.is_empty()) {
+        apply_presentation(None);
+    }
 }
 
 pub fn enter_simple(window: &Window) {
@@ -183,6 +187,8 @@ pub fn enter_simple(window: &Window) {
         SIMPLE.with_borrow_mut(|s| s.waiting.push(id));
         return;
     }
+    // winit writes its own options on the way in and out: the ones from before are what count.
+    let before = presentation_now();
     if !window.set_simple_fullscreen(true) {
         return;
     }
@@ -191,11 +197,12 @@ pub fn enter_simple(window: &Window) {
         s.views.extend(crate::platform::window::view_of(window).map(|v| (id, v)));
         s.state.entered(id, window.has_focus());
     });
-    apply_presentation();
+    apply_presentation(before);
 }
 
 pub fn leave_simple(window: &Window) {
     let id = window.id();
+    let before = presentation_now();
     if window.simple_fullscreen() {
         window.set_simple_fullscreen(false);
     }
@@ -205,7 +212,7 @@ pub fn leave_simple(window: &Window) {
         s.state.left(&id)
     });
     if changed {
-        apply_presentation();
+        apply_presentation(before);
     }
 }
 
@@ -216,34 +223,68 @@ pub fn full_screen_focus(window: &Window, focused: bool) {
         enter_simple(window);
     }
     if SIMPLE.with_borrow_mut(|s| s.state.focused(id, focused)) {
-        apply_presentation();
+        apply_presentation(None);
     }
 }
 
-/// Sets the app's presentation options from the key window, over whatever winit just saved or
-/// restored, and keeps a full screen window under a menu bar that stays.
-fn apply_presentation() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(mtm);
-    let (full, view) = SIMPLE.with_borrow(|s| (s.state.key_is_full(), s.views.iter().find(|v| Some(v.0) == s.state.key()).map(|v| v.1)));
-    let ui_element = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
-    let want = presentation(full, HIDE_MENU.get(), ui_element);
-    app.setPresentationOptions(match want {
-        Presentation::Normal => NSApplicationPresentationOptions::Default,
-        Presentation::HideDock => NSApplicationPresentationOptions::AutoHideDock,
-        Presentation::HideDockAndMenuBar => NSApplicationPresentationOptions::AutoHideDock | NSApplicationPresentationOptions::AutoHideMenuBar,
-    });
-    let Some(view) = view.filter(|_| full) else { return };
+fn presentation_now() -> Option<usize> {
+    let mtm = MainThreadMarker::new()?;
+    Some(NSApplication::sharedApplication(mtm).presentationOptions().bits())
+}
+
+/// `hasDock` (`NSScreen+iTerm.m:182`): an inset at the left, bottom or right.
+fn has_dock(screen: &NSScreen) -> bool {
+    let (all, open) = (screen.frame(), screen.visibleFrame());
+    open.origin.x > all.origin.x || open.origin.y > all.origin.y || open.origin.x + open.size.width < all.origin.x + all.size.width
+}
+
+fn window_of(view: isize) -> Option<Retained<NSWindow>> {
     // A view in `views` belongs to a live window: `leave_simple` takes it out before the window goes.
     let view: &NSView = unsafe { &*(view as *const NSView) };
-    let Some(window) = view.window() else { return };
-    let Some(screen) = window.screen() else { return };
-    let mut frame = screen.frame();
-    if want == Presentation::HideDock {
-        let visible = screen.visibleFrame();
-        frame.size.height = visible.origin.y + visible.size.height - frame.origin.y;
+    view.window()
+}
+
+/// Sets the app's presentation options from the key window, `before` being what they were ahead
+/// of a winit full screen change, and keeps full screen windows under a menu bar that stays.
+fn apply_presentation(before: Option<usize>) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let now = app.presentationOptions().bits();
+    let current = before.unwrap_or(now);
+    let (full, key, views, dock_screen) = SIMPLE.with_borrow(|s| {
+        (s.state.key_is_full(), s.views.iter().find(|v| Some(v.0) == s.state.key()).map(|v| v.1), s.views.iter().map(|v| v.1).collect::<Vec<_>>(), s.dock_screen)
+    });
+    let screen = key.filter(|_| full).and_then(window_of).and_then(|w| NSWindow::screen(&w));
+    let has = screen.as_deref().map(|s| ScreenHas {
+        dock: has_dock(s) || current & AUTO_HIDE_DOCK != 0 && dock_screen == Some(s.frame()),
+        menu: NSScreen::screensHaveSeparateSpaces(mtm) || NSScreen::screens(mtm).firstObject().is_some_and(|first| first.frame() == s.frame()),
+    });
+    let ui_element = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
+    let want = presentation(has, HIDE_MENU.get(), ui_element);
+    match presentation_options(current, want, app.isActive()) {
+        Some(options) => {
+            if options != now {
+                app.setPresentationOptions(NSApplicationPresentationOptions::from_bits_retain(options));
+            }
+            SIMPLE.with_borrow_mut(|s| {
+                s.state.applied();
+                s.dock_screen = screen.as_ref().filter(|_| options & AUTO_HIDE_DOCK != 0).map(|s| s.frame());
+            });
+        }
+        None => SIMPLE.with_borrow_mut(|s| s.state.defer()),
     }
-    window.setFrame_display(frame, true);
+    let covers = HIDE_MENU.get() && !ui_element;
+    for window in views.into_iter().filter_map(window_of) {
+        let Some(screen) = NSWindow::screen(&window) else { continue };
+        let mut frame = screen.frame();
+        if !covers {
+            let open = screen.visibleFrame();
+            frame.size.height = open.origin.y + open.size.height - frame.origin.y;
+        }
+        if window.frame() != frame {
+            window.setFrame_display(frame, true);
+        }
+    }
 }
 
 /// Sets the represented URL of the window holding `view` to `dir`, which the caller has judged local.

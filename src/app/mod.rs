@@ -5913,6 +5913,8 @@ impl App {
     /// and the authentication popup wait for `api_settings_changed` (the dispatch loop's
     /// settle, or the next pass), so a script's request that changed them is answered first.
     pub(super) fn globals_changed(&mut self, api_now: bool) {
+        // A full screen window takes the menu bar setting at once.
+        crate::platform::window::set_hide_menu_bar_in_full_screen(self.globals.bool("HideMenuBarInFullscreen"));
         self.save_globals();
         // The workgroups editor wrote "Workgroups" and its marks: the running model follows.
         self.workgroup_model = crate::workgroup::Model::load(&self.globals).0;

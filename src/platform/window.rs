@@ -172,14 +172,57 @@ pub enum Presentation {
     HideDockAndMenuBar,
 }
 
-/// Only the key window counts (`iTermPresentationController`). `hide_menu` is "Auto-hide menu bar
-/// in non-native fullscreen"; a UIElement cannot affect the menu bar.
-pub fn presentation(key_is_full: bool, hide_menu: bool, ui_element: bool) -> Presentation {
-    match (key_is_full, hide_menu && !ui_element) {
-        (false, _) => Presentation::Normal,
-        (true, false) => Presentation::HideDock,
-        (true, true) => Presentation::HideDockAndMenuBar,
+/// What the key non-native full screen window's screen carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenHas {
+    pub dock: bool,
+    pub menu: bool,
+}
+
+/// Only the key window counts (`iTermPresentationController`): `key` is its screen when it is in
+/// non-native full screen. `hide_menu` is "Auto-hide menu bar in non-native fullscreen"; a
+/// UIElement cannot affect the menu bar. AppKit auto-hides a menu bar only with the Dock hidden.
+pub fn presentation(key: Option<ScreenHas>, hide_menu: bool, ui_element: bool) -> Presentation {
+    let Some(screen) = key else { return Presentation::Normal };
+    if hide_menu && !ui_element && screen.menu {
+        Presentation::HideDockAndMenuBar
+    } else if screen.dock {
+        Presentation::HideDock
+    } else {
+        Presentation::Normal
     }
+}
+
+/// `NSApplicationPresentationOptions` bits.
+pub const AUTO_HIDE_DOCK: usize = 1 << 0;
+const HIDE_DOCK: usize = 1 << 1;
+pub const AUTO_HIDE_MENU_BAR: usize = 1 << 2;
+pub const NATIVE_FULL_SCREEN: usize = 1 << 10;
+/// Disable process switching, force quit, session termination and menu bar transparency.
+const NEEDS_HIDDEN_DOCK: usize = 1 << 5 | 1 << 6 | 1 << 7 | 1 << 9;
+
+/// What the presentation options should read, from what they were (before winit wrote its own),
+/// with iTerm2's guards; None to write nothing. macOS drops them while the app is inactive.
+pub fn presentation_options(current: usize, want: Presentation, active: bool) -> Option<usize> {
+    if !active {
+        return None;
+    }
+    let mask = AUTO_HIDE_DOCK | AUTO_HIDE_MENU_BAR;
+    let mut options = current & !mask
+        | match want {
+            Presentation::Normal => 0,
+            Presentation::HideDock => AUTO_HIDE_DOCK,
+            Presentation::HideDockAndMenuBar => mask,
+        };
+    // A native full screen space loses its title bar without its auto-hide bits (issue 9164).
+    if options & NATIVE_FULL_SCREEN != 0 {
+        options |= current & mask;
+    }
+    // AppKit raises on these without a hidden Dock; a Spaces change shows them for a moment.
+    if options & NEEDS_HIDDEN_DOCK != 0 && options & (AUTO_HIDE_DOCK | HIDE_DOCK) == 0 {
+        return None;
+    }
+    Some(options)
 }
 
 /// Which windows are in non-native full screen and which holds the keyboard. winit saves and
@@ -188,11 +231,13 @@ pub fn presentation(key_is_full: bool, hide_menu: bool, ui_element: bool) -> Pre
 pub struct SimpleFullScreen<K> {
     full: Vec<K>,
     key: Option<K>,
+    /// A write was skipped: the next focus change makes it, full screen windows or not.
+    owed: bool,
 }
 
 impl<K> Default for SimpleFullScreen<K> {
     fn default() -> Self {
-        SimpleFullScreen { full: Vec::new(), key: None }
+        SimpleFullScreen { full: Vec::new(), key: None, owed: false }
     }
 }
 
@@ -221,7 +266,15 @@ impl<K: Copy + PartialEq> SimpleFullScreen<K> {
         } else if self.key == Some(window) {
             self.key = None;
         }
-        !self.full.is_empty()
+        !self.full.is_empty() || self.owed
+    }
+
+    pub fn defer(&mut self) {
+        self.owed = true;
+    }
+
+    pub fn applied(&mut self) {
+        self.owed = false;
     }
 
     pub fn key_is_full(&self) -> bool {
@@ -607,11 +660,15 @@ mod portable_tests {
     #[test]
     fn simple_full_screen_never_leaves_the_dock_hidden() {
         use Presentation::{HideDock, HideDockAndMenuBar, Normal};
-        assert_eq!(presentation(false, true, false), Normal);
-        assert_eq!(presentation(true, true, false), HideDockAndMenuBar);
-        assert_eq!(presentation(true, false, false), HideDock, "Auto-hide menu bar off");
-        assert_eq!(presentation(true, true, true), HideDock, "a UIElement cannot touch the menu bar");
-        let now = |s: &SimpleFullScreen<u8>| presentation(s.key_is_full(), true, false);
+        let on = |dock, menu| ScreenHas { dock, menu };
+        assert_eq!(presentation(None, true, false), Normal);
+        assert_eq!(presentation(Some(on(true, true)), true, false), HideDockAndMenuBar);
+        assert_eq!(presentation(Some(on(true, true)), false, false), HideDock, "Auto-hide menu bar off");
+        assert_eq!(presentation(Some(on(true, true)), true, true), HideDock, "a UIElement cannot touch the menu bar");
+        assert_eq!(presentation(Some(on(false, true)), false, false), Normal, "the Dock is on another screen");
+        assert_eq!(presentation(Some(on(false, false)), true, false), Normal, "neither is on this screen");
+        assert_eq!(presentation(Some(on(false, true)), true, false), HideDockAndMenuBar, "AppKit hides no menu bar over a shown Dock");
+        let now = |s: &SimpleFullScreen<u8>| presentation(s.key_is_full().then_some(on(true, true)), true, false);
 
         // A full screen hotkey window entered while hidden, then shown and hidden.
         let mut s = SimpleFullScreen::default();
@@ -648,5 +705,50 @@ mod portable_tests {
         s.entered(2, false);
         s.left(&2);
         assert_eq!(now(&s), HideDockAndMenuBar);
+    }
+
+    #[test]
+    fn native_full_screen_keeps_its_presentation_options() {
+        let mask = AUTO_HIDE_DOCK | AUTO_HIDE_MENU_BAR;
+        // What AppKit holds while a native full screen window is key.
+        let native = NATIVE_FULL_SCREEN | mask;
+        // A full screen hotkey window is window 2, the native window is 3.
+        for hotkey_shown_first in [false, true] {
+            let mut s = SimpleFullScreen::default();
+            s.entered(2, false);
+            if hotkey_shown_first {
+                s.focused(2, true);
+                s.focused(2, false);
+            }
+            assert!(s.focused(3, true));
+            assert!(!s.key_is_full(), "a native full screen window is not one of these");
+            let want = presentation(None, true, false);
+            assert_eq!(presentation_options(native, want, true), Some(native), "focusing it changes nothing");
+        }
+        // The hotkey window entering while the native one is key: winit writes over the options,
+        // so the ones from before are put back.
+        assert_eq!(presentation_options(native, Presentation::Normal, true), Some(native));
+        assert_eq!(presentation_options(native, Presentation::HideDockAndMenuBar, true), Some(native));
+
+        assert_eq!(presentation_options(mask, Presentation::Normal, true), Some(0));
+        assert_eq!(presentation_options(0, Presentation::HideDock, true), Some(AUTO_HIDE_DOCK));
+        assert_eq!(presentation_options(1 << 9 | mask, Presentation::Normal, true), None, "a bit that needs a hidden Dock: AppKit would raise");
+        assert_eq!(presentation_options(mask, Presentation::Normal, false), None, "never written while inactive");
+
+        // A window that left while the app was inactive is put right at the next focus.
+        let mut s = SimpleFullScreen::default();
+        s.entered(1, true);
+        s.left(&1);
+        s.defer();
+        assert!(s.focused(9, true), "still owed");
+        s.applied();
+        assert!(!s.focused(9, true));
+    }
+
+    #[test]
+    fn menu_bar_setting_applies_at_once() {
+        let m = include_str!("../app/mod.rs");
+        let changed = &m[m.find("    pub(super) fn globals_changed(").unwrap()..];
+        assert!(changed[..changed.find("\n    }\n").unwrap()].contains("set_hide_menu_bar_in_full_screen("));
     }
 }
