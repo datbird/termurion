@@ -129,7 +129,7 @@ pub(super) struct WinSlot {
     pub(super) look_seen: Option<crate::presence::Look>,
     mru: Mru,
     mru_mods: Option<Mods>,
-    cycle_from_page: bool,
+    cycle_watch: bool,
     pub(super) tab_switcher: Option<super::tab_switcher_ui::TabSwitcherUi>,
     laid_out: Option<crate::statusbar_layout::Room>,
     /// Set on a profile's hotkey window.
@@ -264,7 +264,7 @@ impl WinSlot {
             look_seen: None,
             mru: Mru::default(),
             mru_mods: None,
-            cycle_from_page: false,
+            cycle_watch: false,
             tab_switcher: None,
             laid_out: None,
             hotkey: None,
@@ -421,7 +421,7 @@ impl App {
         swap(&mut self.look_seen, &mut s.look_seen);
         swap(&mut self.mru, &mut s.mru);
         swap(&mut self.mru_mods, &mut s.mru_mods);
-        swap(&mut self.cycle_from_page, &mut s.cycle_from_page);
+        swap(&mut self.cycle_watch, &mut s.cycle_watch);
         swap(&mut self.tab_switcher, &mut s.tab_switcher);
         swap(&mut self.laid_out, &mut s.laid_out);
         swap(&mut self.hotkey, &mut s.hotkey);
@@ -1333,7 +1333,7 @@ impl WinSlot {
             look_seen: None,
             mru: Mru::default(),
             mru_mods: None,
-            cycle_from_page: false,
+            cycle_watch: false,
             tab_switcher: None,
             laid_out: None,
             hotkey: None,

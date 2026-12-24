@@ -21,7 +21,7 @@ mod linux {
 
     use termurion_web_ipc::{
         AnswerWire, BytesWire, DecodeError, EventWire, FromHelper, InputWire, MAX_PACKET, MouseButtonWire,
-        MouseKindWire, Op, PROTO, PayloadWire, PolicyActWire, RecvError, StoreWire, ToHelper, ViewSetupWire,
+        MouseKindWire, NoteReportWire, Op, PROTO, PayloadWire, PolicyActWire, RecvError, StoreWire, ToHelper, ViewSetupWire,
         WorldWire, check_hello, decode_from_helper, encode_to_helper, map_frame, map_ro, memfd_unsealed, pair, recv,
         seal_ro, send,
     };
@@ -3232,6 +3232,68 @@ mod linux {
         Ok(())
     }
 
+    /// A cross-origin iframe gets no notification or location and nothing is asked of the app; the
+    /// page's own notification runs its click handler once the app reports the click.
+    fn test_cross_origin_frame_is_refused_and_click_runs() -> Result<(), String> {
+        let frame = "<!doctype html><script>Notification.requestPermission().then(function(r){parent.postMessage('n:'+r+':'+Notification.permission,'*')});navigator.geolocation.getCurrentPosition(function(){parent.postMessage('g:position','*')},function(e){parent.postMessage('g:error'+e.code,'*')});</script>";
+        let (cross, stop_c, srv_c) = start_test_http(frame.to_string())?;
+        let main = format!("<!doctype html><script>var got=[];addEventListener('message',function(e){{got.push(e.data);got.sort();document.title=got.join(',')}});function ask(){{Notification.requestPermission().then(function(){{var n=new Notification('t');n.onclick=function(){{document.title='clicked'}}}})}}</script><button style=\"display:block;width:320px;height:120px\" onclick=\"ask()\">ask</button><iframe allow=\"geolocation\" src=\"{cross}\"></iframe>");
+        let (url, stop_m, srv_m) = start_test_http(main)?;
+        let res = (|| {
+            let h = HelperProc::spawn()?;
+            h.handshake()?;
+            // A profile with a folder: an ephemeral WebKit profile refuses requestPermission itself.
+            let data_dir = std::env::temp_dir().join(format!("termurion-live-frames-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&data_dir);
+            h.send_msg(&ToHelper::CreateEnv { env: 1, store: StoreWire::Browser, data_dir: data_dir.to_str().map(str::to_string), ephemeral: false, proxy: None, scale: 1 })?;
+            h.send_msg(&ToHelper::CreateView { env: 1, view: 1, setup: ViewSetupWire { permissions: true, ..Default::default() }, w: 320, h: 240 })?;
+            h.send_msg(&ToHelper::Call { view: 1, token: 1, op: Op::Navigate { url } })?;
+            let seen = std::cell::RefCell::new(Vec::new());
+            // Answers policy questions and returns the first event `want` accepts.
+            let next = |h: &HelperProc, stage: &str, want: &mut dyn FnMut(&EventWire) -> Result<bool, String>| -> Result<EventWire, String> {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let (msg, _) = h.recv_msg(deadline.saturating_duration_since(Instant::now())).map_err(|e| format!("{stage}: {e}; titles={:?}", seen.borrow()))?;
+                    h.ack_frame_if_needed(&msg)?;
+                    let FromHelper::Event { view: 1, ev } = msg else { continue };
+                    if let EventWire::Title { title } = &ev {
+                        seen.borrow_mut().push(title.clone());
+                    }
+                    if let EventWire::Policy { token, .. } = ev {
+                        h.send_msg(&ToHelper::Answer { view: 1, token, answer: AnswerWire::Policy { act: PolicyActWire::Use } })?;
+                    } else if want(&ev)? {
+                        return Ok(ev);
+                    }
+                }
+            };
+            next(&h, "the frame", &mut |ev| match ev {
+                EventWire::Permission { kind, uri, .. } => Err(format!("the app was asked: kind={kind} uri={uri}")),
+                EventWire::Title { title } if title.contains("g:") => {
+                    if title == "g:error1,n:denied:denied" { Ok(true) } else { Err(format!("the frame got {title}")) }
+                }
+                _ => Ok(false),
+            })?;
+            // A person's click: WebKit asks for permission only from one.
+            for kind in [MouseKindWire::Pressed, MouseKindWire::Released] {
+                h.send_msg(&ToHelper::Input { view: 1, ev: InputWire::Mouse { kind, x: 160.0, y: 60.0, button: MouseButtonWire::Left, clicks: 1, mods: 0 } })?;
+            }
+            // The page's own request still reaches the app.
+            let EventWire::Permission { token, .. } = next(&h, "the page asks", &mut |ev| Ok(matches!(ev, EventWire::Permission { kind: 4, .. })))? else { unreachable!() };
+            h.send_msg(&ToHelper::Answer { view: 1, token, answer: AnswerWire::Permission { allow: true } })?;
+            let EventWire::NotificationShown { token, .. } = next(&h, "the page posts", &mut |ev| Ok(matches!(ev, EventWire::NotificationShown { .. })))? else { unreachable!() };
+            h.send_msg(&ToHelper::Call { view: 1, token: 3, op: Op::NotificationReport { report_token: token, report: NoteReportWire::Clicked } })?;
+            next(&h, "the click", &mut |ev| Ok(matches!(ev, EventWire::Title { title } if title == "clicked")))?;
+            h.send_msg(&ToHelper::Quit)?;
+            let _ = std::fs::remove_dir_all(&data_dir);
+            Ok(())
+        })();
+        stop_m.store(true, Ordering::Relaxed);
+        stop_c.store(true, Ordering::Relaxed);
+        let _ = srv_m.join();
+        let _ = srv_c.join();
+        res
+    }
+
     pub fn run() -> i32 {
         if std::env::var_os("DISPLAY").is_none() {
             println!("FAIL web_gtk::live: DISPLAY is not set (run under xvfb-run)");
@@ -3241,8 +3303,9 @@ mod linux {
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 31] = [
+        let tests: [(&str, fn() -> Result<(), String>); 32] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
+            ("web_gtk::live::cross_origin_frame_is_refused_and_click_runs", test_cross_origin_frame_is_refused_and_click_runs),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
             ("web_gtk::live::eof_quits", test_eof_quits),
             ("web_gtk::live::malformed_packet_quits_without_crash", test_malformed_packet_quits_without_crash),

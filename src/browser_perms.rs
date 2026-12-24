@@ -538,6 +538,12 @@ pub fn frame_may_use_notifications(is_main: bool, frame_origin: &str, page_url: 
     is_main || normalize_origin(frame_origin).is_some_and(|f| normalize_origin(page_url) == Some(f))
 }
 
+/// Whether a page's notification is shown: a saved Granted row, and the posting frame has the top
+/// page's origin (both normalized; no top origin matches nothing).
+pub fn note_allowed(saved: Option<Decision>, origin: &str, top: Option<&str>) -> bool {
+    show_notification(saved) && top == Some(origin)
+}
+
 /// The web notifications on record, oldest first: the pane, the page's token, the origin and the
 /// show count each was shown at. Windows' balloon holds one, so a newer one replaces it; the
 /// other systems keep each until the person clears it or the page closes it.
@@ -587,9 +593,11 @@ impl NoteScreen {
         self.take_where(|g, _| g.pane == pane && g.token == token).pop()
     }
 
-    /// The one shown as `shown_at`, for a click. It stays on record.
-    pub fn at(&self, shown_at: u64) -> Option<NoteGone> {
-        self.on.iter().find(|(g, _)| g.shown_at == shown_at).map(|(g, _)| *g)
+    /// The one shown as `shown_at`, taken with its origin: a banner is clicked once (iTerm2
+    /// 32127a1f9).
+    pub fn click(&mut self, shown_at: u64) -> Option<(NoteGone, String)> {
+        let i = self.on.iter().position(|(g, _)| g.shown_at == shown_at)?;
+        Some(self.on.remove(i))
     }
 
     /// The pane's notifications, taken (it navigated or closed).
@@ -1279,8 +1287,21 @@ mod tests {
         assert!(!frame_may_use_notifications(false, "https://c.d", page), "a cross-origin iframe");
         assert!(!frame_may_use_notifications(false, "http://a.b", page), "the scheme counts");
         assert!(!frame_may_use_notifications(false, "", ""), "nothing matches nothing");
-        let mac = include_str!("platform/macos/browser/perms.rs");
-        assert_eq!(mac.matches("!frame_may_notify(").count(), 2, "requestPermission and show both ask");
+        // The app's own check of a shown notification (every OS).
+        let top = Some("https://a.b");
+        assert!(note_allowed(Some(Decision::Granted), "https://a.b", top));
+        assert!(!note_allowed(Some(Decision::Granted), "https://evil.example", top), "a cross-origin frame's show is released");
+        assert!(!note_allowed(Some(Decision::Granted), "https://a.b", None));
+        assert!(!note_allowed(None, "https://a.b", top));
+    }
+
+    /// M5: the GTK helper's cap is its own constant (another crate): it stays the app's, and above
+    /// the page limit.
+    #[test]
+    fn the_engines_hold_more_than_a_page_keeps() {
+        assert!(crate::webhost::MAX_HELD_NOTES > MAX_PAGE_NOTES);
+        let helper = include_str!("../crates/web-gtk/src/perms.rs");
+        assert!(helper.contains(&format!("const MAX_HELD_NOTES: usize = {};", crate::webhost::MAX_HELD_NOTES)));
     }
 
     #[test]

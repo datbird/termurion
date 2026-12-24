@@ -23,6 +23,28 @@ pub use imp::{clear_if_shown, clear_on_exit, clear_shown, icon_state, on_click, 
 /// list; Windows' balloon holds one).
 pub const KEEPS_OLDER: bool = !cfg!(windows);
 
+/// Calls `close` for each of `ats` on another thread and waits at most `budget` in all, stopping
+/// at the first failed call: a quit never waits on a service that does not answer.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn bounded_pass(ats: Vec<u64>, budget: std::time::Duration, mut close: impl FnMut(u64) -> bool + Send + 'static) {
+    if ats.is_empty() {
+        return;
+    }
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("notify-quit".into()).spawn(move || {
+        let deadline = std::time::Instant::now() + budget;
+        for at in ats {
+            if std::time::Instant::now() >= deadline || !close(at) {
+                break;
+            }
+        }
+        drop(done);
+    });
+    if spawned.is_ok() {
+        let _ = wait.recv_timeout(budget);
+    }
+}
+
 /// Whether the tray menu opens at the icon itself (the macOS menu bar status item) rather than on
 /// a window of Termurion's.
 pub const MENU_AT_ICON: bool = imp::MENU_AT_ICON;
@@ -83,6 +105,28 @@ mod tests {
         assert!(went_out(&Ok(())));
         assert!(went_out(&Err(format!("{EARLIER_NOT_SHOWN} The service is gone."))));
         assert!(!went_out(&Err("Windows did not show the notification".into())));
+    }
+
+    /// I3: clearing banners at quit ends within its budget however slow the service is, and stops
+    /// at the first failed call.
+    #[test]
+    fn clearing_banners_never_holds_the_quit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let started = Instant::now();
+        bounded_pass(vec![1; 256], Duration::from_millis(100), |_| {
+            std::thread::sleep(Duration::from_secs(5));
+            true
+        });
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        bounded_pass(vec![1, 2, 3], Duration::from_secs(5), move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     /// The resident icon is the notification area icon on Windows and the menu bar status item on

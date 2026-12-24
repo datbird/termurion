@@ -951,29 +951,39 @@ impl App {
         }
     }
 
-    /// Reads the modifiers from the system while a cycle that began in a web page is under way:
-    /// the page takes their release (iTerm2 9a61dea7c). A release seen here ends the cycle.
+    /// Reads the modifiers from the system while a cycle is under way: a web view with the
+    /// keyboard takes their release (iTerm2 9a61dea7c). A release seen here ends the cycle.
     pub(super) fn flush_cycle_release(&mut self) {
-        if !self.cycle_from_page {
+        if !tab_switcher::cycle_under_way(self.cycle_watch, self.mru_mods, self.tab_switcher.is_some()) {
             return;
         }
         let Some(s) = crate::platform::keys::live_mods() else { return };
-        self.phys_mods = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+        let held = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+        let cycle = self.tab_switcher.as_ref().map(|u| u.switcher.cycle_mods()).or(self.mru_mods);
+        self.phys_mods = tab_switcher::cmd_read(held, crate::platform::keys::CMD_IS_A_KEY, cycle.is_some_and(|c| c.cmd));
         self.apply_remapped_mods();
-        self.tab_switcher_modifiers_changed();
-        if let Some(c) = self.mru_mods
-            && !tab_switcher::modifiers_still_held(c, self.mods)
-        {
-            self.mru_mods = None;
-            self.mru.commit();
+        let poll = tab_switcher::settle_cycle(self.tab_switcher.as_ref().map(|u| &u.switcher), &mut self.mru_mods, &mut self.mru, self.mods);
+        self.cycle_watch = poll.watch;
+        if poll.commit_switcher {
+            self.commit_tab_switcher();
         }
-        // Over once nothing cycles and nothing is held.
-        self.cycle_from_page = self.tab_switcher.is_some() || self.mru_mods.is_some() || !s.is_empty();
     }
 
     pub(super) fn tick_cycle_release(&mut self) -> Option<Instant> {
         self.flush_cycle_release();
-        self.cycle_from_page.then(|| Instant::now() + CYCLE_POLL)
+        let on = tab_switcher::cycle_under_way(self.cycle_watch, self.mru_mods, self.tab_switcher.is_some());
+        (on && crate::platform::keys::live_mods().is_some()).then(|| Instant::now() + CYCLE_POLL)
+    }
+
+    pub(super) fn run_switcher_key(&mut self, key: tab_switcher::SwitcherKey, event_loop: &ActiveEventLoop) {
+        use tab_switcher::SwitcherKey;
+        match key {
+            SwitcherKey::Cancel => self.cancel_tab_switcher(),
+            SwitcherKey::Commit => self.commit_tab_switcher(),
+            SwitcherKey::Next => self.step_tab_switcher(true),
+            SwitcherKey::Previous => self.step_tab_switcher(false),
+            SwitcherKey::Close => self.close_switcher_highlighted_tab(event_loop),
+        }
     }
 
     fn close_switcher_highlighted_tab(&mut self, event_loop: &ActiveEventLoop) {
@@ -1019,29 +1029,24 @@ impl App {
                 return false;
             }
         }
+        use tab_switcher::SwitcherKey;
         let is_w = matches!(&ev.key_without_modifiers(), WKey::Character(c) if c.eq_ignore_ascii_case("w"));
-        if is_w || matches!(ev.logical_key, WKey::Named(NamedKey::Backspace | NamedKey::Delete)) {
-            self.close_switcher_highlighted_tab(event_loop);
-            return true;
-        }
-        match ev.logical_key {
-            WKey::Named(NamedKey::Escape) => {
-                self.cancel_tab_switcher();
+        let key = match ev.logical_key {
+            _ if is_w => Some(SwitcherKey::Close),
+            WKey::Named(NamedKey::Backspace | NamedKey::Delete) => Some(SwitcherKey::Close),
+            WKey::Named(NamedKey::Escape) => Some(SwitcherKey::Cancel),
+            WKey::Named(NamedKey::Enter) => Some(SwitcherKey::Commit),
+            WKey::Named(NamedKey::ArrowDown) => Some(SwitcherKey::Next),
+            WKey::Named(NamedKey::ArrowUp) => Some(SwitcherKey::Previous),
+            _ => None,
+        };
+        match key {
+            Some(key) => {
+                self.run_switcher_key(key, event_loop);
                 true
             }
-            WKey::Named(NamedKey::Enter) => {
-                self.commit_tab_switcher();
-                true
-            }
-            WKey::Named(NamedKey::ArrowDown) => {
-                self.step_tab_switcher(true);
-                true
-            }
-            WKey::Named(NamedKey::ArrowUp) => {
-                self.step_tab_switcher(false);
-                true
-            }
-            _ => {
+            // Any other key commits and goes to the tab switched to.
+            None => {
                 self.commit_tab_switcher();
                 false
             }

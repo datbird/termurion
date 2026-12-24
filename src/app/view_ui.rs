@@ -15,6 +15,10 @@ impl App {
     /// The View commands here. Returns false for other selectors.
     pub(super) fn run_view_command(&mut self, selector: &str) -> bool {
         let Some(id) = self.focused_id() else { return false };
+        // Greyed in the menu is refused from every entry point (a binding, the API).
+        if !crate::browser_find::menu_enabled_on(selector, self.is_browser_pane(id)) {
+            return true;
+        }
         match selector {
             "toggleShowTimestamps:" => {
                 let on = !self.stamps_on(id);

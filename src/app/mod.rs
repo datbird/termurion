@@ -935,8 +935,8 @@ pub struct App {
     next_tab_id: u64,
     /// The modifiers of a Cycle Tabs chord; letting go of them ends the cycle.
     mru_mods: Option<Mods>,
-    /// A tab cycle began from a key a web page reported (`flush_cycle_release`).
-    cycle_from_page: bool,
+    /// The held modifiers are still read after a cycle (`flush_cycle_release`).
+    cycle_watch: bool,
     /// Control-Tab switcher state and floating overlay windows (`swap_live`).
     tab_switcher: Option<tab_switcher_ui::TabSwitcherUi>,
     alt_side: AltSide,
@@ -2999,7 +2999,7 @@ pub fn run() {
         mru: Mru::default(),
         next_tab_id: 1,
         mru_mods: None,
-        cycle_from_page: false,
+        cycle_watch: false,
         tab_switcher: None,
         alt_side: AltSide::Left,
         sides: crate::keyproto::Sides::default(),
@@ -9237,7 +9237,6 @@ impl ApplicationHandler<UserEvent> for App {
         // While winit's display still lives (the process exit is too late for it).
         crate::platform::window::forget_activation();
         let stuck = crate::platform::clipboard::detach();
-        self.web_notes_cleared_on_exit();
         // No panes: an idle embedding start or an already emptied app has nothing to save, and an empty state would wipe the last one.
         if !self.panes.is_empty() && crate::restore_state::exit_saves(self.quitting, self.state_frozen) {
             crate::rlog!("the loop ended without a quit: saving the windows");
@@ -9245,6 +9244,8 @@ impl ApplicationHandler<UserEvent> for App {
             let keep = self.keep_jobs_on_quit();
             self.leave_host(keep);
         }
+        // After the save: clearing banners talks to the system's service.
+        self.web_notes_cleared_on_exit();
         // A clipboard read that never ended keeps a worker on winit's display: the process ends
         // here, before the loop closes the display under it.
         if stuck && !loop_end_claimed() {
@@ -11458,6 +11459,7 @@ mod tests {
         let ex = &ex[..ex.find("\n    }\n").unwrap()];
         let forget = ex.find("crate::platform::window::forget_activation();").expect("exiting lets it go");
         assert!(forget < ex.find("self.save_state_for_quit()").unwrap(), "first thing");
+        assert!(ex.find("self.leave_host(keep)").unwrap() < ex.find("self.web_notes_cleared_on_exit()").unwrap(), "the windows are saved before any banner is cleared");
         // A clipboard read that never ended keeps a worker on the display: exiting ends the process
         // itself, before the loop closes the display (round 3 Minor 3).
         let stuck = ex.find("let stuck = crate::platform::clipboard::detach();").expect("exiting asks the clipboard");

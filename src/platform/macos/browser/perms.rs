@@ -1197,8 +1197,9 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
             wk,
             mtm,
             Some(&held.frame),
-            "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
-            json!({ "s": secret, "id": held.js_id }),
+            // Not into a document of another origin the frame has since moved to.
+            "if((location.origin===o||location.protocol==='about:')&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+            json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin }),
         );
     }
 }
@@ -1218,9 +1219,9 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
             .held_notes
             .get(token)
             .filter(|h| !h.closed_posted && may_call_note(&i.perms, h))
-            .and_then(|h| Some((i.web_view.clone()?, i.perms.note_secret.clone(), h.frame.clone(), h.js_id.clone())))
+            .and_then(|h| Some((i.web_view.clone()?, i.perms.note_secret.clone(), h.frame.clone(), h.js_id.clone(), h.frame_key.origin.clone())))
     };
-    let (Some((wv, secret, frame, js_id)), Some(mtm)) = (call, MainThreadMarker::new()) else {
+    let (Some((wv, secret, frame, js_id, origin)), Some(mtm)) = (call, MainThreadMarker::new()) else {
         return;
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
@@ -1228,8 +1229,8 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
         wk,
         mtm,
         Some(&frame),
-        "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
-        json!({ "s": secret, "id": js_id }),
+        "if((location.origin===o||location.protocol==='about:')&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
+        json!({ "s": secret, "id": js_id, "o": origin }),
     );
 }
 

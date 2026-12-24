@@ -2255,7 +2255,9 @@ fn configure(inner: &Rc<RefCell<Inner>>, core: &Core, bounds: (i32, i32, i32, i3
                 let _ = c3.SetRasterizationScale(scale);
             }
     }
-    for script in &setup.scripts {
+    // Every frame: one of another origin gets no notifications and no location.
+    let frame_guard = setup.permissions.then(|| crate::browser_js::resource("cross-origin-guard.js")).flatten();
+    for script in setup.scripts.iter().map(String::as_str).chain(frame_guard) {
         let w = wide(script);
         let handler = webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_hr, _id| guard(|| Ok(()))));
         unsafe { view.AddScriptToExecuteOnDocumentCreated(PCWSTR(w.as_ptr()), &handler) }.map_err(|x| e("script", x))?;

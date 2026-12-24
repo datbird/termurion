@@ -185,6 +185,11 @@ impl Asks {
                 Some(kinds) if matches!(asked, PermissionType::Camera | PermissionType::Microphone) => bp::group(kinds),
                 _ => asked,
             };
+            // A frame of another origin gets neither, whatever is saved.
+            if matches!(t, PermissionType::Notification | PermissionType::Geolocation) && p.top.as_deref() != Some(origin.as_str()) {
+                acts.push(deny(&p.req));
+                continue;
+            }
             let saved = p.saved.iter().find(|(st, _)| *st == t).map(|(_, d)| *d);
             match bp::plan(Some(t), saved, systems.of(t)) {
                 // A saved decision answers; `saves` only for the kinds a page reads synchronously.
@@ -929,8 +934,9 @@ impl App {
     /// goes through the one alert path (`post_alert`, `AlertKind::Web`), labelled with its origin.
     pub(super) fn browser_notification(&mut self, pane: PaneId, token: u64, origin: &str, title: &str, body: &str) {
         let origin = bp::normalize_origin(origin);
-        let granted = origin.as_deref().filter(|_| self.is_browser_pane(pane)).and_then(|o| self.saved_notification(pane, o)).and_then(|d| bp::show_notification(Some(d)).then_some(d));
-        let (Some(origin), Some(_)) = (origin, granted) else { return self.note_report(pane, token, NoteReport::Release) };
+        let top = self.panes.get(&pane).and_then(|p| p.browser_io()).and_then(|io| bp::normalize_origin(&io.url));
+        let allowed = origin.as_deref().filter(|_| self.is_browser_pane(pane)).is_some_and(|o| bp::note_allowed(self.saved_notification(pane, o), o, top.as_deref()));
+        let (Some(origin), true) = (origin, allowed) else { return self.note_report(pane, token, NoteReport::Release) };
         // A granted site is still rate limited: one notification an origin every few seconds.
         if !self.web_note_limits.allow(origin.clone(), std::time::Instant::now(), WEB_NOTE_EVERY) {
             return self.note_report(pane, token, NoteReport::Release);
@@ -974,15 +980,16 @@ impl App {
         }
     }
 
-    /// A click on the banner shown as `shown`: the page's own click handler runs (iTerm2
+    /// A click on the banner shown as `shown`: the page's own click handler runs, once (iTerm2
     /// 32127a1f9). The session is revealed by the alert's click, as any other.
     pub(super) fn web_note_clicked(&mut self, shown: u64) {
-        let Some(gone) = self.web_note.at(shown) else { return };
-        let Some(origin) = self.web_note.origin_of(gone.pane, gone.token).map(str::to_string) else { return };
+        let Some((gone, origin)) = self.web_note.click(shown) else { return };
+        crate::platform::notify::clear_shown(gone.shown_at);
         self.in_pane_window(gone.pane, |a| {
             if bp::show_notification(a.saved_notification(gone.pane, &origin)) {
                 a.note_report(gone.pane, gone.token, NoteReport::Clicked);
             }
+            a.note_report(gone.pane, gone.token, NoteReport::Release);
         });
     }
 
@@ -1171,7 +1178,10 @@ mod tests {
     }
 
     fn prep(r: Req, saved: &[(PermissionType, Decision)]) -> Prep {
-        Prep { origin: if bp::from_kind(r.kind).is_some() { bp::normalize_origin(&r.uri) } else { None }, top: Some("https://a.b".into()), req: r, browser: true, dev_null: false, saved: saved.to_vec(), visible: true }
+        let origin = if bp::from_kind(r.kind).is_some() { bp::normalize_origin(&r.uri) } else { None };
+        // Notifications (4) and location (3) are asked by the page's own origin only.
+        let top = if matches!(r.kind, 3 | 4) { origin.clone() } else { Some("https://a.b".into()) };
+        Prep { origin, top, req: r, browser: true, dev_null: false, saved: saved.to_vec(), visible: true }
     }
 
     fn asked(acts: &[Act]) -> Vec<(u64, String, String)> {
@@ -1353,11 +1363,11 @@ mod tests {
     #[test]
     fn the_prompt_names_punycode_and_the_top_page_of_an_iframe() {
         let mut asks = Asks::default();
-        let mut pr = prep(req(1, 1, 3, "https://xn--bcher-kva.example/"), &[]);
+        let mut pr = prep(req(1, 1, 2, "https://xn--bcher-kva.example/"), &[]);
         pr.top = Some("https://top.example".into());
         let q = asked(&asks.plan_flush(vec![pr], SYS));
-        assert_eq!(q[0].1, "Allow Location");
-        assert_eq!(q[0].2, "The website https://xn--bcher-kva.example on https://top.example wants to know your location.");
+        assert_eq!(q[0].1, "Allow Camera");
+        assert_eq!(q[0].2, "The website https://xn--bcher-kva.example on https://top.example wants to use your camera.");
         // The stored key is the frame's own origin.
         let s = asks.answered(q[0].0, Some(0)).unwrap();
         assert_eq!(s.origin, "https://xn--bcher-kva.example");
@@ -1367,11 +1377,40 @@ mod tests {
         // ends with what it asks.
         let mut asks = Asks::default();
         let frame = format!("https://login.bank.example.{}.evil.example", "a".repeat(60).repeat(3).chars().collect::<Vec<_>>().chunks(60).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("."));
-        let mut pr = prep(req(1, 1, 3, &format!("{frame}/")), &[]);
+        let mut pr = prep(req(1, 1, 2, &format!("{frame}/")), &[]);
         pr.top = Some(format!("https://top.{}.example", "b".repeat(60).repeat(3).chars().collect::<Vec<_>>().chunks(60).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(".")));
         let q = asked(&asks.plan_flush(vec![pr], SYS));
         let text = &q[0].2;
-        assert!(text.contains(".evil.example on https://\u{2026}") && text.ends_with(".example wants to know your location."), "{text}");
+        assert!(text.contains(".evil.example on https://\u{2026}") && text.ends_with(".example wants to use your camera."), "{text}");
+    }
+
+    /// I1: an iframe of another origin gets no notifications and no location, whatever is saved,
+    /// decided here on every OS (Windows hands the frame's own URI; Linux's helper also blocks it
+    /// in the frame).
+    #[test]
+    fn cross_origin_frames_get_no_notifications_or_location() {
+        for kind in [3, 4] {
+            let t = bp::from_kind(kind).unwrap();
+            for saved in [&[][..], &[(t, Decision::Granted)][..]] {
+                let mut asks = Asks::default();
+                let mut p = prep(req(1, 1, kind, "https://evil.example/frame"), saved);
+                p.top = Some("https://a.example".into());
+                let acts = asks.plan_flush(vec![p], SYS);
+                assert_eq!(answers(&acts), vec![(1, PermAnswer::Deny)], "kind {kind}");
+                assert!(asked(&acts).is_empty(), "no prompt");
+            }
+            // A page whose origin cannot be keyed matches no frame.
+            let mut p = prep(req(1, 1, kind, "https://a.example/"), &[]);
+            p.top = None;
+            assert_eq!(answers(&Asks::default().plan_flush(vec![p], SYS)), vec![(1, PermAnswer::Deny)]);
+        }
+        // The page's own frames ask as before, and camera in an iframe still asks.
+        let mut p = prep(req(1, 1, 4, "https://a.example/frame"), &[]);
+        p.top = Some("https://a.example".into());
+        assert_eq!(asked(&Asks::default().plan_flush(vec![p], SYS)).len(), 1);
+        let mut p = prep(req(1, 1, 2, "https://cam.example/"), &[]);
+        p.top = Some("https://a.example".into());
+        assert_eq!(asked(&Asks::default().plan_flush(vec![p], SYS)).len(), 1);
     }
 
     #[test]
@@ -1380,7 +1419,7 @@ mod tests {
         // `browser_perms` and `alerts`, and this pins the wiring of the app side.
         let me = include_str!("browser_perms_app.rs");
         let body = me.split("pub(super) fn browser_notification(").nth(1).unwrap().split("pub(super) fn browser_notification_closed").next().unwrap();
-        assert!(body.contains("bp::show_notification(") && body.contains("normalize_origin"), "only a granted, normalized origin");
+        assert!(body.contains("bp::note_allowed(") && body.contains("normalize_origin"), "only a granted, normalized, same-origin frame");
         assert!(body.contains("AlertKind::Web") && body.contains("self.post_alert(") && !body.contains("show_with"), "the one alert path");
         assert!(body.contains("NoteReport::Release") && body.contains("NoteReport::Shown"));
         assert!(body.contains("web_note_limits.allow"), "a per-origin cap");
@@ -1397,22 +1436,18 @@ mod tests {
         assert!(ev.contains("self.browser_web_note_dropped(pane)"), "a closed pane drops it");
     }
 
-    /// iTerm2 32127a1f9: a click on a page's banner reveals the session, then the engine runs the
-    /// page's own click handler.
+    /// iTerm2 32127a1f9: a click finds the banner's page by its show and takes the record, so the
+    /// page's handler never runs twice (the engines' side is tested live: webkit and webkitgtk probes).
     #[test]
     fn notification_click_reveals_the_session() {
         let mut n = bp::NoteScreen::default();
         n.shown(3, 9, "https://a.b", 12, true);
         n.shown(3, 10, "https://a.b", 13, true);
-        assert_eq!(n.at(12).map(|g| (g.pane, g.token)), Some((3, 9)), "an older banner is found by its show");
-        assert_eq!(n.at(12).map(|g| g.token), Some(9), "a click leaves it on record");
-        assert_eq!(n.at(14), None);
-        let app = include_str!("mod.rs");
-        let arm = &app[app.find("UserEvent::NotificationClicked(click) =>").unwrap()..];
-        assert!(arm.find("self.reveal_notified(click)").unwrap() < arm.find("self.web_note_clicked(shown)").unwrap(), "reveal, then the page");
-        assert!(include_str!("../platform/macos/browser/perms.rs").contains("handleNotificationClick(s,id)"));
-        assert!(include_str!("../../crates/web-gtk/src/perms.rs").contains("n.clicked()"));
-        assert!(include_str!("../webhost_win.rs").contains("note.ReportClicked()"));
+        assert_eq!(n.click(14), None);
+        assert_eq!(n.click(12).map(|(g, o)| (g.pane, g.token, o)), Some((3, 9, "https://a.b".to_string())), "an older banner is found by its show");
+        assert_eq!(n.click(12), None, "clicked once");
+        assert_eq!(n.origin_of(3, 9), None, "it no longer counts toward the page's limit");
+        assert_eq!(n.origin_of(3, 10), Some("https://a.b"));
     }
 
     #[test]

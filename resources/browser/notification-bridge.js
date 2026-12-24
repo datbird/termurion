@@ -44,7 +44,13 @@
         // replaces any other built-in changes only how its own notifications behave.
         const NativeEventTarget = window.EventTarget;
         const constructObject = Reflect.construct;
-        const cloneStructured = window.structuredClone || (value => value);
+        // macOS 11 has no structuredClone: a JSON copy stands in, and what it cannot carry throws.
+        const cloneStructured = window.structuredClone || (value => {
+            if (typeof value === 'function' || typeof value === 'symbol') {
+                throw new DOMException('The object can not be cloned.', 'DataCloneError');
+            }
+            return value === null || typeof value !== 'object' ? value : JSON.parse(JSON.stringify(value));
+        });
 
         // Permission state - will be updated by native code
         let permissionState = 'default';

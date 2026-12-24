@@ -22,6 +22,7 @@ pub fn resource(name: &str) -> Option<&'static str> {
         "challenge-frame-detection.js" => include_str!("../resources/browser/challenge-frame-detection.js"),
         "check-iframe-origins.js" => include_str!("../resources/browser/check-iframe-origins.js"),
         "console-log.js" => include_str!("../resources/browser/console-log.js"),
+        "cross-origin-guard.js" => include_str!("../resources/browser/cross-origin-guard.js"),
         "editing-detector.js" => include_str!("../resources/browser/editing-detector.js"),
         "extend-selection-bigword.js" => include_str!("../resources/browser/extend-selection-bigword.js"),
         "extend-selection-character.js" => include_str!("../resources/browser/extend-selection-character.js"),

@@ -759,8 +759,12 @@ mod tests {
             assert!(menu_enabled_on(selector, false), "{selector}");
         }
         assert!(menu_enabled_on("findNext:", true));
-        let menu = include_str!("app/menu.rs");
-        assert!(menu.contains("item.set_enabled(crate::browser_find::menu_enabled_on("), "the menu bar follows the focused pane");
+        // Filter's other entry points (a binding, the status bar) end in this route.
+        assert_eq!(route("filter:", "Filter"), Route::Nothing);
+        // Find Cursor's one handler refuses it, whatever asked (an App cannot be built here).
+        let view = include_str!("app/view_ui.rs");
+        let run = &view[view.find("pub(super) fn run_view_command(").unwrap()..];
+        assert!(run.find("menu_enabled_on(selector").unwrap() < run.find("\"findCursor:\" =>").unwrap());
     }
 
     #[test]

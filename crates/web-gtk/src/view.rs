@@ -38,6 +38,7 @@ use crate::schemes::{self, SchemeRegistry};
 pub const LINUX_EXTENSIONS_NOTICE: &str = "Browser extensions are not available on Linux yet";
 const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INFLIGHT_PRINTS: usize = 8;
+const CROSS_ORIGIN_GUARD: &str = include_str!("../../../resources/browser/cross-origin-guard.js");
 const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){window.chrome.webview={postMessage:function(m){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;var send=h&&h.postMessage;if(typeof send==='function')return send.call(h,m===undefined?null:m);}};}})();\n";
 const CANARY_JS: &str = "globalThis.__termurionCanary = 1;";
 static PRINT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -266,6 +267,17 @@ impl View {
                     &[],
                 );
                 ucm.add_script(&shim);
+            }
+            // Every frame: one of another origin gets no notifications and no location. WebKitGTK
+            // names no frame in a permission request, so the app cannot refuse it there.
+            if setup.permissions {
+                ucm.add_script(&UserScript::new(
+                    CROSS_ORIGIN_GUARD,
+                    UserContentInjectedFrames::AllFrames,
+                    UserScriptInjectionTime::Start,
+                    &[],
+                    &[],
+                ));
             }
             for s in setup.scripts.iter().take(MAX_SCRIPTS) {
                 let us = UserScript::new(

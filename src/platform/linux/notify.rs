@@ -25,7 +25,7 @@ const CALL_BOUND: Duration = Duration::from_secs(5);
 /// Shows waiting for the sender thread; a full queue means the service is not answering.
 const QUEUE_CAP: usize = 32;
 /// Notifications whose clicks are still routed; older ones are forgotten.
-const LIVE_CAP: usize = 256;
+const LIVE_CAP: usize = 4096;
 
 /// The number of the newest show queued; each show gets the next one, and a failed show keeps
 /// its number, so a number never names two notifications.
@@ -329,13 +329,16 @@ fn notify(title: &str, body: &str, silent: bool) -> Result<u32, String> {
     reply.body().deserialize::<u32>().map_err(unreachable_text)
 }
 
-/// Closes the service's notification for show `shown`, if it appeared and is still up.
-fn close(shown: u64) {
-    let Some(id) = lock(&LIVE).iter().find(|l| l.shown == shown).map(|l| l.id) else { return };
-    let Ok((gen_id, c)) = link() else { return };
+/// Closes the service's notification for show `shown`, if it appeared and is still up. False when
+/// the service could not be asked.
+fn close(shown: u64) -> bool {
+    let Some(id) = lock(&LIVE).iter().find(|l| l.shown == shown).map(|l| l.id) else { return true };
+    let Ok((gen_id, c)) = link() else { return false };
     if c.call_method(Some(BUS_NAME), BUS_PATH, Some(BUS_NAME), "CloseNotification", &(id,)).is_err() {
         drop_link(gen_id, c);
+        return false;
     }
+    true
 }
 
 /// The sender thread: shows and closes in the order they were queued.
@@ -352,7 +355,9 @@ fn work(rx: Receiver<Cmd>) {
                     *lock(&FAILURE) = Some(e);
                 }
             },
-            Cmd::Close { shown } => close(shown),
+            Cmd::Close { shown } => {
+                close(shown);
+            }
         }
     }
 }
@@ -390,9 +395,9 @@ pub fn clear_shown(at: u64) {
     }
 }
 
-/// As `clear_shown`, on this thread: the sender thread ends with the process.
+/// The quit's pass: the sender thread ends with the process, and the quit waits a second at most.
 pub fn clear_on_exit(ats: &[u64]) {
-    ats.iter().for_each(|&at| close(at));
+    super::super::notify::bounded_pass(ats.to_vec(), Duration::from_secs(1), close);
 }
 
 pub fn show(_owner: isize, title: &str, body: &str) -> Result<(), String> {
@@ -408,6 +413,12 @@ pub fn remove(_owner: isize) {
 mod tests {
     use crate::test_tmp::TempDir;
     use super::*;
+
+    /// M7: clicks and closes stay routed for many full pages at once.
+    #[test]
+    fn many_pages_stay_routed() {
+        assert!(LIVE_CAP >= 32 * crate::browser_perms::MAX_PAGE_NOTES);
+    }
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};

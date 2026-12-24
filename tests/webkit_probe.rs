@@ -4033,7 +4033,10 @@ srv.serve_forever()
     /// standard attributes and error event are there.
     fn test_notifications_in_frames_and_clicks(mtm: MainThreadMarker) -> Result<(), String> {
         const PAGE: &str = "<!doctype html><html><body><script>\
-            if (window !== top) { \
+            if (window !== top && location.search.indexOf('__cf_chl_') >= 0) { \
+                window.iTermNotificationHandler = { handleNotificationClick: function() { parent.postMessage('leak', '*'); } }; \
+                parent.postMessage('lookalike', '*'); \
+            } else if (window !== top) { \
                 Notification.requestPermission().then(function(r) { \
                     if (r === 'granted') { \
                         var n = new Notification('from frame'); \
@@ -4102,6 +4105,14 @@ srv.serve_forever()
             view.notification_report(note, NoteReport::Shown);
             view.notification_report(note, NoteReport::Clicked);
             until(&mut h, "window.__msgs.join()", "frameclick")?;
+            // The frame moves on to a lookalike of another origin: the click is not handed to it.
+            let _ = h.eval_page(&format!("window.__msgs = []; document.querySelectorAll('iframe')[1].src = '{other}?__cf_chl_x=1'; 'ok'"))?;
+            until(&mut h, "window.__msgs.join()", "lookalike")?;
+            view.notification_report(note, NoteReport::Clicked);
+            let _ = h.wait(Duration::from_millis(500), |_| false);
+            if h.eval_page("window.__msgs.join()")? != json!("lookalike") {
+                return Err("the click reached a document of another origin".to_string());
+            }
             // The main frame: its own permission, the ID's token and the standard attributes.
             view.set_permission_state(5, 4, &origin_of_url(&url), browser_perms::STATE_ALLOW);
             until(&mut h, "Notification.permission", "granted")?;

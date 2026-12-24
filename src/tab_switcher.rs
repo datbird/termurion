@@ -2,6 +2,7 @@
 //! most-recently-used tab list, 120 ms show delay, modifier-release commit,
 //! "Last seen" formatting, tmux badges, and tab-bar-avoiding group placement.
 
+use crate::mru::Mru;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,73 @@ pub const PREF_KEY: &str = "ShowTabSwitcherWhenCyclingTabs";
 /// Only bindings with a modifier keep the switcher open until modifier release.
 pub fn has_cycle_modifier(mods: Mods) -> bool {
     mods.ctrl || mods.alt || mods.cmd || mods.shift
+}
+
+/// What one reading of the held modifiers does to a cycle under way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CyclePoll {
+    /// Every cycle modifier is up: the switcher commits.
+    pub commit_switcher: bool,
+    /// Read again shortly: a cycle goes on, or a modifier is still held.
+    pub watch: bool,
+}
+
+/// Whether the held modifiers are to be read: a cycle goes on (wherever it began, iTerm2
+/// 9a61dea7c), or one ended with a modifier still held.
+pub fn cycle_under_way(watching: bool, mru_mods: Option<Mods>, switcher_open: bool) -> bool {
+    watching || mru_mods.is_some() || switcher_open
+}
+
+pub fn settle_cycle(switcher: Option<&Switcher>, mru_mods: &mut Option<Mods>, mru: &mut Mru, held: Mods) -> CyclePoll {
+    if mru_mods.is_some_and(|c| !modifiers_still_held(c, held)) {
+        *mru_mods = None;
+        mru.commit();
+    }
+    let commit_switcher = switcher.is_some_and(|s| s.modifiers_released(held));
+    let watch = (switcher.is_some() && !commit_switcher) || mru_mods.is_some() || held != Mods::default();
+    CyclePoll { commit_switcher, watch }
+}
+
+/// The modifiers read from the system: Win is Cmd only where it is the Cmd key, or the cycle chord
+/// holds it (elsewhere a held Win would stick on the next chord).
+pub fn cmd_read(held: Mods, cmd_is_key: bool, cycle_uses_cmd: bool) -> Mods {
+    Mods { cmd: held.cmd && (cmd_is_key || cycle_uses_cmd), ..held }
+}
+
+/// The modifiers a web page's chord says are held (`browser_keys` bits).
+pub fn page_chord_mods(bits: u8, cmd_is_key: bool) -> Mods {
+    use crate::browser_keys::{ALT, CTRL, SHIFT, WIN};
+    Mods { shift: bits & SHIFT != 0, ctrl: bits & CTRL != 0, alt: bits & ALT != 0, cmd: cmd_is_key && bits & WIN != 0 }
+}
+
+/// A key the open switcher answers (`PTYTabView.m:switcherHandleKeyDown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherKey {
+    Cancel,
+    Commit,
+    Next,
+    Previous,
+    /// W, Backspace and Delete close the highlighted tab.
+    Close,
+}
+
+/// The switcher's key for a Windows virtual key code from a web page. Left and Right commit, as any
+/// other key does; a page's key cannot be passed on, so they end there.
+pub fn switcher_key_of_vk(vk: u32) -> Option<SwitcherKey> {
+    Some(match vk {
+        0x1B => SwitcherKey::Cancel,
+        0x0D | 0x25 | 0x27 => SwitcherKey::Commit,
+        0x28 => SwitcherKey::Next,
+        0x26 => SwitcherKey::Previous,
+        0x57 | 0x08 | 0x2E => SwitcherKey::Close,
+        _ => return None,
+    })
+}
+
+/// Whether a web page is kept from seeing key `vk`: Termurion takes it anyway, or the switcher is
+/// open and answers it (iTerm2 catches these app-wide).
+pub fn page_key_taken(switcher_open: bool, termurion_takes: bool, vk: u32) -> bool {
+    termurion_takes || (switcher_open && switcher_key_of_vk(vk).is_some())
 }
 
 /// Whether any modifier from `cycle` is still held in `current`
@@ -459,20 +527,85 @@ mod tests {
         assert!(!sw.reload(vec![items[0].clone()]));
     }
 
-    /// iTerm2 9a61dea7c: a web view takes the modifier's release, so the app reads the modifiers
-    /// from the system while cycling; the switcher stays open only while Control is really held.
+    fn shift_ctrl() -> Mods {
+        Mods { shift: true, ..ctrl() }
+    }
+
+    /// iTerm2 9a61dea7c: a web view takes the modifier's release, so any cycle under way reads the
+    /// held modifiers, wherever it began. Switcher off: the cycle starts in a terminal, lands on
+    /// a browser tab and ends when Control is released.
     #[test]
     fn control_tab_switcher_stays_open_in_browser() {
-        let input = include_str!("app/browser_input_app.rs");
-        let key = &input[input.find("pub(super) fn browser_accel_key(").unwrap()..];
-        let key = &key[..key.find("\n    }\n").unwrap()];
-        assert!(key.find("a.flush_cycle_release()").unwrap() < key.find("a.browser_accel_run(").unwrap(), "a release before this key is handled first");
-        assert!(key.find("a.phys_mods = Mods").unwrap() < key.find("a.browser_accel_run(").unwrap(), "the chord's modifiers are the held ones");
-        let ui = include_str!("app/tab_switcher_ui.rs");
-        assert!(ui.contains("crate::platform::keys::live_mods()"));
-        assert!(include_str!("app/mod.rs").contains("self.tick_cycle_release()"));
-        let keys = include_str!("platform/keys.rs");
-        assert!(keys.contains("pub fn live_mods()"));
+        let mut mru = Mru::default();
+        for id in [1, 2, 3] {
+            mru.touch(id);
+        }
+        let mut mods = None;
+        assert!(!cycle_under_way(false, mods, false), "nothing to read when idle");
+        assert_eq!(mru.step(true), Some(2));
+        mods = Some(ctrl());
+        assert!(cycle_under_way(false, mods, false), "a cycle that never saw a page key is read too");
+        let held = settle_cycle(None, &mut mods, &mut mru, ctrl());
+        assert_eq!(held, CyclePoll { commit_switcher: false, watch: true });
+        assert!(mru.cycling() && mods.is_some());
+        let up = settle_cycle(None, &mut mods, &mut mru, Mods::default());
+        assert_eq!(up, CyclePoll { commit_switcher: false, watch: false });
+        assert!(!mru.cycling() && mods.is_none());
+        assert_eq!(mru.order()[0], 2, "the landed tab is committed");
+        // Pressed again: a new cycle, back to the tab just left.
+        assert_eq!(mru.step(true), Some(3));
+        // Shift coming up does not end a Ctrl+Shift cycle.
+        mods = Some(shift_ctrl());
+        assert!(settle_cycle(None, &mut mods, &mut mru, ctrl()).watch && mru.cycling());
+    }
+
+    /// The same with the switcher on: it stays open while Control is held and commits on release,
+    /// and the modifiers are read until all are up.
+    #[test]
+    fn a_held_cycle_keeps_the_switcher_open_until_release() {
+        let now = Instant::now();
+        let mut mru = Mru::default();
+        mru.touch(2);
+        mru.touch(1);
+        let items = mru_items(&mru, now, 1);
+        let sw = Switcher::try_open(true, items, 1, true, ctrl(), now).unwrap();
+        let mut mods = None;
+        assert!(cycle_under_way(false, mods, true));
+        assert_eq!(settle_cycle(Some(&sw), &mut mods, &mut mru, ctrl()), CyclePoll { commit_switcher: false, watch: true });
+        assert_eq!(settle_cycle(Some(&sw), &mut mods, &mut mru, Mods::default()), CyclePoll { commit_switcher: true, watch: false });
+        // Cancelled with Control still held: keep reading so the release is not lost.
+        assert!(settle_cycle(None, &mut mods, &mut mru, ctrl()).watch);
+        assert!(cycle_under_way(true, None, false));
+        assert!(!settle_cycle(None, &mut mods, &mut mru, Mods::default()).watch);
+    }
+
+    /// Win is a modifier only where it is the Cmd key, or the cycle chord holds it.
+    #[test]
+    fn a_held_win_key_is_not_cmd_where_it_is_not() {
+        let win = Mods { cmd: true, ..ctrl() };
+        assert_eq!(cmd_read(win, false, false), ctrl());
+        assert_eq!(cmd_read(win, true, false), win);
+        assert_eq!(cmd_read(win, false, true), win);
+        // A page's chord says which keys are held.
+        use crate::browser_keys::{CTRL, SHIFT, WIN};
+        assert_eq!(page_chord_mods(CTRL | SHIFT, false), shift_ctrl());
+        assert_eq!(page_chord_mods(CTRL | WIN, false), ctrl());
+        assert_eq!(page_chord_mods(CTRL | WIN, true), win);
+    }
+
+    /// I4 (iTerm2 `switcherHandleKeyDown`): with the switcher open, a web page never gets Escape,
+    /// Return, the arrows or the close keys; the switcher does.
+    #[test]
+    fn the_switcher_takes_its_keys_from_a_web_page() {
+        use SwitcherKey::*;
+        for (vk, want) in [(0x1B, Cancel), (0x0D, Commit), (0x28, Next), (0x26, Previous), (0x25, Commit), (0x27, Commit), (0x57, Close), (0x08, Close), (0x2E, Close)] {
+            assert_eq!(switcher_key_of_vk(vk), Some(want), "vk {vk:#x}");
+            assert!(page_key_taken(true, false, vk), "vk {vk:#x}");
+            assert!(!page_key_taken(false, false, vk), "closed: the page's own");
+        }
+        assert_eq!(switcher_key_of_vk(0x43), None, "Control-C is not the switcher's");
+        assert!(page_key_taken(true, true, 0x09) && page_key_taken(false, true, 0x43), "what Termurion takes stays taken");
+        assert!(!page_key_taken(true, false, 0x43));
     }
 
     #[test]
