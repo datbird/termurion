@@ -2908,62 +2908,8 @@ fn shows_ai_models_on(mode: Mode, page: Page, sub: crate::settings_ai::SubTab) -
 
 #[cfg(test)]
 mod tests {
-    use crate::settings_keys::field_test::Screen;
-
-    fn test_profile() -> Profile {
-        Profile::new("t")
-    }
-
-    #[test]
-    fn window_size_and_progress_fields_reset_to_default() {
-        for (key, other, value, shown) in [("Columns", "Rows", 120, "120"), ("Rows", "Columns", 40, "40")] {
-            let mut p = test_profile();
-            p.set(key, Value::Integer(value));
-            p.set(other, Value::Integer(999));
-            let default = schema::find(key).unwrap().default.as_ref().unwrap().as_integer().unwrap();
-            let title = Screen::new(|ui| _ = window_size_row(ui, &mut p)).reset(shown);
-            assert_eq!(title, Some(format!("Reset to {default}")), "{key}");
-            assert_eq!(p.int(key), default, "{key}");
-        }
-        let s = schema::find("Progress Bar Height").unwrap();
-        let mut p = test_profile();
-        p.set(&s.key, Value::Float(7.0));
-        let title = Screen::new(|ui| _ = progress_height_row(ui, &mut p, s, 100)).reset("7.0");
-        assert_eq!(title.as_deref(), Some("Reset to 2"));
-        assert_eq!(p.float(&s.key), 2.0);
-    }
-
-    /// A number field being typed into keeps its own text; the reset must beat it (iTerm2 97a204edb).
-    #[test]
-    fn reset_is_stored_while_the_field_is_edited() {
-        let mut p = test_profile();
-        p.set("Columns", Value::Integer(120));
-        p.set("Rows", Value::Integer(999));
-        {
-            let mut screen = Screen::new(|ui| _ = window_size_row(ui, &mut p));
-            screen.frame(Vec::new());
-            let at = screen.find("120").unwrap();
-            screen.click(at, egui::PointerButton::Primary);
-            screen.frame(Vec::new());
-            screen.frame(vec![egui::Event::Text("77".into())]);
-            assert_eq!(screen.reset("77").as_deref(), Some("Reset to 80"));
-        }
-        assert_eq!(p.int("Columns"), 80);
-    }
-
-    /// The terminal type combo box's field has the item too (iTerm2 d35b3de3b).
-    #[test]
-    fn terminal_type_field_resets_to_default() {
-        let s = schema::find("Terminal Type").unwrap();
-        let mut p = test_profile();
-        p.set(&s.key, Value::String("vt100".into()));
-        let default = profile_default_value(s, &s.key).unwrap();
-        let title = Screen::new(|ui| _ = control_bare(ui, &mut p, s, false)).reset("vt100");
-        assert_eq!(title, Some(format!("Reset to {}", default.as_str().unwrap())));
-        assert_eq!(p.string(&s.key), default.as_str().unwrap());
-    }
-
     use crate::test_tmp::TempDir;
+    use crate::settings_keys::field_test::Screen;
 
     /// iTerm2 8d5538e58: a popup whose saved text value is in no entry shows the setting's default,
     /// not a blank; a missing value stays as it was, and a default that is no entry either shows
@@ -3055,6 +3001,72 @@ mod tests {
         assert_eq!(profile_default_value(s, "Scrollback Lines"), s.seed.clone().or_else(|| s.default.clone()));
         let font = crate::schema::find("Normal Font").unwrap();
         assert_eq!(profile_default_value(font, "Normal Font"), Some(Value::String(profile::default_font().into())));
+    }
+
+    fn test_profile() -> Profile {
+        Profile::new("t")
+    }
+
+    #[test]
+    fn window_size_and_progress_fields_reset_to_default() {
+        for (key, other, value, shown) in [("Columns", "Rows", 120, "120"), ("Rows", "Columns", 40, "40")] {
+            let mut p = test_profile();
+            p.set(key, Value::Integer(value));
+            p.set(other, Value::Integer(999));
+            let default = schema::find(key).unwrap().default.as_ref().unwrap().as_integer().unwrap();
+            let title = Screen::new(|ui| _ = window_size_row(ui, &mut p)).reset(shown);
+            assert_eq!(title, Some(format!("Reset to {default}")), "{key}");
+            assert_eq!(p.int(key), default, "{key}");
+        }
+        // In percent of the screen the same field is another setting.
+        for (key, other, value, shown) in [("Width Percentage", "Height Percentage", 50.0, "50"), ("Height Percentage", "Width Percentage", 40.0, "40")] {
+            let mut p = test_profile();
+            p.set("Window Type", Value::Integer(0));
+            p.set(key, Value::Float(value));
+            p.set(other, Value::Float(99.0));
+            let title = Screen::new(|ui| _ = window_size_row(ui, &mut p)).reset(shown);
+            assert_eq!(title.as_deref(), Some("Reset to 100"), "{key}");
+            assert_eq!(p.float(key), 100.0, "{key}");
+        }
+        // With a top margin below the default, the default is held to the margin.
+        let s = schema::find("Progress Bar Height").unwrap();
+        for (margin, stored) in [(100, 2.0), (1, 1.0)] {
+            let mut p = test_profile();
+            p.set(&s.key, Value::Float(7.0));
+            let title = Screen::new(|ui| _ = progress_height_row(ui, &mut p, s, margin)).reset("7.0");
+            assert_eq!(title.as_deref(), Some("Reset to 2"), "{margin}");
+            assert_eq!(p.float(&s.key), stored, "{margin}");
+        }
+    }
+
+    /// A number field being typed into keeps its own text; the reset must beat it (iTerm2 97a204edb).
+    #[test]
+    fn reset_is_stored_while_the_field_is_edited() {
+        let mut p = test_profile();
+        p.set("Columns", Value::Integer(120));
+        p.set("Rows", Value::Integer(999));
+        {
+            let mut screen = Screen::new(|ui| _ = window_size_row(ui, &mut p));
+            screen.frame(Vec::new());
+            let at = screen.find("120").unwrap();
+            screen.click(at, egui::PointerButton::Primary);
+            screen.frame(Vec::new());
+            screen.frame(vec![egui::Event::Text("77".into())]);
+            assert_eq!(screen.reset("77").as_deref(), Some("Reset to 80"));
+        }
+        assert_eq!(p.int("Columns"), 80);
+    }
+
+    /// The terminal type combo box's field has the item too (iTerm2 d35b3de3b).
+    #[test]
+    fn terminal_type_field_resets_to_default() {
+        let s = schema::find("Terminal Type").unwrap();
+        let mut p = test_profile();
+        p.set(&s.key, Value::String("vt100".into()));
+        let default = profile_default_value(s, &s.key).unwrap();
+        let title = Screen::new(|ui| _ = control_bare(ui, &mut p, s, false)).reset("vt100");
+        assert_eq!(title, Some(format!("Reset to {}", default.as_str().unwrap())));
+        assert_eq!(p.string(&s.key), default.as_str().unwrap());
     }
 
     #[test]

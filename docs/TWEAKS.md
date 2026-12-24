@@ -106,3 +106,9 @@ Each item says what is wrong, what it should do, and where it was seen.
 
 7a. **Selection helpers in the terminal context menu.** Done 2026-10-12 (tw-small, 13cae8b).
 7b. **Browser Save Page As has no SSH destination (13x4 ruling).** Done 2026-10-17 (tw7b, 113eab1b): for a page of an open SSH session (an `iterm2-ssh:` page) Save Page As asks Remote Folder... or This Computer...; the remote file panel in folder mode picks the host folder, one question confirms it (and says the host will not mark the files as downloaded from the web), the page is saved into a private staging folder by the same saver and uploaded as a new folder through the session's file owner (the name probed with stat, made with mkdir, each file a hidden temp then a move), and a cancel, error or closed pane removes only what the save made and the staging folder. Local saving is unchanged. Decisions: plan docs/superpowers/plans/2026-10-20-tw7b-save-page-to-ssh.md, "Decisions (made 2026-10-17)"; rulings: docs/superpowers/rulings/tw7b-rulings.txt. Needs a desktop try against a real host (Probe: PENDING).
+
+14. **The spacing fields' reset item names a percentage, unlike iTerm2.** Done 2026-12-24 (main,
+    391a688e): Horizontal and Vertical Spacing offer "Reset to 100", the percentage the field shows.
+    iTerm2's classic window names the stored fraction there ("Reset to 1", which the field would
+    clamp to 50), and its new window draws spacing as a slider with no such item. A deliberate
+    difference.

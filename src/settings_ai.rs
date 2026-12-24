@@ -1947,15 +1947,6 @@ fn timeout_field(ui: &mut egui::Ui, g: &mut Globals) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn timeout_field_resets_to_default() {
-        let mut g = Globals::empty(std::path::Path::new("ai-timeout-test.toml"));
-        g.set(ai::TIMEOUT, Value::Integer(30));
-        let title = crate::settings_keys::field_test::Screen::new(|ui| _ = timeout_field(ui, &mut g)).reset("30");
-        assert_eq!(title.as_deref(), Some("Reset to 1200"));
-        assert_eq!(g.int(ai::TIMEOUT), 1200);
-    }
-
     use super::*;
     use crate::ai_catalog::bundled;
     use crate::ai_models::ManualModel;
@@ -1964,6 +1955,15 @@ mod tests {
     use crate::pwm::Secret;
     use std::path::Path;
     use toml::Value;
+
+    #[test]
+    fn timeout_field_resets_to_default() {
+        let mut g = Globals::empty(std::path::Path::new("ai-timeout-test.toml"));
+        g.set(ai::TIMEOUT, Value::Integer(30));
+        let title = crate::settings_keys::field_test::Screen::new(|ui| _ = timeout_field(ui, &mut g)).reset("30");
+        assert_eq!(title.as_deref(), Some("Reset to 1200"));
+        assert_eq!(g.int(ai::TIMEOUT), 1200);
+    }
 
     /// Column one keeps its full width, so a value never draws over its label.
     #[test]

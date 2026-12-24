@@ -262,6 +262,8 @@ pub const GROUPED: [&str; 9] = ["Normal Font", "Non Ascii Font", "Use Non-ASCII 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn spacing_fields_reset_to_default() {
         for key in ["Horizontal Spacing", "Vertical Spacing"] {
@@ -272,8 +274,6 @@ mod tests {
             assert_eq!(p.float(key), 1.0, "{key}");
         }
     }
-
-    use super::*;
 
     #[test]
     fn the_features_menu_toggles_one_choice_and_keeps_the_rest() {
