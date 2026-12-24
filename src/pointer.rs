@@ -297,6 +297,11 @@ mod tests {
         assert_eq!(menu(&map).as_deref(), Some("kContextMenuPointerAction"));
         map.insert("Button,1,1,^,".into(), PointerBinding::new("kIgnoreAction", "").to_value());
         assert_eq!(menu(&map).as_deref(), Some("kIgnoreAction"));
+        // A click the app cannot take (unfocused pane, or Option held) is the menu's, though it tracks.
+        let ctrl_alt = Mods { alt: true, ..CTRL };
+        for m in [CTRL, ctrl_alt] {
+            assert_eq!(lookup(&defaults(), 1, 1, m, false, true, &P).unwrap().action, "kContextMenuPointerAction");
+        }
         // An app tracking the mouse gets the click, Ctrl and all.
         assert_eq!(lookup(&defaults(), 1, 1, CTRL, true, true, &P), None);
         assert_eq!(on_down(1, 1, CTRL, true, true, &defaults(), &P), Down::Report);
