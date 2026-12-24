@@ -53,9 +53,11 @@ pub fn can_hide() -> bool {
     true
 }
 
-/// An alpha surface needs no window flag on Unix.
+/// A window made for alpha is a transparent winit window: on macOS a non-opaque NSWindow with a clear
+/// background, on X11 an ARGB visual (chosen when the window is made, so a live window cannot
+/// switch), on Wayland no opaque region.
 pub fn no_redirection_bitmap(attrs: WindowAttributes) -> WindowAttributes {
-    attrs
+    attrs.with_transparent(true)
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
@@ -69,5 +71,16 @@ mod tests {
         force_session(Some(SessionKind::X11));
         assert!(super::can_hide());
         force_session(None);
+    }
+}
+
+#[cfg(test)]
+mod see_through_tests {
+    /// E4b: a window made for alpha asks winit for a see-through window.
+    #[test]
+    fn an_alpha_window_is_made_transparent() {
+        let attrs = super::no_redirection_bitmap(winit::window::Window::default_attributes());
+        assert!(attrs.transparent);
+        assert!(!winit::window::Window::default_attributes().transparent, "opaque windows stay as they were");
     }
 }

@@ -34,6 +34,20 @@ fn x11_blur() -> bool {
     .unwrap_or(false)
 }
 
+/// Whether a compositing manager runs, so a window's alpha shows: always under Wayland; on X11 while
+/// a client owns `_NET_WM_CM_S<screen>` (the EWMH compositing manager selection).
+pub fn compositing() -> bool {
+    if session_kind() == SessionKind::Wayland {
+        return true;
+    }
+    with_x(|x| {
+        let screen = x.conn.setup().roots.iter().position(|r| r.root == x.root).unwrap_or(0);
+        let atom = x.conn.intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?.reply()?.atom;
+        Ok(x.conn.get_selection_owner(atom)?.reply()?.owner != x11rb::NONE)
+    })
+    .unwrap_or(false)
+}
+
 pub fn available() -> bool {
     if session_kind() == SessionKind::Wayland { wayland_blur() } else { x11_blur() }
 }

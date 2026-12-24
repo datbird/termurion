@@ -1,6 +1,6 @@
 //! Display changes and the window backdrop. Windows subclasses each window to hear monitor and
 //! work-area changes and asks DWM for the acrylic backdrop; on Unix `watch_changes` listens via
-//! macOS screen-parameters notifications or X11 RandR, and the compositor owns blur.
+//! macOS screen-parameters notifications or X11 RandR, and the compositor owns blur and alpha.
 
 #[cfg(unix)]
 use super::unix::display as imp;
@@ -63,26 +63,44 @@ pub fn set_window_blur(window: &winit::window::Window, on: bool) {
     let _ = (window, on);
 }
 
-/// Terminal windows can be see-through on Windows only: macOS draws an opaque Metal layer, and the
-/// second wgpu instance is DX12.
-pub const SEE_THROUGH_WINDOWS: bool = cfg!(windows);
+/// Whether the desktop composites window alpha: always on Windows and macOS; on Linux always under
+/// Wayland, and on X11 while a compositing manager runs.
+pub fn compositor_alpha() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return crate::platform::linux::blur::compositing();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    return true;
+}
+
+/// Why no window here can be see-through, off Windows (whose banner names Direct3D 12). On Linux it
+/// is the display: no compositing manager, or a surface that keeps no alpha.
+pub fn transparency_unsupported() -> Option<super::Unsupported> {
+    if super::IS_WINDOWS {
+        None
+    } else if cfg!(target_os = "macos") {
+        Some(super::Unsupported { feature: "Transparency", plural: false })
+    } else {
+        Some(super::Unsupported { feature: "Transparency on this display", plural: false })
+    }
+}
 
 /// The banner when a pane wants transparency and no window can draw it.
 pub fn transparency_unavailable_text() -> String {
-    if SEE_THROUGH_WINDOWS {
-        "Transparency needs Direct3D 12; this machine draws every window opaque.".to_string()
-    } else {
-        super::Unsupported { feature: "Transparency", plural: false }.to_string()
+    match transparency_unsupported() {
+        Some(why) => why.to_string(),
+        None => "Transparency needs Direct3D 12; this machine draws every window opaque.".to_string(),
     }
 }
 
 /// What to tell the user about a wanted blur that does not show: an opaque window (`see_through`
-/// false) hides any blur, else the system may have refused it (`applied` false).
+/// false) hides any blur, else the system may have refused it (`applied` false). The macOS window
+/// server's refusal has no reason to name.
 pub fn blur_notice(see_through: bool, applied: bool) -> Option<super::Unsupported> {
+    let unavailable = super::Unsupported { feature: "Window blur", plural: false };
     if !see_through {
-        return Some(super::Unsupported { feature: "Window blur", plural: false });
+        return Some(unavailable);
     }
-    if applied { None } else { blur_refusal() }
+    if applied { None } else { blur_refusal().or_else(|| cfg!(target_os = "macos").then_some(unavailable)) }
 }
 
 /// Forgets what is kept per window (`view` is its `view_of` handle), as the window goes.
@@ -159,9 +177,12 @@ mod tests {
     #[test]
     fn a_blur_nobody_can_see_is_reported() {
         let want = format!("Window blur is not available on {} yet", crate::platform::OS_NAME);
-        assert_eq!(blur_notice(false, true).map(|u| u.to_string()), Some(want));
+        assert_eq!(blur_notice(false, true).map(|u| u.to_string()), Some(want.clone()));
         assert_eq!(blur_notice(true, true), None);
-        assert_eq!(SEE_THROUGH_WINDOWS, cfg!(windows), "E4b turns macOS and Linux on");
+        // E4b: a window server that refuses the blur on a see-through macOS window says so too.
+        if cfg!(target_os = "macos") {
+            assert_eq!(blur_notice(true, false).map(|u| u.to_string()), Some(want));
+        }
     }
 
     #[test]
@@ -169,8 +190,19 @@ mod tests {
         let text = transparency_unavailable_text();
         if cfg!(windows) {
             assert!(text.contains("Direct3D 12"), "{text}");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(text, "Transparency is not available on macOS yet");
         } else {
-            assert_eq!(text, format!("Transparency is not available on {} yet", crate::platform::OS_NAME));
+            // Linux windows are see-through with a compositor and a Vulkan surface; the banner names the display.
+            assert_eq!(text, "Transparency on this display is not available on Linux yet");
+        }
+    }
+
+    /// E4b: Windows (DWM) and macOS (the window server) always composite.
+    #[test]
+    fn the_compositor_answer_is_true_where_it_always_composites() {
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            assert!(compositor_alpha());
         }
     }
 }

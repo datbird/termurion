@@ -127,7 +127,7 @@ impl App {
         let needs_alpha = self.gpu.iter().any(|g| g.win.has_alpha()) || self.windows.parked().any(|(_, s)| s.gpu.as_ref().is_some_and(|g| g.win.has_alpha()));
         let alpha = if needs_alpha {
             let w = self.gpu.iter().chain(self.windows.parked().filter_map(|(_, s)| s.gpu.as_ref())).find(|g| g.win.has_alpha()).map(|g| g.window.clone()).unwrap_or(probe);
-            Some(transparency_ui::make_alpha_gpu(&display, &w)?)
+            Some(transparency_ui::make_alpha_gpu(&display, &w, &primary.shared())?)
         } else {
             None
         };
@@ -146,9 +146,9 @@ impl App {
         if let Some(e) = failure {
             return Err(e);
         }
-        if alpha.is_some() {
-            self.alpha_gpu = alpha;
-        }
+        // None is made again on first use: on Linux the see-through handles are the primary ones, and
+        // keeping the old ones would put the next see-through window on the lost device.
+        self.alpha_gpu = alpha;
         Ok(format!("{} ({})", info.name, gpu_pick::why(power::chosen(), &facts, &gpu_pick::Facts::of(&info))))
     }
 

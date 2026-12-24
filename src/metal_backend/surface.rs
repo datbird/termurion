@@ -599,6 +599,8 @@ pub struct Surface {
     drawable_tag: Cell<Gamut>,
     /// Drawables out and not done with.
     in_flight: Arc<Counted>,
+    /// The layers are opaque (every window but a see-through one).
+    opaque: Cell<bool>,
     /// Test layers keep their root here.
     _root: Option<Retained<CALayer>>,
 }
@@ -629,6 +631,7 @@ impl Surface {
             edr: Cell::new(None),
             drawable_tag: Cell::new(Gamut::Srgb),
             in_flight: Arc::default(),
+            opaque: Cell::new(true),
             _root: keep_root,
         }
     }
@@ -784,7 +787,7 @@ impl Surface {
     }
 
     /// Sets the layer up for `device` at `w` by `h` pixels and `scale`: sRGB, readable (not
-    /// framebuffer only), synced to the display, opaque. The frame and scale normally come from the
+    /// framebuffer only), synced to the display, opaque unless see-through (`set_opaque`). The frame and scale normally come from the
     /// root layer (`TrackingLayer`); a layer with no root takes `scale` here.
     pub fn configure(&self, device: &ProtocolObject<dyn MTLDevice>, size: (u32, u32), scale: f64) {
         self.configure_as(device, size, scale, FORMAT, false);
@@ -805,7 +808,7 @@ impl Surface {
         // A drawable request gives up after a second (the frame is skipped and asked for again)
         // rather than waiting on the window server with no limit on the main thread.
         l.setAllowsNextDrawableTimeout(true);
-        l.setOpaque(true);
+        l.setOpaque(self.opaque.get());
         without_animation(|| {
             match l.superlayer() {
                 Some(root) => {
@@ -819,7 +822,7 @@ impl Surface {
         if self.contents {
             // The plain layer showing the own surfaces gets what the CAMetalLayer had in its place.
             let c = &self.shown;
-            c.setOpaque(true);
+            c.setOpaque(self.opaque.get());
             without_animation(|| match c.superlayer() {
                 Some(root) => {
                     c.setFrame(root.bounds());
@@ -828,6 +831,14 @@ impl Surface {
                 None => c.setContentsScale(scale),
             });
         }
+    }
+
+    /// Sets the opaque flag of the CAMetalLayer and of the layer that shows the frames (the same
+    /// layer for drawables); kept for every later `configure_as`.
+    pub fn set_opaque(&self, opaque: bool) {
+        self.opaque.set(opaque);
+        self.layer.setOpaque(opaque);
+        self.shown.setOpaque(opaque);
     }
 
     /// The layer shows drawables of an EDR float layer in `gamut` (the Wide surface): a window

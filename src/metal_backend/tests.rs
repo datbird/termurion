@@ -1864,3 +1864,33 @@ mod wide {
         eventually("egui: the count falls once the frame is done", || surface.drawables_in_flight() == 0);
     }
 }
+
+/// E4b: a window made for alpha clears the opaque flag of the layer it shows on and of the
+/// CAMetalLayer, keeps it over a resize, and sets it back when nothing is see-through. A window
+/// not made for alpha never changes: opaque windows keep today's path.
+#[test]
+fn a_see_through_window_clears_both_layers_opaque_flags() {
+    let opaque = |g: &WindowGpu| {
+        let w = metal_of(g);
+        (w.layer().isOpaque(), w.surface().shown_layer().isOpaque())
+    };
+    for contents in [true, false] {
+        let w = if contents { MetalWindow::on_contents_layer(test_device(), Renderer::cpu_only(FACE, PX), (64, 32)) } else { MetalWindow::on_detached_layer(test_device(), Renderer::cpu_only(FACE, PX), (64, 32), 2.0) };
+        let mut gpu = WindowGpu::Metal(w);
+        assert!(!gpu.set_transparent(true), "a window not made for alpha stays opaque");
+        assert!(!gpu.keeps_alpha() && !gpu.has_alpha());
+        assert_eq!(opaque(&gpu), (true, true));
+        assert!(gpu.allow_alpha_in_place(), "Metal switches a live window");
+        assert!(gpu.has_alpha() && !gpu.keeps_alpha(), "made for alpha, opaque until a pane is see-through");
+        assert_eq!(opaque(&gpu), (true, true));
+        assert!(gpu.set_transparent(true));
+        assert!(!gpu.set_transparent(true), "no change, nothing to invalidate");
+        assert!(gpu.keeps_alpha());
+        assert_eq!(opaque(&gpu), (false, false));
+        gpu.resize(80, 40, 2.0);
+        assert_eq!(opaque(&gpu), (false, false), "a configure keeps the flag");
+        assert!(gpu.set_transparent(false));
+        assert_eq!(opaque(&gpu), (true, true));
+        assert!(!gpu.keeps_alpha());
+    }
+}

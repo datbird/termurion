@@ -188,6 +188,17 @@ pub fn pick_alpha_mode(modes: &[wgpu::CompositeAlphaMode], transparent: bool) ->
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+/// Why a Linux window cannot draw see-through on the primary instance: no compositing manager, or a
+/// surface without a premultiplied alpha mode (wgpu's OpenGL offers only opaque). The frame is
+/// premultiplied, so a post-multiplied surface does not count. None when it can.
+pub fn alpha_refusal(compositing: bool, modes: &[wgpu::CompositeAlphaMode]) -> Option<&'static str> {
+    if !compositing {
+        return Some("no compositing manager runs");
+    }
+    (!modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied)).then_some("the surface offers no premultiplied alpha")
+}
+
 /// True when a window showing these profiles (Transparency, Blur) needs an alpha surface. Only Transparency
 /// above 0 counts: Blur alone never makes a pane see-through (pre-flight P5). The window's Use Transparency
 /// toggle is ignored so Win+U never needs a recreate.
@@ -456,6 +467,19 @@ mod tests {
         assert!(needs_alpha(&[1.0, 0.7]));
         assert!(!needs_alpha(&[1.0]));
         assert!(!needs_alpha(&[]));
+    }
+
+    /// E4b: Linux draws see-through on its own instance only with a compositing manager and a surface that
+    /// keeps premultiplied alpha (Vulkan offers it; wgpu's OpenGL offers only opaque).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn linux_alpha_needs_a_compositor_and_a_premultiplied_mode() {
+        use wgpu::CompositeAlphaMode as M;
+        assert_eq!(alpha_refusal(true, &[M::Opaque, M::PreMultiplied, M::Inherit]), None);
+        assert_eq!(alpha_refusal(false, &[M::Opaque, M::PreMultiplied]), Some("no compositing manager runs"));
+        assert_eq!(alpha_refusal(true, &[M::Opaque]), Some("the surface offers no premultiplied alpha"));
+        // The frame is premultiplied: a post-multiplied surface would darken the see-through color.
+        assert_eq!(alpha_refusal(true, &[M::Opaque, M::PostMultiplied]), Some("the surface offers no premultiplied alpha"));
     }
 
     #[test]

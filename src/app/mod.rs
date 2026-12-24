@@ -421,13 +421,14 @@ use crate::gpu_window::{FxFrame, RenderError, WindowGpu};
 #[cfg(not(target_os = "macos"))]
 use crate::gpu_window::{GpuHandles, WgpuWindow};
 
-/// The second instance (DX12 with DirectComposition swapchains) that serves only windows that need alpha.
+/// The handles windows that need alpha draw on: a second instance on Windows (DX12 with DirectComposition
+/// swapchains), the primary one on Linux (`transparency_ui::make_alpha_gpu`).
 #[cfg(not(target_os = "macos"))]
 type AlphaGpu = GpuHandles;
-/// macOS has no see-through instance (DirectComposition is Windows only): none is ever made.
+/// Metal needs no second device: a see-through window is the same device with layers that are not opaque.
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
-enum AlphaGpu {}
+struct AlphaGpu;
 
 struct Gpu {
     /// The surface, renderer and effect chain, behind one backend object.

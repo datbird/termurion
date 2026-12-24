@@ -1030,7 +1030,6 @@ impl WindowGpu {
 
     /// Makes the surface see-through or opaque. True when it changed (the caller invalidates
     /// what it kept).
-    #[cfg_attr(target_os = "macos", allow(unused_variables))]
     pub fn set_transparent(&mut self, transparent: bool) -> bool {
         match self {
             #[cfg(not(target_os = "macos"))]
@@ -1048,9 +1047,8 @@ impl WindowGpu {
                 w.configure();
                 true
             }
-            // Metal windows are opaque (see-through windows are Windows only).
             #[cfg(target_os = "macos")]
-            WindowGpu::Metal(_) => false,
+            WindowGpu::Metal(w) => w.set_transparent(transparent),
         }
     }
 
@@ -1060,17 +1058,31 @@ impl WindowGpu {
             #[cfg(not(target_os = "macos"))]
             WindowGpu::Wgpu(w) => w.keeps_alpha(),
             #[cfg(target_os = "macos")]
-            WindowGpu::Metal(_) => false,
+            WindowGpu::Metal(w) => w.keeps_alpha(),
         }
     }
 
-    /// The window draws on the see-through instance.
+    /// The window is made for alpha: on the see-through instance (wgpu), or a Metal window allowed it.
     pub fn has_alpha(&self) -> bool {
         match self {
             #[cfg(not(target_os = "macos"))]
             WindowGpu::Wgpu(w) => w.alpha.is_some(),
             #[cfg(target_os = "macos")]
-            WindowGpu::Metal(_) => false,
+            WindowGpu::Metal(w) => w.has_alpha(),
+        }
+    }
+
+    /// Makes a live window one made for alpha, where the backend can (Metal: the layer's opaque flag
+    /// is all it takes). False for wgpu, whose see-through surface needs a new window.
+    pub fn allow_alpha_in_place(&mut self) -> bool {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            WindowGpu::Wgpu(_) => false,
+            #[cfg(target_os = "macos")]
+            WindowGpu::Metal(w) => {
+                w.allow_alpha();
+                true
+            }
         }
     }
 
@@ -1345,6 +1357,17 @@ pub(crate) mod tests {
         clock.frame(&mut u, t0, size, None, true);
         clock.frame(&mut u, t0 + Duration::from_millis(ms), size, None, true);
         u
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// E4b: a wgpu window cannot become see-through in place (an X11 visual and a Windows redirection
+    /// bitmap are chosen when the window is made): the app makes a new window for it.
+    #[test]
+    fn a_wgpu_window_gets_no_alpha_in_place() {
+        let on = handles();
+        let mut win = WindowGpu::Wgpu(WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (16, 16)));
+        assert!(!win.allow_alpha_in_place());
+        assert!(!win.has_alpha());
     }
 
     #[cfg(not(target_os = "macos"))]

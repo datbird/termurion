@@ -681,4 +681,22 @@ mod tests {
         unsafe { std::env::set_var("DISPLAY", ":199") };
         assert!(!ours(w as isize), "a cached connection to the old display answered");
     }
+
+    /// E4b: a see-through X11 window needs a compositing manager, which owns `_NET_WM_CM_S<screen>`.
+    /// Openbox composites nothing; a window that takes the selection stands in for one.
+    #[test]
+    fn a_compositing_manager_is_seen_by_its_selection() {
+        let _x = xenv();
+        assert!(!super::super::blur::compositing(), "openbox is no compositing manager");
+        let (conn, screen) = RustConnection::connect(None).unwrap();
+        let root = conn.setup().roots[screen].root;
+        let w = make_window(&conn, root);
+        let cm = conn.intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes()).unwrap().reply().unwrap().atom;
+        conn.set_selection_owner(w, cm, CURRENT_TIME).unwrap();
+        conn.sync().unwrap();
+        assert!(super::super::blur::compositing());
+        conn.destroy_window(w).unwrap();
+        conn.sync().unwrap();
+        assert!(!super::super::blur::compositing(), "the selection goes with its window");
+    }
 }

@@ -1,5 +1,7 @@
-//! See-through windows: which panes draw below full opacity, the surface alpha mode, the second wgpu
-//! instance that serves only windows that need alpha, and recreating a window when it starts needing one.
+//! See-through windows: which panes draw below full opacity, the surface alpha mode, the handles windows
+//! that need alpha draw on (a second wgpu instance on Windows, the primary one on Linux, the same Metal
+//! device on macOS), and making a window see-through when it starts needing it: a new window on Windows
+//! and Linux, the live window on macOS.
 
 use super::windows_ui::{NewWindow, init_gpu_shared, key};
 use super::*;
@@ -116,7 +118,7 @@ impl App {
                 .collect();
             transparency::tab_blur(&sessions, self.window_uses_transparency()).then(|| transparency::tab_blur_radius(&sessions) as f32)
         });
-        let see_through = crate::platform::display::SEE_THROUGH_WINDOWS && !self.transparency_unavailable && !self.win_alpha_failed;
+        let see_through = !self.transparency_unavailable && !self.win_alpha_failed;
         // Before the early return: a window can turn out opaque after its blur was asked for.
         if want.is_some() && !see_through {
             self.tell_no_blur(crate::platform::display::blur_notice(false, true));
@@ -153,9 +155,9 @@ impl App {
         }
         self.transparency_banner = true;
         let text = crate::platform::display::transparency_unavailable_text();
-        match crate::platform::display::SEE_THROUGH_WINDOWS {
-            true => crate::rlog!("transparency needs Direct3D 12"),
-            false => crate::rlog!("Transparency is not available on {} yet", crate::platform::OS_NAME),
+        match crate::platform::display::transparency_unsupported() {
+            None => crate::rlog!("transparency needs Direct3D 12"),
+            Some(why) => crate::rlog!("{} is not available on {} yet", why.feature, crate::platform::OS_NAME),
         }
         self.banners.set_standing("transparency", text, "this system has no such effect");
     }
@@ -174,11 +176,13 @@ impl App {
         true
     }
 
-    /// The second instance, made on first use against `window`'s surface (a window made with
-    /// `WS_EX_NOREDIRECTIONBITMAP`). None, with `transparency_unavailable` set, when no DX12 adapter answers.
+    /// The see-through handles, made on first use against `window`'s surface (a window made for alpha).
+    /// None, with `transparency_unavailable` set, when this machine cannot draw one (no DX12 adapter; on
+    /// Linux no compositing manager or no premultiplied surface).
     pub(super) fn alpha_gpu(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) -> Option<&AlphaGpu> {
         if self.alpha_gpu.is_none() && !self.transparency_unavailable {
-            match make_alpha_gpu(&event_loop.owned_display_handle(), window) {
+            let primary = self.gpu.as_ref()?.shared();
+            match make_alpha_gpu(&event_loop.owned_display_handle(), window, &primary) {
                 Ok(a) => self.alpha_gpu = Some(a),
                 Err(e) => {
                     eprintln!("transparency unavailable: {e}");
@@ -240,7 +244,7 @@ impl App {
         if !self.transparency_unavailable && self.gpu.is_some() && transparency::wants_alpha_surface(&self.new_window_facts(first)) { SurfaceKind::Alpha } else { SurfaceKind::Opaque }
     }
 
-    /// A `Gpu` for a new window of `kind`: alpha windows on the second instance, everything else exactly as
+    /// A `Gpu` for a new window of `kind`: alpha windows on the see-through handles, everything else exactly as
     /// before (on the first window's device, or a fresh instance for the very first window).
     pub(super) fn gpu_for(&mut self, event_loop: &ActiveEventLoop, window: Arc<Window>, kind: SurfaceKind) -> Result<Gpu, String> {
         // Every terminal window allows the IME, one that is recreated for alpha too.
@@ -312,10 +316,23 @@ impl App {
 
     /// Replaces the current window with one made for alpha: the same position, size, style, visibility and
     /// title, the same tabs and panes (the whole slot moves), every map keyed by its id re-keyed, the old
-    /// window dropped last. `WS_EX_NOREDIRECTIONBITMAP` cannot be added to a live window, hence the new one.
+    /// window dropped last. `WS_EX_NOREDIRECTIONBITMAP` and an X11 visual cannot be added to a live window,
+    /// hence the new one. A Metal window turns see-through in place: it keeps its id.
     pub(super) fn recreate_window_for_alpha(&mut self, event_loop: &ActiveEventLoop) -> Result<WindowId, String> {
         let old = self.gpu.as_ref().ok_or("no current window")?.window.clone();
         if self.win_alpha_surface == SurfaceKind::Alpha {
+            return Ok(old.id());
+        }
+        if self.gpu.as_mut().is_some_and(|g| g.win.allow_alpha_in_place()) {
+            // The NSWindow goes non-opaque with a clear background, as a window made transparent does.
+            old.set_transparent(true);
+            self.win_alpha_surface = SurfaceKind::Alpha;
+            // The blur is asked for again on the window that can now show it.
+            self.blur_applied = None;
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            old.request_redraw();
             return Ok(old.id());
         }
         let floating_hotkey = self.hotkey.as_ref().is_some_and(|h| h.shown) && self.hotkey.as_ref().and_then(|h| self.store.get(&h.guid)).is_some_and(|p| crate::hotkey::Prefs::from_profile(p).floats);
@@ -489,10 +506,19 @@ fn placement_of(hwnd: isize) -> Option<transparency::Placed> {
 }
 
 #[cfg(not(target_os = "macos"))]
-/// The second instance: DX12 only, DirectComposition swapchains (the only kind that offers a premultiplied
-/// alpha mode), its adapter chosen against `window`'s surface. The probe surface is dropped before the
-/// window's real one is made.
-pub(super) fn make_alpha_gpu(display: &winit::event_loop::OwnedDisplayHandle, window: &Arc<Window>) -> Result<AlphaGpu, String> {
+/// The handles see-through windows draw on. Linux: the primary instance (`primary`), once a compositing
+/// manager runs and `window`'s surface offers premultiplied alpha. Windows: a second instance, DX12 only,
+/// DirectComposition swapchains (the only kind that offers a premultiplied alpha mode), its adapter chosen
+/// against `window`'s surface. The probe surface is dropped before the window's real one is made.
+pub(super) fn make_alpha_gpu(display: &winit::event_loop::OwnedDisplayHandle, window: &Arc<Window>, primary: &crate::gpu_shared::GpuShared) -> Result<AlphaGpu, String> {
+    if !crate::platform::IS_WINDOWS {
+        let primary = GpuHandles::of(primary)?;
+        let modes = primary.instance.create_surface(window.clone()).map_err(|e| e.to_string())?.get_capabilities(&primary.adapter).alpha_modes;
+        if let Some(why) = transparency::alpha_refusal(crate::platform::display::compositor_alpha(), &modes) {
+            return Err(why.to_string());
+        }
+        return Ok(primary);
+    }
     let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display.clone()));
     desc.backends = wgpu::Backends::DX12;
     desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
@@ -507,15 +533,18 @@ pub(super) fn make_alpha_gpu(display: &winit::event_loop::OwnedDisplayHandle, wi
     Ok(GpuHandles { instance, adapter, device, queue })
 }
 
-/// macOS has no see-through instance: see-through windows are Windows only.
+/// A window made for alpha on Metal: the primary device, allowed to clear its layers' opaque flag.
 #[cfg(target_os = "macos")]
-fn init_gpu_alpha(_window: Arc<Window>, _primary: &Gpu, alpha: &AlphaGpu) -> Result<Gpu, String> {
-    match *alpha {}
+fn init_gpu_alpha(window: Arc<Window>, primary: &Gpu, _alpha: &AlphaGpu) -> Result<Gpu, String> {
+    let mut g = init_gpu_shared(window, primary)?;
+    g.win.allow_alpha_in_place();
+    Ok(g)
 }
 
+/// Metal always composites a window's alpha: nothing to make.
 #[cfg(target_os = "macos")]
-pub(super) fn make_alpha_gpu(_display: &winit::event_loop::OwnedDisplayHandle, _window: &Arc<Window>) -> Result<AlphaGpu, String> {
-    Err(crate::platform::display::transparency_unavailable_text())
+pub(super) fn make_alpha_gpu(_display: &winit::event_loop::OwnedDisplayHandle, _window: &Arc<Window>, _primary: &crate::gpu_shared::GpuShared) -> Result<AlphaGpu, String> {
+    Ok(AlphaGpu)
 }
 
 #[cfg(test)]
@@ -545,6 +574,31 @@ mod watch_tests {
         let body = body.split("\n    }\n").next().unwrap();
         assert!(body.contains("skip_taskbar_if(attrs, look.skip_taskbar)"), "skip from the look, not only for hotkey windows");
         assert!(body.contains("placement_of"), "the old placement is read");
+    }
+
+    /// E4b: a window that can turn see-through in place (Metal) does so, before any new window is made.
+    #[test]
+    fn recreate_switches_in_place_before_making_a_window() {
+        let src = include_str!("transparency_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let body = &src[src.find("fn recreate_window_for_alpha(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let in_place = body.find("allow_alpha_in_place()").expect("asks the GPU side first");
+        let window = body.find("set_transparent(true)").expect("the live window turns see-through");
+        let made = body.find("create_window(").expect("else a new window");
+        assert!(in_place < window && window < made);
+    }
+
+    /// E4b: off Windows the see-through windows draw on the primary instance (the DX12 one is Windows
+    /// only), once the compositor and the surface can keep alpha.
+    #[test]
+    fn only_windows_makes_a_dx12_instance() {
+        let src = include_str!("transparency_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let body = &src[src.find("fn make_alpha_gpu(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let primary = body.find("if !crate::platform::IS_WINDOWS").expect("a primary-instance path off Windows");
+        let refusal = body.find("alpha_refusal(").expect("asks whether alpha shows");
+        let dx12 = body.find("Backends::DX12").expect("the Windows instance");
+        assert!(primary < refusal && refusal < dx12);
     }
 
     #[test]

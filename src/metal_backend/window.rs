@@ -52,6 +52,10 @@ pub struct MetalWindow {
     mode: SurfaceMode,
     /// The display's answer a wide surface was refused for: asked for again only when it changes.
     wide_refused: Option<DisplayCaps>,
+    /// Made for alpha (`allow_alpha`): only such a window turns see-through.
+    alpha: bool,
+    /// The layers are not opaque, so the frame's premultiplied alpha reaches the window server.
+    see_through: bool,
     /// Makes the next wide surface refused (tests).
     #[cfg(test)]
     refuse_wide: bool,
@@ -133,6 +137,8 @@ impl MetalWindow {
             format: FORMAT,
             mode: SurfaceMode::Sdr,
             wide_refused: None,
+            alpha: false,
+            see_through: false,
             #[cfg(test)]
             refuse_wide: false,
             #[cfg(test)]
@@ -234,6 +240,31 @@ impl MetalWindow {
 
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Lets this window turn see-through (`set_transparent`); it stays opaque until then.
+    pub fn allow_alpha(&mut self) {
+        self.alpha = true;
+    }
+
+    pub fn has_alpha(&self) -> bool {
+        self.alpha
+    }
+
+    pub fn keeps_alpha(&self) -> bool {
+        self.see_through
+    }
+
+    /// Clears or sets the layers' opaque flag of a window made for alpha. True when it changed.
+    pub fn set_transparent(&mut self, on: bool) -> bool {
+        if !self.alpha || self.see_through == on {
+            return false;
+        }
+        self.see_through = on;
+        if let Some(s) = &self.surface {
+            s.set_opaque(!on);
+        }
+        true
     }
 
     pub fn resize(&mut self, w: u32, h: u32, scale: f64) {
@@ -500,7 +531,7 @@ impl MetalWindow {
 
     /// A chain as the window runs it: opaque, on the window's device.
     fn make_chain(&self, shaders: Vec<Compiled>, terms: RegionTerms) -> Result<MetalChain, String> {
-        let mut c = MetalChain::new(&self.shared.device, self.format, shaders, false)?;
+        let mut c = MetalChain::new(&self.shared.device, self.format, shaders, self.see_through)?;
         c.set_region_terms(terms);
         Ok(c)
     }
