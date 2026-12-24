@@ -451,8 +451,13 @@ pub fn drive_root_form(v: &str) -> Option<String> {
 /// metacharacters (`& | < > ^ " % ! ( ) ` + "`" + `), every control character (CR, LF, NUL included),
 /// the quote lookalikes a program may fold to `"` (U+FF02, U+201C, U+201D, U+2018, U+2019), and
 /// a trailing backslash (it would escape the closing quote for the child's argument parser).
-/// Quoting stays as defence in depth.
+/// Quoting stays as defence in depth. Unix adds its shell's own characters (`shell_unsafe`).
 pub fn cmd_unsafe(v: &str) -> bool {
+    cmd_exe_unsafe(v) || crate::platform::proc::shell_unsafe(v)
+}
+
+/// `cmd_unsafe` without the Unix shell's additions.
+pub fn cmd_exe_unsafe(v: &str) -> bool {
     v.ends_with('\\')
         || v.chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '%' | '!' | '(' | ')' | '`' | '\u{ff02}' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}') || c.is_control())
 }
@@ -520,7 +525,7 @@ pub fn send_unsafe(values: &[&str]) -> bool {
     values.iter().any(|v| v.chars().any(char::is_control))
 }
 
-pub const CMD_REFUSED: &str = "Termurion did not run this command: a value in it holds a character cmd.exe would read as more than text (& | < > ^ \" % ! ( ) `, a control character, a quote mark, or a trailing backslash).";
+pub const CMD_REFUSED: &str = crate::platform::proc::COMMAND_REFUSED;
 
 /// Arguments a batch file (or cmd.exe) would re-read as syntax: refused for a `.cmd` or `.bat`
 /// program (the BatchUnsafe set).
@@ -697,12 +702,13 @@ pub fn split_command_line(line: &str) -> Vec<String> {
 }
 
 /// Run Command in Window (`IC:2147-2154`): a command ending in `&` with more before it runs
-/// the rest hidden; any other runs in a single-use window, through the one cmd.exe builder
-/// (a bare `/c` would let the first quote of a value change how cmd.exe reads the line).
+/// the rest hidden; any other runs in a single-use window through the platform's shell (on
+/// Windows the one cmd.exe builder: a bare `/c` would let the first quote of a value change how
+/// cmd.exe reads the line).
 pub fn run_in_window(command: &str) -> Run {
     match command.strip_suffix('&') {
         Some(rest) if !rest.is_empty() => Run::Command(rest.to_string()),
-        _ => Run::Window(cmd_command_line(command)),
+        _ => Run::Window(crate::platform::proc::window_command_line(command)),
     }
 }
 
@@ -2136,12 +2142,14 @@ mod tests {
     #[test]
     fn run_in_window_follows_iterm2() {
         // The one cmd.exe builder (standing rule): `/d /v:off /s /c "..."`, not a bare `/c`.
-        assert_eq!(run_in_window("dir"), Run::Window(cmd_command_line("dir")));
-        assert_eq!(run_in_window("dir"), Run::Window("cmd.exe /d /v:off /s /c \"dir\"".into()));
+        assert_eq!(run_in_window("dir"), Run::Window(crate::platform::proc::window_command_line("dir")));
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(run_in_window("dir"), Run::Window("cmd.exe /d /v:off /s /c \"dir\"".into()));
+        }
         // A trailing `&` with more before it runs the rest hidden.
         assert_eq!(run_in_window("start x &"), Run::Command("start x ".into()));
         // One character is not the detached form.
-        assert_eq!(run_in_window("&"), Run::Window(cmd_command_line("&")));
+        assert_eq!(run_in_window("&"), Run::Window(crate::platform::proc::window_command_line("&")));
     }
 
     fn fake_resolve(n: &str) -> Option<PathBuf> {

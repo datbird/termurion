@@ -337,11 +337,10 @@ mod tests {
     #[test]
     fn every_unsupported_text_has_its_own_verb() {
         let want = [
-            "Bell sound is", "Browser is", "Double-tap hotkeys are", "Dragging out of the window is", "Dropping files into a program is", "Services are", "Trackpad gestures are", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is", "Open With is",
-            "Finding the process on a connection is", "Keeping a question over its window is",
-            "Finding the process on a port is",
+            "Bell sound is", "Browser is", "Double-tap hotkeys are", "Dragging out of the window is", "Dropping files into a program is", "Services are", "Trackpad gestures are", "Checking for updates is", "Disable App Nap is", "Open With is",
+            "Keeping a question over its window is",
             "Notifications are", "Passing a key to a web page is", "Password manager is", "Printing is",
-            "Running a command line is", "The automation API is", "Transparency is", "Transparency on this display is", "Window blur is", "The color dialog is",
+            "System beep is", "The automation API is", "Transparency is", "Transparency on this display is", "Window blur is", "The color dialog is",
             "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Window blur on this compositor is", "X is",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<String>) {

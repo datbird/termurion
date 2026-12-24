@@ -3,7 +3,9 @@
 
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
+use super::super::Unsupported;
 use super::super::dialog::{Answer, Buttons, Kind, buttons};
+use crate::palette::{Rgb, rgb};
 
 /// Whether a program can draw a box. macOS has its own; on Linux rfd shells out to zenity and,
 /// when that fails, quietly answers Cancel, so look for it once and say so when it is missing.
@@ -86,13 +88,98 @@ pub fn confirm_with_disclosure(_owner: Option<isize>, _topmost: bool, _title: &s
     None
 }
 
-pub fn choose_color(_hwnd: isize, _initial: Option<crate::palette::Rgb>, _swatches: &[crate::palette::Rgb]) -> Result<Option<crate::palette::Rgb>, super::super::Unsupported> {
-    Err(super::super::Unsupported { feature: "The color dialog", plural: false })
+/// The system color picker: zenity's on Linux, `NSColorPanel` on macOS. Neither takes Windows'
+/// custom swatches.
+pub fn choose_color(_hwnd: isize, initial: Option<Rgb>, _swatches: &[Rgb]) -> Result<Option<Rgb>, Unsupported> {
+    #[cfg(target_os = "macos")]
+    return super::super::macos::color_panel::choose(initial).ok_or_else(no_color_dialog);
+    #[cfg(not(target_os = "macos"))]
+    choose_color_in(initial, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+fn no_color_dialog() -> Unsupported {
+    Unsupported { feature: "The color dialog", plural: false }
+}
+
+/// `zenity --color-selection` from `path`. Ok(None) on Cancel.
+#[cfg(not(target_os = "macos"))]
+fn choose_color_in(initial: Option<Rgb>, path: &std::ffi::OsStr) -> Result<Option<Rgb>, Unsupported> {
+    use std::process::{Command, Stdio};
+    let zenity = super::proc::resolve_in("zenity", path, &[]).map_err(|_| {
+        crate::dlog!("The color dialog needs zenity: install it");
+        no_color_dialog()
+    })?;
+    let mut cmd = Command::new(zenity);
+    cmd.arg("--color-selection");
+    if let Some(Rgb { r, g, b }) = initial {
+        cmd.arg(format!("--color=#{r:02x}{g:02x}{b:02x}"));
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let out = super::pty::spawn_gated(|| cmd.spawn()).and_then(|c| c.wait_with_output()).map_err(|_| no_color_dialog())?;
+    match out.status.code() {
+        Some(0) => Ok(parse_color(&String::from_utf8_lossy(&out.stdout))),
+        // 1 is Cancel or a closed window.
+        Some(1) => Ok(None),
+        _ => Err(no_color_dialog()),
+    }
+}
+
+/// zenity prints `rgb(r,g,b)`, `rgba(r,g,b,a)`, `#rrggbb` or (older) `#rrrrggggbbbb`.
+#[cfg(not(target_os = "macos"))]
+fn parse_color(text: &str) -> Option<Rgb> {
+    let t = text.trim();
+    if let Some(hex) = t.strip_prefix('#') {
+        if !matches!(hex.len(), 6 | 12) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let each = hex.len() / 3;
+        let at = |i: usize| u8::from_str_radix(&hex[i * each..i * each + 2], 16).ok();
+        return Some(rgb(at(0)?, at(1)?, at(2)?));
+    }
+    let body = t.strip_prefix("rgba(").or_else(|| t.strip_prefix("rgb("))?.strip_suffix(')')?;
+    let mut parts = body.split(',').map(|p| p.trim().parse::<u8>().ok());
+    Some(rgb(parts.next()??, parts.next()??, parts.next()??))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn choose_color_runs_zenity_with_initial() {
+        use crate::palette::rgb;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_tmp::TempDir::new("e7p");
+        let zenity = dir.path().join("zenity");
+        let log = dir.path().join("args");
+        let write = |body: &str| {
+            std::fs::write(&zenity, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n{body}\n", log.display())).unwrap();
+            std::fs::set_permissions(&zenity, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path = dir.path().as_os_str();
+        write("echo 'rgb(1,2,3)'");
+        assert_eq!(choose_color_in(Some(rgb(0xfb, 0x6b, 0x62)), path), Ok(Some(rgb(1, 2, 3))));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "--color-selection\n--color=#fb6b62\n");
+        write("echo '#abcd12345678'");
+        assert_eq!(choose_color_in(None, path), Ok(Some(rgb(0xab, 0x12, 0x56))));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "--color-selection\n");
+        write("exit 1");
+        assert_eq!(choose_color_in(None, path), Ok(None), "Cancel");
+        let none = crate::test_tmp::TempDir::new("e7n");
+        assert!(choose_color_in(None, none.path().as_os_str()).is_err(), "no zenity");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn zenity_colors_parse() {
+        use crate::palette::rgb;
+        assert_eq!(parse_color("rgba(10, 20, 30, 0.5)\n"), Some(rgb(10, 20, 30)));
+        assert_eq!(parse_color("#010203"), Some(rgb(1, 2, 3)));
+        assert_eq!(parse_color("rgb(1,2)"), None);
+        assert_eq!(parse_color("#12"), None);
+        assert_eq!(parse_color(""), None);
+    }
 
     #[test]
     fn a_question_with_no_box_never_traps_a_close() {

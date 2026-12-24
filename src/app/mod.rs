@@ -5594,7 +5594,7 @@ impl App {
     /// PowerShell on Windows (`PS:3633-3653`), and `nu`/`zsh`/`bash`/`fish`/`xonsh` on Unix.
     fn injected_command(&mut self, p: &Profile, cmd: &str, transport: crate::ssh_transport::Transport, env: &mut Vec<String>) -> Option<String> {
         let own = self.start_command_override.is_none() && self.start_env_override.is_none();
-        if !own || transport != crate::ssh_transport::Transport::Conpty || profile::is_ssh(p) || !p.bool("Load Shell Integration Automatically") {
+        if !own || transport != crate::ssh_transport::Transport::Conpty || profile::is_ssh(p) || !p.bool("Load Shell Integration Automatically") || (!crate::platform::IS_WINDOWS && profile::login_wrapped(p)) {
             return None;
         }
         if crate::platform::IS_WINDOWS {
@@ -5643,7 +5643,7 @@ impl App {
             None => self.banners.clear("ssh"),
         }
         let transport = if profile::ssh_integrated(p, it2ssh) { crate::ssh_transport::CHOSEN } else { crate::ssh_transport::Transport::Conpty };
-        (profile::command_line(p, &self.shell, it2ssh), transport)
+        (profile::in_login_shell(p, profile::command_line(p, &self.shell, it2ssh), &self.shell), transport)
     }
 
     /// A started pane takes its profile's look, triggers, and input settings.

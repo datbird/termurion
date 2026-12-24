@@ -511,6 +511,17 @@ pub fn command_line(p: &Profile, default_shell: &str, it2ssh: Option<&std::path:
     }
 }
 
+/// Whether the profile's custom Command goes through the login shell ("Run Command In Login Shell").
+pub fn login_wrapped(p: &Profile) -> bool {
+    p.string("Custom Command") == "Yes" && p.bool("Run Command In Login Shell") && !p.string("Command").trim().is_empty()
+}
+
+/// `command` (`command_line`'s, answers already in) wrapped when `login_wrapped` says so. The wrap
+/// comes last, as iTerm2's does, so nothing substituted lands inside the quoting.
+pub fn in_login_shell(p: &Profile, command: String, default_shell: &str) -> String {
+    if login_wrapped(p) { crate::platform::pty::in_login_shell(default_shell, &command) } else { command }
+}
+
 /// The directory a session starts in, and a warning when the profile's directory is
 /// unusable. Home is the person's home folder; "~" expands to it. A directory that does not exist
 /// (an imported macOS path, for example) falls back to home, as iTerm2 does.
@@ -586,6 +597,29 @@ mod tests {
         assert_eq!(grow_font_value("Consolas 200", -1.0), "Consolas 127");
         assert_eq!(font_delta("Consolas 14", "Consolas 12"), 2.0);
         assert_eq!(font_delta("Consolas 10", "Consolas 12.5"), -2.5);
+    }
+
+    #[test]
+    fn run_command_in_login_shell_wraps_custom_command() {
+        let mut p = Profile::default();
+        p.set("Custom Command", toml::Value::String("Yes".into()));
+        p.set("Command", toml::Value::String("echo 'a b'".into()));
+        let shell = "/bin/zsh -l";
+        assert_eq!(in_login_shell(&p, "echo 'a b'".into(), shell), "echo 'a b'", "off by default");
+        p.set("Run Command In Login Shell", toml::Value::Boolean(true));
+        assert!(login_wrapped(&p));
+        let got = in_login_shell(&p, "echo 'a b'".into(), shell);
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(got, "echo 'a b'");
+        } else {
+            assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/zsh", "-l", "-i", "-c", "echo 'a b'"]);
+            // tcsh takes -l only on its own.
+            let got = in_login_shell(&p, "ls".into(), "/bin/tcsh -l");
+            assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/tcsh", "-i", "-c", "ls"]);
+        }
+        p.set("Custom Command", toml::Value::String("Custom Shell".into()));
+        assert!(!login_wrapped(&p), "only a custom command");
+        assert_eq!(in_login_shell(&p, "x".into(), shell), "x");
     }
 
     #[test]

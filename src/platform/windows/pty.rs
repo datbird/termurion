@@ -302,6 +302,11 @@ fn coord(cols: u16, rows: u16) -> COORD {
     COORD { X: cols as i16, Y: rows as i16 }
 }
 
+/// Windows shells have no login mode: the command runs as written.
+pub fn in_login_shell(_shell: &str, command: &str) -> String {
+    command.to_string()
+}
+
 /// pwsh.exe when it is on the PATH, else Windows PowerShell.
 pub fn default_shell() -> String {
     let found = std::env::var_os("PATH")

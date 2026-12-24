@@ -3,7 +3,6 @@
 use std::net::SocketAddr;
 
 use crate::api_peer::Row;
-use crate::platform::Unsupported;
 
 /// Checks that the peer of a loopback TCP connection (`peer` -> `local`) belongs to the current
 /// effective user and returns the owning PID.
@@ -11,14 +10,14 @@ pub fn check(peer: SocketAddr, local: SocketAddr) -> Result<u32, String> {
     imp::check(peer, local)
 }
 
-/// No connection table on Unix yet.
+/// The TCP connections of this user's processes (other users' sockets have no readable owner).
 pub fn tcp_rows() -> Result<Vec<Row>, String> {
-    Err(Unsupported { feature: "Finding the process on a connection", plural: false }.to_string())
+    imp::rows(false)
 }
 
-/// The listening-port table is a Windows call; Unix reports that it is not available.
+/// The listening TCP sockets of this user's processes.
 pub fn listen_rows() -> Result<Vec<Row>, String> {
-    Err(Unsupported { feature: "Finding the process on a port", plural: false }.to_string())
+    imp::rows(true)
 }
 
 /// The name of a process by id: the one Unix answer, `platform::proc::process_name`.
@@ -28,12 +27,13 @@ pub fn process_name(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{CStr, CString};
     use std::io::Read;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    use crate::api_peer::{other_user, NO_OWNER};
+    use crate::api_peer::{other_user, Row, NO_OWNER};
 
     const MAX_PROC_NET_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_PROC_ENTRIES: usize = 1_000_000;
@@ -43,25 +43,37 @@ mod imp {
         unsafe { libc::geteuid() }
     }
 
+    fn read_table(path: &str) -> Result<String, String> {
+        let judged = crate::localfs::judge(path).ok_or_else(|| format!("cannot read {path}"))?;
+        let file = crate::localfs::open(&judged).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PROC_NET_BYTES).read_to_end(&mut bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     pub fn check(peer: SocketAddr, local: SocketAddr) -> Result<u32, String> {
         let path = match (peer, local) {
             (SocketAddr::V4(_), SocketAddr::V4(_)) => "/proc/net/tcp",
             (SocketAddr::V6(_), SocketAddr::V6(_)) => "/proc/net/tcp6",
             _ => return Err(NO_OWNER.to_string()),
         };
-        let judged = crate::localfs::judge(path).ok_or_else(|| format!("cannot read {path}"))?;
-        let file = crate::localfs::open(&judged).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_PROC_NET_BYTES).read_to_end(&mut bytes).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let text = String::from_utf8_lossy(&bytes);
-        let Some((uid, inode)) = find_socket_owner(&text, peer, local) else {
+        let Some((uid, inode)) = find_socket_owner(&read_table(path)?, peer, local) else {
             return Err(NO_OWNER.to_string());
         };
         let me = euid();
         if uid != me {
             return Err(other_user(&uid.to_string(), &me.to_string()));
         }
-        find_pid_for_inode(inode, me).ok_or_else(|| NO_OWNER.to_string())
+        pids_for_inodes(&HashSet::from([inode]), me).remove(&inode).ok_or_else(|| NO_OWNER.to_string())
+    }
+
+    pub fn rows(listening: bool) -> Result<Vec<Row>, String> {
+        let mut found = parse_proc_net(&read_table("/proc/net/tcp")?, false);
+        // A kernel without IPv6 has no tcp6.
+        found.extend(parse_proc_net(&read_table("/proc/net/tcp6").unwrap_or_default(), true));
+        found.retain(|r| r.listening == listening);
+        let pids = pids_for_inodes(&found.iter().map(|r| r.inode).collect(), euid());
+        Ok(found.iter().filter_map(|r| pids.get(&r.inode).map(|&pid| Row { local: r.local, remote: r.remote, pid })).collect())
     }
 
     fn parse_addr(token: &str, v6: bool) -> Option<SocketAddr> {
@@ -86,30 +98,36 @@ mod imp {
         }
     }
 
+    /// One socket of `/proc/net/tcp{,6}` that some process still holds (inode not 0).
+    pub(super) struct ProcRow {
+        pub local: SocketAddr,
+        pub remote: SocketAddr,
+        pub listening: bool,
+        pub uid: u32,
+        pub inode: u64,
+    }
+
+    pub(super) fn parse_proc_net(text: &str, v6: bool) -> Vec<ProcRow> {
+        text.lines()
+            .skip(1)
+            .filter_map(|line| {
+                // sl local remote st queues timer retransmits uid timeout inode
+                let cols: Vec<&str> = line.split_whitespace().take(10).collect();
+                let [_, local, remote, state, _, _, _, uid, _, inode] = cols[..] else { return None };
+                let inode: u64 = inode.parse().ok().filter(|i| *i != 0)?;
+                Some(ProcRow { local: parse_addr(local, v6)?, remote: parse_addr(remote, v6)?, listening: state == "0A", uid: uid.parse().ok()?, inode })
+            })
+            .collect()
+    }
+
     /// Finds `(uid, inode)` for the peer end of `(peer -> local)` in `/proc/net/tcp{,6}`.
     pub(super) fn find_socket_owner(text: &str, peer: SocketAddr, local: SocketAddr) -> Option<(u32, u64)> {
-        let v6 = peer.is_ipv6();
         let mut found: Option<(u32, u64)> = None;
-        for line in text.lines().skip(1) {
-            let mut cols = line.split_whitespace();
-            let Some(_sl) = cols.next() else { continue };
-            let Some(local_tok) = cols.next() else { continue };
-            let Some(remote_tok) = cols.next() else { continue };
-            let Some(state) = cols.next() else { continue };
-            let Some(_queues) = cols.next() else { continue };
-            let Some(_tr) = cols.next() else { continue };
-            let Some(_retr) = cols.next() else { continue };
-            let Some(Ok(uid)) = cols.next().map(str::parse::<u32>) else { continue };
-            let Some(_timeout) = cols.next() else { continue };
-            let Some(Ok(inode)) = cols.next().map(str::parse::<u64>) else { continue };
-            if state == "0A" || inode == 0 {
-                continue;
-            }
-            let (Some(rl), Some(rr)) = (parse_addr(local_tok, v6), parse_addr(remote_tok, v6)) else { continue };
-            if rl.ip() == peer.ip() && rl.port() == peer.port() && rr.ip() == local.ip() && rr.port() == local.port() {
+        for r in parse_proc_net(text, peer.is_ipv6()) {
+            if !r.listening && r.local.ip() == peer.ip() && r.local.port() == peer.port() && r.remote.ip() == local.ip() && r.remote.port() == local.port() {
                 match found {
-                    None => found = Some((uid, inode)),
-                    Some(prev) if prev == (uid, inode) => {}
+                    None => found = Some((r.uid, r.inode)),
+                    Some(prev) if prev == (r.uid, r.inode) => {}
                     Some(_) => return None,
                 }
             }
@@ -144,23 +162,26 @@ mod imp {
         }
     }
 
-    fn find_pid_for_inode(inode: u64, euid: u32) -> Option<u32> {
-        let target = format!("socket:[{inode}]");
-        let target_bytes = target.as_bytes();
+    /// The pid holding each of `wanted`'s sockets, from the fd links of `euid`'s processes.
+    fn pids_for_inodes(wanted: &HashSet<u64>, euid: u32) -> HashMap<u64, u32> {
+        let mut found = HashMap::new();
         let proc_raw = unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
         if proc_raw < 0 {
-            return None;
+            return found;
         }
         // SAFETY: `proc_raw` is a fresh fd; `fdopendir` takes ownership on success.
         let proc_dir_ptr = unsafe { libc::fdopendir(proc_raw) };
         if proc_dir_ptr.is_null() {
             unsafe { libc::close(proc_raw) };
-            return None;
+            return found;
         }
         let proc_dir = DirGuard(proc_dir_ptr);
         let proc_fd = unsafe { libc::dirfd(proc_dir.0) };
 
         for _ in 0..MAX_PROC_ENTRIES {
+            if found.len() == wanted.len() {
+                break;
+            }
             let entry = unsafe { libc::readdir(proc_dir.0) };
             if entry.is_null() {
                 break;
@@ -198,12 +219,14 @@ mod imp {
                     continue;
                 }
                 let n = unsafe { libc::readlinkat(fd_dir_raw, fname.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-                if n > 0 && &buf[..n as usize] == target_bytes {
-                    return Some(pid);
+                let link = if n > 0 { std::str::from_utf8(&buf[..n as usize]).ok() } else { None };
+                let inode = link.and_then(|l| l.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok());
+                if let Some(inode) = inode.filter(|i| wanted.contains(i)) {
+                    found.entry(inode).or_insert(pid);
                 }
             }
         }
-        None
+        found
     }
 
     #[cfg(test)]
@@ -240,9 +263,10 @@ mod imp {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::c_void;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::ops::ControlFlow;
 
-    use crate::api_peer::NO_OWNER;
+    use crate::api_peer::{Row, NO_OWNER};
 
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
@@ -450,10 +474,8 @@ mod imp {
         (got == size && info.pbi_pid == pid as u32).then_some(info.pbi_uid)
     }
 
-    pub fn check(peer: SocketAddr, local: SocketAddr) -> Result<u32, String> {
-        if peer.is_ipv4() != local.is_ipv4() {
-            return Err(NO_OWNER.to_string());
-        }
+    /// Calls `each` with every socket of this user's processes until it breaks.
+    fn sockets(mut each: impl FnMut(u32, &SocketFdInfo) -> ControlFlow<()>) -> Result<(), String> {
         let me = unsafe { libc::geteuid() };
         let byte_cap = unsafe { libc::proc_listpids(PROC_UID_ONLY, me, std::ptr::null_mut(), 0) };
         if byte_cap <= 0 {
@@ -513,12 +535,59 @@ mod imp {
                         sockinfo_size,
                     )
                 };
-                if got == sockinfo_size && matches_tuple(&sinfo, peer, local) {
-                    return Ok(pid as u32);
+                if got == sockinfo_size && each(pid as u32, &sinfo).is_break() {
+                    return Ok(());
                 }
             }
         }
-        Err(NO_OWNER.to_string())
+        Ok(())
+    }
+
+    pub fn check(peer: SocketAddr, local: SocketAddr) -> Result<u32, String> {
+        if peer.is_ipv4() != local.is_ipv4() {
+            return Err(NO_OWNER.to_string());
+        }
+        let mut found = None;
+        sockets(|pid, sinfo| {
+            if !matches_tuple(sinfo, peer, local) {
+                return ControlFlow::Continue(());
+            }
+            found = Some(pid);
+            ControlFlow::Break(())
+        })?;
+        found.ok_or_else(|| NO_OWNER.to_string())
+    }
+
+    /// A TCP socket's two ends and whether it listens.
+    fn ends(sinfo: &SocketFdInfo) -> Option<(SocketAddr, SocketAddr, bool)> {
+        if sinfo.psi.soi_kind != SOCKINFO_TCP {
+            return None;
+        }
+        // SAFETY: `soi_kind == SOCKINFO_TCP` guarantees `pri_tcp` is the active variant.
+        let tcp = unsafe { &sinfo.psi.soi_proto.pri_tcp };
+        let ini = &tcp.tcpsi_ini;
+        let v4 = ini.insi_vflag & INI_IPV4 != 0 && ini.insi_vflag & INI_IPV6 == 0;
+        let addr = |a: &InAddrUnion, port: libc::c_int| {
+            // SAFETY: `insi_vflag` selects IPv4 (`ina_46`) vs IPv6 (`ina_6`).
+            let ip: IpAddr = unsafe {
+                if v4 { Ipv4Addr::from(a.ina_46.i46a_addr4.s_addr.to_ne_bytes()).into() } else { Ipv6Addr::from(a.ina_6.s6_addr).into() }
+            };
+            SocketAddr::new(ip, u16::from_be(port as u16))
+        };
+        Some((addr(&ini.insi_laddr, ini.insi_lport), addr(&ini.insi_faddr, ini.insi_fport), tcp.tcpsi_state == TSI_S_LISTEN))
+    }
+
+    pub fn rows(listening: bool) -> Result<Vec<Row>, String> {
+        let mut out = Vec::new();
+        sockets(|pid, sinfo| {
+            if let Some((local, remote, listens)) = ends(sinfo)
+                && listens == listening
+            {
+                out.push(Row { local, remote, pid });
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(out)
     }
 }
 
@@ -530,11 +599,45 @@ mod imp {
     pub fn check(_peer: SocketAddr, _local: SocketAddr) -> Result<u32, String> {
         Err(Unsupported { feature: "The automation API", plural: false }.into())
     }
+
+    pub fn rows(_listening: bool) -> Result<Vec<crate::api_peer::Row>, String> {
+        Err(Unsupported { feature: "The automation API", plural: false }.into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_rows_parse_proc_net_tcp() {
+        let text = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:0778 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111\n\
+   1: 0100007F:C350 0100007F:0778 06 00000000:00000000 00:00000000 00000000     0        0 0\n\
+   2: 0100007F:C350 0100007F:0778 01 00000000:00000000 00:00000000 00000000  1000        0 222\n\
+   junk\n";
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let got = imp::parse_proc_net(text, false);
+        assert_eq!(got.len(), 2, "TIME_WAIT has no owner");
+        assert_eq!((got[0].local, got[0].remote, got[0].listening, got[0].inode), (a("127.0.0.1:1912"), a("0.0.0.0:0"), true, 111));
+        assert_eq!((got[1].local, got[1].remote, got[1].listening, got[1].inode), (a("127.0.0.1:50000"), a("127.0.0.1:1912"), false, 222));
+    }
+
+    #[test]
+    fn a_listener_and_its_connection_are_listed() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let at = listener.local_addr().unwrap();
+        let client = TcpStream::connect(at).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let me = std::process::id();
+        assert_eq!(crate::api_peer::listener(&listen_rows().unwrap(), at.port()), Some(me));
+        let rows = tcp_rows().unwrap();
+        assert_eq!(crate::api_peer::owner(&rows, accepted.peer_addr().unwrap(), at), Some(me));
+        assert!(rows.iter().any(|r| r.local == at && r.remote == client.local_addr().unwrap()));
+        assert!(rows.iter().all(|r| r.remote.port() != 0), "no listeners among connections");
+    }
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 
     #[test]

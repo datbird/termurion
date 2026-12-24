@@ -7,13 +7,42 @@ pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {
     ((t.tm_year + 1900) as u16, (t.tm_mon + 1) as u16, t.tm_mday as u16, t.tm_hour as u16, t.tm_min as u16, t.tm_sec as u16)
 }
 
-/// No system sound call yet (P1 replaces this). A GUI app's stderr goes nowhere, so the beep is
-/// logged once through `dlog` as unsupported instead of being dropped.
+/// `NSBeep` on macOS; on Linux the desktop's bell sound through the bell player.
 pub fn beep() {
-    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        crate::dlog!("System beep is not available on this platform yet");
+    // A test run makes no noise (`beep_in` is what the tests drive).
+    if cfg!(test) {
+        return;
     }
+    #[cfg(target_os = "macos")]
+    objc2_app_kit::NSBeep();
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Key repeat asks far faster than a player should start.
+        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100)) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if beep_in(&std::env::var_os("PATH").unwrap_or_default(), &sound_dirs()).is_err() && !LOGGED.swap(true, Ordering::Relaxed) {
+            crate::dlog!("System beep is not available on Linux yet: no bell sound or no pw-play, paplay or aplay");
+        }
+    }
+}
+
+/// Plays the first bell sound in `dirs` that a player on `path_env` can play.
+#[cfg(not(target_os = "macos"))]
+fn beep_in(path_env: &std::ffi::OsStr, dirs: &[std::path::PathBuf]) -> Result<(), String> {
+    let bell = dirs
+        .iter()
+        .flat_map(|d| ["bell.oga", "bell.ogg", "bell.wav"].map(|n| d.join(n)))
+        .find(|f| can_play_file_in(f, path_env))
+        .ok_or_else(|| crate::platform::Unsupported { feature: "System beep", plural: false }.to_string())?;
+    play_file_in(&bell, path_env)
 }
 
 /// Unix seconds as local time: year, month, day, weekday (0 is Sunday), hour, minute, second.
@@ -282,6 +311,28 @@ pub fn play_file(path: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn beep_uses_the_bell_player() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_tmp::TempDir::new("e7p");
+        let log = dir.path().join("args");
+        let player = dir.path().join("pw-play");
+        std::fs::write(&player, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sounds = crate::test_tmp::TempDir::new("e7s");
+        assert!(beep_in(dir.path().as_os_str(), &[sounds.path().to_path_buf()]).is_err(), "no bell sound");
+        let bell = sounds.path().join("bell.oga");
+        std::fs::write(&bell, b"OggS0000000000000000").unwrap();
+        beep_in(dir.path().as_os_str(), &[sounds.path().to_path_buf()]).unwrap();
+        let want = format!("--\n{}\n", bell.display());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_to_string(&log).ok().as_deref() != Some(want.as_str()) {
+            assert!(std::time::Instant::now() < end, "{:?}", std::fs::read_to_string(&log));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn local_at_is_near_the_utc_day() {

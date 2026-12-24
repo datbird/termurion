@@ -1124,7 +1124,7 @@ impl App {
             Some(n) => self.store.profiles.iter().find(|p| p.name() == n)?,
             None => self.store.default_profile(),
         };
-        matches!(p.string("Custom Command").as_str(), "Yes" | "Custom Shell" | "SSH").then(|| crate::profile::command_line(p, &self.shell, None)).filter(|c| !c.trim().is_empty())
+        matches!(p.string("Custom Command").as_str(), "Yes" | "Custom Shell" | "SSH").then(|| crate::profile::in_login_shell(p, crate::profile::command_line(p, &self.shell, None), &self.shell)).filter(|c| !c.trim().is_empty())
     }
 
     /// start_session (`gateSpawn`, `doStartSession`) under ruling P15.

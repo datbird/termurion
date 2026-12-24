@@ -6,6 +6,7 @@ pub mod app_entry;
 pub mod blur;
 pub mod browser;
 pub mod browsers;
+pub mod clipboard_styled;
 pub mod desktops;
 pub mod drag;
 pub mod doubletap;

@@ -907,6 +907,22 @@ pub fn default_shell() -> String {
     login_shell(std::env::var("SHELL").ok().as_deref(), pw.as_deref())
 }
 
+/// The login shell's path alone, without its ` -l`.
+pub(crate) fn default_shell_path() -> String {
+    let line = default_shell();
+    crate::posix_words::split(&line).ok().and_then(|w| w.into_iter().next()).unwrap_or_else(|| "/bin/sh".into())
+}
+
+/// `command` run by the login shell `shell` (a `default_shell` line) as a login, interactive
+/// shell, so its startup files set PATH first (iTerm2's `-i -c` under `login`).
+pub fn in_login_shell(shell: &str, command: &str) -> String {
+    let Some(path) = crate::posix_words::split(shell).ok().and_then(|w| w.into_iter().next()) else { return command.to_string() };
+    // csh and tcsh take -l only as their sole flag.
+    let login = if matches!(path.rsplit('/').next(), Some("csh" | "tcsh")) { "" } else { "-l " };
+    let quote = crate::codecierge::sh_quote;
+    format!("{} {login}-i -c {}", quote(&path), quote(command))
+}
+
 /// The first absolute, executable candidate, else `/bin/sh`, followed by ` -l`. A path with a
 /// byte outside `[A-Za-z0-9/._+-]` is single-quoted so the line splits back to one word.
 pub(crate) fn login_shell(env_shell: Option<&str>, pw_shell: Option<&str>) -> String {

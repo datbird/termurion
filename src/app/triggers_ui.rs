@@ -74,7 +74,7 @@ pub(super) fn triggers_of(p: &crate::profile::Profile) -> (Vec<Trigger>, Trigger
     (list, prefs)
 }
 
-/// Runs a command for Run Command: hidden, through cmd.exe, output discarded.
+/// Runs a command for Run Command: hidden, through the platform shell, output discarded.
 fn start_command(cmd: &str) -> std::io::Result<std::process::Child> {
     let mut c = crate::platform::proc::command_for_line(cmd).map_err(std::io::Error::other)?;
     c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());

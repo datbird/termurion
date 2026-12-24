@@ -292,7 +292,7 @@ section = ""
 label = "Run command through your shell"
 type = "bool"
 default = false
-help = "Wraps a custom command so it still runs inside a login shell for dotfile sourcing."
+help = "Wraps a custom command so it still runs inside a login shell for dotfile sourcing. Windows shells have no login mode, so there it changes nothing."
 light_dark = false
 macos_only = false
 

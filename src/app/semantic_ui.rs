@@ -409,8 +409,9 @@ impl App {
                 if let Some(d) = cwd.and_then(crate::localfs::LocalPath::judge).filter(crate::localfs::is_dir) {
                     crate::localfs::set_cwd(&mut cmd, &d);
                 }
-                if let Err(e) = cmd.spawn() {
-                    self.banners.set("action", format!("Could not run {line}: {e}"));
+                match cmd.spawn() {
+                    Ok(child) => crate::platform::proc::reap(child),
+                    Err(e) => self.banners.set("action", format!("Could not run {line}: {e}")),
                 }
             }
             Run::Send(text) => {
@@ -925,7 +926,8 @@ mod tests {
         ("git_run_win.rs", "start", "git for the status bar, Termurion's own arguments"),
         ("host_client.rs", "start_host_process", "starts Termurion's own session host by its fixed file name"),
         ("platform/windows/proc.rs", "command_for_line", "the builder itself: cmd.exe with the one argument builder (semantic::cmd_args, which refuses what cmd.exe reads as syntax); nothing is started here and its callers are checked through the command_for_line( token"),
-        ("platform/unix/proc.rs", "command_for_line", "the Unix backend: it builds nothing and reports Unsupported"),
+        ("platform/unix/proc.rs", "command_for_line", "the Unix backend: the login shell with the line as its one -c argument; nothing is started here and its callers are checked through the command_for_line( token"),
+        ("platform/unix/dialog.rs", "choose_color_in", "zenity found on PATH, with --color-selection and a color written as #rrggbb; never pane text"),
         ("platform/unix/sysinfo.rs", "machine_identity", "runs sysctl -n kern.bootsessionuuid on macOS with fixed arguments to read the boot session UUID; never pane text"),
         ("platform/unix/clock.rs", "spawn_player", "starts the resolved Linux bell audio player (pw-play, paplay, or aplay) with -- and a judged sound file path; never pane text"),
         ("platform/windows/proc.rs", "start_detached", "the spawn funnel itself: it runs the path it is given; its callers are checked through the start_detached( token"),

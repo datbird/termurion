@@ -207,6 +207,21 @@ pub fn debug_line(text: &str) {
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(wide.as_ptr()) };
 }
 
+/// The command line a new window runs `line` with.
+pub fn window_command_line(line: &str) -> String {
+    crate::semantic::cmd_command_line(line)
+}
+
+/// A dropped handle leaves no zombie on Windows.
+pub fn reap(_child: std::process::Child) {}
+
+/// cmd.exe's refusal list is `semantic::cmd_unsafe`'s own.
+pub fn shell_unsafe(_value: &str) -> bool {
+    false
+}
+
+pub const COMMAND_REFUSED: &str = "Termurion did not run this command: a value in it holds a character cmd.exe would read as more than text (& | < > ^ \" % ! ( ) `, a control character, a quote mark, or a trailing backslash).";
+
 /// A command that runs `line` through cmd.exe as written: the one argument builder
 /// (`semantic::cmd_args`) refuses what cmd.exe would read as syntax. The caller sets the rest and starts it.
 pub fn command_for_line(line: &str) -> Result<std::process::Command, crate::platform::Unsupported> {

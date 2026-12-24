@@ -190,10 +190,11 @@ pub fn drop_command(template: &str, files: &[String]) -> Option<Result<String, S
         }
         pieces.push(CmdPiece::Text(text.to_string()));
     }
-    let line = match crate::semantic::build_cmd_line(&pieces) {
-        Some(line) => line,
-        None => return Some(Err(crate::semantic::CMD_REFUSED.to_string())),
-    };
+    let line = crate::semantic::build_cmd_line(&pieces);
+    // What only the Unix shell list refuses, the union rule below refuses too, with its own words.
+    if line.is_none() && files.iter().any(|f| crate::semantic::cmd_exe_unsafe(f) && crate::semantic::drive_root_form(f).is_none()) {
+        return Some(Err(crate::semantic::CMD_REFUSED.to_string()));
+    }
     // A template can hand a name to a second shell (`wsl x \(filenames)`, `pwsh -c ...`), so the
     // names also pass 13r's union rule, the one guard for what a name may hold. Only the refusal is
     // used: the raw name is what the cmd.exe builder already quoted above.
@@ -202,7 +203,7 @@ pub fn drop_command(template: &str, files: &[String]) -> Option<Result<String, S
             return Some(Err(why));
         }
     }
-    Some(Ok(line))
+    Some(line.ok_or_else(|| crate::semantic::CMD_REFUSED.to_string()))
 }
 
 /// Dropped filenames as text for the shell prompt (`NSPasteboard+iTerm.m:31-35`). Every name

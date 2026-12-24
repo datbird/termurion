@@ -1,30 +1,58 @@
-//! Unix clipboard: plain text and HTML through arboard, and on Linux the primary selection.
-
-use super::super::Unsupported;
+//! Unix clipboard: plain text through arboard, styled copies (HTML and RTF) as their own pasteboard
+//! types or selection targets, and on Linux the primary selection.
 
 /// What a copy puts on the clipboard.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
     Plain,
-    /// The HTML document, set beside the plain text.
-    Html(String),
-    Refuse(Unsupported),
+    /// The HTML document and the RTF, either or both, set beside the plain text.
+    Styled { html: Option<String>, rtf: Option<String> },
 }
 
-/// Decides a copy from what the caller has. RTF alone is refused: arboard has no RTF flavor.
+/// Decides a copy from what the caller has.
 pub fn plan(_text: &str, html: &str, rtf: &str) -> Plan {
-    if !html.is_empty() {
-        // "HTML Format" text with a header we cannot read is never offered as it is: plain text instead.
-        return match (html_part(html), html.contains("StartHTML:")) {
-            (Some(doc), _) => Plan::Html(doc.to_string()),
-            (None, true) => Plan::Plain,
-            (None, false) => Plan::Html(html.to_string()),
+    // "HTML Format" text with a header we cannot read is never offered as it is.
+    let html = match (html_part(html), html.contains("StartHTML:")) {
+        (Some(doc), _) => Some(doc),
+        (None, true) => None,
+        (None, false) => Some(html).filter(|h| !h.is_empty()),
+    };
+    let rtf = Some(rtf).filter(|r| !r.is_empty());
+    match (html, rtf) {
+        (None, None) => Plan::Plain,
+        _ => Plan::Styled { html: html.map(str::to_string), rtf: rtf.map(str::to_string) },
+    }
+}
+
+/// The pasteboard types (macOS) or selection targets (Linux) a copy offers, with their bytes.
+fn flavors(text: &str, plan: &Plan) -> Vec<(&'static str, Vec<u8>)> {
+    let (texts, html_type, rtf_type): (&[&str], _, _) = if cfg!(target_os = "macos") {
+        (&["public.utf8-plain-text"], "public.html", "public.rtf")
+    } else {
+        (&["UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "TEXT", "STRING"], "text/html", "text/rtf")
+    };
+    let mut out: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    for name in texts {
+        let name: &'static str = match *name {
+            "public.utf8-plain-text" => "public.utf8-plain-text",
+            "UTF8_STRING" => "UTF8_STRING",
+            "text/plain;charset=utf-8" => "text/plain;charset=utf-8",
+            "text/plain" => "text/plain",
+            "TEXT" => "TEXT",
+            _ => "STRING",
         };
+        out.push((name, text.as_bytes().to_vec()));
     }
-    if !rtf.is_empty() {
-        return Plan::Refuse(Unsupported { feature: "Copy with styles as RTF", plural: false });
+    if let Plan::Styled { html, rtf } = plan {
+        if let Some(h) = html {
+            // Without it readers take the bytes for Latin-1.
+            out.push((html_type, format!("<meta charset=\"utf-8\">{h}").into_bytes()));
+        }
+        if let Some(r) = rtf {
+            out.push((rtf_type, r.clone().into_bytes()));
+        }
     }
-    Plan::Plain
+    out
 }
 
 /// The document part of Windows "HTML Format" text, read from its `StartHTML:` and `EndHTML:` offsets.
@@ -44,30 +72,30 @@ pub fn html_part(cf_html: &str) -> Option<&str> {
 #[cfg(not(target_os = "macos"))]
 const STYLES_REFUSED: &str = "Copy with styles needs the data-control protocol, which this Wayland desktop does not have. Plain Copy works; if Settings > Advanced > \u{201c}Copy to pasteboard on selection includes color and font style\u{201d} is on, turn it off to copy.";
 
-/// Plain text, or HTML with the plain text beside it. A refused copy leaves the old clipboard alone.
+/// Plain text, or HTML and RTF with the plain text beside them.
 pub fn set(text: &str, html: &str, rtf: &str) -> Result<(), String> {
     let plan = plan(text, html, rtf);
-    if let Plan::Refuse(u) = plan {
-        return Err(u.into());
-    }
-    // The window's connection carries plain text only: styles are refused rather than dropped.
-    #[cfg(not(target_os = "macos"))]
-    if window::attached() {
-        if let Plan::Html(_) = plan {
+    if plan != Plan::Plain {
+        // The window's connection carries plain text only: styles are refused rather than dropped.
+        #[cfg(not(target_os = "macos"))]
+        if window::attached() {
             return Err(STYLES_REFUSED.to_string());
         }
+        #[cfg(target_os = "macos")]
+        return super::super::macos::pasteboard::write(&flavors(text, &plan));
+        #[cfg(target_os = "linux")]
+        return super::super::linux::clipboard_styled::offer(flavors(text, &plan));
+    }
+    #[cfg(not(target_os = "macos"))]
+    if window::attached() {
         window::store(text);
         return Ok(());
     }
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("could not open the clipboard ({e})"))?;
-    let write = |cb: &mut arboard::Clipboard| match &plan {
-        Plan::Html(h) => cb.set_html(h.as_str(), Some(text)),
-        _ => cb.set_text(text),
-    };
     #[cfg(target_os = "macos")]
-    let done = again(&mut cb, arboard::Clipboard::new, write);
+    let done = again(&mut cb, arboard::Clipboard::new, |cb| cb.set_text(text));
     #[cfg(not(target_os = "macos"))]
-    let done = write(&mut cb);
+    let done = cb.set_text(text);
     done.map_err(|e| format!("could not set the clipboard ({e})"))
 }
 
@@ -275,6 +303,8 @@ pub fn attach(display: &dyn winit::raw_window_handle::HasDisplayHandle) {
 /// keeps it alive: the caller ends the process before the display closes.
 #[cfg(not(target_os = "macos"))]
 pub fn detach() -> bool {
+    #[cfg(target_os = "linux")]
+    super::super::linux::clipboard_styled::hand_off();
     window::detach()
 }
 
@@ -498,13 +528,23 @@ mod tests {
         assert_eq!(plan("a", "", ""), Plan::Plain);
         let doc = crate::styled_copy::cf_html("<b>a</b>");
         match plan("a", &doc, "{\\rtf1}") {
-            Plan::Html(h) => assert!(h.starts_with("<html>") && h.contains("<b>a</b>"), "{h}"),
+            Plan::Styled { html: Some(h), rtf: Some(r) } => assert!(h.starts_with("<html>") && h.contains("<b>a</b>") && r == "{\\rtf1}", "{h}"),
             other => panic!("{other:?}"),
         }
         // A header that cannot be read never reaches the clipboard as HTML.
         assert_eq!(plan("a", "Version:0.9\r\nStartHTML:xx\r\n<b>a</b>", ""), Plan::Plain);
-        assert_eq!(plan("a", "<b>a</b>", ""), Plan::Html("<b>a</b>".into()));
-        assert_eq!(plan("a", "", "{\\rtf1}"), Plan::Refuse(Unsupported { feature: "Copy with styles as RTF", plural: false }));
+        assert_eq!(plan("a", "<b>a</b>", ""), Plan::Styled { html: Some("<b>a</b>".into()), rtf: None });
+    }
+
+    #[test]
+    fn copy_with_styles_offers_rtf() {
+        let offered = flavors("a\u{e9}", &plan("a\u{e9}", "<b>a</b>", "{\\rtf1}"));
+        let get = |name: &str| offered.iter().find(|(n, _)| *n == name).map(|(_, d)| String::from_utf8(d.clone()).unwrap());
+        let (text, html, rtf) = if cfg!(target_os = "macos") { ("public.utf8-plain-text", "public.html", "public.rtf") } else { ("UTF8_STRING", "text/html", "text/rtf") };
+        assert_eq!(get(text).as_deref(), Some("a\u{e9}"));
+        assert_eq!(get(rtf).as_deref(), Some("{\\rtf1}"));
+        assert!(get(html).unwrap().contains("charset=\"utf-8\""));
+        assert!(flavors("a", &Plan::Plain).iter().all(|(n, _)| *n != rtf && *n != html));
     }
 
     #[test]
