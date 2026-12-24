@@ -158,6 +158,8 @@ fn dbus_reveal_args(paths: &[PathBuf]) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn open_url_in_background_passes_g() {
         let args = |background| opener(std::ffi::OsStr::new("https://example.com"), background).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
@@ -165,8 +167,6 @@ mod tests {
         assert_eq!(args(true), behind);
         assert_eq!(args(false), ["https://example.com"]);
     }
-
-    use super::*;
 
     fn args(c: &Command) -> Vec<String> {
         c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()

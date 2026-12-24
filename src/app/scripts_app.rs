@@ -448,7 +448,7 @@ impl App {
         let mut errors = Vec::new();
         fill_scripts(sub, &entries, &mut errors);
         bar.script_entries = entries;
-        crate::platform::chrome::mark_option_alternates(&bar.menu, is_alternate_of);
+        crate::platform::chrome::mark_option_alternates(&bar.menu, "Scripts", is_alternate_of);
         if let Some(e) = errors.first() {
             self.banners.set("menu", format!("Scripts menu: {e}"));
         }
@@ -1745,6 +1745,10 @@ pub(super) fn archive_ask(path: &Path) -> super::scripts_alerts::Ask {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_tmp::TempDir;
+    use super::*;
+    use crate::scripts::Node;
+
     #[test]
     fn reveal_is_the_option_alternate_of_run() {
         let e = MenuEntry::Script { id: format!("{SCRIPT_ID}/s/a.py"), label: "a.py".into(), path: "/s/a.py".into(), checked: true };
@@ -1756,10 +1760,6 @@ mod tests {
         assert!(is_alternate_of("Reveal a.py", "a.py"));
         assert!(!is_alternate_of("Reveal b.py", "a.py") && !is_alternate_of("a.py", "Reveal a.py"));
     }
-
-    use crate::test_tmp::TempDir;
-    use super::*;
-    use crate::scripts::Node;
 
     fn temp_dir(tag: &str) -> TempDir {
         TempDir::new(&format!("t-{tag}"))

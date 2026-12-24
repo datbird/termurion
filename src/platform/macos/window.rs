@@ -1,19 +1,23 @@
 //! macOS window pieces: the Dock icon suite badge (`ShowSuiteNameInDockIcon`), the title bar's
 //! proxy icon and the system's window restoration setting.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions, NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
     NSStringDrawing, NSTextAlignment, NSView,
 };
 use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string};
+use winit::platform::macos::WindowExtMacOS;
+use winit::window::{Window, WindowId};
+
+use crate::platform::window::{Presentation, SimpleFullScreen, presentation};
 
 thread_local! {
     static ORIGINAL_ICON: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
@@ -130,6 +134,118 @@ fn keeps_windows(defaults: &NSUserDefaults) -> bool {
     defaults.boolForKey(ns_string!("NSQuitAlwaysKeepsWindows"))
 }
 
+/// AppKit's private flag for "Reopen windows when logging back in" (and restart), which iTerm2
+/// reads too (`iTermRestorableStateController.m:72`). False where AppKit no longer has it.
+pub fn restores_on_next_launch() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.respondsToSelector(objc2::sel!(shouldRestoreStateOnNextLaunch)) {
+        return false;
+    }
+    // A BOOL getter with no arguments, checked above.
+    let answer: Bool = unsafe { msg_send![&*app, shouldRestoreStateOnNextLaunch] };
+    answer.as_bool()
+}
+
+/// Whether `dir` is on a volume of this Mac. AppKit reads the folder for the proxy icon, so a
+/// network mount under /Volumes or /net is refused. Reads the mount table: not on the UI thread.
+pub fn on_local_volume(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // statfs fills `fs` when it returns 0, and only then is it read.
+    unsafe { libc::statfs(path.as_ptr(), fs.as_mut_ptr()) == 0 && fs.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0 }
+}
+
+/// The non-native full screen windows of this run (main thread).
+#[derive(Default)]
+struct Simple {
+    state: SimpleFullScreen<WindowId>,
+    views: Vec<(WindowId, isize)>,
+    /// Wanted full screen while on no screen: entered once they hold the keyboard.
+    waiting: Vec<WindowId>,
+}
+
+thread_local! {
+    static SIMPLE: RefCell<Simple> = RefCell::default();
+    /// "Auto-hide menu bar in non-native fullscreen", on by default as in iTerm2.
+    static HIDE_MENU: Cell<bool> = const { Cell::new(true) };
+}
+
+pub fn set_hide_menu_bar(on: bool) {
+    HIDE_MENU.set(on);
+}
+
+pub fn enter_simple(window: &Window) {
+    let id = window.id();
+    // winit panics entering on a window with no screen (one ordered out at launch).
+    if window.current_monitor().is_none() {
+        SIMPLE.with_borrow_mut(|s| s.waiting.push(id));
+        return;
+    }
+    if !window.set_simple_fullscreen(true) {
+        return;
+    }
+    SIMPLE.with_borrow_mut(|s| {
+        s.views.retain(|v| v.0 != id);
+        s.views.extend(crate::platform::window::view_of(window).map(|v| (id, v)));
+        s.state.entered(id, window.has_focus());
+    });
+    apply_presentation();
+}
+
+pub fn leave_simple(window: &Window) {
+    let id = window.id();
+    if window.simple_fullscreen() {
+        window.set_simple_fullscreen(false);
+    }
+    let changed = SIMPLE.with_borrow_mut(|s| {
+        s.waiting.retain(|w| *w != id);
+        s.views.retain(|v| v.0 != id);
+        s.state.left(&id)
+    });
+    if changed {
+        apply_presentation();
+    }
+}
+
+pub fn full_screen_focus(window: &Window, focused: bool) {
+    let id = window.id();
+    let waited = focused && SIMPLE.with_borrow_mut(|s| s.waiting.iter().position(|w| *w == id).map(|i| s.waiting.remove(i)).is_some());
+    if waited {
+        enter_simple(window);
+    }
+    if SIMPLE.with_borrow_mut(|s| s.state.focused(id, focused)) {
+        apply_presentation();
+    }
+}
+
+/// Sets the app's presentation options from the key window, over whatever winit just saved or
+/// restored, and keeps a full screen window under a menu bar that stays.
+fn apply_presentation() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let (full, view) = SIMPLE.with_borrow(|s| (s.state.key_is_full(), s.views.iter().find(|v| Some(v.0) == s.state.key()).map(|v| v.1)));
+    let ui_element = app.activationPolicy() != NSApplicationActivationPolicy::Regular;
+    let want = presentation(full, HIDE_MENU.get(), ui_element);
+    app.setPresentationOptions(match want {
+        Presentation::Normal => NSApplicationPresentationOptions::Default,
+        Presentation::HideDock => NSApplicationPresentationOptions::AutoHideDock,
+        Presentation::HideDockAndMenuBar => NSApplicationPresentationOptions::AutoHideDock | NSApplicationPresentationOptions::AutoHideMenuBar,
+    });
+    let Some(view) = view.filter(|_| full) else { return };
+    // A view in `views` belongs to a live window: `leave_simple` takes it out before the window goes.
+    let view: &NSView = unsafe { &*(view as *const NSView) };
+    let Some(window) = view.window() else { return };
+    let Some(screen) = window.screen() else { return };
+    let mut frame = screen.frame();
+    if want == Presentation::HideDock {
+        let visible = screen.visibleFrame();
+        frame.size.height = visible.origin.y + visible.size.height - frame.origin.y;
+    }
+    window.setFrame_display(frame, true);
+}
+
 /// Sets the represented URL of the window holding `view` to `dir`, which the caller has judged local.
 pub fn set_proxy_icon(view: isize, dir: Option<&Path>) {
     if MainThreadMarker::new().is_none() || view == 0 {
@@ -146,6 +262,12 @@ pub fn set_proxy_icon(view: isize, dir: Option<&Path>) {
 mod tests {
     use super::*;
     use objc2::AnyThread;
+
+    #[test]
+    fn appkit_still_answers_should_restore_on_next_launch() {
+        use objc2::ClassType;
+        assert!(NSApplication::class().instance_method(objc2::sel!(shouldRestoreStateOnNextLaunch)).is_some());
+    }
 
     #[test]
     fn restoration_policy_0_reads_nsquitalwayskeepswindows() {

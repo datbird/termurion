@@ -6,10 +6,12 @@ pub const SYSTEM: i64 = 0;
 pub const DEFAULT_ARRANGEMENT: i64 = 1;
 pub const HOTKEY_ONLY: i64 = 2;
 
-/// Policy 0 is the system's restoration setting: on macOS windows come back only while
-/// NSQuitAlwaysKeepsWindows is on (`iTermRestorableStateController.m:68`). None: no such setting.
-pub fn system_restores(system_keeps: Option<bool>) -> bool {
-    system_keeps != Some(false)
+/// Whether the windows' state is written for the next launch, as iTerm2 decides when saving
+/// (`iTermRestorableStateController.m:58-73`): macOS keeps windows on quit (None: no such setting),
+/// or AppKit will restore at the next launch ("Reopen windows when logging back in").
+/// Whatever was written is restored; launch never asks.
+pub fn state_kept(system_keeps: Option<bool>, restore_on_next_launch: bool) -> bool {
+    system_keeps != Some(false) || restore_on_next_launch
 }
 
 /// The settings page's note under Always open (GeneralPreferencesViewController).
@@ -56,10 +58,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restoration_policy_0_reads_nsquitalwayskeepswindows() {
-        assert!(!system_restores(Some(false)), "macOS closes windows on quit: nothing comes back");
-        assert!(system_restores(Some(true)));
-        assert!(system_restores(None), "an OS with no such setting always restores");
+    fn restoration_state_is_kept_as_iterm2_decides() {
+        assert!(!state_kept(Some(false), false), "closing windows on quit: no state is written");
+        assert!(state_kept(Some(false), true), "Reopen windows at log in keeps it");
+        assert!(state_kept(Some(true), false));
+        assert!(state_kept(None, false), "an OS with no such setting");
     }
 
     fn prefs(policy: i64) -> StartupPrefs {

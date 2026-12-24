@@ -1133,7 +1133,7 @@ pub fn restoration_row(ui: &mut egui::Ui, g: &mut Globals) -> bool {
     if indicate_non_default() && (g.bool("OpenArrangementAtStartup") || g.bool("OpenNoWindowsAtStartup")) {
         non_default_bar(ui, rect, true);
     }
-    if now == 0 && !crate::startup::system_restores(crate::platform::window::system_keeps_windows()) {
+    if now == 0 && crate::platform::window::system_keeps_windows() == Some(false) {
         ui.label(RESTORATION_DISABLED);
         if ui.button(OPEN_SYSTEM_SETTINGS).clicked()
             && crate::platform::shell_open::open_file(std::path::Path::new("/System/Library/PreferencePanes/Dock.prefPane"), false).is_err()
@@ -1805,6 +1805,12 @@ pub fn row_enabled(g: &Globals, key: &str) -> bool {
     row_enabled_with(g, key, crate::power::both_gpu_kinds_known())
 }
 
+/// "Restore windows to same desktops": under the system restore policy, while the system keeps
+/// windows (`GeneralPreferencesViewController.m:1496`).
+fn spaces_row(g: &Globals, system_keeps: Option<bool>) -> bool {
+    crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup")) && system_keeps != Some(false)
+}
+
 /// `row_enabled` with the one fact the settings window cannot read: "Prefer integrated" is live
 /// only when both kinds of GPU exist (`iTermAdvancedGPUSettingsViewController.m:25-34`).
 pub fn row_enabled_with(g: &Globals, key: &str, both_gpu_kinds: bool) -> bool {
@@ -1829,7 +1835,7 @@ pub fn row_enabled_with_ui_element(g: &Globals, key: &str, both_gpu_kinds: bool,
         // Enabled only under the system restore policy (`GP:3496-3506`).
         // Opening the default arrangement or no window replaces "at least one window" (`GP:3486-3494`).
         "AlwaysOpenWindowAtStartup" => !g.bool("OpenArrangementAtStartup") && !g.bool("OpenNoWindowsAtStartup"),
-        "RestoreWindowsToSameSpaces" => crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup")) && crate::startup::system_restores(crate::platform::window::system_keeps_windows()),
+        "RestoreWindowsToSameSpaces" => spaces_row(g, crate::platform::window::system_keeps_windows()),
         // macOS' own full screen is opaque, so this is only for the other kind (`APV:422-424`).
         crate::transparency::DISABLE_FULLSCREEN_KEY => !cfg!(target_os = "macos") || !g.bool("UseLionStyleFullscreen"),
         // Narrows the first (`APV:285-290`).
@@ -3522,8 +3528,10 @@ mod tests {
         for (arr, none) in [(false, false), (true, false), (false, true), (true, true)] {
             g.set("OpenArrangementAtStartup", Value::Boolean(arr));
             g.set("OpenNoWindowsAtStartup", Value::Boolean(none));
-            let system = crate::startup::system_restores(crate::platform::window::system_keeps_windows());
-            assert_eq!(row_enabled(&g, "RestoreWindowsToSameSpaces"), crate::desktops::restore_row_enabled(arr, none) && system);
+            for keeps in [None, Some(true), Some(false)] {
+                let on = crate::desktops::restore_row_enabled(arr, none) && keeps != Some(false);
+                assert_eq!(spaces_row(&g, keeps), on, "{arr} {none} {keeps:?}");
+            }
         }
     }
 

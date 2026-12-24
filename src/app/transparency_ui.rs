@@ -82,9 +82,11 @@ impl App {
         self.win_transparency.before_fullscreen_toggle(full_screen_now, disable);
     }
 
-    /// The kind of full screen the current window takes (macOS).
-    fn full_screen_native(&self) -> bool {
-        crate::platform::window::native_full_screen(self.globals.bool("UseLionStyleFullscreen"), self.hotkey.is_some(), self.win_style == crate::frames::ACCESSORY)
+    /// The kind of full screen the current window takes in `style` (macOS), with the menu bar
+    /// setting the non-native kind reads.
+    pub(super) fn full_screen_native(&self, style: i64) -> bool {
+        crate::platform::window::set_hide_menu_bar_in_full_screen(self.globals.bool("HideMenuBarInFullscreen"));
+        crate::platform::window::native_full_screen(self.globals.bool("UseLionStyleFullscreen"), self.hotkey.is_some(), style == crate::frames::ACCESSORY)
     }
 
     /// Enters or leaves full screen for the current window, the one entry point (the menu, the API, the key
@@ -93,7 +95,7 @@ impl App {
         let Some(w) = self.gpu.as_ref().map(|g| g.window.clone()) else { return };
         let is_full = crate::platform::window::is_full_screen(&w);
         self.before_fullscreen_toggle(is_full);
-        crate::platform::window::set_full_screen(&w, !is_full, self.full_screen_native(), None);
+        crate::platform::window::set_full_screen(&w, !is_full, self.full_screen_native(self.win_style), None);
         self.transparency_changed();
     }
 
@@ -464,7 +466,7 @@ impl App {
         self.install_menus();
         self.relayout();
         if carried.fullscreen {
-            crate::platform::window::set_full_screen(&window, true, self.full_screen_native(), old.current_monitor());
+            crate::platform::window::set_full_screen(&window, true, self.full_screen_native(self.win_style), old.current_monitor());
         }
         // After full screen, so the border rule sees the state the window ends in.
         self.apply_border();

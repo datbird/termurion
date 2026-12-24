@@ -4037,10 +4037,7 @@ impl App {
     /// The folder the title bar's proxy icon shows: the focused session's local directory while
     /// `EnableProxyIcon` is on (a remote one is no use as an icon).
     fn proxy_directory(&self) -> Option<std::path::PathBuf> {
-        if !self.globals.bool("EnableProxyIcon") {
-            return None;
-        }
-        self.focused_id().and_then(|id| self.pane_dir(id))
+        crate::platform::window::proxy_target(self.globals.bool("EnableProxyIcon"), || self.focused_id().and_then(|id| self.pane_dir(id)))
     }
 
     /// View > Show Tabs in Fullscreen (`AD toggleFullScreenTabBar:`): flips
@@ -8974,17 +8971,26 @@ impl App {
         if let Some(title) = &title {
             gpu.title_sent.send(&gpu.window, &crate::platform::window::os_title(title));
         }
-        if let Some(dir) = &proxy
+        // The folder is looked at on a thread of its own, which asks for a frame when it has.
+        let mut icon = gpu.proxy_sent.answer();
+        if let Some(dir) = proxy
             && gpu.proxy_sent.changed(dir.as_deref())
         {
-            // macOS reads the folder for its icon: only a judged local one is handed over.
-            let shown = dir.as_deref().filter(|d| crate::localfs::is_local_dir(d));
-            if let Err(why) = crate::platform::window::set_proxy_icon(&gpu.window, shown)
-                && shown.is_some()
-            {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| crate::rlog!("{} {} not available on {} yet", why.feature, if why.plural { "are" } else { "is" }, crate::platform::OS_NAME));
+            match dir {
+                Some(dir) => {
+                    let window = gpu.window.clone();
+                    gpu.proxy_sent.probe(dir, crate::platform::window::proxy_dir_ok, move || window.request_redraw());
+                    icon = None;
+                }
+                None => icon = Some(None),
             }
+        }
+        if let Some(shown) = icon
+            && let Err(why) = crate::platform::window::set_proxy_icon(&gpu.window, shown.as_deref())
+            && shown.is_some()
+        {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::rlog!("{} {} not available on {} yet", why.feature, if why.plural { "are" } else { "is" }, crate::platform::OS_NAME));
         }
         let skip = Skip { same, fx_active: gpu.fx.as_ref().is_some_and(|f| f.active()), bar_busy: bar_changes, alpha_changed, fade: frame.fade };
         if skip_gpu(&skip) {
@@ -9321,16 +9327,6 @@ impl ApplicationHandler<UserEvent> for App {
         let system_policy = !arrangement_policy && !hotkey_only;
         // `state_frozen` at launch: a second copy of Termurion, which leaves the state to the first.
         let mut saved = if (system_policy || hotkey_only) && !self.state_frozen && self.start_handoff.is_none() { self.saved_windows() } else { None };
-        // With macOS closing windows on quit only hotkey windows come back (iTerm2 keeps those itself);
-        // sessions still in the host are adopted as orphans. An imported state was asked for.
-        if system_policy && !self.state_imported && !crate::startup::system_restores(crate::platform::window::system_keeps_windows())
-            && let Some((windows, _)) = saved.as_mut()
-        {
-            windows.retain(|w| crate::arrangement::hotkey_guid(w).is_some());
-            if windows.is_empty() {
-                self.restore_count_reset();
-            }
-        }
         let regular_saved = saved.as_ref().is_some_and(|(w, _)| w.iter().any(|w| crate::arrangement::hotkey_guid(w).is_none()));
         let g = &self.globals;
         let policy = if arrangement_policy { crate::startup::DEFAULT_ARRANGEMENT } else if hotkey_only { crate::startup::HOTKEY_ONLY } else { crate::startup::SYSTEM };
@@ -9433,7 +9429,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
         // Hotkey windows come back hidden under both policies (iTerm2 restores them always);
         // the other windows only under policy 0.
-        let (hotkey_saved, regular_saved): (Vec<_>, Vec<_>) = saved.map(|(w, _)| w).unwrap_or_default().into_iter().partition(|w| crate::arrangement::hotkey_guid(w).is_some());
+        let (hotkey_saved, regular_saved) = restore_ui::split_saved(saved.map(|(w, _)| w).unwrap_or_default());
         let mut hotkey_saved: Vec<(String, crate::arrangement::Value)> = hotkey_saved.into_iter().filter_map(|w| crate::arrangement::hotkey_guid(&w).filter(|g| hotkey_profiles.contains(g)).map(|g| (g, w))).collect();
         let saved = (system_policy && !regular_saved.is_empty()).then_some(regular_saved);
         let has_saved = saved.is_some() || !hotkey_saved.is_empty();
@@ -10924,6 +10920,11 @@ impl App {
     /// `web_focus_recheck`, because the real deactivation sends the parent nothing.
     fn window_focus(&mut self, id: WindowId, f: bool) {
         crate::platform::notify::set_active(f);
+        // The Dock and menu bar follow the key window's non-native full screen.
+        if let Some(g) = self.gpu.as_ref().filter(|g| g.window.id() == id) {
+            crate::platform::window::set_hide_menu_bar_in_full_screen(self.globals.bool("HideMenuBarInFullscreen"));
+            crate::platform::window::full_screen_focus(&g.window, f);
+        }
         crate::platform::browser::note_monitor_scale(self.scale() as f64);
         let win_view = self.view();
         if f {

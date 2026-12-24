@@ -25,9 +25,15 @@ pub const NATIVE_ACCELERATORS: bool = imp::NATIVE_ACCELERATORS;
 /// The menu draws Option alternates: an item that replaces the one above it while Option is held.
 pub const MENU_ALTERNATES: bool = imp::MENU_ALTERNATES;
 
-/// Makes each item of `menu` that `is_pair(item, the one above)` accepts that one's Option alternate.
-pub fn mark_option_alternates(menu: &muda::Menu, is_pair: fn(&str, &str) -> bool) {
-    imp::mark_option_alternates(menu, is_pair)
+/// In the submenu of `menu` titled `under`, makes each item that `is_pair(item, the one above)`
+/// accepts that one's Option alternate.
+pub fn mark_option_alternates(menu: &muda::Menu, under: &str, is_pair: fn(&str, &str) -> bool) {
+    imp::mark_option_alternates(menu, under, is_pair)
+}
+
+/// The places in `titles` of the items that are alternates of the item above them.
+pub fn alternate_pairs(titles: &[String], is_pair: impl Fn(&str, &str) -> bool) -> Vec<usize> {
+    (1..titles.len()).filter(|&i| is_pair(&titles[i], &titles[i - 1])).collect()
 }
 
 /// The bar is a strip the app draws inside the window (Linux), so the layout reserves its height.
@@ -207,4 +213,13 @@ pub fn restore_web_menu_conflicts(menu: &muda::Menu) {
 /// Drops any saved Web-menu key-equivalent conflict state for `menu` when it goes away (macOS; no-op elsewhere).
 pub fn forget_web_menu_conflicts(menu: &muda::Menu) {
     imp::forget_web_menu_conflicts(menu)
+}
+
+#[cfg(test)]
+mod alternate_tests {
+    #[test]
+    fn alternate_pairs_take_the_item_below_its_own() {
+        let titles: Vec<String> = ["a.py", "Reveal a.py", "b.py", "Reveal c.py", "Reveal b.py"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::alternate_pairs(&titles, |alt, t| alt == format!("Reveal {t}")), vec![1]);
+    }
 }

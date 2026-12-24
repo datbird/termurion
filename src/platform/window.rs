@@ -3,6 +3,9 @@
 //! handle (`hwnd_of` is None), so the app never reaches the rest with one; the Unix versions answer
 //! None or false for a handle they are given anyway.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
 use winit::window::Window;
 
 use crate::layout::Rect;
@@ -101,19 +104,143 @@ impl SentTitle {
     }
 }
 
-/// The proxy icon a window last got, kept with that window like `SentTitle`.
+/// The proxy icon a window last asked for, kept with that window like `SentTitle`, and the
+/// answer of the folder probe, which runs off the UI thread (a dead mount must not stop frames).
 #[derive(Default)]
-pub struct SentProxy(Option<std::path::PathBuf>);
+pub struct SentProxy {
+    sent: Option<PathBuf>,
+    asked: u64,
+    answer: Arc<Mutex<Option<(u64, Option<PathBuf>)>>>,
+}
 
 impl SentProxy {
-    /// True when `dir` differs from what was sent last (and records it).
-    pub fn changed(&mut self, dir: Option<&std::path::Path>) -> bool {
-        if self.0.as_deref() == dir {
+    /// True when `dir` differs from what was asked last (and records it).
+    pub fn changed(&mut self, dir: Option<&Path>) -> bool {
+        if self.sent.as_deref() == dir {
             return false;
         }
-        self.0 = dir.map(Into::into);
+        self.sent = dir.map(Into::into);
+        self.asked += 1;
         true
     }
+
+    /// Asks `ok` about `dir` on a thread of its own, then calls `wake`.
+    pub fn probe(&self, dir: PathBuf, ok: impl FnOnce(&Path) -> bool + Send + 'static, wake: impl FnOnce() + Send + 'static) {
+        let (asked, answer) = (self.asked, self.answer.clone());
+        let _ = std::thread::Builder::new().name("proxy-icon".into()).spawn(move || {
+            let shown = ok(&dir).then_some(dir);
+            {
+                let mut slot = answer.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_none_or(|(t, _)| *t < asked) {
+                    *slot = Some((asked, shown));
+                }
+            }
+            wake();
+        });
+    }
+
+    /// The finished probe's folder (None inside: show no icon), once, and only while it is
+    /// still the one wanted.
+    pub fn answer(&mut self) -> Option<Option<PathBuf>> {
+        let done = self.answer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        done.filter(|(t, _)| *t == self.asked).map(|(_, dir)| dir)
+    }
+}
+
+/// The folder the proxy icon should show: `local_dir` (the session's, None for a remote one) while
+/// the setting is on.
+pub fn proxy_target(enabled: bool, local_dir: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if enabled { local_dir() } else { None }
+}
+
+/// Whether the icon may show `dir`: a folder the path judge passes, on a volume of this machine.
+pub fn proxy_dir_ok(dir: &Path) -> bool {
+    crate::localfs::is_local_dir(dir) && imp::on_local_volume(dir)
+}
+
+/// Whether AppKit will restore windows at the next launch whatever the setting (log in, restart).
+pub fn restores_on_next_launch() -> bool {
+    imp::restores_on_next_launch()
+}
+
+/// What the app asks of the Dock and menu bar for its non-native full screen windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presentation {
+    Normal,
+    /// The Dock hides itself; the menu bar stays.
+    HideDock,
+    HideDockAndMenuBar,
+}
+
+/// Only the key window counts (`iTermPresentationController`). `hide_menu` is "Auto-hide menu bar
+/// in non-native fullscreen"; a UIElement cannot affect the menu bar.
+pub fn presentation(key_is_full: bool, hide_menu: bool, ui_element: bool) -> Presentation {
+    match (key_is_full, hide_menu && !ui_element) {
+        (false, _) => Presentation::Normal,
+        (true, false) => Presentation::HideDock,
+        (true, true) => Presentation::HideDockAndMenuBar,
+    }
+}
+
+/// Which windows are in non-native full screen and which holds the keyboard. winit saves and
+/// restores the options per window, which sticks with two windows or a hidden one, so the app
+/// sets them from this after every change. Each method answers whether to apply them again.
+pub struct SimpleFullScreen<K> {
+    full: Vec<K>,
+    key: Option<K>,
+}
+
+impl<K> Default for SimpleFullScreen<K> {
+    fn default() -> Self {
+        SimpleFullScreen { full: Vec::new(), key: None }
+    }
+}
+
+impl<K: Copy + PartialEq> SimpleFullScreen<K> {
+    pub fn entered(&mut self, window: K, has_focus: bool) -> bool {
+        if !self.full.contains(&window) {
+            self.full.push(window);
+        }
+        if has_focus {
+            self.key = Some(window);
+        }
+        true
+    }
+
+    /// Left full screen, or closed.
+    pub fn left(&mut self, window: &K) -> bool {
+        let had = self.full.len();
+        self.full.retain(|w| w != window);
+        had != self.full.len()
+    }
+
+    /// A hidden window loses the keyboard too.
+    pub fn focused(&mut self, window: K, on: bool) -> bool {
+        if on {
+            self.key = Some(window);
+        } else if self.key == Some(window) {
+            self.key = None;
+        }
+        !self.full.is_empty()
+    }
+
+    pub fn key_is_full(&self) -> bool {
+        self.key.is_some_and(|k| self.full.contains(&k))
+    }
+
+    pub fn key(&self) -> Option<K> {
+        self.key
+    }
+}
+
+/// "Auto-hide menu bar in non-native fullscreen", as the next change applies it.
+pub fn set_hide_menu_bar_in_full_screen(on: bool) {
+    imp::set_hide_menu_bar_in_full_screen(on)
+}
+
+/// A window gained or lost the keyboard.
+pub fn full_screen_focus(window: &Window, focused: bool) {
+    imp::full_screen_focus(window, focused)
 }
 
 /// Shows `dir` as the title bar's proxy icon (macOS representedURL), or takes the icon away.
@@ -277,29 +404,6 @@ pub fn placement(hwnd: isize) -> Option<(u32, u32, [i32; 4], (i32, i32))> {
 
 #[cfg(all(test, target_os = "linux"))] // test: windows on a private X server are Linux's
 mod tests {
-    #[test]
-    fn proxy_icon_follows_the_session_directory() {
-        use std::path::Path;
-        let (a, b) = (Path::new("/a"), Path::new("/b"));
-        let mut sent = super::SentProxy::default();
-        assert!(!sent.changed(None), "a new window has no icon to take away");
-        assert!(sent.changed(Some(a)));
-        assert!(!sent.changed(Some(a)));
-        assert!(sent.changed(Some(b)), "cd moves the icon");
-        assert!(sent.changed(None), "a remote session or the setting off clears it");
-    }
-
-    #[test]
-    fn lion_fullscreen_setting_picks_native() {
-        use super::native_full_screen as native;
-        assert!(native(true, false, false));
-        assert!(!native(false, false, false), "UseLionStyleFullscreen off");
-        assert!(!native(true, true, false), "hotkey windows cannot enter Lion full screen");
-        assert!(!native(true, false, true), "nor can floating panels");
-        let row = crate::schema::find_global("UseLionStyleFullscreen").expect("the row");
-        assert_eq!((row.label.as_str(), row.default.as_ref().and_then(|d| d.as_bool()), row.only_on.as_deref()), ("Native full screen windows", Some(true), Some("macos")));
-    }
-
 
     /// Every window is built from `attributes`, so none goes without the app id (on Wayland a
     /// dock would not group it with the launcher).
@@ -431,5 +535,118 @@ mod title_tests {
         let gpu = &app[app.find("struct Gpu {").unwrap()..];
         assert!(gpu[..gpu.find("\n}").unwrap()].contains("title_sent: crate::platform::window::SentTitle"), "kept with the window");
         assert!(app.contains("gpu.title_sent.send(&gpu.window, "));
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// Waits for the probe thread's answer.
+    fn answer(sent: &mut SentProxy, woken: &std::sync::mpsc::Receiver<()>) -> Option<Option<PathBuf>> {
+        woken.recv_timeout(std::time::Duration::from_secs(10)).expect("the probe wakes the window");
+        sent.answer()
+    }
+
+    #[test]
+    fn proxy_icon_follows_the_session_directory() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        let mut sent = SentProxy::default();
+        assert!(!sent.changed(None), "a new window has no icon to take away");
+        assert!(sent.changed(Some(a)));
+        assert!(!sent.changed(Some(a)));
+        assert!(sent.changed(Some(b)), "cd moves the icon");
+        assert!(sent.changed(None), "a remote session or the setting off clears it");
+
+        assert_eq!(proxy_target(false, || panic!("off: the pane is not asked")), None);
+        assert_eq!(proxy_target(true, || None), None, "a remote pane has no directory");
+        assert_eq!(proxy_target(true, || Some(a.into())), Some(a.into()));
+    }
+
+    #[test]
+    fn proxy_icon_probe_runs_off_the_caller_and_drops_stale_answers() {
+        let (tx, woken) = std::sync::mpsc::channel();
+        let mut sent = SentProxy::default();
+        let me = std::thread::current().id();
+        sent.changed(Some(Path::new("/a")));
+        let t = tx.clone();
+        sent.probe("/a".into(), move |_| std::thread::current().id() != me, move || t.send(()).unwrap());
+        assert_eq!(answer(&mut sent, &woken), Some(Some("/a".into())));
+        assert_eq!(sent.answer(), None, "handed over once");
+        // The directory moved on before the probe ended.
+        let t = tx.clone();
+        sent.probe("/a".into(), |_| true, move || t.send(()).unwrap());
+        sent.changed(Some(Path::new("/b")));
+        assert_eq!(answer(&mut sent, &woken), None);
+        let t = tx.clone();
+        sent.probe("/b".into(), |_| false, move || t.send(()).unwrap());
+        assert_eq!(answer(&mut sent, &woken), Some(None), "a refused folder shows none");
+    }
+
+    #[test]
+    fn proxy_icon_takes_only_a_local_folder() {
+        let td = crate::test_tmp::TempDir::new("proxy-dir");
+        let file = td.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(proxy_dir_ok(td.path()));
+        assert!(!proxy_dir_ok(&file) && !proxy_dir_ok(&td.path().join("missing")));
+    }
+
+    #[test]
+    fn lion_fullscreen_setting_picks_native() {
+        use super::native_full_screen as native;
+        assert!(native(true, false, false));
+        assert!(!native(false, false, false), "UseLionStyleFullscreen off");
+        assert!(!native(true, true, false), "hotkey windows cannot enter Lion full screen");
+        assert!(!native(true, false, true), "nor can floating panels");
+        let row = crate::schema::find_global("UseLionStyleFullscreen").expect("the row");
+        assert_eq!((row.label.as_str(), row.default.as_ref().and_then(|d| d.as_bool()), row.only_on.as_deref()), ("Native full screen windows", Some(true), Some("macos")));
+    }
+
+    #[test]
+    fn simple_full_screen_never_leaves_the_dock_hidden() {
+        use Presentation::{HideDock, HideDockAndMenuBar, Normal};
+        assert_eq!(presentation(false, true, false), Normal);
+        assert_eq!(presentation(true, true, false), HideDockAndMenuBar);
+        assert_eq!(presentation(true, false, false), HideDock, "Auto-hide menu bar off");
+        assert_eq!(presentation(true, true, true), HideDock, "a UIElement cannot touch the menu bar");
+        let now = |s: &SimpleFullScreen<u8>| presentation(s.key_is_full(), true, false);
+
+        // A full screen hotkey window entered while hidden, then shown and hidden.
+        let mut s = SimpleFullScreen::default();
+        assert!(!s.focused(1, true), "nothing to apply with no full screen window");
+        assert!(s.entered(2, false));
+        assert_eq!(now(&s), Normal);
+        assert!(s.focused(2, true));
+        assert_eq!(now(&s), HideDockAndMenuBar);
+        assert!(s.focused(2, false));
+        assert_eq!(now(&s), Normal, "hidden or no longer key");
+        assert!(s.focused(1, true));
+        assert_eq!(now(&s), Normal);
+
+        // Two full screen windows, left in either order.
+        let mut s = SimpleFullScreen::default();
+        s.entered(1, true);
+        s.focused(1, false);
+        s.entered(2, true);
+        s.focused(2, false);
+        s.focused(1, true);
+        assert!(s.left(&1));
+        assert_eq!(now(&s), Normal, "the key window left");
+        s.focused(1, false);
+        s.focused(2, true);
+        assert_eq!(now(&s), HideDockAndMenuBar);
+        assert!(s.left(&2));
+        assert_eq!(now(&s), Normal);
+        assert!(!s.left(&2), "a window that never entered changes nothing");
+        assert!(!s.focused(1, true));
+
+        // Closing a window that is not key leaves the key one hidden.
+        let mut s = SimpleFullScreen::default();
+        s.entered(1, true);
+        s.entered(2, false);
+        s.left(&2);
+        assert_eq!(now(&s), HideDockAndMenuBar);
     }
 }

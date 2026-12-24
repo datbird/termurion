@@ -30,27 +30,31 @@ pub const IN_WINDOW_BAR: bool = false;
 pub const MENU_ALTERNATES: bool = true;
 
 /// muda has no alternate items, so AppKit's are set on the items of the bar itself.
-pub fn mark_option_alternates(menu: &muda::Menu, is_pair: fn(&str, &str) -> bool) {
+pub fn mark_option_alternates(menu: &muda::Menu, under: &str, is_pair: fn(&str, &str) -> bool) {
     if MainThreadMarker::new().is_none() {
         return;
     }
     // The menu is alive for the call and this is the main thread.
     let root: &NSMenu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
-    mark_alternates_in(root, is_pair);
+    for item in root.itemArray() {
+        if item.title().to_string() == under
+            && let Some(sub) = item.submenu()
+        {
+            mark_alternates_in(&sub, is_pair);
+        }
+    }
 }
 
 fn mark_alternates_in(menu: &NSMenu, is_pair: fn(&str, &str) -> bool) {
-    let mut above: Option<Retained<NSMenuItem>> = None;
-    for item in menu.itemArray() {
-        if let Some(sub) = item.submenu() {
-            mark_alternates_in(&sub, is_pair);
-        }
-        if let Some(first) = above.as_ref().filter(|a| is_pair(&item.title().to_string(), &a.title().to_string())) {
-            first.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
-            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
-            item.setAlternate(true);
-        }
-        above = Some(item);
+    let items = menu.itemArray().to_vec();
+    for sub in items.iter().filter_map(|i| i.submenu()) {
+        mark_alternates_in(&sub, is_pair);
+    }
+    let titles: Vec<String> = items.iter().map(|i| i.title().to_string()).collect();
+    for i in crate::platform::chrome::alternate_pairs(&titles, is_pair) {
+        items[i - 1].setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+        items[i].setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
+        items[i].setAlternate(true);
     }
 }
 

@@ -16,7 +16,7 @@ pub const IN_WINDOW_BAR: bool = true;
 /// No menu here has alternate items.
 pub const MENU_ALTERNATES: bool = false;
 
-pub fn mark_option_alternates(_menu: &muda::Menu, _is_pair: fn(&str, &str) -> bool) {}
+pub fn mark_option_alternates(_menu: &muda::Menu, _under: &str, _is_pair: fn(&str, &str) -> bool) {}
 
 /// Linux draws its menus itself and always can.
 pub fn available() -> Result<(), Unsupported> {

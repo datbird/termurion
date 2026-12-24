@@ -2193,8 +2193,7 @@ impl App {
             self.win_transparency.before_fullscreen_toggle(crate::platform::window::is_full_screen(w), self.globals.bool(crate::transparency::DISABLE_FULLSCREEN_KEY));
         }
         if f.fullscreen {
-            let native = crate::platform::window::native_full_screen(self.globals.bool("UseLionStyleFullscreen"), self.hotkey.is_some(), s == frames::ACCESSORY);
-            crate::platform::window::set_full_screen(w, true, native, w.current_monitor());
+            crate::platform::window::set_full_screen(w, true, self.full_screen_native(s), w.current_monitor());
         } else {
             crate::platform::window::set_full_screen(w, false, false, None);
             w.set_decorations(f.decorations);

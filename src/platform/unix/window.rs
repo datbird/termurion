@@ -301,7 +301,6 @@ pub fn is_arranged(_hwnd: isize) -> bool {
     false
 }
 
-/// Applies or clears the suite Dock/title badge on Unix (`ShowSuiteNameInDockIcon`).
 #[cfg(target_os = "macos")]
 pub fn set_proxy_icon(window: &Window, dir: Option<&std::path::Path>) -> Result<(), crate::platform::Unsupported> {
     if let Some(view) = view_of(window) {
@@ -330,14 +329,33 @@ pub fn is_full_screen(window: &Window) -> bool {
     window.fullscreen().is_some()
 }
 
+pub fn restores_on_next_launch() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::window::restores_on_next_launch();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+pub fn on_local_volume(_dir: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::window::on_local_volume(_dir);
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
+pub fn set_hide_menu_bar_in_full_screen(_on: bool) {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::window::set_hide_menu_bar(_on);
+}
+
+pub fn full_screen_focus(_window: &Window, _focused: bool) {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::window::full_screen_focus(_window, _focused);
+}
+
 pub fn leave_simple_full_screen(_window: &Window) {
     #[cfg(target_os = "macos")]
-    {
-        use winit::platform::macos::WindowExtMacOS;
-        if _window.simple_fullscreen() {
-            _window.set_simple_fullscreen(false);
-        }
-    }
+    crate::platform::macos::window::leave_simple(_window);
 }
 
 pub fn set_full_screen(window: &Window, on: bool, _native: bool, monitor: Option<winit::monitor::MonitorHandle>) {
@@ -345,20 +363,19 @@ pub fn set_full_screen(window: &Window, on: bool, _native: bool, monitor: Option
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::WindowExtMacOS;
-        if window.simple_fullscreen() {
-            if !on {
-                window.set_simple_fullscreen(false);
-            }
-            return;
+        if !on {
+            crate::platform::macos::window::leave_simple(window);
+        } else if !_native && window.fullscreen().is_none() {
+            return crate::platform::macos::window::enter_simple(window);
         }
-        if on && !_native && window.fullscreen().is_none() {
-            window.set_simple_fullscreen(true);
+        if window.simple_fullscreen() {
             return;
         }
     }
     window.set_fullscreen(on.then(|| winit::window::Fullscreen::Borderless(monitor)));
 }
 
+/// Applies or clears the suite Dock badge (`ShowSuiteNameInDockIcon`).
 #[cfg(target_os = "macos")]
 pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
     crate::platform::macos::window::set_suite_badge(handle, badge);

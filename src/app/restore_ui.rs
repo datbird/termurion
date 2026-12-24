@@ -22,15 +22,27 @@ impl App {
         if self.state_frozen || !(force || self.state_debounce.due(now)) {
             return;
         }
-        let back = self.current_window();
-        let windows = self.snapshot_all(self.restore_contents(), true);
-        if let Some(b) = back {
-            self.enter(b);
+        let kept = self.state_kept();
+        // A state still being restored is not erased under it (`completeInitialization`).
+        if !kept && !force && self.restoring_windows {
+            return;
         }
-        let host = self.host_welcome.as_ref().filter(|_| self.host.is_some()).map(|w| w.instance.clone());
         let undo_archives = self.undo_archived.to_values();
-        self.write_state(&State { host, windows, undo_archives });
+        let state = saved_state(kept, undo_archives, || {
+            let back = self.current_window();
+            let windows = self.snapshot_all(self.restore_contents(), true);
+            if let Some(b) = back {
+                self.enter(b);
+            }
+            (self.host_welcome.as_ref().filter(|_| self.host.is_some()).map(|w| w.instance.clone()), windows)
+        });
+        self.write_state(&state);
         self.state_debounce.written(now);
+    }
+
+    /// Whether windows are written for the next launch (`stateRestorationEnabled`).
+    fn state_kept(&self) -> bool {
+        crate::startup::state_kept(crate::platform::window::system_keeps_windows(), crate::platform::window::restores_on_next_launch())
     }
 
     /// The last window closed: nothing comes back at the next launch (iTerm2 saves a state
@@ -81,7 +93,7 @@ impl App {
     /// Whether this Quit leaves the shells running in the host for the next launch.
     pub(super) fn keep_jobs_on_quit(&self) -> bool {
         let g = &self.globals;
-        let system_policy = !g.bool("OpenArrangementAtStartup") && !g.bool("OpenNoWindowsAtStartup") && crate::startup::system_restores(crate::platform::window::system_keeps_windows());
+        let system_policy = !g.bool("OpenArrangementAtStartup") && !g.bool("OpenNoWindowsAtStartup") && self.state_kept();
         self.host.is_some() && crate::close_rules::keep_jobs(true, g.bool("RestoreWindowContents"), system_policy, g.bool("KillJobsInServersOnQuit"))
     }
 
@@ -325,6 +337,18 @@ impl App {
     }
 }
 
+/// The state to write: with `kept` off, no windows, so nothing comes back (iTerm2 erases its
+/// state). The closes Undo can still bring back from archives stay either way.
+fn saved_state(kept: bool, undo_archives: Vec<Value>, full: impl FnOnce() -> (Option<String>, Vec<Value>)) -> State {
+    let (host, windows) = if kept { full() } else { (None, Vec::new()) };
+    State { host, windows, undo_archives }
+}
+
+/// The saved windows as (hotkey windows, the others).
+pub(super) fn split_saved(windows: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    windows.into_iter().partition(|w| crate::arrangement::hotkey_guid(w).is_some())
+}
+
 /// Every saved session's chat reference becomes adoptable (launch-time restoration only).
 fn mark_adoptable(windows: &mut [Value]) {
     let mut sessions = Vec::new();
@@ -430,6 +454,42 @@ fn restore_date() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state file as 1.1.20 wrote it: two windows, one of them the hotkey window.
+    const OLD_STATE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Version</key><integer>1</integer>
+<key>Host Instance</key><string>abc</string>
+<key>Windows</key><array>
+<dict><key>Terminal Guid</key><string>one</string></dict>
+<dict><key>Terminal Guid</key><string>two</string></dict>
+</array>
+</dict></plist>"#;
+
+    #[test]
+    fn a_1_1_20_state_comes_back_under_policy_0() {
+        let state = restore_state::decode(OLD_STATE.as_bytes()).expect("1.1.20's format");
+        let (hotkey, regular) = split_saved(state.windows);
+        assert_eq!((hotkey.len(), regular.len()), (0, 2));
+        let prefs = crate::startup::StartupPrefs { open_profiles_window: false, policy: crate::startup::SYSTEM, always_open: false, open_new_window: true };
+        assert!(crate::startup::plan_with(prefs, false, false, !regular.is_empty()).restore);
+        // iTerm2 restores whatever exists: the system setting is asked when saving, never here.
+        let m = include_str!("mod.rs");
+        let launch = &m[m.find("let mut saved = if (system_policy || hotkey_only)").unwrap()..m.find("let early = crate::startup::plan_with(").unwrap()];
+        assert!(!launch.contains("system_keeps") && !launch.contains("state_kept") && !launch.contains("system_restores") && !launch.contains("retain"), "{launch}");
+    }
+
+    #[test]
+    fn restoration_off_writes_no_windows() {
+        let full = || (Some("abc".to_string()), vec![Value::Boolean(true)]);
+        let kept = saved_state(true, vec![Value::Integer(1)], full);
+        assert_eq!((kept.host.as_deref(), kept.windows.len(), kept.undo_archives.len()), (Some("abc"), 1, 1));
+        let off = saved_state(false, vec![Value::Integer(1)], || panic!("no snapshot is taken"));
+        assert_eq!((off.host, off.windows.len(), off.undo_archives.len()), (None, 0, 1), "archived closes stay");
+        let src = include_str!("restore_ui.rs");
+        let save = &src[src.find("pub(super) fn save_state(&mut self").unwrap()..src.find("pub(super) fn save_empty_state(").unwrap()];
+        assert!(save.contains("self.state_kept()") && save.contains("saved_state("), "{save}");
+    }
     use crate::arrangement::{ADOPT_REF_KEY, SESSION_REF_KEY};
 
     /// Quit detaches every tmux gateway once the state is saved, whether the jobs are kept or

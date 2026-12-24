@@ -170,6 +170,18 @@ pub fn is_full_screen(window: &Window) -> bool {
 
 pub fn leave_simple_full_screen(_window: &Window) {}
 
+pub fn restores_on_next_launch() -> bool {
+    false
+}
+
+pub fn on_local_volume(_dir: &std::path::Path) -> bool {
+    true
+}
+
+pub fn set_hide_menu_bar_in_full_screen(_on: bool) {}
+
+pub fn full_screen_focus(_window: &Window, _focused: bool) {}
+
 pub fn set_full_screen(window: &Window, on: bool, _native: bool, monitor: Option<winit::monitor::MonitorHandle>) {
     window.set_fullscreen(on.then(|| winit::window::Fullscreen::Borderless(monitor)));
 }

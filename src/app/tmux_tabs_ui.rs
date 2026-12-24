@@ -533,8 +533,7 @@ impl App {
             if !crate::platform::window::is_full_screen(&w) {
                 self.win_transparency.before_fullscreen_toggle(false, self.globals.bool(crate::transparency::DISABLE_FULLSCREEN_KEY));
             }
-            let native = crate::platform::window::native_full_screen(self.globals.bool("UseLionStyleFullscreen"), self.hotkey.is_some(), self.win_style == crate::frames::ACCESSORY);
-            crate::platform::window::set_full_screen(&w, true, native, None);
+            crate::platform::window::set_full_screen(&w, true, self.full_screen_native(self.win_style), None);
             // A full screen window has no border.
             self.apply_border();
         }
