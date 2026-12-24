@@ -477,7 +477,8 @@ fn confirm_body(ui: &mut egui::Ui, b: ConfirmBody) -> ConfirmResult {
     } else {
         (enter, escape)
     };
-    ui.horizontal(|ui| {
+    // Many buttons go on a second row, never off the window's edge.
+    ui.horizontal_wrapped(|ui| {
         if !actions.is_empty() {
             let labels: Vec<&str> = actions.iter().map(String::as_str).collect();
             let enter_index = action_keys(&labels).0;
@@ -541,6 +542,12 @@ fn confirm_body(ui: &mut egui::Ui, b: ConfirmBody) -> ConfirmResult {
     result
 }
 
+/// `native_words` for an alert's text, but for a line that is a link: it is shown as it is.
+fn dialog_words(text: &str) -> String {
+    let link = |line: &str| ["http://", "https://", "file://"].iter().any(|s| line.starts_with(s));
+    text.split('\n').map(|line| if link(line) { line.into() } else { crate::platform::native_words(line) }).collect::<Vec<_>>().join("\n")
+}
+
 impl ConfirmWindow {
     /// The checkbox's label (`iTermWarning.m:400-406`).
     pub const SUPPRESS: &'static str = "Suppress this message permanently";
@@ -552,7 +559,7 @@ impl ConfirmWindow {
         text: &str,
     ) -> Result<ConfirmWindow, String> {
         // Windows words (Explorer, taskbar) read as the Mac's on macOS.
-        let (heading, text) = (crate::platform::native_words(heading), crate::platform::native_words(text));
+        let (heading, text) = (crate::platform::native_words(heading), std::borrow::Cow::<str>::Owned(dialog_words(text)));
         let (heading, text) = (heading.as_ref(), text.as_ref());
         let host = EguiHost::open_dialog(event_loop, gpu, heading, 480.0, window_height(text))?;
         Ok(ConfirmWindow { host, text: text.into(), suppress: false, checkbox: true, checkbox_label: Self::SUPPRESS, ok: "OK".into(), cancel: Some("Cancel".into()), enter_cancels: false, actions: Vec::new(), shortcuts: Vec::new(), underline: false, forget: false, close: None, spaces: None, gated: None, read: false, guard: None })
@@ -794,6 +801,35 @@ mod tests {
         assert!(f.contains("egui::ScrollArea::vertical()"), "the body scrolls");
         assert!(f.contains("gate_open(gated"), "the gated button and its access key ask the gate");
         assert!(f.contains("scrolled_to_end("));
+    }
+
+    /// The open-link question's five buttons all stay inside the dialog's width.
+    #[test]
+    fn open_link_buttons_fit_the_dialog() {
+        let spec = crate::browser::open_link_spec(false, "https://a.test/");
+        let (mut suppress, mut read, mut spaces) = (false, false, None);
+        let (ok, cancel, close) = ("OK".to_string(), None, None);
+        let actions = spec.labels.clone();
+        let shortcuts = crate::warnings::shortcuts(&actions);
+        let ctx = egui::Context::default();
+        // Inside the panel of the 480 point window, at the height a window that is not fitted opens at.
+        let height = window_height(&spec.text) as f32 - 16.0;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(464.0, height))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            confirm_body(ui, ConfirmBody { text: &spec.text, suppress: &mut suppress, checkbox: true, checkbox_label: ConfirmWindow::SUPPRESS, ok: &ok, cancel: &cancel, enter_cancels: false, actions: &actions, shortcuts: &shortcuts, underline: false, forget: false, close: &close, gated: None, read: &mut read, spaces: &mut spaces, guard: None, guard_armed: true });
+        });
+        out.textures_delta.clear();
+        for label in &actions {
+            let fits = out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.job.text == *label && t.pos.x + t.galley.size().x <= 464.0 && t.pos.y + t.galley.size().y <= height));
+            assert!(fits, "{label} is cut off");
+        }
+    }
+
+    /// A link in an alert is shown as it is, not reworded for the OS.
+    #[test]
+    fn a_link_line_keeps_its_own_words() {
+        let got = dialog_words("Open Explorer?\n\nhttps://a.test/Explorer");
+        assert!(got.ends_with("\n\nhttps://a.test/Explorer"), "{got}");
     }
 
     /// A long alert, fitted frame after frame: the height settles, the whole text shows without

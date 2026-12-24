@@ -15,6 +15,7 @@ pub mod a11y;
 pub mod app_events;
 pub mod approval_key;
 pub mod browser;
+pub mod browsers;
 pub mod caption;
 pub mod chrome;
 pub mod clipboard;
@@ -327,7 +328,7 @@ mod tests {
     #[test]
     fn every_unsupported_text_has_its_own_verb() {
         let want = [
-            "Bell sound is", "Browser is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is",
+            "Bell sound is", "Browser is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is", "Open With is",
             "Finding the process on a connection is",
             "Finding the process on a port is",
             "Notifications are", "Password manager is", "Printing is",

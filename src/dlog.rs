@@ -344,6 +344,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     // The menu bar and menu command texts are Termurion's own fixed strings, a selector `name(..)` and window counts.
     ("app/menu.rs", 4),
     ("app/mod.rs", 9),
+    ("app/open_with_app.rs", 1),
     ("app/page_saver_app.rs", 1),
     ("app/parse_thread.rs", 1),
     ("app/requests_ui.rs", 1),
@@ -379,6 +380,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/linux/app_entry.rs", 6),
     ("platform/linux/browser/frames.rs", 10),
     ("platform/linux/browser/helper.rs", 18),
+    ("platform/linux/browsers.rs", 1),
     ("platform/linux/hotkey.rs", 1),
     ("platform/linux/metrics.rs", 1),
     ("platform/linux/notify.rs", 1),
@@ -387,6 +389,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/macos/blur.rs", 1),
     ("platform/macos/browser/adblock.rs", 1),
     ("platform/macos/browser/store.rs", 2),
+    ("platform/macos/browsers.rs", 1),
     ("platform/macos/notify.rs", 1),
     ("platform/secure_input.rs", 1),
     ("platform/unix/clipboard.rs", 2),

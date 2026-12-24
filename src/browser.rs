@@ -1507,16 +1507,78 @@ pub fn conditionally_openable(url: &str, allowed: bool, runtime: bool, saved_ope
     saved_open_links != Some(0)
 }
 
-/// The warning for "open this link in Termurion?" (`WS:384-410`).
-pub fn open_link_spec(file: bool) -> crate::warnings::Spec {
+pub const COPY_URL: &str = "Copy URL";
+pub const OPEN_WITH: &str = "Open With...";
+/// The most of a link the question shows.
+const LINK_SHOWN: usize = 80;
+
+/// The warning for "open this link in Termurion?" (`WS:384-410`), with the link under the text
+/// and the Copy URL and Open With... buttons (TWEAKS 11), which are never remembered.
+pub fn open_link_spec(file: bool, url: &str) -> crate::warnings::Spec {
+    let base = open_link_text(file);
     crate::warnings::Spec {
         id: Some(if file { OPEN_FILE_LINKS_ID } else { OPEN_LINKS_ID }.to_string()),
         kind: crate::warnings::Kind::Permanent,
         heading: OPEN_HEADING.to_string(),
-        text: if file { OPEN_FILE_TEXT } else { OPEN_WEB_TEXT }.to_string(),
-        labels: vec![if file { USE_DEFAULT_APP } else { USE_DEFAULT_BROWSER }.to_string(), OPEN_IN_TERMURION.to_string(), crate::api_auth::CANCEL.to_string()],
-        cancel: Some(2),
-        never_remember: Vec::new(),
+        text: format!("{base}\n\n{}", shown_link(url)),
+        labels: [if file { USE_DEFAULT_APP } else { USE_DEFAULT_BROWSER }, OPEN_IN_TERMURION, COPY_URL, OPEN_WITH, crate::api_auth::CANCEL].map(str::to_string).to_vec(),
+        cancel: Some(4),
+        never_remember: vec![2, 3],
+    }
+}
+
+fn open_link_text(file: bool) -> &'static str {
+    if file { OPEN_FILE_TEXT } else { OPEN_WEB_TEXT }
+}
+
+/// The text Suppressed Alerts keeps for a warning: the open-link questions drop their link, which
+/// may hold a token and is not kept in the settings.
+pub fn catalog_text<'a>(id: &str, text: &'a str) -> &'a str {
+    match id {
+        OPEN_LINKS_ID => open_link_text(false),
+        OPEN_FILE_LINKS_ID => open_link_text(true),
+        _ => text,
+    }
+}
+
+/// `url` as the question shows it: sanitized with its real host (`display_url`), and past
+/// `LINK_SHOWN` characters cut in the middle. The host is never cut: it says whose link it is.
+fn shown_link(url: &str) -> String {
+    let chars: Vec<char> = display_url(url).chars().collect();
+    if chars.len() <= LINK_SHOWN {
+        return chars.into_iter().collect();
+    }
+    let text: String = chars.iter().collect();
+    let host_end = text.find("://").map_or(0, |at| {
+        let rest = &text[at + 3..];
+        text[..at + 3 + rest.find(['/', '?', '#']).unwrap_or(rest.len())].chars().count() + 1
+    });
+    let head = host_end.max(LINK_SHOWN / 2);
+    let tail = (LINK_SHOWN - 1).saturating_sub(head).max(12);
+    if head + tail >= chars.len() {
+        return text;
+    }
+    chars[..head].iter().chain(&['\u{2026}']).chain(&chars[chars.len() - tail..]).collect()
+}
+
+/// What the pressed button of the open-link question does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkAnswer {
+    System,
+    Pane,
+    Copy,
+    OpenWith,
+    Nothing,
+}
+
+/// The buttons of `open_link_spec` in order. A file is never shown in a pane (no route for `file:`).
+pub fn link_answer(index: usize, file: bool) -> LinkAnswer {
+    match index {
+        0 => LinkAnswer::System,
+        1 if !file => LinkAnswer::Pane,
+        2 => LinkAnswer::Copy,
+        3 => LinkAnswer::OpenWith,
+        _ => LinkAnswer::Nothing,
     }
 }
 
@@ -2594,14 +2656,65 @@ mod tests {
         assert_eq!(u.cancel, Some(2));
         let remembered: Vec<usize> = (0..3).filter(|i| u.rememberable(*i)).collect();
         assert_eq!(remembered, vec![1], "only Use System Browser is remembered (`GW:136-160`)");
-        let o = open_link_spec(false);
-        assert_eq!((o.id.as_deref(), o.kind, o.heading.as_str(), o.text.as_str()), (Some("NoSyncOpenLinksInApp"), crate::warnings::Kind::Permanent, "Open in Termurion?", OPEN_WEB_TEXT));
-        assert_eq!(o.labels, vec!["Use Default Browser", "Open in Termurion", "Cancel"]);
-        assert_eq!(o.cancel, Some(2));
-        assert!(o.rememberable(0) && o.rememberable(1) && !o.rememberable(2));
-        let f = open_link_spec(true);
-        assert_eq!((f.id.as_deref(), f.text.as_str()), (Some("NoSyncOpenLinksInAppForFileURL"), OPEN_FILE_TEXT));
-        assert_eq!(f.labels, vec!["Use Default App", "Open in Termurion", "Cancel"]);
+        let o = open_link_spec(false, "https://a.test/x");
+        assert_eq!((o.id.as_deref(), o.kind, o.heading.as_str()), (Some("NoSyncOpenLinksInApp"), crate::warnings::Kind::Permanent, "Open in Termurion?"));
+        assert!(o.text.starts_with(OPEN_WEB_TEXT));
+        assert_eq!(o.labels, vec!["Use Default Browser", "Open in Termurion", "Copy URL", "Open With...", "Cancel"]);
+        assert_eq!(o.cancel, Some(4));
+        let f = open_link_spec(true, "file:///a.pdf");
+        assert_eq!(f.id.as_deref(), Some("NoSyncOpenLinksInAppForFileURL"));
+        assert!(f.text.starts_with(OPEN_FILE_TEXT));
+        assert_eq!(f.labels, vec!["Use Default App", "Open in Termurion", "Copy URL", "Open With...", "Cancel"]);
+    }
+
+    #[test]
+    fn open_link_text_shows_the_link() {
+        for file in [false, true] {
+            let url = "https://a.test/x?y=1";
+            let t = open_link_spec(file, url).text;
+            assert!(t.ends_with(&format!("\n\n{url}")), "{t}");
+        }
+        // Past 80 characters the middle goes: the start and the end stay.
+        let long = format!("https://a.test/start/{}/the-end", "x".repeat(200));
+        let t = open_link_spec(false, &long).text;
+        let shown = t.rsplit('\n').next().unwrap();
+        assert_eq!(shown.chars().count(), 80, "{shown}");
+        assert!(shown.starts_with("https://a.test/start/") && shown.ends_with("/the-end") && shown.contains('\u{2026}'), "{shown}");
+        // A long host is never cut: the part that says whose it is stays.
+        let host = format!("https://www.paypal.com.{}.evil.test/{}", "a".repeat(60), "p".repeat(90));
+        let t = open_link_spec(false, &host).text;
+        assert!(t.contains(".evil.test/"), "{t}");
+        // A non-ASCII host shows as punycode.
+        assert!(open_link_spec(false, "https://\u{430}pple.test/").text.contains("xn--"));
+    }
+
+    #[test]
+    fn copy_url_copies_and_opens_nothing() {
+        assert_eq!(link_answer(0, false), LinkAnswer::System);
+        assert_eq!(link_answer(1, false), LinkAnswer::Pane);
+        assert_eq!(link_answer(1, true), LinkAnswer::Nothing);
+        assert_eq!(link_answer(2, false), LinkAnswer::Copy);
+        assert_eq!(link_answer(2, true), LinkAnswer::Copy);
+        assert_eq!(link_answer(3, false), LinkAnswer::OpenWith);
+        assert_eq!(link_answer(4, false), LinkAnswer::Nothing);
+    }
+
+    #[test]
+    fn copy_url_and_open_with_are_never_remembered() {
+        for file in [false, true] {
+            let spec = open_link_spec(file, "https://a.test/");
+            let remembered: Vec<usize> = (0..5).filter(|i| spec.rememberable(*i)).collect();
+            assert_eq!(remembered, vec![0, 1]);
+        }
+    }
+
+    #[test]
+    fn open_link_remembered_answers_keep_no_url() {
+        let spec = open_link_spec(false, "https://a.test/?token=secret");
+        let mut catalog = crate::warnings::Catalog::default();
+        catalog.record(&spec, "Open in Termurion", None, 1.0);
+        let kept = catalog.to_value().to_string();
+        assert!(kept.contains(OPEN_WEB_TEXT) && !kept.contains("a.test") && !kept.contains("secret"), "{kept}");
     }
 
     #[test]

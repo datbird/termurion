@@ -377,7 +377,7 @@ impl Catalog {
         };
         let entry = Entry {
             id: id.to_string(),
-            title: spec.text.clone(),
+            title: crate::browser::catalog_text(id, &spec.text).to_string(),
             heading: (!spec.heading.is_empty()).then(|| spec.heading.clone()),
             label: label.to_string(),
             last: now,

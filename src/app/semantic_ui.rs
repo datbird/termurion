@@ -758,6 +758,8 @@ mod tests {
         "semantic::plan(",
         "guard_open(",
         "shell_open(",
+        // The chosen browser of "Open With...": any app caller is audited like shell_open itself.
+        "browsers::open_with",
         // The platform funnel: any app file calling it is audited like shell_open itself.
         "shell_open::open",
         // The platform reveal: selects a path in the file manager; any app caller is audited.
@@ -837,6 +839,11 @@ mod tests {
         ("app/workgroup_toolbar_ui.rs", "usage_report_answered", "opens the fixed issue form; the person's click on Report Bug, the query holds only the report Termurion built"),
         ("app/workgroup_toolbar_ui.rs", "run_usage", "runs `claude.exe` from the path or the item's own command line (the person's settings, never pane text), with no substitution"),
         ("app/browser_app.rs", "open_link", "takes a Run::Open from guard_open or a web_link; its callers (execute_with, open_selection_url, open_link_split) are checked"),
+        ("app/open_with_app.rs", "open_with_picked", "the person's pick in the Open With... list; the link is the one the ask showed, judged again by browser_list::open_picked"),
+        ("platform/browsers.rs", "open_with", "the platform sink itself; its one caller app/open_with_app.rs is checked through the browsers::open_with token"),
+        ("platform/linux/browsers.rs", "open_with", "starts the program of the .desktop entry the person picked, the judged link one argument, no shell"),
+        ("platform/macos/browsers.rs", "open_with", "`open -a` with the app the person picked and the judged link as arguments, no shell"),
+        ("platform/windows/browsers.rs", "open_with", "starts the registered .exe of the browser the person picked, the judged link one argument, no shell"),
         ("app/browser_app.rs", "open_link_answered", "the answer to the ask open_link raised for a link it had settled"),
         ("app/browser_app.rs", "upsell_answered", "the answer to the upsell open_link raised; opens the fixed plugin page or the link it settled"),
         ("app/browser_ctx_app.rs", "browser_ctx_picked", "Search with opens a URL built from the person's own selection through browser_page_open (nav_gate first); no other item opens anything"),
@@ -1068,7 +1075,7 @@ mod tests {
     /// `remote_text` and no listing, is reported; the same call in a GATED function is not.
     #[test]
     fn a_planted_ungated_opening_call_fails_the_gate() {
-        for call in ["self.open_link(text, Style::Tab, false, None)", "self.open_link_system(text, false)", "self.open_url_in_browser(text, Style::Tab, None)", "self.open_link_answered(text, Style::Tab, false, None, false, 0)", "self.upsell_answered(text, 1)", "self.execute_with(id, run, None, exec)", "self.browser_page_open(pane, text, PageOpen::Tab, el)", "crate::platform::shell_open::open(text)", "crate::platform::shell_open::open_with(text, false)", "crate::platform::proc::start_detached(text)", "crate::platform::proc::command_for_line(text)", "crate::platform::http::fetch_text(text, None)", "crate::platform::shell_open::reveal(text)", "crate::platform::shell_open::reveal_all(text)", "crate::platform::shell_open::open_scheme(text, false)", "crate::platform::shell_open::open_file(std::path::Path::new(text), false)", "imp::open_file(std::path::Path::new(text), false)", "crate::platform::pty::spawn_transport(&api, t, text, None, &[], 80, 24, n)"] {
+        for call in ["self.open_link(text, Style::Tab, false, None)", "self.open_link_system(text, false)", "self.open_url_in_browser(text, Style::Tab, None)", "self.open_link_answered(text, Style::Tab, false, None, false, 0)", "self.upsell_answered(text, 1)", "self.execute_with(id, run, None, exec)", "self.browser_page_open(pane, text, PageOpen::Tab, el)", "crate::platform::shell_open::open(text)", "crate::platform::browsers::open_with(b, text)", "crate::platform::shell_open::open_with(text, false)", "crate::platform::proc::start_detached(text)", "crate::platform::proc::command_for_line(text)", "crate::platform::http::fetch_text(text, None)", "crate::platform::shell_open::reveal(text)", "crate::platform::shell_open::reveal_all(text)", "crate::platform::shell_open::open_scheme(text, false)", "crate::platform::shell_open::open_file(std::path::Path::new(text), false)", "imp::open_file(std::path::Path::new(text), false)", "crate::platform::pty::spawn_transport(&api, t, text, None, &[], 80, 24, n)"] {
             let mut files = real_sources();
             files.push(("app/planted.rs".to_string(), format!("impl App {{\n    fn evil(&mut self, text: &str) {{\n        {call};\n    }}\n}}\n")));
             let (wrong, _) = gate_violations(&files);

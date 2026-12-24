@@ -7,21 +7,6 @@ Each item says what is wrong, what it should do, and where it was seen.
 
 ## Open
 
-11. **The "Open in Termurion?" question has no way to just copy the link.** It offers Use Default
-    Browser, Open in Termurion and Cancel. Add a "Copy URL" button that copies the link to the
-    clipboard and closes the question without opening anything. Copy URL is never remembered by
-    "Remember my choice". Applies to the web and the file-link forms (`browser::open_link_spec`),
-    on all 3 OSes. Seen 2026-12-15 on macOS with 1.1.19. Queued for the next release.
-    Why (owner, 2026-12-15): embedded links (OSC 8 / href) do not show their URL, so clicking is the
-    only way to reach it. Sometimes he does not want the default browser: he wants to paste it
-    somewhere, or open it in a different browser. Also show the link itself (shortened if long) in
-    the question's text, so he can see what he is about to open or copy.
-    Also add an "Open With..." button (owner approved 2026-12-15): it lists the browsers installed
-    on this machine (macOS: apps that handle https via Launch Services; Windows: registered
-    StartMenuInternet clients; Linux: .desktop files with x-scheme-handler/https) and opens the link
-    in the one he picks. Like Copy URL, it is never remembered by "Remember my choice". The link still
-    goes through the same `web_link` / `guard_open` checks before any browser gets it.
-
 12. **Ctrl+right-click does not open the context menu.** In iTerm2, holding Ctrl and right-clicking
     opens the terminal context menu, as a plain right-click does. In Termurion, Ctrl+right-click does
     nothing, and the menu opens only on Ctrl+LEFT-click, which iTerm2 does not do on a right-click
@@ -49,6 +34,8 @@ Each item says what is wrong, what it should do, and where it was seen.
 (none)
 
 ## Done
+
+11. **The "Open in Termurion?" question has no way to just copy the link.** Done 2026-12-23 (main): the question shows the link (cut in the middle past 80 characters, the host always whole) and has Copy URL and Open With... beside the other buttons, on all 3 OSes. Neither is remembered by "Remember my choice". Open With lists the installed browsers (macOS: Launch Services apps for https; Windows: StartMenuInternet clients; Linux: .desktop files with x-scheme-handler/https) and gives the chosen one only a link `web_link` passes unchanged. Needs a hand check on each OS with two browsers installed.
 
 8. **Termurion stays running with no window.** On the Windows test machine, tandem.exe (started from Explorer at
    17:00 on 2026-10-11) and its tandem-host.exe were still running at 22:10 with no window

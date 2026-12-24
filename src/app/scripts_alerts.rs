@@ -92,7 +92,8 @@ pub(super) fn on_close(then: &Then, fallback: usize) -> Answer {
         // Cancel: a closed window never runs an opened script or adds a preset (B6).
         Then::RunOpenedFile(_) | Then::AddDuplicateColorPreset(_) | Then::TriggerImportMarked(_) => Answer::Button(1),
         // Cancel: a closed window opens no link and downloads nothing.
-        Then::OpenLink { .. } | Then::BrowserUpsell { .. } => Answer::Button(2),
+        Then::OpenLink { .. } => Answer::Button(4),
+        Then::BrowserUpsell { .. } => Answer::Button(2),
         // Cancel (the third button): a closed window neither downloads nor opens a tab for a remote file.
         Then::SshViewOrDownload { .. } => Answer::Button(2),
         // Cancel: a closed window runs nothing and opens nothing a page's text named.
@@ -385,7 +386,8 @@ pub(super) enum Then {
     /// window cancels; another process raises it, so it is capped.
     TriggerImportMarked(Vec<toml::Table>),
     /// "Open in Termurion?" for a web link a person clicked (`WS:384-410`): Use Default Browser (0)
-    /// opens it with the system, Open in Termurion (1) in a browser pane, Cancel nothing. The person's
+    /// opens it with the system, Open in Termurion (1) in a browser pane, Copy URL (2), Open With...
+    /// (3), Cancel nothing. The person's
     /// own click, so it is not capped. `file` is the file wording; no route raises it today.
     OpenLink { url: String, style: crate::browser::Style, background: bool, pane: Option<crate::layout::PaneId>, file: bool },
     /// "WebView2 Runtime Required" (`GW:136-160`): Download (0) opens Microsoft's page, Use System

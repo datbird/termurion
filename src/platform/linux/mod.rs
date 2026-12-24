@@ -4,6 +4,7 @@ pub mod activation;
 pub mod app_entry;
 pub mod blur;
 pub mod browser;
+pub mod browsers;
 pub mod desktops;
 pub mod display_watch;
 pub mod hotkey;

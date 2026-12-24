@@ -5,6 +5,7 @@ pub mod app_events;
 pub mod approval_key;
 pub mod backdrop;
 pub mod browser;
+pub mod browsers;
 pub mod caption;
 pub mod chrome;
 pub mod cmd_help;
