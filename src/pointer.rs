@@ -156,7 +156,8 @@ pub fn emulates_right_click(button: u8, clicks: u8, m: Mods, reportable: bool, p
 }
 
 /// The binding for a click (PointerController actionForEvent:). While the app tracks the
-/// mouse, Alt (which keeps the click from the app) is not part of the lookup.
+/// mouse, Alt (which keeps the click from the app) is not part of the lookup. An unbound
+/// Ctrl+right click the app does not take opens the menu, as AppKit does for iTerm2.
 pub fn lookup(map: &toml::Table, button: u8, clicks: u8, m: Mods, reportable: bool, app_tracking: bool, p: &Prefs) -> Option<PointerBinding> {
     let (button, clicks, m) = if emulates_right_click(button, clicks, m, reportable, p) {
         (1, 1, Mods::default())
@@ -166,7 +167,8 @@ pub fn lookup(map: &toml::Table, button: u8, clicks: u8, m: Mods, reportable: bo
         }
         (button, clicks, Mods { alt: m.alt && !app_tracking, ..m })
     };
-    map.get(&key(button, clicks, m)).and_then(PointerBinding::from_value)
+    let ctrl_right = button == 1 && clicks == 1 && !reportable && m == (Mods { ctrl: true, ..Mods::default() });
+    map.get(&key(button, clicks, m)).and_then(PointerBinding::from_value).or_else(|| ctrl_right.then(|| PointerBinding::new("kContextMenuPointerAction", "")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +281,26 @@ mod tests {
         assert!(!emulates_right_click(0, 1, CTRL, true, &bypass));
         assert!(emulates_right_click(0, 1, CTRL, false, &bypass));
         assert_eq!(lookup(&defaults(), 0, 1, CTRL, false, false, &P).unwrap().action, "kContextMenuPointerAction");
+    }
+
+    /// iTerm2 has no Ctrl+right binding, so the click falls through to AppKit's context menu
+    /// unless a mouse-reporting app takes it (`PTYMouseHandler.m:1029-1045`).
+    #[test]
+    fn ctrl_right_click_opens_the_context_menu() {
+        let menu = |m: &toml::Table| lookup(m, 1, 1, CTRL, false, false, &P).map(|b| b.action);
+        assert_eq!(menu(&defaults()).as_deref(), Some("kContextMenuPointerAction"));
+        assert_eq!(on_down(1, 1, CTRL, false, false, &defaults(), &P), Down::Bound);
+        assert!(matches!(on_up(1, 1, CTRL, false, false, &defaults(), &P), Up::Perform(b) if b.action == "kContextMenuPointerAction"));
+        // It is the menu, not whatever a plain right click is bound to; its own binding wins.
+        let mut map = toml::Table::new();
+        map.insert("Button,1,1,,".into(), PointerBinding::new("kPasteFromClipboardPointerAction", "").to_value());
+        assert_eq!(menu(&map).as_deref(), Some("kContextMenuPointerAction"));
+        map.insert("Button,1,1,^,".into(), PointerBinding::new("kIgnoreAction", "").to_value());
+        assert_eq!(menu(&map).as_deref(), Some("kIgnoreAction"));
+        // An app tracking the mouse gets the click, Ctrl and all.
+        assert_eq!(lookup(&defaults(), 1, 1, CTRL, true, true, &P), None);
+        assert_eq!(on_down(1, 1, CTRL, true, true, &defaults(), &P), Down::Report);
+        assert_eq!(on_up(1, 1, CTRL, true, true, &defaults(), &P), Up::Report);
     }
 
     #[test]

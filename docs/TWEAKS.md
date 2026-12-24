@@ -7,15 +7,6 @@ Each item says what is wrong, what it should do, and where it was seen.
 
 ## Open
 
-12. **Ctrl+right-click does not open the context menu.** In iTerm2, holding Ctrl and right-clicking
-    opens the terminal context menu, as a plain right-click does. In Termurion, Ctrl+right-click does
-    nothing, and the menu opens only on Ctrl+LEFT-click, which iTerm2 does not do on a right-click
-    path. It should match iTerm2: Ctrl+right-click opens the same menu as a right-click. Check how
-    iTerm2's default pointer bindings treat modifiers on a right-click (`PointerPrefs` /
-    `PointerController`), and whether the Ctrl+left-click menu is a macOS secondary-click convention
-    that leaked into the other OSes or is our own binding. Fix it on all 3 OSes. Seen 2026-12-17
-    (owner report). Queued for the next release.
-
 13. **Lightning fires in the tmux pane you just left, not the one you moved to.** With plain tmux
     split into panes inside one Termurion pane, clicking into another tmux pane moves the cursor
     there at once, but the bolt draws about 100 ms later across the OLD pane: from its left edge,
@@ -34,6 +25,8 @@ Each item says what is wrong, what it should do, and where it was seen.
 (none)
 
 ## Done
+
+12. **Ctrl+right-click does not open the context menu.** Done 2026-12-24 (main): with no binding of its own and no app taking the click, Ctrl+right-click now resolves to Open Context Menu and runs as a plain right-click does (same release, and the clicked pane takes focus), on all 3 OSes. A mouse-reporting app (tmux with the mouse on) still gets Ctrl+right-click, as in iTerm2; Option/Alt or "Right click reported to apps" behave as before. Ctrl+left-click stays on all 3 OSes: it is iTerm2's own default (`PointerController eventEmulatesRightClick`, off only with "Ctrl-Click reported to apps"). Needs a hand check on each OS.
 
 11. **The "Open in Termurion?" question has no way to just copy the link.** Done 2026-12-23 (main): the question shows the link (cut in the middle past 80 characters, the host always whole) and has Copy URL and Open With... beside the other buttons, on all 3 OSes. Neither is remembered by "Remember my choice". Open With lists the installed browsers (macOS: Launch Services apps for https; Windows: StartMenuInternet clients; Linux: .desktop files with x-scheme-handler/https) and gives the chosen one only a link `web_link` passes unchanged. Needs a hand check on each OS with two browsers installed.
 
