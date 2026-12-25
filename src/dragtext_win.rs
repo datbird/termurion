@@ -1,45 +1,52 @@
-//! Dragging selected text out of Termurion: an OLE drag source offering CF_UNICODETEXT.
+//! Dragging out of Termurion: an OLE drag source offering text, files (CF_HDROP) or a program's
+//! typed data (OSC 72).
 //! `ole32.dll` is a load-time import of the `windows` crate (a KnownDLL), not a runtime load.
 
 use windows::core::{implement, Result, BOOL, HRESULT};
+use std::path::PathBuf;
+
+use crate::platform::drag::Payload;
+
 use windows::Win32::Foundation::{GlobalFree, DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, OLE_E_ADVISENOTSUPPORTED, S_OK};
 use windows::Win32::System::Com::{IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::{DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc;
 
-/// The one format offered.
-fn unicode_format() -> FORMATETC {
-    FORMATETC { cfFormat: CF_UNICODETEXT.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+fn format_of(cf: u16) -> FORMATETC {
+    FORMATETC { cfFormat: cf, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
 }
 
-/// Whether a request names CF_UNICODETEXT in global memory.
-fn wants_text(f: &FORMATETC) -> bool {
-    f.cfFormat == CF_UNICODETEXT.0 && f.dwAspect == DVASPECT_CONTENT.0 && f.tymed & TYMED_HGLOBAL.0 as u32 != 0
-}
-
+/// The formats offered, each as the bytes a target copies out of global memory.
 #[implement(IDataObject)]
-struct TextData {
-    /// UTF-16 with the terminating NUL.
-    units: Vec<u16>,
+struct Data {
+    formats: Vec<(u16, Vec<u8>)>,
 }
 
-impl IDataObject_Impl for TextData_Impl {
+impl Data {
+    /// The bytes a request names.
+    fn find(&self, f: &FORMATETC) -> Option<&[u8]> {
+        if f.dwAspect != DVASPECT_CONTENT.0 || f.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
+            return None;
+        }
+        self.formats.iter().find(|(cf, _)| *cf == f.cfFormat).map(|(_, b)| b.as_slice())
+    }
+}
+
+impl IDataObject_Impl for Data_Impl {
     fn GetData(&self, format: *const FORMATETC) -> Result<STGMEDIUM> {
         let f = unsafe { format.as_ref() }.ok_or(DV_E_FORMATETC)?;
-        if !wants_text(f) {
-            return Err(DV_E_FORMATETC.into());
-        }
-        let bytes = self.units.len() * 2;
+        let bytes = self.find(f).ok_or(DV_E_FORMATETC)?;
         unsafe {
-            let h = GlobalAlloc(GMEM_MOVEABLE, bytes)?;
-            let p = GlobalLock(h) as *mut u16;
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+            let p = GlobalLock(h) as *mut u8;
             if p.is_null() {
                 let _ = GlobalFree(Some(h));
                 return Err(E_OUTOFMEMORY.into());
             }
-            std::ptr::copy_nonoverlapping(self.units.as_ptr(), p, self.units.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
             let _ = GlobalUnlock(h);
             Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) })
         }
@@ -51,7 +58,7 @@ impl IDataObject_Impl for TextData_Impl {
 
     fn QueryGetData(&self, format: *const FORMATETC) -> HRESULT {
         match unsafe { format.as_ref() } {
-            Some(f) if wants_text(f) => S_OK,
+            Some(f) if self.find(f).is_some() => S_OK,
             _ => DV_E_FORMATETC,
         }
     }
@@ -72,7 +79,8 @@ impl IDataObject_Impl for TextData_Impl {
         if direction != 1 {
             return Err(E_NOTIMPL.into());
         }
-        unsafe { SHCreateStdEnumFmtEtc(&[unicode_format()]) }
+        let formats: Vec<FORMATETC> = self.formats.iter().map(|(cf, _)| format_of(*cf)).collect();
+        unsafe { SHCreateStdEnumFmtEtc(&formats) }
     }
 
     fn DAdvise(&self, _format: *const FORMATETC, _flags: u32, _sink: windows::core::Ref<'_, windows::Win32::System::Com::IAdviseSink>) -> Result<u32> {
@@ -88,10 +96,54 @@ impl IDataObject_Impl for TextData_Impl {
     }
 }
 
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_ne_bytes).collect()
+}
+
 /// A data object that serves `text` as CF_UNICODETEXT and nothing else.
 pub fn text_data_object(text: &str) -> IDataObject {
-    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    TextData { units }.into()
+    Data { formats: vec![(CF_UNICODETEXT.0, utf16_bytes(text))] }.into()
+}
+
+/// The `DROPFILES` block of CF_HDROP: a 20-byte header (the names' offset, a point, a flag, wide
+/// characters) and each path with its NUL, then one more.
+pub fn hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for field in [20u32, 0, 0, 0, 1] {
+        out.extend(field.to_le_bytes());
+    }
+    for p in paths {
+        // Targets take no verbatim prefix and no forward slashes.
+        let text = p.to_string_lossy().replace('/', "\\");
+        out.extend(utf16_bytes(text.strip_prefix("\\\\?\\").unwrap_or(&text)));
+    }
+    out.extend([0, 0]);
+    out
+}
+
+/// A data object for a program's offer: the files, or each type under its own registered format
+/// (`text/plain` also as Unicode text, `image/png` also as "PNG").
+pub fn payload_data_object(payload: &Payload) -> IDataObject {
+    let register = |name: &str| {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: a NUL-terminated name.
+        unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr())) as u16 }
+    };
+    let mut formats = Vec::new();
+    if !payload.files.is_empty() {
+        formats.push((CF_HDROP.0, hdrop_bytes(&payload.files)));
+    }
+    for (mime, data) in &payload.data {
+        if mime == "text/plain" || mime.starts_with("text/plain;") {
+            formats.push((CF_UNICODETEXT.0, utf16_bytes(&String::from_utf8_lossy(data))));
+        } else if !data.is_empty() {
+            if mime == "image/png" {
+                formats.push((register("PNG"), data.clone()));
+            }
+            formats.push((register(mime), data.clone()));
+        }
+    }
+    Data { formats }.into()
 }
 
 /// What the drag source tells OLE on each pointer step: Escape cancels, the left button
@@ -130,20 +182,34 @@ impl IDropSource_Impl for Source_Impl {
     }
 }
 
-/// Drags `text` out of the window; blocks in `DoDragDrop` until the drop ends on the UI
-/// thread (it runs a modal loop and swallows the release). True when a target took it.
-/// `OleInitialize` runs once per thread; a failure (the thread is already in another
-/// apartment) leaves the drag to the loop's own initialization.
-pub fn drag_text(text: &str) -> bool {
+/// Runs one OLE drag of `data`; blocks in `DoDragDrop` until the drop ends on the UI thread (it
+/// runs a modal loop and swallows the release). True when a target took it. `OleInitialize` runs
+/// once per thread; a failure (the thread is already in another apartment) leaves the drag to the
+/// loop's own initialization.
+fn run(data: &IDataObject, allowed: DROPEFFECT) -> bool {
     thread_local! {
         static OLE: bool = unsafe { OleInitialize(None) }.is_ok();
     }
     OLE.with(|_| ());
-    let data = text_data_object(text);
     let source: IDropSource = Source.into();
     let mut effect = DROPEFFECT_NONE;
-    let r = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+    let r = unsafe { DoDragDrop(data, &source, allowed, &mut effect) };
     r == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE
+}
+
+/// Drags `text` out of the window. True when a target took it.
+pub fn drag_text(text: &str) -> bool {
+    run(&text_data_object(text), DROPEFFECT_COPY)
+}
+
+/// Drags a program's offer out of the window. True when a target took it.
+pub fn drag_payload(payload: &Payload) -> bool {
+    let allowed = match payload.operations {
+        2 => DROPEFFECT_MOVE,
+        3 => DROPEFFECT_COPY | DROPEFFECT_MOVE,
+        _ => DROPEFFECT_COPY,
+    };
+    run(&payload_data_object(payload), allowed)
 }
 
 #[cfg(test)]
@@ -177,5 +243,23 @@ mod tests {
         assert_eq!(drag_step(true, true), Step::Cancel);
         assert_eq!(drag_step(false, false), Step::Drop);
         assert_eq!(drag_step(false, true), Step::Continue);
+    }
+
+    /// A dragged file list is what Explorer reads back with `DragQueryFileW`.
+    #[test]
+    fn a_payload_of_files_is_a_drop_list() {
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let payload = Payload { files: vec!["C:/t/a b.txt".into(), r"C:\t\c".into()], data: Vec::new(), operations: 1, image: None };
+        let data = payload_data_object(&payload);
+        unsafe {
+            assert_eq!(data.QueryGetData(&format(CF_UNICODETEXT.0)), DV_E_FORMATETC);
+            let mut medium = data.GetData(&format(CF_HDROP.0)).unwrap();
+            let drop = HDROP(medium.u.hGlobal.0);
+            assert_eq!(DragQueryFileW(drop, u32::MAX, None), 2);
+            let mut name = [0u16; 260];
+            let n = DragQueryFileW(drop, 0, Some(&mut name)) as usize;
+            assert_eq!(String::from_utf16_lossy(&name[..n]), r"C:\t\a b.txt");
+            ReleaseStgMedium(&mut medium);
+        }
     }
 }

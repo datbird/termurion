@@ -1,17 +1,25 @@
-//! The kitty drag-and-drop protocol (OSC 72), the local accept-drop direction (13o Task 9).
-//! A program registers for drops (`t=a`); the window reports a drag over the pane (`t=m`) and
-//! the drop (`t=M`); the program asks for the dropped data (`t=r`) and ends the drop with a
-//! request that names nothing. Pure: the app hands in cells, pixels and the dropped files.
+//! The kitty drag-and-drop protocol (OSC 72), the local tier.
+//! Drops: a program registers (`t=a`); the window reports a drag over the pane (`t=m`) and the drop
+//! (`t=M`); the program asks for the data (`t=r`), walks a dropped folder by handle (`t=r:Y=`) and
+//! ends the drop with a request that names nothing.
+//! Drags out: a program opts in (`t=o:x=1`); the window reports the person's drag gesture (`t=o`);
+//! the program declares the offer (`t=o:o=`), sends data (`t=p`) and starts it (`t=P:x=-1`); the
+//! outcome goes back as `t=e`.
+//! Pure but for `local_entry` and `payload_files`, which read the disk through `localfs`: the app
+//! hands in cells, pixels and the dropped files and runs the OS drag.
 //!
 //! Security (B7, P12): the program controls every byte it sends, and the replies reach its
 //! input exactly like a DA answer. So no reply echoes program text: keys are one ASCII letter,
 //! values and payloads keep only a short whitelist, error payloads are fixed words, data is
-//! base64. Chunks, the MIME list, the files of a drop, the bytes read and served and the life
-//! of a drop are all bounded.
+//! base64. Chunks, the MIME list, the files of a drop, the bytes read and served, the offered
+//! data and the life of a drop are all bounded.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use crate::localfs::{self, LocalPath};
+pub use crate::platform::drag::{DragImage, Event, Payload, StartError};
 
 pub const MIME_URI_LIST: &str = "text/uri-list";
 
@@ -32,6 +40,19 @@ const MAX_ECHO: usize = 64;
 const MAX_KEYS: usize = 32;
 /// Raw bytes per data chunk: their base64 is exactly 4,096 characters (`KittyDnDChunker`).
 const CHUNK_RAW: usize = 3072;
+/// Open folder handles of one drop, and the entries listed in one folder (iTerm2's 512 handles).
+const MAX_HANDLES: usize = 512;
+const MAX_DIR_ENTRIES: usize = 4096;
+/// What one offer may hold, decoded, and the drag images in it.
+const MAX_OFFER_BYTES: usize = 16 << 20;
+const MAX_OFFER_IMAGES: i64 = 16;
+/// An image's decoded pixels (iTerm2's cap).
+const MAX_IMAGE_PIXELS: u64 = 16 << 20;
+/// An offer's data message as base64 text, and its chunks.
+const MAX_OFFER_MESSAGE_BYTES: usize = MAX_OFFER_BYTES / 3 * 4 + 4;
+const MAX_OFFER_CHUNKS: usize = MAX_OFFER_MESSAGE_BYTES / 1024;
+/// The key of the protocol's machine id hash.
+const MACHINE_KEY: &[u8] = b"tty-dnd-protocol-machine-id";
 /// The operation the window offers a program: copy (a dropped file is copied, never moved).
 const OP_COPY: i64 = 1;
 
@@ -66,7 +87,7 @@ fn value_echo(value: &str) -> String {
 
 /// A plain-text payload as the program may see it: MIME lists and base64 only.
 fn payload_echo(payload: &str) -> String {
-    payload.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '=' | '.' | '_' | '-' | ' ')).collect()
+    payload.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '=' | '.' | '_' | '-' | ' ' | ':')).collect()
 }
 
 impl Message {
@@ -125,6 +146,8 @@ pub struct Reassembler {
     pending: Option<(BTreeMap<String, String>, String, bool, usize)>,
     draining: bool,
     overflow: bool,
+    /// The program opted in to drags out: its data messages (`t=p`, `t=e`) may be large.
+    large_data: bool,
 }
 
 impl Reassembler {
@@ -148,7 +171,9 @@ impl Reassembler {
             *saw = true;
         }
         *chunks += 1;
-        if text.len() > MAX_MESSAGE_BYTES || *chunks > MAX_CHUNKS {
+        let large = self.large_data && matches!(first.get("t").map(String::as_str), Some("p" | "e"));
+        let (max_bytes, max_chunks) = if large { (MAX_OFFER_MESSAGE_BYTES, MAX_OFFER_CHUNKS) } else { (MAX_MESSAGE_BYTES, MAX_CHUNKS) };
+        if text.len() > max_bytes || *chunks > max_chunks {
             self.overflow = true;
             if more {
                 self.draining = true;
@@ -190,23 +215,121 @@ struct Drop {
     arrived: Instant,
     /// The program asked for the URI list (a file entry may be asked for only after it).
     uri_listed: bool,
+    entry: fn(&Path, &Path) -> Result<Entry, &'static str>,
     /// Bytes served so far, against `MAX_DROP_BYTES`.
     served: usize,
+    handles: BTreeMap<u32, Handle>,
+    next_handle: u32,
+    /// The program dragged this onto itself: nothing of it is read.
+    refused: bool,
+}
+
+/// A listed folder: the dropped folder it is in, itself, and the names listed.
+struct Handle {
+    root: PathBuf,
+    dir: PathBuf,
+    names: Vec<String>,
 }
 
 enum File {
     /// A plain local file of this size (from metadata); read when a request asks.
     Local(PathBuf, usize),
+    /// A dropped folder; listed when a request asks.
+    Dir(PathBuf),
     TooBig,
     Missing,
 }
 
-/// How the window reaches a dropped file: its size (None when it is not a plain local file) and
-/// its bytes. Plain function pointers: nothing captured, so a drop can keep them.
+/// How the window reaches a dropped file: its size (None when it is not a plain local file), its
+/// bytes, and an entry of a dropped folder. Plain function pointers: nothing captured, so a drop can
+/// keep them.
 #[derive(Clone, Copy)]
 pub struct Backing {
     pub size: fn(&Path) -> Option<u64>,
     pub read: fn(&Path) -> Option<Vec<u8>>,
+    pub entry: fn(&Path, &Path) -> Result<Entry, &'static str>,
+}
+
+/// One entry inside a dropped folder, as the protocol answers it.
+#[derive(Debug)]
+pub enum Entry {
+    File(Vec<u8>),
+    /// A link's target text; it is never followed.
+    Link(String),
+    /// The names of the entries, sorted.
+    Dir(Vec<String>),
+}
+
+/// Reads `path`, `root` itself or something under it. Every folder between the two must be a real
+/// folder (no link, no junction), and a link at the end answers its own target text, so nothing
+/// outside the dropped folder is ever opened. The error is the protocol's word.
+pub fn local_entry(root: &Path, path: &Path) -> Result<Entry, &'static str> {
+    use std::io::Read;
+    let root_dir = LocalPath::judge(root).ok_or("ENOENT")?;
+    if !localfs::lstat(&root_dir).is_ok_and(|m| m.is_dir && !m.is_reparse) {
+        return Err("ENOENT");
+    }
+    let mut parts: Vec<_> = path.strip_prefix(root).map_err(|_| "EPERM")?.components().collect();
+    let Some(last) = parts.pop() else { return list(&root_dir) };
+    let mut dir = root_dir.clone();
+    for part in &parts {
+        let std::path::Component::Normal(name) = part else { return Err("EPERM") };
+        let entry = dir.unfollowed(name).ok_or("ENOENT")?;
+        if !localfs::lstat_entry(&entry).is_ok_and(|m| m.is_dir && !m.is_reparse) {
+            return Err("ENOENT");
+        }
+        dir = dir.child(name).ok_or("ENOENT")?;
+    }
+    // A folder swapped for a link after the walk above would lead outside: compare where it is now.
+    let now = localfs::canonicalize(&dir).zip(localfs::canonicalize(&root_dir));
+    if !now.is_some_and(|(d, r)| d.path() == parts.iter().fold(r.into_path_buf(), |p, c| p.join(c))) {
+        return Err("EPERM");
+    }
+    let std::path::Component::Normal(name) = last else { return Err("EPERM") };
+    let entry = dir.unfollowed(name).ok_or("ENOENT")?;
+    let meta = localfs::lstat_entry(&entry).map_err(|_| "ENOENT")?;
+    if meta.is_link {
+        let target = localfs::read_link_entry(&entry).map_err(|_| "EIO")?;
+        return Ok(Entry::Link(target.to_string_lossy().into_owned()));
+    }
+    if meta.is_reparse {
+        return Err("EINVAL");
+    }
+    if meta.is_dir {
+        return list(&dir.child(name).ok_or("ENOENT")?);
+    }
+    if !meta.is_file {
+        return Err("EINVAL");
+    }
+    let file = localfs::open_unfollowed(&entry, |o| {
+        o.read(true);
+    })
+    .map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "EPERM" } else { "ENOENT" })?;
+    if !localfs::file_stat(&file).is_ok_and(|m| m.is_file) {
+        return Err("EINVAL");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| "EIO")?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err("EFBIG");
+    }
+    Ok(Entry::File(bytes))
+}
+
+/// The files, folders and links of a judged folder by name (devices, pipes, sockets and other
+/// reparse points are left out, as is a name that is not Unicode: it could not be asked for).
+fn list(dir: &LocalPath) -> Result<Entry, &'static str> {
+    let entries = localfs::entries_upto(dir, MAX_DIR_ENTRIES + 1).map_err(|_| "EPERM")?;
+    if entries.len() > MAX_DIR_ENTRIES {
+        return Err("EFBIG");
+    }
+    let mut names: Vec<String> = entries
+        .into_iter()
+        .filter(|e| e.stat.is_link || (!e.stat.is_reparse && (e.stat.is_dir || e.stat.is_file)))
+        .filter_map(|e| e.name.into_string().ok())
+        .collect();
+    names.sort();
+    Ok(Entry::Dir(names))
 }
 
 /// What a program has registered for, and the drop it may read.
@@ -224,17 +347,125 @@ pub struct Controller {
     /// reads them from each move and bounces the drop without them (iTerm2 8cdafc0e9). Set at
     /// entry even before the program registers; empty once the drag ends.
     hover_mimes: Vec<String>,
+    /// The program opted in to drags out (`t=o:x=1`).
+    offering: bool,
+    /// The program's machine id, when it named one.
+    peer: Option<String>,
+    /// The person's drag gesture was reported and the button is still down.
+    gesture_live: bool,
+    offer: Option<Offer>,
 }
 
-/// What a program registered for (`t=a`): saved with the session so a program still running
-/// when Termurion restarts keeps accepting drags, since it registers once at startup.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// An offer being assembled, then running.
+#[derive(Default)]
+struct Offer {
+    mimes: Vec<String>,
+    operations: u8,
+    data: BTreeMap<usize, Vec<u8>>,
+    images: BTreeMap<i64, DragImage>,
+    /// The data asked for with `t=e:x=5`: its index and the base64 so far.
+    pulling: Option<(usize, String)>,
+    /// `t=P` came and everything is here.
+    ready: bool,
+    /// The OS drag is running.
+    live: bool,
+}
+
+impl Offer {
+    fn held(&self) -> usize {
+        self.data.values().map(Vec::len).sum::<usize>() + self.images.values().map(|i| i.data.len()).sum::<usize>()
+    }
+}
+
+/// The OS drag a program's offer runs on; the platform's, or a test's.
+pub trait DragSource {
+    fn start(&mut self, payload: Payload) -> Result<(), StartError>;
+    fn poll(&mut self) -> Vec<Event>;
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    const PADDING_OPTIONAL: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    PADDING_OPTIONAL.decode(text).ok()
+}
+
+/// A machine id is `version:value` with a numeric version; a MIME type never has this shape.
+fn is_machine_id(token: &str) -> bool {
+    token.split_once(':').is_some_and(|(v, _)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The MIME list and machine id of a registration, None past iTerm2's bounds.
+fn tokens(payload: Option<&str>) -> Option<(Vec<String>, Option<String>)> {
+    let text = payload.unwrap_or("");
+    if text.len() > MAX_MIME_LIST_BYTES || text.split_whitespace().count() > MAX_MIME_TYPES {
+        return None;
+    }
+    let (ids, mimes): (Vec<&str>, Vec<&str>) = text.split_whitespace().partition(|t| is_machine_id(t));
+    Some((mimes.iter().map(|m| m.to_string()).collect(), ids.first().map(|i| i.to_ascii_lowercase())))
+}
+
+/// This machine's protocol id, as kitty makes it; None when the system names no identity.
+pub fn our_machine_id() -> Option<&'static str> {
+    static OURS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    OURS.get_or_init(|| crate::platform::sysinfo::hardware_identity().map(|id| format!("1:{}", crate::host_identity::hmac_sha256_hex(MACHINE_KEY, id.as_bytes())))).as_deref()
+}
+
+/// The path of a `file:` URL on this machine; None for another scheme or another host.
+fn uri_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut raw = path.bytes();
+    while let Some(b) = raw.next() {
+        if b == b'%' {
+            let hex = [raw.next()?, raw.next()?];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+        } else {
+            bytes.push(b);
+        }
+    }
+    let mut text = String::from_utf8(bytes).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    // `/C:/x` is a drive path.
+    let b = text.as_bytes();
+    if b.len() > 2 && b[2] == b':' && b[1].is_ascii_alphabetic() {
+        text.remove(0);
+    }
+    Some(PathBuf::from(text))
+}
+
+/// The files a uri-list offers: local, existing, plain files and folders (no links, devices or
+/// network paths). None when it names no `file:` URL at all.
+fn payload_files(list: &[u8]) -> Option<Vec<PathBuf>> {
+    let text = String::from_utf8_lossy(list);
+    let mut uris = text.split(['\r', '\n']).map(str::trim).filter(|l| l.starts_with("file:")).take(MAX_DROP_FILES).peekable();
+    uris.peek()?;
+    Some(
+        uris.filter_map(uri_path)
+            .filter(|p| p.is_absolute())
+            .filter(|p| LocalPath::judge(p).and_then(|l| localfs::lstat(&l).ok()).is_some_and(|m| !m.is_reparse && (m.is_file || m.is_dir)))
+            .collect(),
+    )
+}
+
+/// What a program registered for (`t=a`, `t=o:x=1`): saved with the session so a program still
+/// running when Termurion restarts keeps working, since it registers once at startup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Registration {
     pub id: Option<u32>,
+    pub accepting: bool,
+    pub offering: bool,
+    pub peer: Option<String>,
 }
 
 /// A URL for a dropped path: `file:///C:/a%20b.txt`, `file://host/share/n.txt`.
-fn file_uri(path: &Path) -> String {
+pub(crate) fn file_uri(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text.strip_prefix("//?/").unwrap_or(&text);
     let (host, rest) = match text.strip_prefix("//") {
@@ -298,7 +529,13 @@ impl Controller {
             "a" => out.extend(self.register(&m)),
             "A" => self.unregister(),
             "r" => out.extend(self.request(&m, now)),
-            // Offers, drags out, acceptance replies and the rest are not built.
+            "o" => out.extend(self.declare(&m)),
+            "p" => out.extend(self.pre_send(&m)),
+            "P" => out.extend(self.start_request(&m)),
+            "e" => out.extend(self.data_from_program(&m)),
+            "E" => out.extend(self.error_from_program(&m)),
+            // The acceptance replies (`t=m:o=`) have nothing to steer (the window cannot set the
+            // OS drop effect), and the SSH tier (`t=k`) is not built.
             _ => {}
         }
         out
@@ -309,9 +546,11 @@ impl Controller {
             self.unregister();
             return Vec::new();
         }
-        let text = m.payload.as_deref().unwrap_or("");
-        if text.len() > MAX_MIME_LIST_BYTES || text.split_whitespace().count() > MAX_MIME_TYPES {
+        let Some((_, peer)) = tokens(m.payload.as_deref()) else {
             return vec![self.send(msg(&[("t", "E".into())], Some("EFBIG".into())))];
+        };
+        if peer.is_some() {
+            self.peer = peer;
         }
         if let Some(i) = m.uint32("i") {
             self.id = Some(i);
@@ -333,12 +572,15 @@ impl Controller {
 
     /// The registration to save, or None when the program registered for nothing.
     pub fn registration(&self) -> Option<Registration> {
-        self.accepting.then_some(Registration { id: self.id })
+        (self.accepting || self.offering).then(|| Registration { id: self.id, accepting: self.accepting, offering: self.offering, peer: self.peer.clone() })
     }
 
     /// Takes back a saved registration. Per-drag state stays empty: no drag survives a restart.
     pub fn restore_registration(&mut self, r: Registration) {
-        self.accepting = true;
+        self.accepting = r.accepting;
+        self.offering = r.offering;
+        self.reassembler.large_data = r.offering;
+        self.peer = r.peer;
         self.id = r.id;
     }
 
@@ -439,10 +681,10 @@ impl Controller {
         let data = files
             .iter()
             .map(|f| {
-                // A folder (its path ends with a separator) has no bytes to read.
+                // A folder's path ends with a separator: it is listed, not read.
                 let text = f.to_string_lossy();
                 if text.ends_with('\\') || text.ends_with('/') {
-                    return File::Missing;
+                    return File::Dir(f.components().collect());
                 }
                 match (backing.size)(f).map(|n| usize::try_from(n).unwrap_or(usize::MAX)) {
                     None => File::Missing,
@@ -456,7 +698,7 @@ impl Controller {
             .collect();
         // Joined with CR LF and nothing after the last (`KC:734`).
         let list = uris.join("\r\n");
-        self.drop = Some(Drop { uris: list.into_bytes(), files: data, read: backing.read, arrived: now, uri_listed: false, served: 0 });
+        self.drop = Some(Drop { uris: list.into_bytes(), files: data, read: backing.read, entry: backing.entry, arrived: now, uri_listed: false, served: 0, handles: BTreeMap::new(), next_handle: 2, refused: false });
         self.last_move = None;
         vec![self.position("M", cell, px, Some(&[MIME_URI_LIST.to_string()]))]
     }
@@ -480,13 +722,17 @@ impl Controller {
         // client can match the answer without ever echoing non-numeric request text.
         let addressing: Vec<(&str, String)> = ["x", "y", "Y"].iter().filter_map(|k| m.echoable_int(k).map(|v| (*k, v))).collect();
         self.expire(now);
-        if has("Y") {
-            return vec![self.error(&addressing, "EINVAL")];
-        }
-        let Some(drop) = &mut self.drop else {
-            // No drop to read from (`KC:515-519`).
+        // No drop to read from (`KC:515-519`).
+        let Some(drop) = &self.drop else {
             return vec![self.error(&addressing, "EINVAL")];
         };
+        if drop.refused {
+            return vec![self.error(&addressing, "EPERM")];
+        }
+        if has("Y") {
+            return self.handle_request(m, &addressing);
+        }
+        let drop = self.drop.as_mut().expect("checked above");
         let Some(x) = m.int("x") else {
             return vec![self.error(&addressing, "EINVAL")];
         };
@@ -505,6 +751,10 @@ impl Controller {
             };
             match &drop.files[index] {
                 File::Local(path, size) => Some((path.clone(), *size)),
+                File::Dir(path) => {
+                    let path = path.clone();
+                    return self.entry_reply(&addressing, &path, &path);
+                }
                 File::TooBig => return vec![self.error(&addressing, "EFBIG")],
                 File::Missing => return vec![self.error(&addressing, "ENOENT")],
             }
@@ -529,7 +779,326 @@ impl Controller {
         let drop = self.drop.as_mut().expect("checked above");
         drop.served += bytes.as_ref().map_or(len, Vec::len);
         let drop = self.drop.as_ref().expect("checked above");
+        // A program on another machine cannot open these paths: it is told to ask for the bytes.
+        let mut addressing = addressing;
+        if pick.is_none() && self.peer_is_remote() {
+            addressing.push(("X", "1".into()));
+        }
         self.data_reply(&addressing, bytes.as_deref().unwrap_or(&drop.uris))
+    }
+
+    fn peer_is_remote(&self) -> bool {
+        self.peer.as_deref().is_some_and(|p| our_machine_id() != Some(p))
+    }
+
+    /// `t=r:Y=handle`: entry `x` (from 1) of a listed folder; with no `x` the handle is freed.
+    fn handle_request(&mut self, m: &Message, addressing: &[(&str, String)]) -> Vec<String> {
+        let Some(drop) = &mut self.drop else { return Vec::new() };
+        let Some(handle) = m.uint32("Y").filter(|h| drop.handles.contains_key(h)) else {
+            return vec![self.error(addressing, "EINVAL")];
+        };
+        if !m.metadata.contains_key("x") {
+            drop.handles.remove(&handle);
+            return Vec::new();
+        }
+        let Some(x) = m.int("x") else {
+            return vec![self.error(addressing, "EINVAL")];
+        };
+        let listed = &drop.handles[&handle];
+        let Some(name) = usize::try_from(x).ok().and_then(|x| x.checked_sub(1)).and_then(|x| listed.names.get(x)) else {
+            return vec![self.error(addressing, "ENOENT")];
+        };
+        let (root, path) = (listed.root.clone(), listed.dir.join(name));
+        self.entry_reply(addressing, &root, &path)
+    }
+
+    /// An entry of a dropped folder: a file's bytes, a link's target (`X=1`), or a folder's names
+    /// (NUL between them) with a new handle (`X=handle`).
+    fn entry_reply(&mut self, addressing: &[(&str, String)], root: &Path, path: &Path) -> Vec<String> {
+        let Some(drop) = &mut self.drop else { return Vec::new() };
+        let mut addressing = addressing.to_vec();
+        let data = match (drop.entry)(root, path) {
+            Err(code) => return vec![self.error(&addressing, code)],
+            Ok(Entry::File(bytes)) => bytes,
+            Ok(Entry::Link(target)) => {
+                addressing.push(("X", "1".into()));
+                target.into_bytes()
+            }
+            Ok(Entry::Dir(names)) => {
+                if drop.handles.len() >= MAX_HANDLES {
+                    return vec![self.error(&addressing, "ENOMEM")];
+                }
+                let handle = drop.next_handle;
+                drop.next_handle = drop.next_handle.saturating_add(1);
+                let joined = names.join("\0").into_bytes();
+                drop.handles.insert(handle, Handle { root: root.to_path_buf(), dir: path.to_path_buf(), names });
+                addressing.push(("X", handle.to_string()));
+                joined
+            }
+        };
+        if drop.served + data.len() > MAX_DROP_BYTES {
+            return vec![self.error(&addressing, "EFBIG")];
+        }
+        drop.served += data.len();
+        self.data_reply(&addressing, &data)
+    }
+
+    /// The drop came from this program's own drag: it may not read files through it.
+    pub fn refuse_reads(&mut self) {
+        if let Some(drop) = &mut self.drop {
+            drop.refused = true;
+        }
+    }
+
+    pub fn offering(&self) -> bool {
+        self.offering
+    }
+
+    /// `t=P` came and the offer is complete.
+    pub fn drag_ready(&self) -> bool {
+        self.offer.as_ref().is_some_and(|o| o.ready)
+    }
+
+    fn client_error(&self, code: &str) -> String {
+        self.send(msg(&[("t", "E".into())], Some(code.into())))
+    }
+
+    /// Ends the offer with an error.
+    fn reject(&mut self, code: &str) -> Vec<String> {
+        // A running drag cannot be taken back: its end is still to be reported.
+        if !self.offer.as_ref().is_some_and(|o| o.live) {
+            self.offer = None;
+        }
+        vec![self.client_error(code)]
+    }
+
+    /// The person began a drag on the pane: a program that opted in is told where.
+    pub fn gesture(&mut self, cell: (i64, i64), px: (i64, i64)) -> Vec<String> {
+        if !self.offering || self.offer.as_ref().is_some_and(|o| o.live) {
+            return Vec::new();
+        }
+        self.gesture_live = true;
+        self.offer = None;
+        let pairs = [("t", "o".to_string()), ("x", cell.0.to_string()), ("y", cell.1.to_string()), ("X", px.0.to_string()), ("Y", px.1.to_string())];
+        vec![self.send(msg(&pairs, None))]
+    }
+
+    /// The button came up with no OS drag: a later `t=P` starts nothing.
+    pub fn gesture_ended(&mut self) {
+        self.gesture_live = false;
+    }
+
+    /// `t=o`: opting in or out (`x=1`, `x=2`), else the declaration of an offer.
+    fn declare(&mut self, m: &Message) -> Vec<String> {
+        if let Some(i) = m.uint32("i") {
+            self.id = Some(i);
+        }
+        match m.int("x") {
+            Some(1) => {
+                let Some((_, peer)) = tokens(m.payload.as_deref()) else { return vec![self.client_error("EFBIG")] };
+                self.offering = true;
+                self.reassembler.large_data = true;
+                if peer.is_some() {
+                    self.peer = peer;
+                }
+            }
+            Some(2) => {
+                self.offering = false;
+                self.reassembler.large_data = false;
+                self.gesture_live = false;
+                if !self.offer.as_ref().is_some_and(|o| o.live) {
+                    self.offer = None;
+                }
+            }
+            _ => {
+                if !m.metadata.contains_key("o") || !self.offering || self.offer.as_ref().is_some_and(|o| o.live) {
+                    return Vec::new();
+                }
+                if !self.gesture_live {
+                    return vec![self.client_error("EPERM:drag gesture ended")];
+                }
+                let Some((mimes, _)) = tokens(m.payload.as_deref()) else { return self.reject("EFBIG") };
+                let operations = m.int("o").and_then(|o| u8::try_from(o).ok()).unwrap_or(1) & 3;
+                self.offer = Some(Offer { mimes, operations, ..Offer::default() });
+            }
+        }
+        Vec::new()
+    }
+
+    /// `t=p`: data for the offered type `x`, or (negative `x`) a drag image.
+    fn pre_send(&mut self, m: &Message) -> Vec<String> {
+        let Some(offer) = self.offer.as_mut().filter(|o| !o.live && !o.ready && !o.mimes.is_empty()) else { return Vec::new() };
+        // kitty leaves a key of 0 out.
+        let index = match m.int("x") {
+            Some(x) => x,
+            None if !m.metadata.contains_key("x") => 0,
+            None => return Vec::new(),
+        };
+        // The end marker after the data has no payload.
+        let Some(payload) = m.payload.as_deref() else { return Vec::new() };
+        let Some(data) = base64_decode(payload) else { return self.reject("EINVAL") };
+        if index < 0 {
+            if index < -MAX_OFFER_IMAGES || offer.held() - offer.images.get(&index).map_or(0, |i| i.data.len()) + data.len() > MAX_OFFER_BYTES {
+                return self.reject("EFBIG");
+            }
+            let size = |k: &str| m.int(k).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+            offer.images.insert(index, DragImage { format: size("y"), width: size("X"), height: size("Y"), data });
+        } else if let Some(index) = usize::try_from(index).ok().filter(|i| *i < offer.mimes.len()) {
+            if offer.held() - offer.data.get(&index).map_or(0, Vec::len) + data.len() > MAX_OFFER_BYTES {
+                return self.reject("EFBIG");
+            }
+            offer.data.insert(index, data);
+        }
+        Vec::new()
+    }
+
+    /// The error an offered image earns (raw pixels must fill their size; a huge one is refused).
+    fn image_error(image: &DragImage) -> Option<&'static str> {
+        let pixels = u64::from(image.width) * u64::from(image.height);
+        match image.format {
+            24 | 32 => {
+                if pixels == 0 {
+                    Some("EINVAL")
+                } else if pixels > MAX_IMAGE_PIXELS {
+                    Some("EFBIG")
+                } else {
+                    (image.data.len() as u64 != pixels * u64::from(image.format / 8)).then_some("EINVAL")
+                }
+            }
+            // A PNG's size is in its header: a small file may declare a huge picture.
+            100 => image::ImageReader::with_format(std::io::Cursor::new(&image.data), image::ImageFormat::Png)
+                .into_dimensions()
+                .ok()
+                .filter(|(w, h)| u64::from(*w) * u64::from(*h) > MAX_IMAGE_PIXELS)
+                .map(|_| "EFBIG"),
+            _ => None,
+        }
+    }
+
+    /// `t=P:x=-1`: start the drag, asking first for what was not sent.
+    fn start_request(&mut self, m: &Message) -> Vec<String> {
+        // Other values of x change the drag image, which is not built.
+        if !self.offering || m.int("x") != Some(-1) {
+            return Vec::new();
+        }
+        if self.offer.as_ref().is_some_and(|o| o.live || o.ready || o.pulling.is_some()) {
+            return Vec::new();
+        }
+        if !self.gesture_live {
+            return self.reject("EPERM:drag gesture ended");
+        }
+        let Some(offer) = self.offer.as_ref() else { return Vec::new() };
+        if let Some(code) = offer.images.values().find_map(Self::image_error) {
+            return self.reject(code);
+        }
+        self.pull_next()
+    }
+
+    /// Asks for the first type with no data, or marks the offer ready.
+    fn pull_next(&mut self) -> Vec<String> {
+        let Some(offer) = self.offer.as_mut() else { return Vec::new() };
+        match (0..offer.mimes.len()).find(|i| !offer.data.contains_key(i)) {
+            Some(index) => {
+                offer.pulling = Some((index, String::new()));
+                vec![self.send(msg(&[("t", "e".into()), ("x", "5".into()), ("y", index.to_string())], None))]
+            }
+            None => {
+                offer.pulling = None;
+                offer.ready = true;
+                Vec::new()
+            }
+        }
+    }
+
+    /// `t=e`: the data asked for, ended by a message with none.
+    fn data_from_program(&mut self, m: &Message) -> Vec<String> {
+        let index = match m.int("y") {
+            Some(y) => usize::try_from(y).ok(),
+            None => (!m.metadata.contains_key("y")).then_some(0),
+        };
+        let Some(offer) = self.offer.as_mut().filter(|o| !o.live) else { return Vec::new() };
+        let held = offer.held();
+        let Some((_, text)) = offer.pulling.as_mut().filter(|(i, _)| Some(*i) == index) else {
+            return self.reject("EINVAL:unexpected t=e");
+        };
+        if let Some(part) = m.payload.as_deref().filter(|p| !p.is_empty()) {
+            text.push_str(part);
+            if held + text.len() / 4 * 3 > MAX_OFFER_BYTES {
+                return self.reject("EFBIG");
+            }
+            return Vec::new();
+        }
+        let Some(data) = base64_decode(text) else { return self.reject("EINVAL") };
+        offer.data.insert(index.expect("matched above"), data);
+        offer.pulling = None;
+        self.pull_next()
+    }
+
+    /// `t=E` from the program: `y=-1` cancels; else it cannot give the data.
+    fn error_from_program(&mut self, m: &Message) -> Vec<String> {
+        let Some(offer) = self.offer.as_ref().filter(|o| !o.live) else { return Vec::new() };
+        if m.int("y") == Some(-1) || offer.pulling.is_some() {
+            self.offer = None;
+            return Vec::new();
+        }
+        self.reject("EINVAL:unexpected t=E")
+    }
+
+    /// The drag to start, once: what it carries, or the reply that refuses it. `remote` is a pane
+    /// whose text a remote host writes: its files are not this machine's to drag.
+    pub fn take_drag(&mut self, remote: bool) -> Option<Result<Payload, String>> {
+        let peer_remote = self.peer_is_remote();
+        let offer = self.offer.as_mut().filter(|o| o.ready)?;
+        offer.ready = false;
+        let mut out = Payload { files: Vec::new(), data: Vec::new(), operations: offer.operations, image: offer.images.last_key_value().map(|(_, i)| i.clone()) };
+        let uris = offer.mimes.iter().position(|m| m == MIME_URI_LIST).and_then(|i| offer.data.get(&i));
+        if uris.is_some() && (remote || peer_remote) {
+            return Some(Err(self.reject("EPERM:remote files cannot be dragged out yet").remove(0)));
+        }
+        match uris.and_then(|list| payload_files(list)) {
+            // A drag of files carries only files: strict targets refuse a mix.
+            Some(files) if !files.is_empty() => out.files = files,
+            Some(_) => return Some(Err(self.reject("EPERM:no usable files").remove(0))),
+            None => out.data = offer.mimes.iter().enumerate().filter(|(_, m)| *m != MIME_URI_LIST).filter_map(|(i, m)| Some((m.clone(), offer.data.get(&i)?.clone()))).collect(),
+        }
+        if out.files.is_empty() && out.data.is_empty() {
+            return Some(Err(self.reject("EIO:could not start drag").remove(0)));
+        }
+        offer.live = true;
+        Some(Ok(out))
+    }
+
+    /// How the OS drag started.
+    pub fn drag_started(&mut self, result: Result<(), StartError>) -> Vec<String> {
+        if !self.offer.as_ref().is_some_and(|o| o.live) {
+            return Vec::new();
+        }
+        match result {
+            Ok(()) => vec![self.client_error("OK")],
+            Err(e) => {
+                self.offer = None;
+                self.gesture_live = false;
+                let code = if e == StartError::GestureGone { "EPERM:drag gesture ended" } else { "EIO:could not start drag" };
+                vec![self.client_error(code)]
+            }
+        }
+    }
+
+    /// The running drag's outcome. Nothing is said once the program's state is gone (it ended, and
+    /// the shell must not be typed to).
+    pub fn drag_event(&mut self, event: Event) -> Vec<String> {
+        if !self.offer.as_ref().is_some_and(|o| o.live) {
+            return Vec::new();
+        }
+        let pairs = match event {
+            Event::Dropped => vec![("t", "e".to_string()), ("x", "3".into())],
+            Event::Finished { canceled } => {
+                self.offer = None;
+                self.gesture_live = false;
+                vec![("t", "e".to_string()), ("x", "4".into()), ("y", u8::from(canceled).to_string())]
+            }
+        };
+        vec![self.send(msg(&pairs, None))]
     }
 
     /// `t=r` messages for `data`: base64 in `m=1` chunks of 4,096 characters, then `m=0`.
@@ -553,6 +1122,10 @@ impl Controller {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    fn b64(data: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
 
     fn files(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
@@ -578,7 +1151,7 @@ mod tests {
     }
 
     fn dropped(c: &mut Controller, list: &[&str]) -> Vec<String> {
-        c.drop((3, 1), (30, 18), files(list), Backing { size: |_| Some(16), read: |p| Some(format!("data of {}", p.display()).into_bytes()) })
+        c.drop((3, 1), (30, 18), files(list), Backing { entry: local_entry, size: |_| Some(16), read: |p| Some(format!("data of {}", p.display()).into_bytes()) })
     }
 
     #[test]
@@ -663,16 +1236,19 @@ mod tests {
         let mut c = Controller::default();
         assert_eq!(c.registration(), None, "nothing registered, nothing saved");
         c.inbound("t=a:i=7;text/uri-list");
+        c.inbound("t=o:x=1;1:00ff");
         let saved = c.registration().expect("registered");
+        assert!(saved.offering && saved.peer.as_deref() == Some("1:00ff"));
         assert_eq!(saved.id, Some(7));
         let mut restored = Controller::default();
-        restored.restore_registration(saved);
+        restored.restore_registration(saved.clone());
+        assert!(restored.offering());
         assert!(restored.accepting());
         let entered = restored.drag_entered((1, 1), (5, 5), &uri);
         assert_eq!(entered, vec!["\x1b]72;t=m:X=5:Y=5:i=7:o=1:x=1:y=1;text/uri-list\x1b\\".to_string()], "routed with its id");
         // Saved in the session's arrangement and read back; a missing key is no registration.
         let mut table = toml::Table::new();
-        crate::restore_state::save_dnd(&mut table, Some(saved));
+        crate::restore_state::save_dnd(&mut table, Some(saved.clone()));
         let back = crate::restore_state::load_dnd(&toml::Value::Table(table.clone()));
         assert_eq!(back, Some(saved));
         crate::restore_state::save_dnd(&mut table, None);
@@ -681,6 +1257,7 @@ mod tests {
         let ar = include_str!("app/arrange_ui.rs");
         assert!(ar.contains("reattached && let Some(r) = crate::restore_state::load_dnd(&session)"));
         c.inbound("t=A");
+        c.inbound("t=o:x=2");
         assert_eq!(c.registration(), None, "unregistered: nothing to save");
     }
 
@@ -741,7 +1318,7 @@ mod tests {
         assert_eq!(c.inbound("t=r:x=1"), vec!["\x1b]72;t=R:x=1;EINVAL\x1b\\".to_string()]);
         // Data over several chunks decodes whole: 10 000 bytes in 3 072-byte pieces.
         let mut c = registered();
-        c.drop((0, 0), (0, 0), files(&["C:\\big.bin"]), Backing { size: |_| Some(10_000), read: |_| Some(vec![7u8; 10_000]) });
+        c.drop((0, 0), (0, 0), files(&["C:\\big.bin"]), Backing { entry: local_entry, size: |_| Some(10_000), read: |_| Some(vec![7u8; 10_000]) });
         c.inbound("t=r:x=1");
         let big = c.inbound("t=r:x=1:y=1");
         assert_eq!(big.len(), 4 + 1, "four m=1 chunks and the m=0 end");
@@ -842,26 +1419,26 @@ mod tests {
         // A drop carries at most 256 files, and the files are the only thing a request reads.
         let mut c = registered();
         let many: Vec<PathBuf> = (0..300).map(|i| PathBuf::from(format!("C:\\f{i}.txt"))).collect();
-        c.drop((0, 0), (0, 0), many, Backing { size: |_| Some(1), read: |_| Some(vec![1]) });
+        c.drop((0, 0), (0, 0), many, Backing { entry: local_entry, size: |_| Some(1), read: |_| Some(vec![1]) });
         let list = String::from_utf8(data_of(&c.inbound("t=r:x=1"))).unwrap();
         assert_eq!(list.matches("\r\n").count(), 255, "256 URIs, 255 separators");
         assert_eq!(c.inbound("t=r:x=1:y=257"), vec!["\x1b]72;t=R:x=1:y=257;ENOENT\x1b\\".to_string()]);
 
         // A file past 16 MiB answers EFBIG, and is never read.
         let mut c = registered();
-        c.drop((0, 0), (0, 0), files(&["C:\\big.bin", "C:\\ok.bin"]), Backing { size: |p| Some(if p.to_string_lossy().ends_with("big.bin") { (16 << 20) + 1 } else { 5 }), read: |p| Some(vec![0u8; if p.to_string_lossy().ends_with("ok.bin") { 5 } else { panic!("an oversized file is never read") }]) });
+        c.drop((0, 0), (0, 0), files(&["C:\\big.bin", "C:\\ok.bin"]), Backing { entry: local_entry, size: |p| Some(if p.to_string_lossy().ends_with("big.bin") { (16 << 20) + 1 } else { 5 }), read: |p| Some(vec![0u8; if p.to_string_lossy().ends_with("ok.bin") { 5 } else { panic!("an oversized file is never read") }]) });
         c.inbound("t=r:x=1");
         assert_eq!(c.inbound("t=r:x=1:y=1"), vec!["\x1b]72;t=R:x=1:y=1;EFBIG\x1b\\".to_string()]);
         assert_eq!(data_of(&c.inbound("t=r:x=1:y=2")), vec![0u8; 5]);
         // 16 MiB exactly is served.
         let mut c = registered();
-        c.drop((0, 0), (0, 0), files(&["C:\\max.bin"]), Backing { size: |_| Some(16 << 20), read: |_| Some(vec![0u8; 16 << 20]) });
+        c.drop((0, 0), (0, 0), files(&["C:\\max.bin"]), Backing { entry: local_entry, size: |_| Some(16 << 20), read: |_| Some(vec![0u8; 16 << 20]) });
         c.inbound("t=r:x=1");
         assert_eq!(c.inbound("t=r:x=1:y=1").len(), (16usize * 1024 * 1024).div_ceil(3072) + 1);
 
         // The bytes served from one drop are capped, so a request loop cannot flood the input.
         let mut c = registered();
-        c.drop((0, 0), (0, 0), files(&["C:\\max.bin"]), Backing { size: |_| Some(16 << 20), read: |_| Some(vec![0u8; 16 << 20]) });
+        c.drop((0, 0), (0, 0), files(&["C:\\max.bin"]), Backing { entry: local_entry, size: |_| Some(16 << 20), read: |_| Some(vec![0u8; 16 << 20]) });
         c.inbound("t=r:x=1");
         let mut served = 0;
         let mut refused = false;
@@ -878,7 +1455,7 @@ mod tests {
         // A drop lives 60 s.
         let t0 = Instant::now();
         let mut c = registered();
-        c.drop_at(t0, (0, 0), (0, 0), files(&["C:\\a.txt"]), Backing { size: |_| Some(1), read: |_| Some(vec![1]) });
+        c.drop_at(t0, (0, 0), (0, 0), files(&["C:\\a.txt"]), Backing { entry: local_entry, size: |_| Some(1), read: |_| Some(vec![1]) });
         assert!(!c.inbound_at(t0 + Duration::from_secs(59), "t=r:x=1").is_empty());
         assert!(c.inbound_at(t0 + Duration::from_secs(59), "t=r:x=1")[0].contains("m="), "still served at 59 s");
         let late = c.inbound_at(t0 + Duration::from_secs(61), "t=r:x=1");
@@ -902,6 +1479,7 @@ mod tests {
         let mut c = registered();
         let many: Vec<PathBuf> = (0..300).map(|i| PathBuf::from(format!("C:\\f{i}.bin"))).collect();
         let backing = Backing {
+            entry: local_entry,
             size: |_| Some(16 << 20),
             read: |_| {
                 ASKED.fetch_add(16 << 20, SeqCst);
@@ -921,7 +1499,7 @@ mod tests {
     #[test]
     fn an_expired_drop_is_freed_by_any_message_and_by_a_sweep() {
         let t0 = Instant::now();
-        let backing = Backing { size: |_| Some(1), read: |_| Some(vec![1]) };
+        let backing = Backing { entry: local_entry, size: |_| Some(1), read: |_| Some(vec![1]) };
         let mut c = registered();
         c.drop_at(t0, (0, 0), (0, 0), files(&["C:\\a.txt"]), backing);
         c.inbound_at(t0 + Duration::from_secs(59), "t=q");
@@ -977,5 +1555,155 @@ mod tests {
         assert_eq!(c.inbound("t=r:x=9:y=-1"), vec!["\x1b]72;t=R:x=9:y=-1;ENOENT\x1b\\".to_string()]);
         assert_eq!(c.inbound("t=r:x=+7"), vec!["\x1b]72;t=R:x=7;ENOENT\x1b\\".to_string()]);
         assert_eq!(c.inbound("t=r:x=4294967296"), vec!["\x1b]72;t=R;ENOENT\x1b\\".to_string()]);
+    }
+
+    /// A drop of one folder: its entry lists names and a handle, the handle reads what is in it,
+    /// and a link is answered as its target, never followed.
+    #[test]
+    fn directory_handle_lists_entries() {
+        let td = crate::test_tmp::TempDir::new("kdnd-dir");
+        let root = td.join("tree");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("sub").join("b.txt"), b"beta").unwrap();
+        let outside = td.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        let linked = crate::platform::util_console::test_symlink_dir(&outside, &root.join("z-link")).is_ok();
+        let mut c = registered();
+        c.drop((0, 0), (0, 0), vec![root.join("")], Backing { size: |_| None, read: |_| None, entry: local_entry });
+        c.inbound("t=r:x=1");
+        let listing = c.inbound("t=r:x=1:y=1");
+        assert!(listing[0].starts_with("\x1b]72;t=r:X=2:m=1:x=1:y=1;"), "{listing:?}");
+        let names = if linked { "a.txt\0sub\0z-link" } else { "a.txt\0sub" };
+        assert_eq!(data_of(&listing), names.as_bytes());
+        assert_eq!(data_of(&c.inbound("t=r:Y=2:x=1")), b"alpha");
+        let sub = c.inbound("t=r:Y=2:x=2");
+        assert!(sub[0].starts_with("\x1b]72;t=r:X=3:Y=2:m=1:x=2;"), "{sub:?}");
+        assert_eq!(data_of(&sub), b"b.txt");
+        assert_eq!(data_of(&c.inbound("t=r:Y=3:x=1")), b"beta");
+        if linked {
+            let link = c.inbound("t=r:Y=2:x=3");
+            assert!(link[0].starts_with("\x1b]72;t=r:X=1:Y=2:"), "{link:?}");
+            assert!(data_of(&link).ends_with(b"outside"), "the target's name, not what it holds");
+        }
+        assert_eq!(c.inbound("t=r:Y=2:x=9"), vec!["\x1b]72;t=R:Y=2:x=9;ENOENT\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:Y=9:x=1"), vec!["\x1b]72;t=R:Y=9:x=1;EINVAL\x1b\\".to_string()]);
+        // Y alone frees the handle.
+        assert!(c.inbound("t=r:Y=3").is_empty());
+        assert_eq!(c.inbound("t=r:Y=3:x=1"), vec!["\x1b]72;t=R:Y=3:x=1;EINVAL\x1b\\".to_string()]);
+    }
+
+    /// The offer exchange of the protocol: opt in, the gesture report, the declaration, the data,
+    /// the start, the lazy pull and the errors.
+    #[test]
+    fn offer_is_answered_per_spec() {
+        let mut c = Controller::default();
+        assert!(c.gesture((4, 5), (6, 7)).is_empty(), "nothing before t=o:x=1");
+        assert!(c.inbound("t=o:x=1:i=9").is_empty());
+        assert!(c.offering());
+        assert_eq!(c.gesture((4, 5), (6, 7)), vec!["\x1b]72;t=o:X=6:Y=7:i=9:x=4:y=5\x1b\\".to_string()]);
+        assert!(c.inbound("t=o:o=1;text/plain text/x-late").is_empty());
+        assert!(c.inbound(&format!("t=p:x=0;{}", b64(b"hello"))).is_empty());
+        assert_eq!(c.inbound("t=P:x=-1"), vec!["\x1b]72;t=e:i=9:x=5:y=1\x1b\\".to_string()], "what was not sent is asked for");
+        assert!(c.inbound(&format!("t=e:y=1;{}", b64(b"late"))).is_empty());
+        assert!(c.inbound("t=e:y=1").is_empty());
+        let offer = c.take_drag(false).expect("ready").expect("a payload");
+        assert_eq!(offer.data, vec![("text/plain".to_string(), b"hello".to_vec()), ("text/x-late".to_string(), b"late".to_vec())]);
+        assert_eq!(offer.operations, 1);
+        assert_eq!(c.drag_started(Ok(())), vec!["\x1b]72;t=E:i=9;OK\x1b\\".to_string()]);
+        assert!(c.inbound("t=P:x=-1").is_empty(), "one drag at a time");
+        assert_eq!(c.drag_event(Event::Dropped), vec!["\x1b]72;t=e:i=9:x=3\x1b\\".to_string()]);
+        assert_eq!(c.drag_event(Event::Finished { canceled: false }), vec!["\x1b]72;t=e:i=9:x=4:y=0\x1b\\".to_string()]);
+        assert!(c.drag_event(Event::Finished { canceled: true }).is_empty(), "no drag, no report");
+
+        // The button came up before the program answered.
+        c.gesture((0, 0), (0, 0));
+        c.gesture_ended();
+        assert_eq!(c.inbound("t=o:o=1;text/plain"), vec!["\x1b]72;t=E:i=9;EPERM:drag gesture ended\x1b\\".to_string()]);
+        assert!(c.take_drag(false).is_none());
+
+        // A bad image size, an unsolicited reply, too much data.
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/plain");
+        c.inbound(&format!("t=p:x=-1:y=32:X=2:Y=2;{}", b64(&[0; 4])));
+        assert_eq!(c.inbound("t=P:x=-1"), vec!["\x1b]72;t=E:i=9;EINVAL\x1b\\".to_string()]);
+        c.inbound("t=o:o=1;text/plain");
+        assert_eq!(c.inbound("t=e:y=0;AAAA"), vec!["\x1b]72;t=E:i=9;EINVAL:unexpected t=e\x1b\\".to_string()]);
+        c.inbound("t=o:o=1;text/plain");
+        assert_eq!(c.inbound("t=p:x=-40;AAAA"), vec!["\x1b]72;t=E:i=9;EFBIG\x1b\\".to_string()]);
+        assert!(c.inbound("t=o:x=2").is_empty());
+        assert!(!c.offering());
+        assert!(c.inbound("t=o:o=1;text/plain").is_empty(), "an offer without the opt in is ignored");
+
+        // A program on another machine cannot have this machine's files dragged out.
+        let mut c = Controller::default();
+        c.inbound("t=o:x=1;1:00ff");
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/uri-list");
+        c.inbound(&format!("t=p:x=0;{}", b64(b"file:///etc/hostname")));
+        c.inbound("t=P:x=-1");
+        assert_eq!(c.take_drag(false), Some(Err("\x1b]72;t=E;EPERM:remote files cannot be dragged out yet\x1b\\".to_string())));
+        // Nor one in a pane a remote host writes.
+        let mut c = Controller::default();
+        c.inbound("t=o:x=1");
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/uri-list");
+        c.inbound(&format!("t=p:x=0;{}", b64(b"file:///etc/hostname")));
+        c.inbound("t=P:x=-1");
+        assert!(matches!(c.take_drag(true), Some(Err(_))));
+    }
+
+    /// The drag's reads of a drop from the program's own drag are refused.
+    #[test]
+    fn a_drop_of_the_programs_own_drag_is_not_read() {
+        let mut c = registered();
+        dropped(&mut c, &["C:\\a.txt"]);
+        c.refuse_reads();
+        assert_eq!(c.inbound("t=r:x=1"), vec!["\x1b]72;t=R:x=1;EPERM\x1b\\".to_string()]);
+        assert!(c.inbound("t=r").is_empty());
+    }
+
+    /// A desktop that keeps a copy of every file a drag carries, as a file manager does.
+    struct FakeDesktop {
+        dir: PathBuf,
+        events: Vec<Event>,
+    }
+
+    impl DragSource for FakeDesktop {
+        fn start(&mut self, p: Payload) -> Result<(), StartError> {
+            for f in &p.files {
+                std::fs::copy(f, self.dir.join(f.file_name().unwrap())).map_err(|e| StartError::Failed(e.to_string()))?;
+            }
+            self.events = vec![Event::Dropped, Event::Finished { canceled: false }];
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.events)
+        }
+    }
+
+    #[test]
+    fn drag_out_writes_the_file_to_the_drop_target() {
+        let td = crate::test_tmp::TempDir::new("kdnd-out");
+        let file = td.join("a b.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        std::fs::create_dir(td.join("desktop")).unwrap();
+        let mut desktop = FakeDesktop { dir: td.join("desktop"), events: Vec::new() };
+        let mut c = Controller::default();
+        c.inbound("t=o:x=1");
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/uri-list");
+        let list = format!("# a comment\r\n{}\r\nhttps://example.com/x\r\nfile://elsewhere/share/n.txt\r\n", file_uri(&file));
+        c.inbound(&format!("t=p:x=0;{}", b64(list.as_bytes())));
+        c.inbound("t=P:x=-1");
+        let payload = c.take_drag(false).unwrap().unwrap();
+        assert_eq!(payload.files, vec![file.clone()], "local files only");
+        assert_eq!(c.drag_started(desktop.start(payload)), vec!["\x1b]72;t=E;OK\x1b\\".to_string()]);
+        for e in desktop.poll() {
+            c.drag_event(e);
+        }
+        assert_eq!(std::fs::read(td.join("desktop").join("a b.txt")).unwrap(), b"payload");
     }
 }

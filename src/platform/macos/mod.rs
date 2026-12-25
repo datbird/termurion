@@ -8,6 +8,7 @@ pub mod browser;
 pub mod browsers;
 pub mod chrome;
 pub mod desktops;
+pub mod drag;
 pub mod display_watch;
 pub mod hotkey;
 pub mod input_extras;

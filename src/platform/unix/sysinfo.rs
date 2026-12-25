@@ -33,3 +33,20 @@ pub fn machine_identity() -> Option<String> {
         None => mid,
     })
 }
+
+#[cfg(target_os = "macos")]
+pub fn hardware_identity() -> Option<String> {
+    let mut id = [0u8; 16];
+    let wait = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+    // SAFETY: a UUID is 16 bytes, and the wait bounds the call.
+    if unsafe { libc::gethostuuid(id.as_mut_ptr(), &wait) } != 0 {
+        return None;
+    }
+    Some(uuid::Uuid::from_bytes(id).hyphenated().to_string().to_uppercase())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hardware_identity() -> Option<String> {
+    // `machine_identity` is the machine id and the boot id; only the first is the hardware's.
+    machine_identity().map(|id| id.split(':').next().unwrap_or(&id).to_string())
+}

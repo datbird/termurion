@@ -133,6 +133,7 @@ mod tab_vars_app;
 mod triggers_ui;
 mod trigger_file_ui;
 mod requests_ui;
+mod kitty_drag_ui;
 mod emu_ui;
 mod jobs_ui;
 mod close_ui;
@@ -1391,6 +1392,8 @@ pub struct App {
     /// Files dropped on a pane whose program registered for drops (OSC 72), collected until the
     /// event loop turn ends so one drop goes to the program whole (13o Task 9).
     dnd_dropped: Vec<(PaneId, std::path::PathBuf, (f32, f32))>,
+    /// Drags out for a program (OSC 72): one pointer and one OS drag, not per window.
+    kdnd: kitty_drag_ui::KittyDrag,
     api: Api,
     /// The session host this Termurion runs its shells in, and what it said at the handshake.
     host: Option<crate::host_client::Client>,
@@ -3213,6 +3216,7 @@ pub fn run() {
         local_host: aps_ui::local_host(),
         dropped: Vec::new(),
         dnd_dropped: Vec::new(),
+        kdnd: Default::default(),
         coprocess_errors: HashMap::new(),
         panels: Vec::new(),
         resize_pending: HashMap::new(),
@@ -7743,6 +7747,7 @@ impl App {
                 self.write_mouse_report(id, &bytes);
             }
             self.drag = Drag::App { pane: id, button: mb, clicks, at: Instant::now() };
+            self.kdnd_press((x, y));
             return self.redraw();
         }
         match b {
@@ -7935,6 +7940,7 @@ impl App {
                 }
             }
             Drag::App { pane, button, clicks, at } => {
+                self.kdnd_release();
                 // macOS counts a release as no click once the multi-click time has passed.
                 let reported = self.report_gate(pane, mouse::Kind::Drag);
                 if button == Button::Left {
@@ -8084,6 +8090,7 @@ impl App {
                 let reported = self.report_gate(pane, mouse::Kind::Drag);
                 if button == Button::Left {
                     self.frustration(pane, |d| d.mouse_dragged(reported));
+                    self.kdnd_motion(pane, x, y);
                 } else {
                     self.frustration(pane, |d| d.other_mouse());
                 }
@@ -9902,7 +9909,9 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        // After the output above: the offer that starts a drag arrives in it.
+        let kdnd_due = self.kdnd_pump();
+        let other_dues = [fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -10226,6 +10235,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some((pt, p)) = real.and_then(|pt| self.pane_at(pt.0, pt.1).map(|(p, _)| (pt, p))).filter(|(_, p)| self.dnd_accepts(*p)) {
                     self.dnd_exit_hovering(Some(p));
                     self.dnd_dropped.push((p, path, pt));
+                    return;
+                }
+                // A program's own drag, dropped back on its pane unasked, types nothing.
+                if real.and_then(|pt| self.pane_at(pt.0, pt.1)).is_some_and(|(p, _)| Some(p) == self.kdnd.source()) {
                     return;
                 }
                 // The drag ends here: a pane told of it (trust lost since) must not stay hovered.

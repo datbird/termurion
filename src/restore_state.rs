@@ -262,7 +262,11 @@ pub fn save_dnd(session: &mut toml::Table, r: Option<crate::kitty_dnd::Registrat
         return;
     };
     let mut t = toml::Table::new();
-    t.insert("accepting drops".into(), Value::Boolean(true));
+    t.insert("accepting drops".into(), Value::Boolean(r.accepting));
+    t.insert("offering drags".into(), Value::Boolean(r.offering));
+    if let Some(peer) = r.peer {
+        t.insert("peer machine ID".into(), Value::String(peer));
+    }
     if let Some(id) = r.id {
         t.insert("multiplexer ID".into(), Value::Integer(i64::from(id)));
     }
@@ -272,11 +276,15 @@ pub fn save_dnd(session: &mut toml::Table, r: Option<crate::kitty_dnd::Registrat
 /// The saved registration; anything absent or malformed is none.
 pub fn load_dnd(session: &Value) -> Option<crate::kitty_dnd::Registration> {
     let t = session.get(KITTY_DND_KEY)?.as_table()?;
-    if t.get("accepting drops").and_then(Value::as_bool) != Some(true) {
+    let flag = |key: &str| t.get(key).and_then(Value::as_bool) == Some(true);
+    let (accepting, offering) = (flag("accepting drops"), flag("offering drags"));
+    if !accepting && !offering {
         return None;
     }
     let id = t.get("multiplexer ID").and_then(Value::as_integer).and_then(|i| u32::try_from(i).ok());
-    Some(crate::kitty_dnd::Registration { id })
+    // A machine id is short and printable; anything else is dropped.
+    let peer = t.get("peer machine ID").and_then(Value::as_str).filter(|p| p.len() <= 256 && p.chars().all(|c| c.is_ascii_graphic())).map(str::to_string);
+    Some(crate::kitty_dnd::Registration { id, accepting, offering, peer })
 }
 
 /// Saved session tab status (`SESSION_ARRANGEMENT_TAB_STATUS`, `iTermSessionTabStatus.arrangementDictionary`).

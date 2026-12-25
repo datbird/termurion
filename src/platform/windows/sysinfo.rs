@@ -30,3 +30,7 @@ pub fn machine() -> Machine {
 pub fn machine_identity() -> Option<String> {
     None
 }
+
+pub fn hardware_identity() -> Option<String> {
+    hklm_string("SOFTWARE\\Microsoft\\Cryptography", "MachineGuid")
+}

@@ -190,9 +190,14 @@ impl App {
     /// drag, so `self.cursor` is where the pointer was before the drag began: never a drop target.
     /// None when the system does not say, and then nothing is routed (fail closed).
     pub(super) fn pointer_now(&self) -> Option<(f32, f32)> {
-        let screen = super::tab_drag_ui::cursor_screen()?;
-        let origin = self.gpu.as_ref()?.window.inner_position().ok()?;
-        Some(client_point(screen, (origin.x, origin.y)))
+        let window = &self.gpu.as_ref()?.window;
+        match super::tab_drag_ui::cursor_screen() {
+            Some(screen) => {
+                let origin = window.inner_position().ok()?;
+                Some(client_point(screen, (origin.x, origin.y)))
+            }
+            None => crate::platform::drag::pointer_in(window),
+        }
     }
 
     /// The registered pane at `point`, with the cell and the pixel (inside its text area) the
@@ -271,12 +276,16 @@ impl App {
         if !p.own().dnd_accepting() {
             return;
         }
-        let replies = p.own_mut().dnd.drop(cell, px, files, crate::kitty_dnd::Backing { size: dropped_size, read: read_dropped });
+        let replies = p.own_mut().dnd.drop(cell, px, files, crate::kitty_dnd::Backing { size: dropped_size, read: read_dropped, entry: crate::kitty_dnd::local_entry });
+        // The pane that is dragging may not read files through its own drag.
+        if self.kdnd.source() == Some(pane) {
+            p.own_mut().dnd.refuse_reads();
+        }
         Self::dnd_send(p, replies);
     }
 
     /// The program's replies, written to its input.
-    fn dnd_send(p: &mut crate::pane::Pane, replies: Vec<String>) {
+    pub(super) fn dnd_send(p: &mut crate::pane::Pane, replies: Vec<String>) {
         for r in replies {
             p.reply(r.as_bytes());
         }

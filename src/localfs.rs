@@ -118,6 +118,16 @@ impl LocalPath {
     }
 }
 
+/// The facts of an entry as itself: a link there is read, never followed.
+pub fn lstat_entry(p: &Unfollowed) -> io::Result<Stat> {
+    std::fs::symlink_metadata(&p.0).map(|m| Stat::of(&m))
+}
+
+/// The text a link holds, without going where it points.
+pub fn read_link_entry(p: &Unfollowed) -> io::Result<PathBuf> {
+    std::fs::read_link(&p.0)
+}
+
 /// Opens the SQLite database at a judged path (created when absent, no URI parsing, no shared
 /// mutex). The gate's one database opener: a path from outside reaches SQLite only as a `LocalPath`.
 pub fn open_database(p: &LocalPath) -> rusqlite::Result<rusqlite::Connection> {

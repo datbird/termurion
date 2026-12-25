@@ -20,3 +20,9 @@ pub fn machine() -> Machine {
 pub fn machine_identity() -> Option<String> {
     imp::machine_identity()
 }
+
+/// The identity other programs on this machine hash for the OSC 72 machine id, as kitty reads it:
+/// the Windows MachineGuid, `/etc/machine-id`, or the Mac's hardware UUID.
+pub fn hardware_identity() -> Option<String> {
+    imp::hardware_identity()
+}

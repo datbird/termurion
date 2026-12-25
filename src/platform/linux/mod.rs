@@ -7,6 +7,7 @@ pub mod blur;
 pub mod browser;
 pub mod browsers;
 pub mod desktops;
+pub mod drag;
 pub mod doubletap;
 pub mod display_watch;
 pub mod hotkey;
