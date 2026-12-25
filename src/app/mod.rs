@@ -2936,6 +2936,11 @@ pub fn run() {
     } else {
         (None, None)
     };
+    // A signal that ends Termurion is a quit: the host is told, so it does not reopen the app.
+    if let Some(c) = &host {
+        let c = c.clone();
+        crate::platform::quit_signal::watch(Box::new(move || c.farewell(std::time::Duration::from_secs(1))));
+    }
     let git_worker = git_ui::GitWorker::new(Arc::new(crate::platform::gitrun::SystemGitRun), notify.clone());
     // Discovered Ollama models from the last run resolve at once while a refresh runs.
     let ai_discovery = crate::ai_discovery::Cache::load(&crate::ai_discovery::default_path());
@@ -9284,10 +9289,7 @@ impl ApplicationHandler<UserEvent> for App {
         // No panes: an idle embedding start or an already emptied app has nothing to save, and an empty state would wipe the last one.
         if !self.panes.is_empty() && crate::restore_state::exit_saves(self.quitting, self.state_frozen) {
             crate::rlog!("the loop ended without a quit: saving the windows");
-            if let Some(host) = &self.host {
-                host.goodbye();
-            }
-            self.save_state_for_quit();
+            crate::host_client::after_goodbye(self.host.clone(), || self.save_state_for_quit());
             let keep = self.keep_jobs_on_quit();
             self.leave_host(keep);
         }

@@ -1461,7 +1461,8 @@ mod tests {
         let install: Vec<&&str> = calls.iter().filter(|a| a.contains("audio_secret")).collect();
         assert_eq!(install, vec![&"&cfg.audio_secret"], "only install_user_scripts fills it: {calls:?}");
         let from = perms.find("pub fn set_muted(").unwrap();
-        let body = &perms[from..from + perms[from..].find("\n}\n").unwrap()];
+        // `set_muted` and the helpers under it, up to the next public query.
+        let body = &perms[from..from + perms[from..].find("pub fn is_muted(").unwrap()];
         assert!(body.matches("mute_script(").count() >= 2, "set_muted runs late copies");
         assert!(!body.contains("perms.audio_secret"), "set_muted never reads the audio secret");
         assert!(perms.contains("late_audio_secret = None"), "the one-shot secret is taken and forgotten");

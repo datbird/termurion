@@ -73,6 +73,7 @@ pub mod proc;
 pub mod proc_table;
 pub mod pty;
 pub mod quarantine;
+pub mod quit_signal;
 pub mod registry;
 pub mod shell_extras;
 pub mod shell_path;

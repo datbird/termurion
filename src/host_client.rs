@@ -140,6 +140,15 @@ pub struct HostedPty {
     detached: bool,
 }
 
+/// Tells the host this is a quit, then writes out: a process that dies during the write-out has
+/// still quit on purpose.
+pub fn after_goodbye<R>(host: Option<Client>, write_out: impl FnOnce() -> R) -> R {
+    if let Some(host) = &host {
+        host.goodbye();
+    }
+    write_out()
+}
+
 /// Waits until nothing is queued for the host, at most `wait`; true when it is empty.
 fn wait_drained(queued: &AtomicUsize, wait: Duration) -> bool {
     let end = std::time::Instant::now() + wait;
@@ -693,6 +702,12 @@ impl Client {
         if self.inner.version.load(Ordering::Acquire) >= 5 {
             let _ = self.inner.send(&Msg::Goodbye);
         }
+    }
+
+    /// `goodbye` and a wait, at most `wait`, for it to leave: the process is about to end.
+    pub fn farewell(&self, wait: Duration) {
+        self.goodbye();
+        wait_drained(&self.inner.queued, wait);
     }
 
     /// Leaves the host: the sessions keep running there. Waits (briefly) for queued frames.
@@ -1443,16 +1458,17 @@ pub(crate) mod tests {
         assert_eq!(old_host.join().unwrap(), vec![Msg::Attach { id: 5, since: 7 }, Msg::KillAll], "KillAll follows the Attach: no Detach between");
     }
 
-    /// A quit the person confirmed stays a quit however the process ends afterwards: the goodbye
-    /// is already sent, so a kill during the save does not make the host reopen the app.
+    /// A quit the person confirmed stays a quit even when the process dies during the write-out:
+    /// the host was told first.
     #[test]
-    fn an_end_after_a_confirmed_quit_is_clean() {
+    fn an_end_during_the_write_out_is_clean() {
         let (name, _host) = start_host(Duration::from_secs(30));
         let (client, _) = connect(&name);
-        client.goodbye();
-        // No `close`: the pipe just ends, as it does when the process dies.
-        assert!(wait_drained(&client.inner.queued, Duration::from_secs(60)));
-        client.inner.pipe.shutdown();
+        after_goodbye(Some(client.clone()), || {
+            // The process dies here: the pipe just ends, with no `close`.
+            assert!(wait_drained(&client.inner.queued, Duration::from_secs(60)));
+            client.inner.pipe.shutdown();
+        });
         assert!(crate::host::tests::client_left_clean(&name));
     }
 

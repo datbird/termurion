@@ -3980,6 +3980,28 @@ srv.serve_forever()
             if !media_muted_becomes(&mut h, true)? {
                 return Err("set_muted(true) did not reach late-installed page A back from the cache".to_string());
             }
+            // The tab's state changes while A is in the cache: A takes it when shown again, with
+            // no further mute or unmute. Both directions.
+            for muted in [false, true, false] {
+                view.set_muted(!muted);
+                if !media_muted_becomes(&mut h, !muted)? {
+                    return Err(format!("set_muted({}) did not reach A before leaving it", !muted));
+                }
+                load(&mut h, &view, &format!("{url}?b=2"))?;
+                view.set_muted(muted);
+                h.main_ready = false;
+                h.events.clear();
+                view.go_back();
+                if !h.wait(Duration::from_secs(10), |h| h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))) {
+                    return Err(format!("going back to A did not finish: {:?}", h.events));
+                }
+                if h.eval_page("window.__kept || null")? != json!("A") {
+                    return Err("A was loaded again, not restored from the cache; the case proves nothing".to_string());
+                }
+                if !media_muted_becomes(&mut h, muted)? {
+                    return Err(format!("A, restored from the cache, did not take the tab's muted={muted}"));
+                }
+            }
             Ok(())
         })();
         stop.store(true, Ordering::Relaxed);

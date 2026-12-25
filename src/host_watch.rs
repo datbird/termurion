@@ -1,6 +1,7 @@
 //! What the session host does when its Termurion goes away. A clean quit or detach says
-//! goodbye first and the host just waits for the next launch. A client that vanishes (the pipe
-//! closes with no goodbye: a crash, a kill) leaves live sessions with no app, so the host
+//! goodbye first and the host just waits for the next launch; SIGTERM, SIGINT and SIGHUP count as
+//! a quit (`platform::quit_signal`). A client that vanishes (the pipe closes with no goodbye: a
+//! crash or SIGKILL) leaves live sessions with no app, so the host
 //! reopens Termurion after a short wait, at most once per 5 minutes, and ends the sessions if
 //! nobody connects within an hour. This is the pure decision logic; `host.rs` feeds it events
 //! and carries out the actions.

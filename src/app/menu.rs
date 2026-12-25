@@ -1944,13 +1944,12 @@ impl App {
             return;
         }
         crate::rlog!("quit confirmed with {} windows", self.registry.order().len());
-        if let Some(host) = &self.host {
-            host.goodbye();
-        }
-        self.save_pending_settings();
-        // Before any window closes, so the saved state holds every window.
-        self.save_state_for_quit();
-        self.flush_notes();
+        crate::host_client::after_goodbye(self.host.clone(), || {
+            self.save_pending_settings();
+            // Before any window closes, so the saved state holds every window.
+            self.save_state_for_quit();
+            self.flush_notes();
+        });
         let keep = self.keep_jobs_on_quit();
         self.save_all_window_frames();
         self.clear_undo();
@@ -2159,19 +2158,6 @@ mod color_picker_tests {
     use super::*;
     use crate::palette::rgb;
     use crate::tab_layout::DEFAULT_COLORS;
-
-    /// The host hears of a confirmed quit before anything slow or fallible runs, or an end during
-    /// the save reads as a crash and the host reopens the app.
-    #[test]
-    fn a_confirmed_quit_tells_the_host_first() {
-        let own = include_str!("menu.rs");
-        let body = &own[own.find("pub(super) fn quit_confirmed(").unwrap()..];
-        let told = body.find("host.goodbye();").expect("says goodbye");
-        assert!(told < body.find("self.save_pending_settings();").unwrap());
-        let own = include_str!("mod.rs");
-        let body = &own[own.find("    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {").unwrap()..];
-        assert!(body.find("host.goodbye();").expect("says goodbye") < body.find("self.save_state_for_quit();").unwrap());
-    }
 
     #[test]
     fn picker_follows_iterm2() {

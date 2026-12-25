@@ -638,20 +638,8 @@ fn on_script_loaded(
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
     if bridge == Bridge::Audio {
-        // A muted tab mutes the new document now that its script is known to be there.
-        let (muted, call_secret) = {
-            let i = inner.borrow();
-            (i.perms.muted, i.perms.audio_call_secret.clone())
-        };
-        if muted {
-            call_page_js(
-                wk,
-                mtm,
-                None,
-                "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);",
-                json!({ "s": call_secret }),
-            );
-        }
+        // The document takes the tab's state now that its script is known to be there.
+        apply_main_audio(inner, wk, mtm);
         return;
     }
     let origin = unsafe { wk.URL() }
@@ -1211,8 +1199,6 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
     let (
         wv_opt,
         call_secret,
-        main_audio,
-        late_main,
         late_subframe,
         setup_web_message,
         setup_scripts,
@@ -1230,23 +1216,12 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
             .into_iter()
             .chain(i.frames.all_infos())
             .collect();
-        // A showing document that reported no mute script gets one now, so a mute reaches it at
-        // once and an unmute reaches it after a restore from the back-forward cache. A tab that
-        // was never muted has nothing to undo.
-        let main_audio = i.perms.bridges.main_frame_audio();
-        let late_main = (main_audio == MainAudio::InstallThenCall && i.perms.ever_muted).then(|| {
-            // One secret waits at a time, so a second call cannot strand the first copy's report.
-            let late = i.perms.late_audio_secret.get_or_insert_with(browser_js::new_secret).clone();
-            mute_script(&late, &i.perms.audio_call_secret)
-        });
         // Subframes are muted unasked too, so one with no script gets a late copy first. Its report
         // secret is thrown away: a subframe's report never counts.
         let late_subframe = on.then(|| mute_script(&browser_js::new_secret(), &i.perms.audio_call_secret));
         (
             i.web_view.clone(),
             i.perms.audio_call_secret.clone(),
-            main_audio,
-            late_main,
             late_subframe,
             i.setup.web_message,
             i.setup.scripts.clone(),
@@ -1268,24 +1243,53 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         &world_scripts,
         &perms_cfg,
     );
-    let body = if on {
-        "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);"
-    } else {
-        "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.unmute(s);"
-    };
     let wk: &objc2_web_kit::WKWebView = &wv;
-    // Only the call secret goes with these calls: WebKit names no frame across messages, so a
-    // lookalike frame may get one, and that secret lets it report nothing.
-    let guarded = |script: String| format!("if(!window.iTerm2AudioMuting){{\n{script}\n}}\n{body}");
-    match late_main.map(guarded) {
-        Some(late) => call_page_js(wk, mtm, None, &late, json!({ "s": call_secret })),
-        None if main_audio == MainAudio::Call => call_page_js(wk, mtm, None, body, json!({ "s": call_secret })),
-        None => {}
-    }
-    let sub_body = late_subframe.map(guarded);
+    apply_main_audio(inner, &wv, mtm);
+    let body = mute_call(on);
+    let sub_body = late_subframe.map(|script| guarded(&script, body));
     for frame in subframes {
         call_page_js(wk, mtm, Some(&frame), sub_body.as_deref().unwrap_or(body), json!({ "s": call_secret }));
     }
+}
+
+fn mute_call(muted: bool) -> &'static str {
+    if muted {
+        "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.mute(s);"
+    } else {
+        "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.unmute(s);"
+    }
+}
+
+/// A call that first runs a late copy of the mute script where the frame has no muting object.
+fn guarded(script: &str, call: &str) -> String {
+    format!("if(!window.iTerm2AudioMuting){{\n{script}\n}}\n{call}")
+}
+
+/// Gives the main frame the tab's current mute state: after a mute or unmute, and when a load ends
+/// (a page back from the back-forward cache holds the state it was left with). A tab that was never
+/// muted has nothing to undo.
+pub fn apply_main_audio(inner: &Rc<RefCell<Inner>>, wv: &objc2_web_kit::WKWebView, mtm: MainThreadMarker) {
+    let (body, late, call_secret) = {
+        let mut i = inner.borrow_mut();
+        if !i.perms.ever_muted {
+            return;
+        }
+        let body = mute_call(i.perms.muted);
+        let late = match i.perms.bridges.main_frame_audio() {
+            MainAudio::Leave => return,
+            MainAudio::Call => None,
+            MainAudio::InstallThenCall => {
+                // One secret waits at a time, so a second call cannot strand the first copy's report.
+                let secret = i.perms.late_audio_secret.get_or_insert_with(browser_js::new_secret).clone();
+                Some(mute_script(&secret, &i.perms.audio_call_secret))
+            }
+        };
+        (body, late, i.perms.audio_call_secret.clone())
+    };
+    // Only the call secret goes with it: WebKit names no frame across messages, so a lookalike
+    // frame may get the call, and that secret lets it report nothing.
+    let late = late.map(|script| guarded(&script, body));
+    call_page_js(wv, mtm, None, late.as_deref().unwrap_or(body), json!({ "s": call_secret }));
 }
 
 pub fn is_muted(inner: &Rc<RefCell<Inner>>) -> bool {

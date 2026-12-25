@@ -51,9 +51,11 @@ impl super::App {
     /// reason removed, then the shells end when the keys say so and are left as Quit leaves them
     /// otherwise; the whole of it bounded to fit Windows' end-session time limit. Nothing is asked.
     pub(super) fn logoff_now(&mut self, done: &AtomicBool) {
-        self.save_pending_settings();
-        self.save_state_for_quit();
-        self.flush_notes();
+        crate::host_client::after_goodbye(self.host.clone(), || {
+            self.save_pending_settings();
+            self.save_state_for_quit();
+            self.flush_notes();
+        });
         let keep = !self.logout_armed && self.keep_jobs_on_quit();
         self.save_all_window_frames();
         end_question();

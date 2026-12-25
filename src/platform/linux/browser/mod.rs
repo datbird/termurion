@@ -1209,7 +1209,7 @@ impl WebEngine for WebView {
 mod tests {
     use super::*;
     use std::ffi::OsString;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, AsRawFd};
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn send_never_blocks_when_helper_stalls() {
-        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
         let (tx, rx) = mpsc::channel::<Posted>();
         let (done_tx, done) = mpsc::channel();
         std::thread::spawn(move || {
@@ -1268,15 +1268,26 @@ mod tests {
         // The peer never reads, so a send that blocks never finishes: the 60 s is only the
         // failure exit, however loaded the machine is.
         done.recv_timeout(Duration::from_secs(60)).expect("a send blocked on the stalled helper");
-        let mut busy = 0usize;
+        let mut busy = Vec::new();
         while let Ok(p) = rx.try_recv() {
-            if let Some(Event::ScriptDone { json: Err(why), .. }) = p.event
+            if let Some(Event::ScriptDone { token, json: Err(why), .. }) = p.event
                 && why == "browser helper is busy"
             {
-                busy += 1;
+                busy.push(token);
             }
         }
-        assert!(busy > 0, "expected browser helper is busy errors once socket fills");
+        let first = *busy.first().expect("busy once the socket fills");
+        assert!(first < 5_000, "the socket took {first} calls before it was full");
+        // From the first full send on, every call is refused at once: none waits for room.
+        assert_eq!(busy, (first..=10_000).collect::<Vec<_>>());
+        // And the peer holds exactly the calls that were not refused.
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut held = 0u64;
+        // SAFETY: a read into our own buffer that never blocks.
+        while unsafe { libc::recv(peer_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {
+            held += 1;
+        }
+        assert_eq!(held, first - 1);
     }
 
     #[test]

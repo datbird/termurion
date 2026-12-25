@@ -368,7 +368,8 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
    Done 2026-10-14. Cause: termurion.exe crashed (access violation in Windows' icu.dll,
    collation code, reached from a shell component; no dump existed), so the quit path never ran.
    Now: both exes write a minidump to %LOCALAPPDATA%\Termurion\crashes and log a `crash:` line
-   (`crashdump.rs`); the app says goodbye on a clean quit (protocol 5), and a host whose app
+   (`crashdump.rs`); the app says goodbye on a clean quit (protocol 5; SIGTERM, SIGINT and SIGHUP
+   count as a quit, SIGKILL and crashes do not), and a host whose app
    vanished reopens termurion.exe after 3 s (at most once per 5 minutes) and ends the sessions
    after 1 h with no app (`host_watch.rs`); ended sessions alone keep the host at most 1 h.
 

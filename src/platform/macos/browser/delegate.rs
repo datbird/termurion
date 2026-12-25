@@ -577,6 +577,10 @@ define_class!(
                     )
                 })
             };
+            // A page shown again from the back-forward cache ran no script: it gets the mute now.
+            if let Some(mtm) = MainThreadMarker::new() {
+                super::perms::apply_main_audio(&inner_rc, web_view, mtm);
+            }
             if let Some((poster, view, ev)) = to_post {
                 poster.post(ev);
                 poster.post(Event::Loading(view, false));
