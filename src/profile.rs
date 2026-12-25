@@ -615,7 +615,7 @@ mod tests {
             assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/zsh", "-l", "-i", "-c", "echo 'a b'"]);
             // tcsh takes -l only on its own.
             let got = in_login_shell(&p, "ls".into(), "/bin/tcsh -l");
-            assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/tcsh", "-i", "-c", "ls"]);
+            assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/tcsh", "-i", "-c", "ls", "--termurion-login-argv0"]);
         }
         p.set("Custom Command", toml::Value::String("Custom Shell".into()));
         assert!(!login_wrapped(&p), "only a custom command");

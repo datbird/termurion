@@ -181,10 +181,11 @@ pub fn spawn_transport(_api: &PtyApi, t: Transport, cmdline: &str, cwd: Option<&
 fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &str, cwd: Option<&std::path::Path>, env: &[String], cols: u16, rows: u16, notify: Notify) -> Result<Pty, String> {
     check_size(cols, rows)?;
     // The error already names the line.
-    let words = crate::posix_words::split(cmdline)?;
+    let mut words = crate::posix_words::split(cmdline)?;
+    let arg0 = login_arg0(&mut words);
     let mut cmd = Command::new(&words[0]);
     cmd.args(&words[1..]);
-    if let Some(arg0) = login_arg0(&words) {
+    if let Some(arg0) = arg0 {
         cmd.arg0(arg0);
     }
     cmd.env_clear();
@@ -915,17 +916,28 @@ pub fn default_shell() -> String {
 /// take no `-l` here; `login_arg0` makes them login shells at spawn.
 pub fn in_login_shell(shell: &str, command: &str) -> String {
     let Some(path) = crate::posix_words::split(shell).ok().and_then(|w| w.into_iter().next()) else { return command.to_string() };
-    let login = if matches!(path.rsplit('/').next(), Some("csh" | "tcsh")) { "" } else { "-l " };
     let quote = crate::codecierge::sh_quote;
-    format!("{} {login}-i -c {}", quote(&path), quote(command))
+    if matches!(path.rsplit('/').next(), Some("csh" | "tcsh")) {
+        format!("{} -i -c {} {LOGIN_MARK}", quote(&path), quote(command))
+    } else {
+        format!("{} -l -i -c {}", quote(&path), quote(command))
+    }
 }
 
-/// The `argv[0]` that makes csh or tcsh a login shell (`-tcsh`, as `login` passes it): they
-/// take `-l` only as their sole flag. Only for the line `in_login_shell` builds.
-fn login_arg0(words: &[String]) -> Option<String> {
-    let [shell, i, c, _] = words else { return None };
-    let name = shell.rsplit('/').next()?;
-    (matches!(name, "csh" | "tcsh") && i == "-i" && c == "-c").then(|| format!("-{name}"))
+/// The last word of a csh or tcsh line `in_login_shell` built: the spawn takes it off and makes
+/// the shell a login shell. A person's own command of the same shape has no such word.
+const LOGIN_MARK: &str = "--termurion-login-argv0";
+
+/// Takes `LOGIN_MARK` off `words` and gives the `argv[0]` that makes csh or tcsh a login shell
+/// (`-tcsh`, as `login` passes it): they take `-l` only as their sole flag.
+fn login_arg0(words: &mut Vec<String>) -> Option<String> {
+    if words.len() != 5 || words[4] != LOGIN_MARK {
+        return None;
+    }
+    let name = words[0].rsplit('/').next().filter(|n| matches!(*n, "csh" | "tcsh"))?;
+    let arg0 = format!("-{name}");
+    words.truncate(4);
+    Some(arg0)
 }
 
 /// The first absolute, executable candidate, else `/bin/sh`, followed by ` -l`. A path with a
@@ -1814,11 +1826,15 @@ mod tests {
 
     #[test]
     fn a_wrapped_tcsh_is_a_login_shell() {
-        let arg0 = |line: &str| login_arg0(&crate::posix_words::split(line).unwrap());
-        assert_eq!(arg0(&in_login_shell("/bin/tcsh -l", "ls -l")).as_deref(), Some("-tcsh"));
-        assert_eq!(arg0(&in_login_shell("/bin/csh -l", "ls")).as_deref(), Some("-csh"));
-        assert_eq!(arg0(&in_login_shell("/bin/zsh -l", "ls")), None, "zsh takes -l");
-        assert_eq!(arg0("/bin/tcsh script"), None);
+        let spawned = |line: &str| {
+            let mut words = crate::posix_words::split(line).unwrap();
+            (login_arg0(&mut words), words.join(" "))
+        };
+        assert_eq!(spawned(&in_login_shell("/bin/tcsh -l", "ls -l")), (Some("-tcsh".into()), "/bin/tcsh -i -c ls -l".into()));
+        assert_eq!(spawned(&in_login_shell("/bin/csh -l", "ls")).0.as_deref(), Some("-csh"));
+        assert_eq!(spawned(&in_login_shell("/bin/zsh -l", "ls")).0, None, "zsh takes -l");
+        // A person's own command of that shape is started as written.
+        assert_eq!(spawned("/bin/tcsh -i -c ls"), (None, "/bin/tcsh -i -c ls".into()));
     }
 
     #[test]

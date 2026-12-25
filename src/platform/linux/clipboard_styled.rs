@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
@@ -16,6 +16,9 @@ type Flavors = Vec<(&'static str, Vec<u8>)>;
 
 /// Data over this goes by INCR, a piece for each time the requestor takes the last one.
 const INCR_PIECE: usize = 256 << 10;
+/// An INCR requestor that takes nothing for this long is given up, so it cannot keep the thread
+/// and the copied data alive.
+const INCR_STALL: Duration = Duration::from_secs(10);
 
 /// The owner now serving, for the exit hand-off.
 struct Owner {
@@ -33,7 +36,7 @@ pub fn offer(flavors: Flavors) -> Result<(), String> {
             Err(e) => crate::dlog!("No data-control copy: {}", crate::dlog::private(&e)),
         }
     }
-    offer_x11(flavors, None).map_err(|e| format!("could not set the clipboard ({e})"))
+    offer_x11(flavors, None, INCR_STALL).map_err(|e| format!("could not set the clipboard ({e})"))
 }
 
 fn offer_wayland(flavors: &Flavors) -> Result<(), String> {
@@ -70,7 +73,7 @@ fn server_time(conn: &RustConnection, window: Window) -> Result<Timestamp, Strin
 }
 
 /// Takes CLIPBOARD on `display` (None: `DISPLAY`) and serves it until another program takes it.
-fn offer_x11(flavors: Flavors, display: Option<&str>) -> Result<(), String> {
+fn offer_x11(flavors: Flavors, display: Option<&str>, stall: Duration) -> Result<(), String> {
     let e = |e: &dyn std::fmt::Display| e.to_string();
     let (conn, screen) = RustConnection::connect(display).map_err(|x| e(&x))?;
     let window = conn.generate_id().map_err(|x| e(&x))?;
@@ -96,7 +99,7 @@ fn offer_x11(flavors: Flavors, display: Option<&str>) -> Result<(), String> {
     }
     let conn = Arc::new(conn);
     let (tx, saved) = std::sync::mpsc::channel();
-    let serving = Serving { conn: conn.clone(), atoms, flavors, time, transfers: HashMap::new() };
+    let serving = Serving { conn: conn.clone(), atoms, flavors, time, transfers: HashMap::new(), stall };
     std::thread::Builder::new().name("clipboard".into()).spawn(move || serving.run(&tx)).map_err(|x| e(&x))?;
     *OWNER.lock().unwrap_or_else(|x| x.into_inner()) = Some(Owner { conn, window, saved });
     Ok(())
@@ -107,8 +110,10 @@ struct Serving {
     atoms: Atoms,
     flavors: Flavors,
     time: Timestamp,
-    /// INCR transfers under way, by requestor and property: the flavor and how far it is.
-    transfers: HashMap<(Window, Atom), (usize, usize)>,
+    /// INCR transfers under way, by requestor and property: the flavor, how far it is, and when
+    /// the requestor last took a piece.
+    transfers: HashMap<(Window, Atom), (usize, usize, Instant)>,
+    stall: Duration,
 }
 
 impl Serving {
@@ -117,7 +122,8 @@ impl Serving {
         let mut lost = false;
         // A lost selection still finishes the transfers it began.
         while !(lost && self.transfers.is_empty()) {
-            let Ok(event) = conn.wait_for_event() else { break };
+            let Ok(event) = self.next_event(&conn) else { break };
+            let Some(event) = event else { continue };
             match event {
                 Event::SelectionRequest(r) if r.selection == self.atoms.clipboard && !lost => {
                     // A requestor that went away mid-answer only loses its own answer.
@@ -135,6 +141,25 @@ impl Serving {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The next event. With transfers under way the wait is polled, and stalled ones dropped
+    /// (None, so the caller looks again at whether it is done).
+    fn next_event(&mut self, conn: &RustConnection) -> Result<Option<Event>, x11rb::errors::ConnectionError> {
+        if self.transfers.is_empty() {
+            return conn.wait_for_event().map(Some);
+        }
+        loop {
+            if let Some(event) = conn.poll_for_event()? {
+                return Ok(Some(event));
+            }
+            let (stall, before) = (self.stall, self.transfers.len());
+            self.transfers.retain(|_, (_, _, last)| last.elapsed() < stall);
+            if self.transfers.len() != before {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -181,7 +206,7 @@ impl Serving {
                 let mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
                 conn.change_window_attributes(requestor, &ChangeWindowAttributesAux::new().event_mask(mask))?;
                 conn.change_property32(PropMode::REPLACE, requestor, property, self.atoms.incr, &[data.len() as u32])?;
-                self.transfers.insert((requestor, property), (i, 0));
+                self.transfers.insert((requestor, property), (i, 0, Instant::now()));
             } else {
                 conn.change_property8(PropMode::REPLACE, requestor, property, target, data)?;
             }
@@ -198,7 +223,8 @@ impl Serving {
     /// The requestor took the last piece: the next one, and an empty one ends the transfer.
     fn next_piece(&mut self, requestor: Window, property: Atom) -> Result<(), x11rb::errors::ReplyOrIdError> {
         let step = self.piece();
-        let Some((i, at)) = self.transfers.get_mut(&(requestor, property)) else { return Ok(()) };
+        let Some((i, at, last)) = self.transfers.get_mut(&(requestor, property)) else { return Ok(()) };
+        *last = Instant::now();
         let data = &self.flavors[*i].1;
         let piece = &data[*at..data.len().min(*at + step)];
         self.conn.change_property8(PropMode::REPLACE, requestor, property, self.atoms.flavors[*i], piece)?;
@@ -233,7 +259,6 @@ pub fn hand_off() {
 mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
-    use std::time::Instant;
 
     /// A private X server: the person's clipboard is never touched.
     struct Server(Child, String);
@@ -331,7 +356,7 @@ mod tests {
         let server = Server::start();
         // Big enough to go by INCR.
         let big: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
-        offer_x11(vec![("UTF8_STRING", b"plain".to_vec()), ("text/rtf", b"{\\rtf1 a}".to_vec()), ("text/html", big.clone())], Some(&server.1)).unwrap();
+        offer_x11(vec![("UTF8_STRING", b"plain".to_vec()), ("text/rtf", b"{\\rtf1 a}".to_vec()), ("text/html", big.clone())], Some(&server.1), INCR_STALL).unwrap();
         let reader = Reader::new(&server.1);
         assert_eq!(reader.read("UTF8_STRING").as_deref(), Some(&b"plain"[..]));
         assert_eq!(reader.read("text/rtf").as_deref(), Some(&b"{\\rtf1 a}"[..]));
@@ -352,5 +377,23 @@ mod tests {
         let answered: Vec<u32> = reader.take(property).value32().unwrap().collect();
         assert_eq!(answered, [pairs[0], pairs[1], pairs[2], x11rb::NONE], "a refused pair is cleared");
         assert_eq!(reader.take(pairs[1]).value, b"plain");
+    }
+
+    #[test]
+    fn a_stalled_incr_does_not_keep_a_lost_owner_alive() {
+        let server = Server::start();
+        let stall = Duration::from_millis(300);
+        offer_x11(vec![("UTF8_STRING", vec![b'x'; 1 << 20])], Some(&server.1), stall).unwrap();
+        let reader = Reader::new(&server.1);
+        let first = reader.0.get_selection_owner(reader.atom("CLIPBOARD")).unwrap().reply().unwrap().owner;
+        // Asked for and never taken.
+        reader.ask("UTF8_STRING").unwrap();
+        offer_x11(vec![("UTF8_STRING", b"next".to_vec())], Some(&server.1), stall).unwrap();
+        // The first owner's window goes when its thread ends and closes the connection.
+        let end = Instant::now() + Duration::from_secs(10);
+        while reader.0.get_window_attributes(first).unwrap().reply().is_ok() {
+            assert!(Instant::now() < end, "the first owner is still serving");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
