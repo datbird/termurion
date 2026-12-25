@@ -336,6 +336,19 @@ mod tests {
         unsafe { libc::kill(-p, 0) == 0 }
     }
 
+    /// R-F9a: a killed grandchild is a zombie until whoever adopted it reaps it, and a zombie still
+    /// answers `kill(-pgid, 0)`; under load that reaping lags. Waits for the group to empty.
+    fn pg_gone(pgid: u32) -> bool {
+        let end = Instant::now() + Duration::from_secs(10);
+        while pg_alive(pgid) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     #[test]
     fn unix_coprocess_stop_kills_grandchild_holding_pipes() {
         let td = TempDir::new("coproc-grandchild");
@@ -347,7 +360,7 @@ mod tests {
         let start = Instant::now();
         co.stop();
         assert!(start.elapsed() < Duration::from_secs(2), "stop hung on grandchild: {:?}", start.elapsed());
-        assert!(!pg_alive(pg), "grandchild in process group {pg} still alive");
+        assert!(pg_gone(pg), "grandchild in process group {pg} still alive");
 
         // Case 2: shell closes stdout so finished() becomes true while grandchild still holds stderr.
         let mut co = Coprocess::start("(sleep 30 >/dev/null &)", false, td.path(), Arc::new(|| {})).unwrap();
@@ -360,7 +373,7 @@ mod tests {
         let start = Instant::now();
         drop(co);
         assert!(start.elapsed() < Duration::from_secs(2), "drop hung on stderr-holding grandchild: {:?}", start.elapsed());
-        assert!(!pg_alive(pg), "stderr-holding grandchild in process group {pg} still alive");
+        assert!(pg_gone(pg), "stderr-holding grandchild in process group {pg} still alive");
     }
 
     #[test]
