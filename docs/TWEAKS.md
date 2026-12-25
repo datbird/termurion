@@ -7,24 +7,15 @@ Each item says what is wrong, what it should do, and where it was seen.
 
 ## Open
 
-13. **Lightning fires in the tmux pane you just left, not the one you moved to.** With plain tmux
-    split into panes inside one Termurion pane, clicking into another tmux pane moves the cursor
-    there at once, but the bolt draws about 100 ms later across the OLD pane: from its left edge,
-    along its prompt line, to the divider. The new pane gets nothing. Cause: the bolt is a jump from
-    the previous cursor spot to the new one, and Termurion has no tmux pane bounds, so the whole
-    screen row counts as "the line".
-    The rule (owner, 2026-12-17): it must fire, but ONLY in the newly selected pane, whether tmux has
-    2 panes or 20. Never draw in the pane being left or any other pane. Clamp the effect to the new
-    pane's bounds (the tmux `│` dividers and horizontal borders around the cursor, or the real pane
-    geometry under tmux `-CC`), start it at the new cursor, and fire it in the same frame the cursor
-    lands. The same clamp applies to the Enter surge and the input-box lines. Seen 2026-12-17 on
-    macOS (screen recording, two side-by-side tmux panes). Queued for the next release.
+(none)
 
 ## In progress
 
 (none)
 
 ## Done
+
+13. **Lightning fires in the tmux pane you just left, not the one you moved to.** Done 2026-12-24 (main, d3d1ef4a), on all 3 OSes: every cursor effect, the Enter surge and the input box lines are clipped to the pane holding the cursor, so nothing draws in the pane left or in any other, with 2 panes or 20. Under plain tmux the pane is read from its `│` dividers and horizontal borders (alternate screen only, so a rule in a shell's output clips nothing); under tmux `-CC` and in Termurion's own splits it is the pane's rectangle. Arriving from another pane, the effect runs along the new cursor's row from the right and starts in the frame the cursor lands. Cause: the bolt was a jump from the previous cursor spot with no pane bounds, held back by the shaders' 120 ms wait after a jump. Limits: tmux with its alternate screen turned off (`smcup@`) is not detected, and a custom WGSL plugin is not clipped. Needs a hand check on each OS with live tmux, side by side and stacked.
 
 12. **Ctrl+right-click does not open the context menu.** Done 2026-12-24 (main), on all 3 OSes. In a plain shell Ctrl+right-click already opened a menu before this change. In a mouse-reporting app (tmux with the mouse on) it goes to the app, as before: the owner chose on 2026-12-24 to match iTerm2 exactly. What changed: with no binding of its own and no app taking the click, Ctrl+right-click now takes the plain right-click route, so the clicked pane takes focus and the menu opens on release (iTerm2 opens it on press). Option/Alt and "Right click reported to apps" behave as before. Ctrl+left-click stays on all 3 OSes: it is iTerm2's default, where the menu comes from AppKit's Control-click (`menuForEvent:`, `iTermTextViewContextMenuHelper.m:80-89`), off with "Ctrl-Click reported to apps" while an app reports. Known difference, older than this change: with plain right-click rebound, iTerm2's Ctrl+left-click still opens the menu, while Termurion runs the rebound action. Needs a hand check on each OS.
 
