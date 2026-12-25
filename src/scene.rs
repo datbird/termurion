@@ -831,6 +831,9 @@ pub struct DrawPrefs {
     /// The pane's rectangle (left, top, right, bottom) when its tab shows several panes, tmux
     /// -CC ones among them.
     pub fx_clip: Option<[f32; 4]>,
+    /// The pane may run a multiplexer (tmux, ssh or a program not known yet), so a bare rule
+    /// across the whole alternate screen may be a stacked pane's border.
+    pub mux_maybe: bool,
     /// `UnderlineHyperlinks`: OSC 8 links get iTerm2's dashes.
     pub underline_hyperlinks: bool,
     /// `SolidUnderlines`: underlines do not break around glyph ink (Task 7).
@@ -882,7 +885,7 @@ pub struct DrawPrefs {
 
 impl Default for DrawPrefs {
     fn default() -> Self {
-        DrawPrefs { fx_clip: None, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default(), natural: None, live: false }
+        DrawPrefs { fx_clip: None, mux_maybe: true, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default(), natural: None, live: false }
     }
 }
 
@@ -893,7 +896,7 @@ impl DrawPrefs {
     /// The prefs the live frame and a screenshot both draw with: the two Advanced switches from
     /// `globals`, the renderer's face metrics and the window's scale.
     pub fn from_globals(globals: &crate::globals::Globals, metrics: crate::underline::Metrics, scale: f32) -> DrawPrefs {
-        DrawPrefs { fx_clip: None, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default(), natural: None, live: false }
+        DrawPrefs { fx_clip: None, mux_maybe: true, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default(), natural: None, live: false }
     }
 
     /// The metrics to draw with in a cell of height `ch`: the face's, or (none measured) an
@@ -1389,8 +1392,13 @@ fn input_line(term: &alacritty_terminal::Term<crate::screen::Listener>, display_
 /// Whether row `r` is a multiplexer's border over the pane columns (left, right): lines and
 /// junctions only, or with a pane's title on it (tmux's `pane-border-status`, which leaves two
 /// line cells at each end). `rows` are the first and last content rows.
-fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, r: usize, (left, right): (usize, usize), (first, last): (usize, usize)) -> bool {
+fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, r: usize, (left, right): (usize, usize), (first, last): (usize, usize), mux_maybe: bool) -> bool {
     let cols = term.columns();
+    // Over the whole width a bare rule is a stacked tmux border only where tmux may be running:
+    // under a program known to be something else (vim, less) it is that program's own.
+    if (left, right) == (0, cols - 1) && !mux_maybe {
+        return false;
+    }
     let at = |r: usize, c: usize| glyph(term, display_offset, r, c);
     let line = |g: char| matches!(g, '\u{2500}' | '\u{2501}' | '\u{2550}') || is_junction_glyph(g);
     // tmux has no frame around the screen: a rule that joins one is a program's own.
@@ -1419,7 +1427,7 @@ fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_
 /// primary screen, where a rule in the output is no border (tmux uses the alternate one). The
 /// top and bottom border rows belong to no pane and are included, so an input box's line that
 /// reads like a border stays lit.
-fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, rules: &FxRules, (row, col): (usize, usize), rect: Rect, (cw, ch): (f32, f32)) -> Option<[f32; 4]> {
+fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, rules: &FxRules, (row, col): (usize, usize), rect: Rect, (cw, ch): (f32, f32), mux_maybe: bool) -> Option<[f32; 4]> {
     let (lines, cols) = (term.screen_lines(), term.columns());
     if !term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || row >= lines || col >= cols {
         return None;
@@ -1429,7 +1437,7 @@ fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, displ
     let right = (col + 1..cols).find(|&c| mux_wall(term, display_offset, c, row, (first, last)));
     let span = (left.map_or(0, |c| c + 1), right.map_or(cols - 1, |c| c - 1));
     let cells = |r: usize| (span.0..=span.1).map(move |c| glyph(term, display_offset, r, c));
-    let border = |r: usize| mux_border(term, display_offset, r, span, (first, last));
+    let border = |r: usize| mux_border(term, display_offset, r, span, (first, last), mux_maybe);
     // A line whose ends join a divider is the multiplexer's, not an input box's.
     let joined = |r: usize| (span.0 > 0 && is_junction_glyph(glyph(term, display_offset, r, span.0 - 1))) || (span.1 + 1 < cols && is_junction_glyph(glyph(term, display_offset, r, span.1 + 1)));
     let box_row = |r: usize| !joined(r) && input_line(term, display_offset, r, span, &rules.boxes);
@@ -2898,7 +2906,7 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
             let pane = pane_cols(term, display_offset_u, row, col);
             prompt_mark_cell(term, display_offset_u, rules, (row, col), pane, input_box.as_ref(), (rect.x, rect.y), (cw, ch))
         });
-        let split = cursor_at.filter(|_| !key_cursor).and_then(|at| mux_pane_clip(term, display_offset_u, rules, at, rect, cell));
+        let split = cursor_at.filter(|_| !key_cursor).and_then(|at| mux_pane_clip(term, display_offset_u, rules, at, rect, cell, draw.mux_maybe));
         let clip = match (split, draw.fx_clip) {
             (Some(a), Some(b)) => Some([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]),
             (a, b) => a.or(b),
@@ -15037,6 +15045,23 @@ mod pane_clip_tests {
             s.feed(format!("\x1b[?1049h\x1b[2J{o}").as_bytes());
             assert_eq!(fx_with(&s, RECT, None).clip, None, "{o:?}");
         }
+    }
+
+    /// R-T13a: under a program known not to be a multiplexer (vim, less), a bare rule across the
+    /// whole alternate screen is its own, not a stacked tmux border.
+    #[test]
+    fn pane_clip_ignores_a_bare_rule_under_a_known_program() {
+        let line = "\u{2500}".repeat(80);
+        let mut s = crate::screen::Screen::new(80, 30);
+        s.feed(format!("\x1b[?1049h\x1b[2J\x1b[10;1H{line}\x1b[5;3H").as_bytes());
+        let with = |mux_maybe| {
+            let draw = DrawPrefs { fx_cursor: Some(crate::palette::rgb(255, 0, 0)), mux_maybe, ..Default::default() };
+            let mut frame = Frame::default();
+            pane_with(&mut frame, &s, RECT, (10.0, 20.0), true, &crate::cursor_look::CursorLook::shown(true), &draw, None, crate::render::DEFAULT_FACE, None);
+            frame.fx.expect("an fx pane").clip
+        };
+        assert!(with(true).is_some(), "under tmux or ssh it still reads as a border");
+        assert_eq!(with(false), None);
     }
 
     /// Hours into a run the clock's f32 steps are coarse: the wait after a jump is still past.

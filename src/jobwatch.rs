@@ -260,6 +260,13 @@ fn take_samples(s: &mut Shared, samples: Vec<(u32, bool, std::time::Instant)>) -
     changed
 }
 
+/// Whether a foreground program named `name` stands between the shell and what the screen shows:
+/// a multiplexer or a remote login (tmux, ssh, mosh), whose name says nothing about the screen.
+pub fn stands_between(name: &str) -> bool {
+    let base = name.trim().trim_end_matches(".exe").to_ascii_lowercase();
+    matches!(base.as_str(), "tmux" | "ssh" | "mosh" | "mosh-client" | "autossh")
+}
+
 /// The watcher: a thread that looks at the registered shells' trees and calls `notify`
 /// when a job changes.
 #[derive(Clone)]

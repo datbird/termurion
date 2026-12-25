@@ -8413,6 +8413,7 @@ impl App {
                 draw.live = true;
                 draw.hdr = self.pane_hdr_for(id);
                 // Among several panes (tmux -CC ones too) the effects stay in the focused one.
+                draw.mux_maybe = self.panes.get(&id).is_none_or(|p| fx_ui::may_run_mux(&self.jobs, p));
                 draw.fx_clip = (tab.layout.panes().len() > 1 || !tab.floats.is_empty()).then(|| {
                     let r = self.text_outer(id, rect);
                     [r.x, r.y, r.x + r.w, r.y + r.h]

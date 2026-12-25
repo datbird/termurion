@@ -317,8 +317,13 @@ fn fx_job(jobs: &crate::jobwatch::JobWatch, p: &crate::pane::Pane, gateway: bool
         return None;
     }
     let name = jobs.job(p.shell_pid()?).job?.name;
-    let base = name.trim().trim_end_matches(".exe").to_ascii_lowercase();
-    (!matches!(base.as_str(), "tmux" | "ssh" | "mosh" | "mosh-client" | "autossh")).then_some(name)
+    (!crate::jobwatch::stands_between(&name)).then_some(name)
+}
+
+/// Whether pane `p` may run a multiplexer: its foreground program is tmux, ssh or the like, or
+/// not known.
+pub(super) fn may_run_mux(jobs: &crate::jobwatch::JobWatch, p: &crate::pane::Pane) -> bool {
+    p.shell_pid().and_then(|pid| jobs.job(pid).job).is_none_or(|j| crate::jobwatch::stands_between(&j.name))
 }
 
 /// Picks the profile of every pane that got output or a key (or all of them when `all`), at
