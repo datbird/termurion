@@ -1912,29 +1912,25 @@ pub fn paste_hint(frame: &mut Frame, target: Rect, bounds: Rect, cell: (f32, f32
     Rect { x, y, w, h }
 }
 
-/// iTerm2's Copy Mode cursor: a flag in the lower third of the cell at `row`, `col` (on
-/// screen), white, or light blue while selecting, with a black edge.
 /// The copy-mode cursor as the live window draws it: on the grid, and with
 /// `NaturalWidthComplexScripts` (`natural`) moved to its column's drawn left edge once the
 /// pane's rows are built (a deferred pane builds them only when the frame settles).
 pub fn copy_cursor_live(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool, natural: Option<&crate::natural_width::Natural>) {
     let from = frame.mark(List::Overlay);
-    copy_cursor(frame, rect, cell, row, col, selecting, None);
+    copy_cursor(frame, rect, cell, row, col, selecting);
     if let Some(n) = natural {
         let to = frame.mark(List::Overlay);
         frame.follow_natural(NaturalCursor { from, to, words: n.0.clone(), origin: (rect.x, rect.y), cw: cell.0, row, col });
     }
 }
 
-/// `layout` is the row's natural-width layout as last drawn: the cursor goes to its column's
-/// left edge and keeps its size.
-pub fn copy_cursor(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool, layout: Option<&crate::natural_width::RowLayout>) {
+/// iTerm2's Copy Mode cursor: a flag in the lower third of the cell at `row`, `col` (on
+/// screen), white, or light blue while selecting, with a black edge, on the grid
+/// (`copy_cursor_live` moves it onto a natural-width row's drawn columns).
+pub fn copy_cursor(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool) {
     const SLICES: usize = 4;
     let (cw, ch) = cell;
-    let x = match layout {
-        Some(l) => rect.x + l.geometry.x(col),
-        None => rect.x + col as f32 * cw,
-    };
+    let x = rect.x + col as f32 * cw;
     let y = rect.y + row as f32 * ch;
     let (top, h) = (y + ch * 2.0 / 3.0, ch / 3.0 / SLICES as f32);
     let fill = if selecting { rgb(0xc1, 0xde, 0xff) } else { rgb(0xff, 0xff, 0xff) };
@@ -2059,6 +2055,15 @@ pub fn fill_polygon(quads: &mut Vec<Quad>, points: &[(f32, f32)], color: [f32; 4
 }
 
 /// Find Cursor: the window dims, except a clear circle of `radius` around `center`.
+/// The x of the middle of column `col` from the row's left edge: on the grid, or where a
+/// natural-width row's `layout` draws it.
+pub fn cell_middle(layout: Option<&crate::natural_width::RowLayout>, col: usize, cw: f32) -> f32 {
+    match layout {
+        Some(l) => (l.geometry.x(col) + l.geometry.x(col + 1)) / 2.0,
+        None => (col as f32 + 0.5) * cw,
+    }
+}
+
 pub fn find_cursor(frame: &mut Frame, area: Rect, center: (f32, f32), radius: f32) {
     const BAND: f32 = 2.0;
     let color = rgba(rgb(0x40, 0x40, 0x40), 0.7);
@@ -3260,7 +3265,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                 let span = Span { text: label.clone(), color: LABEL_TEXT, bold: true, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
                 // The tag sits at the leftmost of the cells it covers, where the row draws them.
                 let col = visual_start(orders.get(row as usize).and_then(|o| o.as_deref()), p.col, label.chars().count());
-                frame.rows.push(TextRow { x: rect.x + col as f32 * cw, y: rect.y + row as f32 * ch, spans: vec![span].into(), clip: rect, scale: 1.0, face, gain: 1.0 });
+                frame.rows.push(TextRow { x: columns(row as usize, col, 1).0, y: rect.y + row as f32 * ch, spans: vec![span].into(), clip: rect, scale: 1.0, face, gain: 1.0 });
             }
         }
     }
@@ -3297,7 +3302,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                 // The box follows the annotated text's rightmost visual cell.
                 let from = if m.start.row == m.end.row { m.start.col } else { 0 };
                 let end_col = orders.get(row as usize).and_then(|o| o.as_deref()).and_then(|o| crate::bidi::visual_spans(o, from.min(m.end.col)..m.end.col + 1).last().map(|r| r.end - 1)).unwrap_or(m.end.col);
-                let x = rect.x + ((end_col + 2) as f32 * cw).min((rect.w - (shown.chars().count() as f32 + 1.0) * cw).max(0.0));
+                // Where the row draws the column two after it (a natural-width row moves it, 3d08ff7c9).
+                let x = columns(row as usize, end_col + 2, 1).0.min(rect.x + (rect.w - (shown.chars().count() as f32 + 1.0) * cw).max(0.0));
                 let y = rect.y + row as f32 * ch;
                 let r = Rect { x, y, w: (shown.chars().count() as f32 + 1.0) * cw, h: ch };
                 frame.quads.push(Quad { rect: r, color: rgba(NOTE_BG, 1.0) });
@@ -12045,7 +12051,7 @@ mod tests {
     #[test]
     fn copy_mode_cursor_is_a_flag() {
         let mut f = Frame::default();
-        copy_cursor(&mut f, RECT, CELL, 2, 3, false, None);
+        copy_cursor(&mut f, RECT, CELL, 2, 3, false);
         let white = rgba(rgb(0xff, 0xff, 0xff), 1.0);
         let fills: Vec<Rect> = f.overlay.iter().filter(|q| q.color == white).map(|q| q.rect).collect();
         assert!(fills.len() >= 3, "{fills:?}");
@@ -12055,7 +12061,7 @@ mod tests {
             assert!(r.y >= cell.y + cell.h * 2.0 / 3.0 - 0.01 && r.y + r.h <= cell.y + cell.h + 0.01, "{r:?}");
         }
         let mut g = Frame::default();
-        copy_cursor(&mut g, RECT, CELL, 2, 3, true, None);
+        copy_cursor(&mut g, RECT, CELL, 2, 3, true);
         assert!(g.overlay.iter().any(|q| q.color == rgba(rgb(0xc1, 0xde, 0xff), 1.0)));
     }
 
@@ -12147,6 +12153,18 @@ mod tests {
         let mut f = Frame::default();
         timestamps(&mut f, &[(0, "2026 Mar 7 14:02:09".into())], Rect { w: 100.0, ..text }, CELL, Some(Rect { x: 100.0, ..col }), STAMP_COLORS);
         assert_eq!(f.rows[0].x, 0.0);
+    }
+
+    /// R-F3c (3d08ff7c9): Find Cursor points at the middle of the cell as a natural-width row
+    /// draws it.
+    #[test]
+    fn find_cursor_centers_on_the_drawn_cell() {
+        assert_eq!(cell_middle(None, 3, 10.0), 35.0);
+        let geometry = crate::natural_width::ColumnGeometry::new(vec![0.0, 10.0, 14.0, 26.0, 40.0], 10.0).unwrap();
+        let layout = crate::natural_width::RowLayout { geometry, words: Vec::new(), blank: vec![false; 4] };
+        assert_eq!(cell_middle(Some(&layout), 1, 10.0), 12.0);
+        assert_eq!(cell_middle(Some(&layout), 2, 10.0), 20.0);
+        assert_eq!(cell_middle(Some(&layout), 5, 10.0), 55.0, "past the table one cell each");
     }
 
     #[test]

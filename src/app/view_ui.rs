@@ -504,7 +504,9 @@ impl App {
         // Where the row draws the cursor's cell (a right-to-left row reorders it).
         let col = if row >= 0 { screen.visual_col(row as usize, grid.cursor.point.column.0) } else { grid.cursor.point.column.0 };
         drop(screen);
-        let center = (inner.x + (col as f32 + 0.5) * cell.0, inner.y + (row as f32 + 0.5) * cell.1);
+        // The middle of the cell as drawn: a natural-width row can draw it narrower or wider (3d08ff7c9).
+        let layout = u32::try_from(row).ok().and_then(|r| self.drawn_layout(tab.focused(), inner, r));
+        let center = (inner.x + scene::cell_middle(layout.as_deref(), col, cell.0), inner.y + (row as f32 + 0.5) * cell.1);
         scene::find_cursor(frame, area, center, FIND_CURSOR_RADIUS * self.scale());
     }
 

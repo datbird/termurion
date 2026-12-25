@@ -6770,6 +6770,25 @@ pub(crate) mod natural_tests {
         }
     }
 
+    /// R-F3c (3d08ff7c9): a find tag and a shown note's box sit where the row draws their columns.
+    #[test]
+    fn find_tags_and_note_boxes_follow_the_drawn_columns() {
+        use crate::find::{Match, Pos};
+        let mut r = renderer(true);
+        let s = screen(LINE);
+        settled(&mut r, &s);
+        let l = layout(&r, &s).unwrap();
+        let x5 = l.geometry.x(5);
+        assert!((x5 - 5.0 * r.cell.0).abs() > 0.01, "column 5 (inside \u{915}\u{93f}) is off the grid here");
+        let labels = [(Pos { row: 0, col: 5 }, "x".to_string())];
+        let notes = [(Match { start: Pos { row: 0, col: 0 }, end: Pos { row: 0, col: 3 } }, Some("note".to_string()))];
+        let mut hl = highlights(&labels, true);
+        hl.notes = &notes;
+        let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&hl));
+        assert!(f.rows.iter().any(|row| row.spans[0].text == "x" && (row.x - x5).abs() < 0.01), "the tag at {x5}: {:?}", f.rows);
+        assert!(f.rows.iter().any(|row| row.spans[0].text == "note" && (row.x - (x5 + r.cell.0 * 0.5)).abs() < 0.01), "the note box two columns after its text: {:?}", f.rows);
+    }
+
     /// A pointer half a cell past the right edge of a natural-width row takes the last column's
     /// right half, so a drag there keeps the last character (as on the grid).
     #[test]
@@ -6851,7 +6870,7 @@ pub(crate) mod natural_tests {
         let dx = l.geometry.x(5) - 5.0 * cell.0;
         assert!(dx.abs() > 0.01, "column 5 (inside \u{915}\u{93f}) is off the grid here: {dx}");
         let mut g = Frame::default();
-        crate::scene::copy_cursor(&mut g, rect, cell, 0, 5, false, None);
+        crate::scene::copy_cursor(&mut g, rect, cell, 0, 5, false);
         for q in &g.overlay {
             assert!(f.overlay.iter().any(|o| (o.rect.x - (q.rect.x + dx)).abs() < 0.01 && o.rect.y == q.rect.y && o.rect.w == q.rect.w && o.color == q.color), "{q:?} moved by {dx}: {:?}", f.overlay);
         }
@@ -6894,10 +6913,12 @@ pub(crate) mod natural_tests {
         let x = l.geometry.x(6);
         assert!(f.popups.iter().any(|q| (q.rect.x - x).abs() < 0.01 && (q.rect.w - cw).abs() < 0.01), "composition at {x}: {:?}", f.popups);
         assert!(f.overlay.iter().any(|q| q.color == rgba(yellow, 1.0) && (q.rect.x - x).abs() < 0.01), "caret at {x}: {:?}", f.overlay);
+        // The copy-mode cursor as the app draws it (R-F3b): placed when the frame settles.
         let mut f = Frame::default();
-        crate::scene::copy_cursor(&mut f, rect(&r, &s), r.cell, 0, 6, false, Some(&l));
+        crate::scene::copy_cursor_live(&mut f, rect(&r, &s), r.cell, 0, 6, false, r.natural_words().as_ref());
+        f.settle();
         let mut g = Frame::default();
-        crate::scene::copy_cursor(&mut g, rect(&r, &s), r.cell, 0, 6, false, None);
+        crate::scene::copy_cursor(&mut g, rect(&r, &s), r.cell, 0, 6, false);
         let shift = l.geometry.x(6) - 6.0 * cw;
         assert_eq!(f.overlay.len(), g.overlay.len());
         for (a, b) in f.overlay.iter().zip(&g.overlay) {
