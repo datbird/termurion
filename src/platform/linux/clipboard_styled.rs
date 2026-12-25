@@ -2,6 +2,7 @@
 //! it is served here: Wayland's data-control when the session has it, else an X11 owner thread.
 
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -144,23 +145,25 @@ impl Serving {
         }
     }
 
-    /// The next event. With transfers under way the wait is polled, and stalled ones dropped
-    /// (None, so the caller looks again at whether it is done).
+    /// The next event. With transfers under way the wait ends when the first of them would
+    /// stall; stalled ones are dropped (None, so the caller looks again at whether it is done).
     fn next_event(&mut self, conn: &RustConnection) -> Result<Option<Event>, x11rb::errors::ConnectionError> {
         if self.transfers.is_empty() {
             return conn.wait_for_event().map(Some);
         }
-        loop {
-            if let Some(event) = conn.poll_for_event()? {
-                return Ok(Some(event));
-            }
-            let (stall, before) = (self.stall, self.transfers.len());
-            self.transfers.retain(|_, (_, _, last)| last.elapsed() < stall);
-            if self.transfers.len() != before {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        let (stall, before) = (self.stall, self.transfers.len());
+        self.transfers.retain(|_, (_, _, last)| last.elapsed() < stall);
+        if self.transfers.len() != before {
+            return Ok(None);
         }
+        if let Some(event) = conn.poll_for_event()? {
+            return Ok(Some(event));
+        }
+        let left = self.transfers.values().map(|(_, _, last)| stall.saturating_sub(last.elapsed())).min().unwrap_or(stall);
+        let mut fd = libc::pollfd { fd: conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one descriptor, the connection's own, open while `conn` lives.
+        unsafe { libc::poll(&mut fd, 1, left.as_millis().min(60_000) as libc::c_int + 1) };
+        Ok(None)
     }
 
     fn answer(&mut self, r: &SelectionRequestEvent) -> Result<(), x11rb::errors::ReplyOrIdError> {
