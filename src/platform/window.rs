@@ -225,6 +225,30 @@ pub fn presentation_options(current: usize, want: Presentation, active: bool) ->
     Some(options)
 }
 
+/// The screen the Dock was last seen on, after options `options` were written with the key
+/// window on `key` (its screen, and whether the Dock shows there). Only a screen seen with the
+/// Dock counts; while the Dock stays hidden the last one is kept, and showing it forgets it
+/// (`_lastScreen = currentScreenWithDock ?: _lastScreen`, `iTermPresentationController.m`).
+pub fn dock_screen_after<R: Copy>(prev: Option<R>, options: usize, key: Option<(R, bool)>) -> Option<R> {
+    if options & AUTO_HIDE_DOCK == 0 {
+        return None;
+    }
+    match key {
+        Some((screen, true)) => Some(screen),
+        _ => prev,
+    }
+}
+
+/// How many times options AppKit would refuse are tried again (`maxAttempts`).
+const PRESENTATION_RETRIES: u32 = 10;
+
+/// After the try numbered `attempt` found options AppKit would refuse (a Spaces change shows
+/// their bits for a moment): the next try's number and when it runs, a second later, up to
+/// `PRESENTATION_RETRIES` (`retryUpdateWithAttempt:`); None to wait for the next update.
+pub fn presentation_retry(attempt: u32) -> Option<(u32, std::time::Duration)> {
+    (attempt < PRESENTATION_RETRIES).then(|| (attempt + 1, std::time::Duration::from_secs(1)))
+}
+
 /// Which windows are in non-native full screen and which holds the keyboard. winit saves and
 /// restores the options per window, which sticks with two windows or a hidden one, so the app
 /// sets them from this after every change. Each method answers whether to apply them again.
@@ -743,6 +767,27 @@ mod portable_tests {
         assert!(s.focused(9, true), "still owed");
         s.applied();
         assert!(!s.focused(9, true));
+    }
+
+    /// R-E5a: only a screen seen with the Dock is the Dock's (`_lastScreen = currentScreenWithDock
+    /// ?: _lastScreen`); showing the Dock forgets it.
+    #[test]
+    fn the_dock_screen_is_one_seen_with_the_dock() {
+        // The key window is on screen 1, the Dock on screen 2: hiding the Dock with the menu bar
+        // records nothing new.
+        assert_eq!(dock_screen_after(None, AUTO_HIDE_DOCK | AUTO_HIDE_MENU_BAR, Some((1, false))), None);
+        assert_eq!(dock_screen_after(Some(2), AUTO_HIDE_DOCK | AUTO_HIDE_MENU_BAR, Some((1, false))), Some(2));
+        assert_eq!(dock_screen_after(Some(2), AUTO_HIDE_DOCK, None), Some(2));
+        assert_eq!(dock_screen_after(None, AUTO_HIDE_DOCK, Some((2, true))), Some(2));
+        assert_eq!(dock_screen_after(Some(2), 0, Some((2, true))), None);
+    }
+
+    /// R-E5b: options AppKit would refuse are tried again a second later, up to 10 times.
+    #[test]
+    fn invalid_presentation_options_are_retried_each_second() {
+        assert_eq!(presentation_retry(0), Some((1, std::time::Duration::from_secs(1))));
+        assert_eq!(presentation_retry(9), Some((10, std::time::Duration::from_secs(1))));
+        assert_eq!(presentation_retry(10), None);
     }
 
     #[test]

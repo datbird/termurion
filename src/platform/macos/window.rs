@@ -17,7 +17,7 @@ use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSS
 use winit::platform::macos::WindowExtMacOS;
 use winit::window::{Window, WindowId};
 
-use crate::platform::window::{AUTO_HIDE_DOCK, ScreenHas, SimpleFullScreen, presentation, presentation_options};
+use crate::platform::window::{AUTO_HIDE_DOCK, ScreenHas, SimpleFullScreen, dock_screen_after, presentation, presentation_options, presentation_retry};
 
 thread_local! {
     static ORIGINAL_ICON: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
@@ -244,9 +244,42 @@ fn window_of(view: isize) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
+thread_local! {
+    /// The pending retry of options AppKit would refuse (at most one), and its try number.
+    static RETRY: RefCell<Option<core_foundation::runloop::CFRunLoopTimer>> = const { RefCell::new(None) };
+    static RETRY_ATTEMPT: Cell<u32> = const { Cell::new(0) };
+}
+
+extern "C" fn presentation_retry_fired(_timer: core_foundation::runloop::CFRunLoopTimerRef, _info: *mut std::ffi::c_void) {
+    RETRY.take();
+    apply_presentation_try(None, RETRY_ATTEMPT.get());
+}
+
+/// Runs `apply_presentation_try` again in `delay`, replacing any retry already waiting.
+fn schedule_presentation_retry(attempt: u32, delay: std::time::Duration) {
+    use core_foundation::base::TCFType;
+    use core_foundation::runloop::{CFRunLoop, CFRunLoopTimer, CFRunLoopTimerInvalidate, kCFRunLoopCommonModes};
+    if let Some(old) = RETRY.take() {
+        // SAFETY: a timer this thread made and still holds.
+        unsafe { CFRunLoopTimerInvalidate(old.as_concrete_TypeRef()) };
+    }
+    RETRY_ATTEMPT.set(attempt);
+    // SAFETY: reads the clock.
+    let at = unsafe { core_foundation_sys::date::CFAbsoluteTimeGetCurrent() } + delay.as_secs_f64();
+    let timer = CFRunLoopTimer::new(at, 0.0, 0, 0, presentation_retry_fired, std::ptr::null_mut());
+    // SAFETY: the common modes constant, on the main run loop (this is the main thread).
+    CFRunLoop::get_main().add_timer(&timer, unsafe { kCFRunLoopCommonModes });
+    RETRY.set(Some(timer));
+}
+
 /// Sets the app's presentation options from the key window, `before` being what they were ahead
 /// of a winit full screen change, and keeps full screen windows under a menu bar that stays.
 fn apply_presentation(before: Option<usize>) {
+    apply_presentation_try(before, 0);
+}
+
+/// `apply_presentation`, as try number `attempt` of options AppKit would refuse.
+fn apply_presentation_try(before: Option<usize>, attempt: u32) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let app = NSApplication::sharedApplication(mtm);
     let now = app.presentationOptions().bits();
@@ -268,10 +301,18 @@ fn apply_presentation(before: Option<usize>) {
             }
             SIMPLE.with_borrow_mut(|s| {
                 s.state.applied();
-                s.dock_screen = screen.as_ref().filter(|_| options & AUTO_HIDE_DOCK != 0).map(|s| s.frame());
+                s.dock_screen = dock_screen_after(s.dock_screen, options, screen.as_deref().map(|sc| (sc.frame(), has_dock(sc))));
             });
         }
-        None => SIMPLE.with_borrow_mut(|s| s.state.defer()),
+        None => {
+            SIMPLE.with_borrow_mut(|s| s.state.defer());
+            // Active: the options were ones AppKit would refuse, so try again shortly.
+            if app.isActive()
+                && let Some((next, delay)) = presentation_retry(attempt)
+            {
+                schedule_presentation_retry(next, delay);
+            }
+        }
     }
     let covers = HIDE_MENU.get() && !ui_element;
     for window in views.into_iter().filter_map(window_of) {
