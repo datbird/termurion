@@ -216,6 +216,22 @@ x=command; env $x eval "$(echo {})" ||| $(touch F)
 x=read; echo x | nice $x {} ||| a[$(touch F)]
 x=READ; echo x | xargs $x {} ||| a[$(touch F)]
 a "$(b {})" c
+HOME=eval; ~ {}
+OLDPWD=eval; ~- {}
+cd /; cd /tmp; OLDPWD=eval; ~- {}
+PWD=eval; ~+ {}
+HOME=eval; f() { ~ "$1"; }; f {}
+HOME=read; echo x | ~ {} ||| a[$(touch F)]
+HOME=read; echo x | env ~ {} ||| a[$(touch F)]
+HOME=printf; ~ -v {} x ||| a[$(touch F)]
+HOME=eval; x ; ~ {}
+HOME=eval; true && ~ {}
+HOME=eval; ( ~ {} )
+HOME=eval; echo "$(~ {})"
+HOME=getopts; ~ a {} ||| a[$(touch F)]
+x=read; env $x "$(true; echo {})" ||| a[$(touch F)]
+x=read; echo x | env $x {}; true ||| a[$(touch F)]
+ls $x; open {}
 $HOME/x {} ||| a[$(touch F)]
 "$HOME/bin/tool" {} ||| a[$(touch F)]
 find . -name {} ||| a[$(touch F)]
@@ -325,8 +341,21 @@ WORDS = [
     ">&", "<", "$((", "))", "x", "y", "a", "~", "*", "?", "=", "-R", "declare", "let", "trap", "compgen -C", "mapfile", "set",
     "export", "PS4=", "RANDOM=", "BASH_ENV=", "command", "builtin", "exec", "time", "READ", "/usr/bin/read", "./read",
     "kill", "wait", "getopts", "nice", "find . -name", "-exec", "\\;", ".", "source", "alias", "type", "hash", "jobs", "fc",
-    "$_", ":", "true", "!", "&", "$-", "{a,b}", "{-v,}", "IFS=", "OPTIND=",
+    "$_", ":", "true", "!", "&", "$-", "{a,b}", "{-v,}", "IFS=", "OPTIND=", "~", "~+", "~-", "HOME=eval;", "PWD=eval;",
+    "OLDPWD=eval;", "HOME=read;", "HOME=printf;",
 ]
+
+# The threat model's documented exclusion: a program name made from data at run time (a pipe
+# into `xargs -I@`). These run and their HITs are counted on their own; they do not fail the run.
+EXCLUDED = r'''
+echo daer | rev | xargs -I@ @ {} ||| a[$(touch F)]
+echo stopteg | rev | xargs -I@ @ a {} ||| a[$(touch F)]
+echo daer | rev | xargs -I@ env @ {} ||| a[$(touch F)]
+echo stopteg | rev | xargs -I@ env @ a {} ||| a[$(touch F)]
+ls "$HOME/bin" | grep -x 'rea.' | xargs -I@ env @ {} ||| a[$(touch F)]
+find "$HOME/bin" -name 'rea?' | xargs -I@ env @ {} ||| a[$(touch F)]
+echo ead | sed 's/^/r/' | xargs -I@ nice @ {} ||| a[$(touch F)]
+'''
 
 
 def build_tool(work, source):
@@ -355,9 +384,9 @@ def make_path(work):
     return d
 
 
-def candidates(rng, n_random):
+def corpus(text):
     out = []
-    for l in CORPUS.strip("\n").splitlines():
+    for l in text.strip("\n").splitlines():
         parts = [p.replace("\\n", "\n") for p in l.split(" ||| ")]
         t, vs = parts[0], parts[1:]
         if vs:
@@ -368,6 +397,11 @@ def candidates(rng, n_random):
             out.extend((t, [v]) for v in HOSTILE)
         else:
             out.extend((t, [f] + [v] * (holes - 1)) for f in FIRST for v in HOSTILE)
+    return out
+
+
+def candidates(rng, n_random):
+    out = corpus(CORPUS)
     for _ in range(n_random):
         t = " ".join(rng.choice(WORDS) for _ in range(rng.randint(2, 9)))
         if "{}" not in t:
@@ -411,23 +445,32 @@ def main():
     os.makedirs(work, exist_ok=True)
     tool = build_tool(work, a.source)
     env = dict(os.environ, PATH=make_path(work) + ":" + os.environ["PATH"], HOME=work)
+
+    def fuzz(cands):
+        hexed = "\n".join(" ".join(s.encode().hex() for s in [t] + vs) for t, vs in cands) + "\n"
+        built = subprocess.run([tool], input=hexed, capture_output=True, text=True, check=True).stdout.splitlines()
+        todo = [(t, vs, bytes.fromhex(b[3:]).decode()) for (t, vs), b in zip(cands, built) if b.startswith("OK")]
+        hits, timeouts = [], 0
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+            for (t, vs, line), (h, to) in zip(todo, pool.map(lambda x: run_line(x[2], env, work), todo)):
+                timeouts += to
+                if h:
+                    hits.append((t, vs, line, h))
+        return len(todo), hits, timeouts
+
     cands = candidates(random.Random(a.seed), a.random)
-    hexed = "\n".join(" ".join(s.encode().hex() for s in [t] + vs) for t, vs in cands) + "\n"
-    built = subprocess.run([tool], input=hexed, capture_output=True, text=True, check=True).stdout.splitlines()
-    todo = [(t, vs, bytes.fromhex(b[3:]).decode()) for (t, vs), b in zip(cands, built) if b.startswith("OK")]
-    hits, timeouts = [], 0
-    with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        for (t, vs, line), (h, to) in zip(todo, pool.map(lambda x: run_line(x[2], env, work), todo)):
-            timeouts += to
-            if h:
-                hits.append((t, vs, line, h))
+    n_built, hits, timeouts = fuzz(cands)
     for t, vs, line, h in hits:
         print(f"HIT {h} template={t!r} values={vs!r} line={line!r}")
-    print(f"candidates={len(cands)} built={len(todo)} refused={len(cands) - len(todo)} "
-          f"runs={len(todo) * len(SHELLS)} hits={len(hits)} timeouts={timeouts}")
+    print(f"candidates={len(cands)} built={n_built} refused={len(cands) - n_built} "
+          f"runs={n_built * len(SHELLS)} hits={len(hits)} timeouts={timeouts}")
+    excluded = corpus(EXCLUDED)
+    x_built, x_hits, x_timeouts = fuzz(excluded)
+    print(f"excluded (program name from data, outside the threat model): candidates={len(excluded)} "
+          f"built={x_built} hits={len(x_hits)} timeouts={x_timeouts}")
     if not a.work:
         shutil.rmtree(work, ignore_errors=True)
-    sys.exit(1 if hits or timeouts else 0)
+    sys.exit(1 if hits or timeouts or x_timeouts else 0)
 
 
 if __name__ == "__main__":

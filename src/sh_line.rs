@@ -2,6 +2,14 @@
 //! macOS and Linux side of `semantic::build_cmd_line`. Each value is quoted for the place it
 //! lands in, so it reaches the program as written (iTerm2 escapes values the same way).
 //!
+//! Threat model: the template is the person's own and trusted; a value comes from terminal
+//! output and is not. The guarantee is that, in every POSIX shell, a value is never run as code
+//! by a template a reasonable person writes. The evaluator checks below are defense in depth
+//! for evaluator builtins named literally or near-literally (quoted, escaped, cased, built from
+//! an expansion in the text, or a `~` command word). They do not try to defeat a template that
+//! builds a program name from data at run time, such as `echo daer | rev | xargs -I@ env @`, a
+//! name read from a file, or a link made under a builtin's name; iTerm2 checks none of this.
+//!
 //! The scanner fails closed: it quotes only where it follows the template with certainty.
 //! Anything else (`${x:-...}`, comments, heredocs, subscripts, assignments, a builtin outside
 //! `SAFE_COMMANDS` as a command, a `RUNNABLE` one anywhere, `printf` or `test` with any
@@ -391,9 +399,10 @@ fn command_words(words: &str) -> Option<Commands> {
     let (mut command, mut target, mut around, mut names) = (true, false, Vec::new(), Vec::new());
     // The command word of the simple command being read.
     let mut current: Option<String> = None;
-    // `gadget`: an argument read so far may name a `RUNNABLE` file. `pending`: one does once
-    // the `$(` at that depth closes (a value inside it is that command's, not the outer one's).
-    let (mut gadget, mut pending, mut runnable_value) = (false, None, false);
+    // `gadget`: the depth of an argument read so far that may name a `RUNNABLE` file, until a
+    // separator at that depth ends its command. `pending`: one does once the `$(` at that depth
+    // closes (a value inside it is that command's, not the outer one's).
+    let (mut gadget, mut pending, mut runnable_value): (Option<usize>, Option<usize>, bool) = (None, None, false);
     let mut chars = text.chars().peekable();
     let mut word = String::new();
     loop {
@@ -411,7 +420,8 @@ fn command_words(words: &str) -> Option<Commands> {
                 command = true;
                 current = None;
             } else if !is_target && !descriptor && command && !word.split_once('=').is_some_and(|(n, _)| assignment_name(n)) {
-                if word != "[" && word.contains([VALUE, '$', '*', '?', '{', '[']) {
+                // A leading `~` with no `/` expands to a whole name (`HOME=eval; ~`).
+                if (word != "[" && word.contains([VALUE, '$', '*', '?', '{', '['])) || (word.starts_with('~') && !word.contains('/')) {
                     return None;
                 }
                 names.push(word.clone());
@@ -421,10 +431,10 @@ fn command_words(words: &str) -> Option<Commands> {
                 if c == Some('(') && word.ends_with('$') {
                     pending = Some(around.len());
                 } else {
-                    gadget = true;
+                    gadget = Some(gadget.map_or(around.len(), |g| g.min(around.len())));
                 }
             }
-            runnable_value |= gadget && word.contains(VALUE);
+            runnable_value |= gadget.is_some() && word.contains(VALUE);
             word.clear();
         }
         match c {
@@ -445,12 +455,16 @@ fn command_words(words: &str) -> Option<Commands> {
                 current = name;
                 if pending == Some(around.len()) {
                     pending = None;
-                    gadget = true;
+                    gadget = Some(gadget.map_or(around.len(), |g| g.min(around.len())));
                 }
             }
+            // A new command: an argument of the one before no longer reaches the values after.
             Some(';' | '&' | '|' | '\n') => {
                 command = true;
                 current = None;
+                let depth = around.len();
+                gadget = gadget.filter(|&g| g < depth);
+                pending = pending.filter(|&p| p < depth);
             }
             _ => {}
         }
@@ -831,6 +845,29 @@ mod tests {
         "echo x | env ~ {}",
         "env \"$x\" eval {}",
         "x=command; env $x eval \"$(echo {})\"",
+        // Round 4's re-review (C-6): a `~` command word expands to a builtin's name.
+        "HOME=eval; ~ {}",
+        "OLDPWD=eval; ~- {}",
+        "cd /; cd /tmp; OLDPWD=eval; ~- {}",
+        "PWD=eval; ~+ {}",
+        "HOME=eval; f() { ~ \"$1\"; }; f {}",
+        "HOME=read; echo x | ~ {}",
+        "HOME=read; echo x | env ~ {}",
+        "HOME=printf; ~ -v {} x",
+        "HOME=eval; x ; ~ {}",
+        "HOME=eval; true && ~ {}",
+        "HOME=eval; ( ~ {} )",
+        "HOME=eval; echo \"$(~ {})\"",
+        "HOME=getopts; ~ a {}",
+        "~ {}",
+        "~+ {}",
+        "~- {}",
+        "true | ~ {}",
+        "~eval {}",
+        // An argument that may name a builtin's file still limits its own command, and a
+        // separator inside a `$( )` does not end that command.
+        "env $x {}",
+        "env $x \"$(true; echo {})\"",
         // A command bash runs from its alias or hash table.
         "BASH_ALIASES[x]=eval\nx {}",
         "BASH_CMDS[x]=/bin/sh\nx -c {}",
@@ -843,12 +880,26 @@ mod tests {
         assert_eq!(line("find . -name {}", "a b").as_deref(), Some("find . -name 'a b'"));
         assert_eq!(line("cp {} .", "Bob's file").as_deref(), Some("cp 'Bob'\\''s file' ."));
         assert_eq!(line("grep -r {} . --include=*.rs", "x y").as_deref(), Some("grep -r 'x y' . --include=*.rs"));
-        // `~` makes a path, never a builtin's name.
+        // `~` with a `/` makes a path, never a builtin's name.
         assert_eq!(line("~/bin/tool {}", "x y").as_deref(), Some("~/bin/tool 'x y'"));
+        assert_eq!(line("git -C ~/repo show {}", "x y").as_deref(), Some("git -C ~/repo show 'x y'"));
+        // An expanded argument limits only its own command.
+        assert_eq!(line("ls $x; open {}", "a b").as_deref(), Some("ls $x; open 'a b'"));
+        assert_eq!(line("ls $x | wc -l; open {}", "a b").as_deref(), Some("ls $x | wc -l; open 'a b'"));
+        assert_eq!(line("ls $x && open {}", "a b").as_deref(), Some("ls $x && open 'a b'"));
+        assert_eq!(line("ls $x\nopen {}", "a b").as_deref(), Some("ls $x\nopen 'a b'"));
         // As a command, or a file of its name, it still does.
         for t in [". {}", "env read {}", "/usr/bin/read {}", "READ {}"] {
             assert_eq!(line(t, "a b"), None, "{t}");
         }
+    }
+
+    /// The threat model's documented exclusion (see the module comment): a template that builds a
+    /// program name from data at run time is the person's own program, and its values are quoted
+    /// as usual. This pins the line rather than defending past it.
+    #[test]
+    fn a_program_name_from_data_is_outside_the_checks() {
+        assert_eq!(line("echo daer | rev | xargs -I@ env @ {}", "a b").as_deref(), Some("echo daer | rev | xargs -I@ env @ 'a b'"));
     }
 
     #[test]
