@@ -318,6 +318,7 @@ Frame {
             ],
             input_box: None,
             prompt_mark: None,
+            clip: None,
         },
     ),
 }

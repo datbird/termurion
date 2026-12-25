@@ -565,12 +565,18 @@ fn discover_in(builtin: &[crate::render_fx_builtin::Builtin], user: Option<&Path
     (list, errors)
 }
 
+/// Outside `iPaneClip` a pixel keeps the picture the pass was given.
+const PANE_CLIP: &str = " if (iPaneClip.z > 0.0 && (any(lessThan(gl_FragCoord.xy, iPaneClip.xy)) || any(greaterThanEqual(gl_FragCoord.xy, iPaneClip.zw)))) _fragColor = texture(iChannel0, gl_FragCoord.xy / iResolution.xy);";
+
 /// The GLSL naga compiles: the prefix, the body (with `patch_input_box`) with its own line
 /// numbers, then `main()`. `main()` goes last because naga rejects a call to a function defined
 /// later.
 pub fn wrap_glsl(body: &str) -> String {
     let body = patch_input_box(body);
-    format!("{PREFIX}\n#line 1\n{body}\nvoid main() {{ mainImage(_fragColor, gl_FragCoord.xy); }}\n")
+    // A shader that follows the cursor keeps to the cursor's split pane; a whole screen
+    // shader (no cursor in it) is left to draw everywhere.
+    let clip = if body.contains("iCurrentCursor") { PANE_CLIP } else { "" };
+    format!("{PREFIX}\n#line 1\n{body}\nvoid main() {{ mainImage(_fragColor, gl_FragCoord.xy);{clip} }}\n")
 }
 
 /// Termurion's patch for cursor-fx-style shaders (each line stays one line, so error line numbers
@@ -889,6 +895,8 @@ pub struct Uniforms {
     pub input_box_x: [f32; 4],
     /// `iPromptMark`: the profile's prompt mark cell (left, top, set, cell width), zeros when none.
     pub prompt_mark: [f32; 4],
+    /// `iPaneClip`: the split pane holding the cursor (left, top, right, bottom), zeros for none.
+    pub pane_clip: [f32; 4],
 }
 
 impl Default for Uniforms {
@@ -921,6 +929,7 @@ impl Default for Uniforms {
             input_box: [0.0; 4],
             input_box_x: [0.0; 4],
             prompt_mark: [0.0; 4],
+            pane_clip: [0.0; 4],
         }
     }
 }
@@ -947,6 +956,32 @@ fn put_i32(buf: &mut [u8], at: u32, v: i32) {
 }
 
 impl Uniforms {
+    /// The cursor's split pane for this frame, after `Clock::frame`. A cursor that just left
+    /// one pane for another does not travel from the old one: it arrives along its own row
+    /// from the right (a jump, so every effect fires), with the shaders' wait after a jump
+    /// already over.
+    pub fn enter_pane(&mut self, clip: Option<[f32; 4]>) {
+        let old = std::mem::replace(&mut self.pane_clip, clip.unwrap_or_default());
+        let Some(new) = clip else { return };
+        // Cursor rects are left, bottom, width, height.
+        let inside = |c: [f32; 4], r: [f32; 4]| {
+            let (x, y) = (r[0] + r[2] / 2.0, r[1] - r[3] / 2.0);
+            x >= c[0] && x < c[2] && y >= c[1] && y < c[3]
+        };
+        let (now, before) = (self.current_cursor, self.previous_cursor);
+        if old[2] <= 0.0 || self.time_cursor_change != self.time || inside(old, now) || inside(new, before) {
+            return;
+        }
+        let [x, y, w, h] = now;
+        // A cell's width, or close to it under a thin beam.
+        let unit = w.max(0.5 * h);
+        let from = (new[2].min(self.resolution[0]) - unit).max(x + 8.0 * unit);
+        self.previous_cursor = [from, y, w, h];
+        self.previous_cursor_color = self.current_cursor_color;
+        // Just over the built-ins' JUMP_SETTLE.
+        self.time_cursor_change = self.time - 0.121;
+    }
+
     /// The uniform buffer's bytes for `layout`. Members the layout lacks are skipped.
     pub fn pack(&self, layout: &Layout) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -997,6 +1032,7 @@ impl Uniforms {
         floats(buf, "iInputBox", &self.input_box);
         floats(buf, "iInputBoxX", &self.input_box_x);
         floats(buf, "iPromptMark", &self.prompt_mark);
+        floats(buf, "iPaneClip", &self.pane_clip);
         // A vec4 here (see the prefix): channel 0 runs on the frame's clock.
         floats(buf, "iChannelTime", &[self.time, 0.0, 0.0, 0.0]);
         // Arrays: element i at offset + i * stride.
@@ -2139,6 +2175,7 @@ mod tests {
         f("iInputBox", fl(&u.input_box));
         f("iInputBoxX", fl(&u.input_box_x));
         f("iPromptMark", fl(&u.prompt_mark));
+        f("iPaneClip", fl(&u.pane_clip));
         f("iChannelTime", fl(&[u.time, 0.0, 0.0, 0.0]));
         let mut array = |name: &str, items: Vec<Vec<u8>>| {
             if let Some(&(off, stride)) = layout.fields.get(name) {
@@ -2189,6 +2226,7 @@ mod tests {
         u.input_box = v4(&mut next);
         u.input_box_x = v4(&mut next);
         u.prompt_mark = v4(&mut next);
+        u.pane_clip = v4(&mut next);
         u
     }
 

@@ -266,6 +266,10 @@ impl FxRuntime {
             u.input_box = p.input_box.map_or([0.0; 4], |b| b.uniform());
             u.input_box_x = p.input_box.map_or([0.0; 4], |b| b.uniform_x());
             u.prompt_mark = p.uniform_mark();
+            // A hidden or blinked-off cursor says nothing about which pane is selected.
+            if cursor.is_some() {
+                u.enter_pane(p.clip);
+            }
         }
     }
 
@@ -657,6 +661,7 @@ mod tests {
             ansi: std::array::from_fn(|i| c(i as u8 * 10)),
             input_box: None,
             prompt_mark: None,
+            clip: None,
         }
     }
 

@@ -286,6 +286,9 @@ pub struct FxPane {
     /// The prompt mark's cell from the profile's glyphs (left, top, width, height in window
     /// pixels). None when the profile finds none.
     pub prompt_mark: Option<[f32; 4]>,
+    /// The split pane holding the cursor (left, top, right, bottom in window pixels): the
+    /// effects draw nowhere else. None without a split.
+    pub clip: Option<[f32; 4]>,
 }
 
 impl FxPane {
@@ -825,6 +828,9 @@ struct Ul {
 /// window's scale. The default derives geometry from the cell (previews, tests).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawPrefs {
+    /// The pane's rectangle (left, top, right, bottom) when its tab shows several panes, tmux
+    /// -CC ones among them.
+    pub fx_clip: Option<[f32; 4]>,
     /// `UnderlineHyperlinks`: OSC 8 links get iTerm2's dashes.
     pub underline_hyperlinks: bool,
     /// `SolidUnderlines`: underlines do not break around glyph ink (Task 7).
@@ -869,7 +875,7 @@ pub struct DrawPrefs {
 
 impl Default for DrawPrefs {
     fn default() -> Self {
-        DrawPrefs { underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default() }
+        DrawPrefs { fx_clip: None, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default() }
     }
 }
 
@@ -880,7 +886,7 @@ impl DrawPrefs {
     /// The prefs the live frame and a screenshot both draw with: the two Advanced switches from
     /// `globals`, the renderer's face metrics and the window's scale.
     pub fn from_globals(globals: &crate::globals::Globals, metrics: crate::underline::Metrics, scale: f32) -> DrawPrefs {
-        DrawPrefs { underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default() }
+        DrawPrefs { fx_clip: None, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default() }
     }
 
     /// The metrics to draw with in a cell of height `ch`: the face's, or (none measured) an
@@ -1340,6 +1346,72 @@ fn band_box(term: &alacritty_terminal::Term<crate::screen::Listener>, palette: &
     Some((top, if edge { bottom + 1 } else { bottom }, left, right, edge))
 }
 
+/// The screen's rows without a status bar (a top or bottom row with no default background),
+/// as seen from the cursor's row.
+fn content_rows(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, row: usize) -> (usize, usize) {
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    let (lines, cols) = (term.screen_lines(), term.columns());
+    let bg = |r: usize, c: usize| term.grid()[Line(r as i32 - display_offset as i32)][Column(c)].bg;
+    // A status bar is colored all along and unlike the row beside it (a program that paints its
+    // whole background, as opencode does, colors both the same).
+    let status = |r: usize, beside: usize| r != row && (0..cols).all(|c| bg(r, c) != Color::Named(NamedColor::Background)) && bg(r, 0) != bg(beside, 0);
+    let first = if lines > 1 && status(0, 1) { 1 } else { 0 };
+    let last = if lines > 1 && status(lines - 1, lines - 2) { lines - 2 } else { lines - 1 };
+    (first, last)
+}
+
+/// Whether column `col` is a multiplexer's border beside row `row`: a border whose ends meet a
+/// junction or the edge of the rows `first` to `last` (a program's own bars do not).
+fn mux_wall(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, col: usize, row: usize, (first, last): (usize, usize)) -> bool {
+    border_run(term, display_offset, col, row).is_some_and(|(top, bottom)| {
+        (top <= first || is_junction_glyph(glyph(term, display_offset, top, col))) && (bottom >= last || is_junction_glyph(glyph(term, display_offset, bottom, col)))
+    })
+}
+
+/// The split multiplexer pane holding the cursor cell, as the pixels (left, top, right, bottom)
+/// the effects may draw in; a side with no border is open. None without a split, and on the
+/// primary screen, where a rule in the output is no border (tmux uses the alternate one). The
+/// top and bottom border rows belong to no pane and are included, so an input box's line that
+/// reads like a border stays lit.
+fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, rules: &FxRules, (row, col): (usize, usize), rect: Rect, (cw, ch): (f32, f32)) -> Option<[f32; 4]> {
+    let (lines, cols) = (term.screen_lines(), term.columns());
+    if !term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || row >= lines || col >= cols {
+        return None;
+    }
+    let (first, last) = content_rows(term, display_offset, row);
+    let left = (0..col).rev().find(|&c| mux_wall(term, display_offset, c, row, (first, last)));
+    let right = (col + 1..cols).find(|&c| mux_wall(term, display_offset, c, row, (first, last)));
+    let span = (left.map_or(0, |c| c + 1), right.map_or(cols - 1, |c| c - 1));
+    let cells = |r: usize| (span.0..=span.1).map(move |c| glyph(term, display_offset, r, c));
+    let border = |r: usize| cells(r).all(|g| matches!(g, '\u{2500}' | '\u{2501}' | '\u{2550}') || is_junction_glyph(g)) || (span == (0, cols - 1) && title_row(term, display_offset, r));
+    let box_row = |r: usize| cells(r).filter(|g| rules.boxes.line_glyphs.contains(g)).count() as f32 >= (span.1 - span.0 + 1) as f32 * rules.boxes.line_fill && !cells(r).any(is_corner_glyph);
+    // The cursor's input box: its lines are not borders. Only a tight one counts (text on every
+    // row, the prompt mark or the cursor on its first), so a shell between two borders is not one.
+    let input_box = (row + 1..(last + 1).min(row + 1 + rules.boxes.bottom_within)).find(|&r| box_row(r)).and_then(|bottom| {
+        let top = (first..row).rev().find(|&r| box_row(r))?;
+        let marked = top + 1 == row || cells(top + 1).take(3).any(|g| rules.prompt_marks.contains(&g));
+        (marked && (top + 1..bottom).all(|r| cells(r).any(|g| g != ' ' && g != '\0'))).then_some((top, bottom))
+    });
+    let (from, to) = input_box.unwrap_or((row, row));
+    let top = (first..from).rev().find(|&r| border(r));
+    let bottom = (to + 1..=last).find(|&r| border(r));
+    if left.is_none() && right.is_none() && top.is_none() && bottom.is_none() {
+        return None;
+    }
+    let x = |c: usize| rect.x + c as f32 * cw;
+    let y = |r: usize| rect.y + r as f32 * ch;
+    Some([
+        left.map_or(0.0, |c| x(c + 1)),
+        top.map_or(if first > 0 { y(first) } else { 0.0 }, y),
+        right.map_or(OPEN_EDGE, x),
+        bottom.map_or(if last + 1 < lines { y(last + 1) } else { OPEN_EDGE }, |r| y(r + 1)),
+    ])
+}
+
+/// Past any window's right or bottom edge.
+const OPEN_EDGE: f32 = 1.0e7;
+
 /// The cells (top row, bottom row, first col, last col) whose printing after Enter is the
 /// program's answer: the multiplexer pane around the effects' cursor, so another tmux pane's
 /// output neither holds back nor fires done. Columns stop at a vertical border whose ends meet a
@@ -1347,23 +1419,12 @@ fn band_box(term: &alacritty_terminal::Term<crate::screen::Listener>, palette: &
 /// nothing but line glyphs across those columns, past the input box's own lines. A status bar (a top or bottom row with no default background) is left out. Without
 /// a cursor, None (everything counts).
 pub fn output_watch(screen: &Screen, rules: &FxRules) -> Option<(usize, usize, usize, usize)> {
-    use alacritty_terminal::index::{Column, Line};
-    use alacritty_terminal::vte::ansi::{Color, NamedColor};
     let term = screen.term();
     let offset = term.grid().display_offset();
-    let (lines, cols) = (term.screen_lines(), term.columns());
+    let cols = term.columns();
     let (row, col, _) = effects_cursor(screen, rules)?;
-    let bg = |r: usize, c: usize| term.grid()[Line(r as i32 - offset as i32)][Column(c)].bg;
-    // A status bar is colored all along and unlike the row beside it (a program that paints its
-    // whole background, as opencode does, colors both the same).
-    let status = |r: usize, beside: usize| r != row && (0..cols).all(|c| bg(r, c) != Color::Named(NamedColor::Background)) && bg(r, 0) != bg(beside, 0);
-    let first = if lines > 1 && status(0, 1) { 1 } else { 0 };
-    let last = if lines > 1 && status(lines - 1, lines - 2) { lines - 2 } else { lines - 1 };
-    let wall = |c: usize| {
-        border_run(term, offset, c, row).is_some_and(|(top, bottom)| {
-            (top <= first || is_junction_glyph(glyph(term, offset, top, c))) && (bottom >= last || is_junction_glyph(glyph(term, offset, bottom, c)))
-        })
-    };
+    let (first, last) = content_rows(term, offset, row);
+    let wall = |c: usize| mux_wall(term, offset, c, row, (first, last));
     let left = (0..col).rev().find(|&c| wall(c)).map_or(0, |c| c + 1);
     let right = (col + 1..cols).find(|&c| wall(c)).map_or(cols - 1, |c| c - 1);
     let cells = |r: usize| (left..=right).map(move |c| glyph(term, offset, r, c));
@@ -2684,6 +2745,11 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
             let pane = pane_cols(term, display_offset_u, row, col);
             prompt_mark_cell(term, display_offset_u, rules, (row, col), pane, input_box.as_ref(), (rect.x, rect.y), (cw, ch))
         });
+        let split = cursor_at.filter(|_| !key_cursor).and_then(|at| mux_pane_clip(term, display_offset_u, rules, at, rect, cell));
+        let clip = match (split, draw.fx_clip) {
+            (Some(a), Some(b)) => Some([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]),
+            (a, b) => a.or(b),
+        };
         FxPane {
             cursor: fx_cursor,
             focused,
@@ -2697,6 +2763,7 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
             ansi: palette.ansi,
             input_box,
             prompt_mark,
+            clip,
         }
     });
     PaneRead { history, display_offset, cols, lines, selection: content.selection, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_ligature, cursor_box, cursor_text, fx }
@@ -14524,5 +14591,215 @@ mod row_reuse_tests {
             let raw = std::fs::read(format!("{dir}{name}.raw")).unwrap();
             both_ways(cols, rows + 1, &[&raw], |_, _, _| {});
         }
+    }
+}
+
+/// The effects stay in the selected split pane (tmux, or Termurion's own panes).
+#[cfg(test)]
+mod pane_clip_tests {
+    use super::*;
+
+    const RECT: crate::layout::Rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+
+    fn fx_with(s: &crate::screen::Screen, rect: crate::layout::Rect, fx_clip: Option<[f32; 4]>) -> FxPane {
+        let draw = DrawPrefs { fx_cursor: Some(crate::palette::rgb(255, 0, 0)), fx_clip, ..Default::default() };
+        let mut frame = Frame::default();
+        pane_with(&mut frame, s, rect, (10.0, 20.0), true, &crate::cursor_look::CursorLook::shown(true), &draw, None, crate::render::DEFAULT_FACE, None);
+        frame.fx.expect("an fx pane")
+    }
+
+    /// An 80x30 screen as tmux leaves it: the alternate screen, `across` by `down` panes, a
+    /// shell prompt in each, the cursor in pane (`col`, `row`).
+    fn grid(across: usize, down: usize, at: (usize, usize)) -> crate::screen::Screen {
+        let mut s = crate::screen::Screen::new(80, 30);
+        let (pw, ph) = (80 / across, 30 / down);
+        let mut o = String::from("\x1b[?1049h\x1b[2J");
+        for r in 0..30 {
+            let border_row = r % ph == ph - 1 && r / ph + 1 < down;
+            for c in 0..80 {
+                let wall = c % pw == pw - 1 && c / pw + 1 < across;
+                let g = match (border_row, wall) {
+                    (true, true) => Some('\u{253c}'),
+                    (true, false) => Some('\u{2500}'),
+                    (false, true) => Some('\u{2502}'),
+                    _ => None,
+                };
+                if let Some(g) = g {
+                    o += &format!("\x1b[{};{}H{g}", r + 1, c + 1);
+                }
+            }
+        }
+        for py in 0..down {
+            for px in 0..across {
+                o += &format!("\x1b[{};{}H$ ", py * ph + 1, px * pw + 1);
+            }
+        }
+        o += &format!("\x1b[{};{}H", at.1 * ph + 1, at.0 * pw + 3);
+        s.feed(o.as_bytes());
+        s
+    }
+
+    fn holds(c: [f32; 4], x: f32, y: f32) -> bool {
+        x >= c[0] && x < c[2] && y >= c[1] && y < c[3]
+    }
+
+    /// Every pane's clip holds its own cursor cell, and no cell of another pane.
+    fn each_pane_has_its_own(across: usize, down: usize) {
+        let (pw, ph) = (80 / across, 30 / down);
+        for at in (0..down).flat_map(|y| (0..across).map(move |x| (x, y))) {
+            let c = fx_with(&grid(across, down, at), RECT, None).clip.unwrap_or_else(|| panic!("{across}x{down} {at:?}: no clip"));
+            for other in (0..down).flat_map(|y| (0..across).map(move |x| (x, y))) {
+                // Text cells only: the dividers belong to no pane.
+                let (w, h) = (pw - usize::from(other.0 + 1 < across), ph - usize::from(other.1 + 1 < down));
+                for (col, row) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (2, 0)] {
+                    let (x, y) = (((other.0 * pw + col) as f32 + 0.5) * 10.0, ((other.1 * ph + row) as f32 + 0.5) * 20.0);
+                    assert_eq!(holds(c, x, y), other == at, "{across}x{down}: cursor in {at:?}, cell {x} {y} of {other:?}, clip {c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pane_clip_two_side_by_side() {
+        each_pane_has_its_own(2, 1);
+    }
+
+    #[test]
+    fn pane_clip_two_stacked() {
+        each_pane_has_its_own(1, 2);
+    }
+
+    #[test]
+    fn pane_clip_twenty_panes() {
+        each_pane_has_its_own(5, 3);
+        each_pane_has_its_own(4, 5);
+    }
+
+    #[test]
+    fn pane_clip_keeps_claude_codes_box_lines_inside_its_pane() {
+        let mut s = crate::screen::Screen::new(80, 30);
+        let line = "\u{2500}".repeat(80);
+        // Two tmux panes, stacked: the border at row 15, Claude's box at rows 9 to 11 above it.
+        s.feed(format!("\x1b[?1049h\x1b[2J\x1b[9;1H{line}\x1b[10;1H\u{276f} hi\x1b[11;1H{line}\x1b[15;1H{line}\x1b[16;1H$ \x1b[10;5H").as_bytes());
+        let c = fx_with(&s, RECT, None).clip.expect("a split");
+        assert!(c[1] <= 0.0 && c[3] >= 14.0 * 20.0 && c[3] <= 15.0 * 20.0, "the box is not the pane: {c:?}");
+    }
+
+    #[test]
+    fn pane_clip_leaves_a_screen_without_a_split_alone() {
+        let line = "\u{2500}".repeat(80);
+        // tmux with one pane and its status line.
+        let mut s = crate::screen::Screen::new(80, 30);
+        s.feed(format!("\x1b[?1049h\x1b[2J\x1b[1;1H$ \x1b[30;1H\x1b[42m{}\x1b[0m\x1b[1;3H", " ".repeat(80)).as_bytes());
+        assert_eq!(fx_with(&s, RECT, None).clip, None);
+        // No multiplexer: a rule in the output is no border.
+        let mut s = crate::screen::Screen::new(80, 30);
+        s.feed(format!("\x1b[2J\x1b[5;1H{line}\x1b[8;1H$ ").as_bytes());
+        assert_eq!(fx_with(&s, RECT, None).clip, None);
+    }
+
+    #[test]
+    fn pane_clip_stops_at_the_tmux_status_line() {
+        let mut s = grid(2, 1, (1, 0));
+        s.feed(format!("\x1b[30;1H\x1b[42m{}\x1b[0m\x1b[1;43H", " ".repeat(80)).as_bytes());
+        let c = fx_with(&s, RECT, None).clip.expect("a split");
+        assert_eq!((c[0], c[3]), (400.0, 580.0), "{c:?}");
+    }
+
+    /// tmux -CC and Termurion's own splits: each pane is its own screen, its rectangle the clip.
+    #[test]
+    fn pane_clip_is_the_split_panes_rectangle() {
+        let mut s = crate::screen::Screen::new(40, 30);
+        s.feed(b"$ ");
+        let rect = crate::layout::Rect { x: 400.0, y: 0.0, w: 400.0, h: 600.0 };
+        assert_eq!(fx_with(&s, rect, Some([400.0, 0.0, 800.0, 600.0])).clip, Some([400.0, 0.0, 800.0, 600.0]));
+        // Both at once: tmux inside a Termurion split.
+        let c = fx_with(&grid(2, 1, (0, 0)), RECT, Some([0.0, 0.0, 800.0, 500.0])).clip.expect("a split");
+        assert_eq!(c, [0.0, 0.0, 390.0, 500.0]);
+    }
+
+    /// The 35 recorded tmux layouts of agents, with tmux's own pane table: the clip holds no
+    /// cell of another pane, the cursor's cell and the lines of its input box.
+    #[test]
+    fn pane_clip_matches_tmux_on_the_recorded_layouts() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tmux-agents/");
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".raw").map(String::from)).collect();
+        names.sort();
+        assert_eq!(names.len(), 35);
+        let mut bad = Vec::new();
+        for name in &names {
+            // index, left, top, width, height, ...
+            let panes: Vec<[usize; 4]> = std::fs::read_to_string(format!("{dir}{name}.panes")).unwrap().lines().map(|l| {
+                let n: Vec<usize> = l.split(' ').map(|w| w.parse().unwrap()).collect();
+                [n[1], n[2], n[3], n[4]]
+            }).collect();
+            let cols = panes.iter().map(|p| p[0] + p[2]).max().unwrap();
+            let rows = panes.iter().map(|p| p[1] + p[3]).max().unwrap();
+            let mut s = crate::screen::Screen::new(cols, rows + 1);
+            s.feed(&std::fs::read(format!("{dir}{name}.raw")).unwrap());
+            let fx = fx_with(&s, RECT, None);
+            let (row, col, _) = effects_cursor(&s, &FxRules::default()).expect("a cursor");
+            let own = *panes.iter().find(|p| col >= p[0] && col < p[0] + p[2] && row >= p[1] && row < p[1] + p[3]).expect("the cursor's pane");
+            let Some(clip) = fx.clip else {
+                bad.push(format!("{name}: no clip"));
+                continue;
+            };
+            let at = |c: usize, r: usize| holds(clip, (c as f32 + 0.5) * 10.0, (r as f32 + 0.5) * 20.0);
+            for other in panes.iter().filter(|&&p| p != own) {
+                if (other[1]..other[1] + other[3]).any(|r| (other[0]..other[0] + other[2]).any(|c| at(c, r))) {
+                    bad.push(format!("{name}: clip {clip:?} reaches pane {other:?}, cursor's is {own:?}"));
+                }
+            }
+            if !at(col, row) {
+                bad.push(format!("{name}: the cursor is outside {clip:?}"));
+            }
+            // A line's value is its row's middle.
+            if let Some(b) = fx.input_box.filter(|b| b.kind == BoxKind::Lines)
+                && !(b.top >= clip[1] && b.bottom < clip[3])
+            {
+                bad.push(format!("{name}: box lines {} {} outside {clip:?}", b.top, b.bottom));
+            }
+            let whole = (own[1]..own[1] + own[3]).all(|r| at(own[0], r) && at(own[0] + own[2] - 1, r));
+            if !whole {
+                eprintln!("{name}: clip {clip:?} is inside pane {own:?} (a rule in its output)");
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The uniforms after the cursor lands in `to` having been in `from`, as `fx_ui` fills them.
+    fn switched(from: &FxPane, to: &FxPane, clock: &mut crate::render_fx::Clock, u: &mut crate::render_fx::Uniforms) {
+        let t0 = std::time::Instant::now();
+        for (i, p) in [from, from, to].into_iter().enumerate() {
+            clock.frame(u, t0 + std::time::Duration::from_millis(500 * i as u64), (800, 600), p.cursor, true);
+            u.enter_pane(p.clip);
+        }
+    }
+
+    #[test]
+    fn pane_clip_switch_strikes_from_the_new_cursor_at_once() {
+        let pairs = [(2, 1, (0, 0), (1, 0)), (2, 1, (1, 0), (0, 0)), (1, 2, (0, 0), (0, 1)), (1, 2, (0, 1), (0, 0)), (5, 3, (4, 2), (0, 0)), (4, 5, (1, 1), (2, 3))];
+        for (across, down, a, b) in pairs {
+            let (from, to) = (fx_with(&grid(across, down, a), RECT, None), fx_with(&grid(across, down, b), RECT, None));
+            let (mut clock, mut u) = Default::default();
+            switched(&from, &to, &mut clock, &mut u);
+            let (cur, prv, clip) = (u.current_cursor, u.previous_cursor, to.clip.unwrap());
+            assert_eq!(u.pane_clip, clip);
+            assert_eq!(prv[1], cur[1], "{a:?} to {b:?}: along the new cursor's row");
+            assert!(prv[0] - cur[0] >= 8.0 * cur[2], "{a:?} to {b:?}: a jump back to the cursor, not typing: {prv:?} {cur:?}");
+            assert!(u.time - u.time_cursor_change >= 0.12, "{a:?} to {b:?}: past the shaders' jump settle: {} {}", u.time, u.time_cursor_change);
+        }
+    }
+
+    #[test]
+    fn pane_clip_typing_and_jumps_inside_a_pane_are_left_as_they_were() {
+        let mut s = grid(2, 1, (1, 0));
+        let from = fx_with(&s, RECT, None);
+        s.feed(b"abc");
+        let to = fx_with(&s, RECT, None);
+        let (mut clock, mut u) = Default::default();
+        switched(&from, &to, &mut clock, &mut u);
+        assert_eq!(u.previous_cursor[0], from.cursor.unwrap().rect[0]);
+        assert_eq!(u.time, u.time_cursor_change);
     }
 }

@@ -8365,6 +8365,11 @@ impl App {
                 let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
                 let mut draw = self.draw_prefs_for(face);
                 draw.hdr = self.pane_hdr_for(id);
+                // Among several panes (tmux -CC ones too) the effects stay in the focused one.
+                draw.fx_clip = (tab.layout.panes().len() > 1 || !tab.floats.is_empty()).then(|| {
+                    let r = self.text_outer(id, rect);
+                    [r.x, r.y, r.x + r.w, r.y + r.h]
+                });
                 let receives = self.broadcast.receives(bview, id);
                 let sends = self.broadcast.sends(bview, id);
                 if let Some(b) = backgrounds.iter().find(|b| b.pane == id) {

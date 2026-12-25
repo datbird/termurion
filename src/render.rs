@@ -4761,6 +4761,57 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
+    /// Two tmux panes side by side, the cursor moved from one to the other: every built-in
+    /// effect draws in the new pane only, and Lightning's bolt shows on that very frame.
+    #[test]
+    fn pane_clip_every_effect_draws_in_the_new_pane_only() {
+        use crate::render_fx::{Clock, Uniforms, discover};
+        let (device, queue) = device();
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut r = test_renderer(&device, &queue, format, "Cascadia Mono", 16.0);
+        let cell = r.cell;
+        let (w, h) = ((80.0 * cell.0).ceil() as u32, (12.0 * cell.1).ceil() as u32);
+        let preset = crate::palette::rgb(0x9f, 0xd0, 0xfe);
+        let draw = crate::scene::DrawPrefs { fx_cursor: Some(preset), ..Default::default() };
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 };
+        let frame_at = |cursor: &str| {
+            let mut s = crate::screen::Screen::new(80, 12);
+            s.palette.bg = crate::palette::rgb(21, 25, 31);
+            let walls: String = (1..=12).map(|row| format!("\x1b[{row};40H\u{2502}")).collect();
+            s.feed(format!("\x1b[?1049h\x1b[2J{walls}\x1b[5;1H$ \x1b[5;41H$ \x1b[{cursor}H").as_bytes());
+            let mut frame = Frame { clear: rgba(s.palette.bg, 1.0), fade: 1.0, ..Default::default() };
+            crate::scene::pane_with(&mut frame, &s, rect, cell, true, &crate::cursor_look::CursorLook::shown(true), &draw, None, DEFAULT_FACE, None);
+            frame
+        };
+        let (left, right) = (frame_at("5;3"), frame_at("5;43"));
+        for plugin in discover(None).0.into_iter().filter(|p| p.builtin()) {
+            let mut chain = test_chain(&device, format, plugin.compile().unwrap(), false).unwrap();
+            let (mut clock, mut u) = (Clock::default(), Uniforms { background: [21.0 / 255.0, 25.0 / 255.0, 31.0 / 255.0], ..Default::default() });
+            let t0 = std::time::Instant::now();
+            for (ms, frame) in [(0, &left), (600, &left), (1200, &right)] {
+                let fx = frame.fx.as_ref().unwrap();
+                let mut cur = fx.cursor.unwrap();
+                cur.color = [preset.r as f32 / 255.0, preset.g as f32 / 255.0, preset.b as f32 / 255.0, 1.0];
+                clock.frame(&mut u, t0 + std::time::Duration::from_millis(ms), (w, h), Some(cur), true);
+                u.input_box = fx.input_box.map_or([0.0; 4], |b| b.uniform());
+                u.input_box_x = fx.input_box.map_or([0.0; 4], |b| b.uniform_x());
+                u.prompt_mark = fx.uniform_mark();
+                u.enter_pane(fx.clip);
+            }
+            let plain = r.draw_offscreen(&right, w, h).unwrap();
+            let lit = r.draw_offscreen_fx(&right, Some((&mut chain, &u)), w, h).unwrap();
+            let changed = |x0: usize, x1: usize| (0..h as usize).flat_map(|y| (x0..x1).map(move |x| (y * w as usize + x) * 4)).filter(|&i| (0..3).any(|k| (lit[i + k] as i32 - plain[i + k] as i32).abs() > 8)).count();
+            let edge = (39.0 * cell.0) as usize;
+            assert_eq!(changed(0, edge), 0, "{}: drew in the pane that was left", plugin.id);
+            if plugin.id == "lightning" {
+                // Right of the cursor's own look: only the bolt reaches there.
+                let far = changed((55.0 * cell.0) as usize, w as usize);
+                assert!(far > 100, "no bolt in the new pane: {far} pixels");
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     /// An animation frame of the same scene runs the passes over the picture already in the
     /// chain, but only while that picture is the window's: a screenshot, a new size or a chain
     /// whose passes write the frame texture each make the next frame draw the terminal again.

@@ -42,6 +42,9 @@ layout(set = 0, binding = 1, std140) uniform Globals {
     // Termurion: the prompt mark's cell from the profile's glyphs (x, y: left and top in pixels from
     // the top, same as iInputBox; z = 1 when set, 0 when none; w: the cell's width).
     vec4  iPromptMark;
+    // Termurion: the split pane holding the cursor (left, top, right, bottom in pixels from the
+    // top), zeros without a split. main() keeps a cursor shader inside it.
+    vec4  iPaneClip;
 };
 
 // Termurion: how far above the cursor the input box reaches (it grows with a long prompt):
