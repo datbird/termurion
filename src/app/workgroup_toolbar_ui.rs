@@ -966,7 +966,7 @@ mod tests {
         assert!(include_str!("../platform/windows/proc.rs").contains("CREATE_NO_WINDOW"), "the platform hides the console");
         assert!(prod.contains("env_remove(\"ANTHROPIC_API_KEY\")"));
         assert!(prod.contains("USAGE_OUTPUT_CAP") && prod.contains("USAGE_TIMEOUT"));
-        assert!(prod.contains("command_for_line("), "a custom command runs through cmd.exe as written");
+        assert!(prod.contains("command_for_line("), "a custom command runs through the platform shell as written");
         assert!(include_str!("../platform/windows/proc.rs").contains("semantic::cmd_args"), "by the one argument builder");
         assert!(prod.contains("resolve_on_path"), "the built-in finds claude.exe only");
     }

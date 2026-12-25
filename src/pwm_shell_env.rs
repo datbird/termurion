@@ -197,6 +197,12 @@ impl ShellEnvironment {
         self.changed.notify_all();
     }
 
+    /// The shell's PATH once read, without waiting; None before then, or when it could not be.
+    pub fn cached(&self) -> Option<String> {
+        let st = self.lock();
+        st.cached.clone().filter(|_| !st.is_fallback)
+    }
+
     /// The PATH to give an adapter. Once cached this is immediate and never starts a shell; before
     /// that it waits for the shell or the timeout, whichever comes first.
     pub fn path(self: &Arc<Self>) -> String {
@@ -246,6 +252,16 @@ mod tests {
     }
 
     const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn cached_gives_only_a_path_the_shell_gave() {
+        for (output, want) in [(Some("/a"), Some(merged_path(Some("/a")))), (None, None)] {
+            let env = ShellEnvironment::new(counting(output, Duration::ZERO).0, SECOND, SECOND, SECOND);
+            assert_eq!(env.cached(), None, "nothing read yet, and nothing started");
+            env.path();
+            assert_eq!(env.cached(), want);
+        }
+    }
 
     #[test]
     fn adapters_find_tools_on_the_shell_path() {

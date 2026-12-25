@@ -190,11 +190,10 @@ pub fn drop_command(template: &str, files: &[String]) -> Option<Result<String, S
         }
         pieces.push(CmdPiece::Text(text.to_string()));
     }
-    let line = crate::semantic::build_cmd_line(&pieces);
-    // What only the Unix shell list refuses, the union rule below refuses too, with its own words.
-    if line.is_none() && files.iter().any(|f| crate::semantic::cmd_exe_unsafe(f) && crate::semantic::drive_root_form(f).is_none()) {
-        return Some(Err(crate::semantic::CMD_REFUSED.to_string()));
-    }
+    let line = match crate::semantic::build_cmd_line(&pieces) {
+        Some(line) => line,
+        None => return Some(Err(crate::semantic::CMD_REFUSED.to_string())),
+    };
     // A template can hand a name to a second shell (`wsl x \(filenames)`, `pwsh -c ...`), so the
     // names also pass 13r's union rule, the one guard for what a name may hold. Only the refusal is
     // used: the raw name is what the cmd.exe builder already quoted above.
@@ -203,7 +202,7 @@ pub fn drop_command(template: &str, files: &[String]) -> Option<Result<String, S
             return Some(Err(why));
         }
     }
-    Some(line.ok_or_else(|| crate::semantic::CMD_REFUSED.to_string()))
+    Some(Ok(line))
 }
 
 /// Dropped filenames as text for the shell prompt (`NSPasteboard+iTerm.m:31-35`). Every name
@@ -359,6 +358,7 @@ mod tests {
     /// nothing runs, as for a drop typed into a shell.
     #[test]
     fn coprocess_drops_pass_the_union_rule() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         use crate::pathnav::{NETWORK_REFUSED, UNION_REFUSED};
         let templates = ["pwsh -c Write-Output \\(filenames)", "wsl ls \\(filenames)", "wsl ls \"\\(filenames)\"", "upload \\(filenames)"];
         for name in [r"C:\d\$(calc).txt", r"C:\d\a;b.txt", r"C:\d\it's.txt", "C:\\d\\a`b", r"C:\d\{x}", r"C:\d\[x]"] {
@@ -381,6 +381,7 @@ mod tests {
 
     #[test]
     fn file_drop_command() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let files = vec![r"C:\a b\x.txt".to_string(), r"C:\y.txt".to_string()];
         assert_eq!(drop_command("", &files), None, "no fileDropCoprocess: a drop pastes as usual");
         assert_eq!(drop_command("upload \\(filenames)", &files), Some(Ok(r#"upload "C:\a b\x.txt" "C:\y.txt""#.into())));
@@ -392,6 +393,7 @@ mod tests {
     /// placeholder gets the path bare, one argument.
     #[test]
     fn dropped_names_cannot_run_commands() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let refused = Some(Err(crate::semantic::CMD_REFUSED.to_string()));
         for name in [r"C:\d\a&calc&.txt", r"C:\d\%PATH%.txt", r"C:\d\a(1).txt", "C:\\d\\"] {
             let files = vec![r"C:\ok.txt".to_string(), name.to_string()];

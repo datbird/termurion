@@ -451,15 +451,41 @@ pub fn drive_root_form(v: &str) -> Option<String> {
 /// metacharacters (`& | < > ^ " % ! ( ) ` + "`" + `), every control character (CR, LF, NUL included),
 /// the quote lookalikes a program may fold to `"` (U+FF02, U+201C, U+201D, U+2018, U+2019), and
 /// a trailing backslash (it would escape the closing quote for the child's argument parser).
-/// Quoting stays as defence in depth. Unix adds its shell's own characters (`shell_unsafe`).
+/// Quoting stays as defence in depth.
 pub fn cmd_unsafe(v: &str) -> bool {
-    cmd_exe_unsafe(v) || crate::platform::proc::shell_unsafe(v)
-}
-
-/// `cmd_unsafe` without the Unix shell's additions.
-pub fn cmd_exe_unsafe(v: &str) -> bool {
     v.ends_with('\\')
         || v.chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '%' | '!' | '(' | ')' | '`' | '\u{ff02}' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}') || c.is_control())
+}
+
+#[cfg(test)]
+std::thread_local!(static CMD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Whether command lines are cmd.exe's: on Windows. A test of cmd.exe's rules asks for them on
+/// any OS (`cmd_shell_in_test`).
+pub fn cmd_shell() -> bool {
+    #[cfg(test)]
+    if CMD_IN_TEST.get() {
+        return true;
+    }
+    crate::platform::IS_WINDOWS
+}
+
+/// cmd.exe's rules on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn cmd_shell_in_test() -> impl Drop {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CMD_IN_TEST.set(self.0);
+        }
+    }
+    Guard(CMD_IN_TEST.replace(true))
+}
+
+/// `cmd_unsafe` where cmd.exe is the shell: what a session variable handed to a program that is
+/// started directly may not hold. Elsewhere only control characters are refused.
+fn argument_unsafe(v: &str) -> bool {
+    if cmd_shell() { cmd_unsafe(v) } else { v.chars().any(char::is_control) }
 }
 
 /// `fill` for a cmd.exe command line, through the one builder: None when a value is refused.
@@ -474,14 +500,19 @@ pub enum CmdPiece {
     Value(String),
 }
 
-/// THE builder of a cmd.exe command line from a template and the values substituted into it
-/// (Semantic History, Smart Selection, triggers, Capture Output, file drops, interpolated
-/// templates). The template's text is the person's and stays as written. Each value is refused
-/// when `cmd_unsafe` (the context-free list: None, nothing runs); otherwise it goes in bare
-/// where the template's own quotes enclose it, and in quotes of its own elsewhere, so a value
-/// with spaces is always one argument for the program cmd.exe starts (a second pair inside the
-/// template's quotes would close them). The whole line then goes to cmd.exe as `cmd_args`.
+/// THE builder of a command line from a template and the values substituted into it (Semantic
+/// History, Smart Selection, triggers, Capture Output, file drops, interpolated templates):
+/// cmd.exe's on Windows (`build_cmd_exe_line`), `/bin/sh`'s elsewhere (`sh_line::build`).
 pub fn build_cmd_line(pieces: &[CmdPiece]) -> Option<String> {
+    if cmd_shell() { build_cmd_exe_line(pieces) } else { crate::sh_line::build(pieces) }
+}
+
+/// The cmd.exe line. The template's text is the person's and stays as written. Each value is
+/// refused when `cmd_unsafe` (the context-free list: None, nothing runs); otherwise it goes in
+/// bare where the template's own quotes enclose it, and in quotes of its own elsewhere, so a
+/// value with spaces is always one argument for the program cmd.exe starts (a second pair inside
+/// the template's quotes would close them). The whole line then goes to cmd.exe as `cmd_args`.
+pub fn build_cmd_exe_line(pieces: &[CmdPiece]) -> Option<String> {
     let mut out = String::new();
     let mut quoted = false;
     for p in pieces {
@@ -767,7 +798,7 @@ pub fn handler_plan(evaluated: &str, url: &str, vars: &[String], resolve: &dyn F
     if first.contains('\u{E000}') {
         return Err(Refusal::VariableInProgram);
     }
-    if vars.iter().any(|v| cmd_unsafe(v) || v.contains('\u{E000}')) {
+    if vars.iter().any(|v| argument_unsafe(v) || v.contains('\u{E000}')) {
         return Err(Refusal::VariableUnsafe);
     }
     let program = resolve(first).ok_or(Refusal::Unresolved)?;
@@ -1488,6 +1519,7 @@ mod tests {
 
     #[test]
     fn a_pre_quoted_placeholder_cannot_carry_a_command() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let at = |prefix: &str| plan(&Target::RawCommand("w".into()), &Prefs { action: "raw command".into(), text: "echo \"\\3\"".into(), editor: String::new() }, &Around { prefix, suffix: "", cwd: "" }, false);
         assert_eq!(at("x&calc"), Some(Run::Blocked(CMD_REFUSED.into())));
         assert_eq!(at("x\u{ff02}&calc"), Some(Run::Blocked(CMD_REFUSED.into())));
@@ -1503,6 +1535,7 @@ mod tests {
     /// Final wave ruling: a working folder at a drive root (`\5`) reaches the builder as `X:\.`.
     #[test]
     fn a_drive_root_reaches_the_cmd_builder_in_its_safe_form() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         assert_eq!(fill_cmd("dir \\5", ["", "", "", "", "C:\\"]).as_deref(), Some("dir \"C:\\.\""));
         assert_eq!(fill_cmd("dir \"\\5\"", ["", "", "", "", "d:/"]).as_deref(), Some("dir \"d:\\.\""));
         assert_eq!(fill_cmd("dir \\5", ["", "", "", "", "C:\\a\\"]), None, "a folder with a trailing backslash stays refused");
@@ -1510,6 +1543,7 @@ mod tests {
 
     #[test]
     fn a_pre_quoted_placeholder_stays_one_argument() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let v = "a --output=C:\\p";
         let line = fill_cmd("git log \"\\1\"", [v, "", "", "", ""]).unwrap();
         assert_eq!(cmd_command_line(&line), "cmd.exe /d /v:off /s /c \"git log \"a --output=C:\\p\"\"");
@@ -1525,6 +1559,7 @@ mod tests {
     /// list, else bare inside the template's own quotes and quoted outside them.
     #[test]
     fn the_one_cmd_builder_follows_the_template_quotes() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         use CmdPiece::{Text, Value};
         let t = |s: &str| Text(s.into());
         let v = |s: &str| Value(s.into());
@@ -1555,6 +1590,7 @@ mod tests {
     /// never the program, and passes the context-free list and the program's syntax rule.
     #[test]
     fn handler_variables_are_one_argument_each() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let v = |vals: &[&str]| vals.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (t0, t1) = (var_token(0), var_token(1));
         let url = "https://a/b";
@@ -1680,6 +1716,7 @@ mod tests {
 
     #[test]
     fn semantic_history_command_quotes_for_cmd() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let file = Target::File { path: PathBuf::from("C:\\a b\\x.rs"), line: Some(3), column: None };
         let around = Around { prefix: "at ", suffix: " now", cwd: "C:\\w" };
         let prefs = Prefs { action: "command".into(), text: "vim \\1 +\\2".into(), editor: String::new() };
@@ -1940,6 +1977,7 @@ mod tests {
 
     #[test]
     fn percent_never_reaches_cmd() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         assert!(cmd_unsafe("a%CMDCMDLINE%b") && cmd_unsafe("a\"b") && cmd_unsafe("a\nb") && cmd_unsafe("a\u{1b}"));
         assert!(cmd_unsafe(r"C:\a&b\x.txt"), "refused whether or not the template quotes it");
         let evil = Target::File { path: PathBuf::from(r"C:\t\a%CMDCMDLINE%&calc.txt"), line: None, column: None };
@@ -1961,6 +1999,7 @@ mod tests {
 
     #[test]
     fn command_line_never_lets_a_value_add_a_command() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         // The exact arguments: cmd strips only the outer quotes added here.
         assert_eq!(cmd_args(r#""x.txt" y"#), r#"/d /v:off /s /c ""x.txt" y""#);
         assert_eq!(cmd_command_line("dir"), r#"cmd.exe /d /v:off /s /c "dir""#);

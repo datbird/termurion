@@ -2292,6 +2292,7 @@ mod tests {
 
     #[test]
     fn captures_never_add_a_command_to_a_cmd_line() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         for (action, silent) in [("ScriptTrigger", None), ("CoprocessTrigger", Some(false)), ("MuteCoprocessTrigger", Some(true))] {
             let want = |c: &str| match silent {
                 None => TriggerRequest::RunCommand(c.into()),
@@ -2317,6 +2318,7 @@ mod tests {
 
     #[test]
     fn interpolated_captures_are_quoted_for_a_cmd_line() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let run = |text: &[u8]| {
             let mut s = Screen::with_scrollback(40, 6, 100);
             s.set_triggers(vec![trig(r"x(\S+)", "ScriptTrigger", "run \\(matches[1])", false)], TriggerPrefs { interpolated: true, ..TriggerPrefs::default() });
@@ -2332,6 +2334,7 @@ mod tests {
     /// one outside them gets quotes: captures and variables alike.
     #[test]
     fn interpolated_values_in_the_templates_quotes_stay_one_argument() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let mut s = Screen::with_scrollback(40, 6, 100);
         s.set_triggers(vec![trig(r"x (.+)", "ScriptTrigger", "git log \"\\(matches[1])\" \\(session.path) \"\\(session.path)\"", false)], TriggerPrefs { interpolated: true, ..TriggerPrefs::default() });
         s.shell_mut().cwd = Some("C:\\a b".into());
@@ -2342,6 +2345,7 @@ mod tests {
 
     #[test]
     fn interpolated_variables_never_add_a_command_to_a_cmd_line() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         for action in ["ScriptTrigger", "CoprocessTrigger", "MuteCoprocessTrigger"] {
             for (param, name, value) in [("run \\(session.path)", "cwd", "C:\\a&calc"), ("run \"\\(session.path)\"", "cwd", "C:\\a&calc"), ("run \\(user.x)", "x", "a|b"), ("run \\(session.path)", "cwd", "C:\\dir\\")] {
                 let mut s = Screen::with_scrollback(40, 6, 100);
@@ -2597,6 +2601,7 @@ mod tests {
     /// stored, plain and interpolated.
     #[test]
     fn capture_output_commands_pass_the_cmd_refusal() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let stored = |param: &str, interpolated: bool, cwd: Option<&str>, out: &[u8]| {
             let mut s = Screen::new(40, 10);
             s.set_triggers(vec![trig(r"error: (.*)", "CaptureTrigger", param, false)], TriggerPrefs { interpolated, ..TriggerPrefs::default() });
@@ -2619,6 +2624,7 @@ mod tests {
 
     #[test]
     fn capture_follows_iterm2() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let mut s = Screen::new(40, 10);
         s.set_triggers(vec![trig(r"error: (\w+)", "CaptureTrigger", "run \\1", false)], TriggerPrefs::default());
         // No command mark: nothing is stored, and the request says shell integration is needed.

@@ -232,9 +232,19 @@ pub fn cd_path(url: &SshUrl, s: &Settings) -> Option<String> {
     remote_folder_allowed(&dir).then_some(dir)
 }
 
+/// A word of the command line where a POSIX shell may read it (the login-shell wrap): single
+/// quotes keep the cd word's `$SHELL` for the remote side (iTerm2 writes `\$SHELL`).
+fn posix_word(word: &str, out: &mut String) {
+    if !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || "-_./:@%+=,".contains(c)) {
+        out.push_str(word);
+    } else {
+        out.push_str(&crate::codecierge::sh_quote(word));
+    }
+}
+
 /// The command a URL gives, as a Windows command line tail (14a Task 9 hands it to it2ssh.exe or
 /// ssh.exe through CreateProcessW: the user and host are separate arguments, only the cd path is
-/// POSIX-escaped for the remote shell).
+/// POSIX-escaped for the remote shell). Elsewhere the words are quoted for a POSIX shell.
 pub fn ssh_change(url: &SshUrl, s: &Settings) -> Result<Change, UrlError> {
     // P13(d): a URL with no host opens nothing in both modes (never a bare ssh from outside).
     if url.host.is_none() {
@@ -273,7 +283,11 @@ pub fn ssh_change(url: &SshUrl, s: &Settings) -> Result<Change, UrlError> {
         if !line.is_empty() {
             line.push(' ');
         }
-        crate::ssh_probe::quote_arg(w, &mut line);
+        if crate::semantic::cmd_shell() {
+            crate::ssh_probe::quote_arg(w, &mut line);
+        } else {
+            posix_word(w, &mut line);
+        }
     }
     if s.integration {
         return Ok(Change { custom_command: "SSH", command: line, login_shell: None });
@@ -310,6 +324,20 @@ mod tests {
     use super::*;
     use crate::profile::Profile;
     use toml::Value;
+
+    /// The login-shell wrap has the local shell read the line: the remote must still get `$SHELL`.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapped_ssh_url_leaves_shell_for_the_remote() {
+        let url = crate::url_open::change_for("ssh://bob@example.com/srv/data+1", &settings(false)).unwrap().unwrap();
+        assert_eq!(url.login_shell, Some(true));
+        let wrapped = crate::platform::pty::in_login_shell("/bin/zsh -l", &url.command);
+        let inner = crate::posix_words::split(&wrapped).unwrap().pop().unwrap();
+        let args = inner.strip_prefix("ssh ").expect("the ssh command");
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(format!("printf '%s\\n' {args}")).env("SHELL", "/local/fish").output().unwrap();
+        let got = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(got.lines().last(), Some("cd /srv/data\\+1; exec $SHELL -l"), "{got}");
+    }
 
     fn s(v: &str) -> Value {
         Value::String(v.into())
@@ -423,6 +451,7 @@ mod tests {
 
     #[test]
     fn ssh_commands_follow_iterm2() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let srv = "-l bob -p 2222 -t h \"cd /srv; exec $SHELL -l\"";
         assert_eq!(on("ssh://bob@h:2222/srv"), Ok(Change { custom_command: "SSH", command: srv.into(), login_shell: None }));
         assert_eq!(command(on("ssh://h")), "h");
@@ -572,6 +601,7 @@ mod tests {
     /// either mode: the session lands in the remote home and nothing from the URL runs.
     #[test]
     fn a_hostile_path_never_reaches_a_remote_shell() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         use crate::conductor::Command;
         let hostile = [
             "ssh://h/x;id",

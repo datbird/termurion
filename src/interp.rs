@@ -260,6 +260,7 @@ mod tests {
     /// template's quotes, quoted outside, refused by the context-free list), the text stays.
     #[test]
     fn cmd_templates_use_the_one_builder() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let m = [Some("all"), Some("a --flag"), Some("x&calc")];
         let lookup = |n: &str| match n {
             "session.path" => Some("C:\\a b".to_string()),

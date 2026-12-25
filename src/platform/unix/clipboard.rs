@@ -26,23 +26,12 @@ pub fn plan(_text: &str, html: &str, rtf: &str) -> Plan {
 
 /// The pasteboard types (macOS) or selection targets (Linux) a copy offers, with their bytes.
 fn flavors(text: &str, plan: &Plan) -> Vec<(&'static str, Vec<u8>)> {
-    let (texts, html_type, rtf_type): (&[&str], _, _) = if cfg!(target_os = "macos") {
+    let (texts, html_type, rtf_type): (&[&'static str], _, _) = if cfg!(target_os = "macos") {
         (&["public.utf8-plain-text"], "public.html", "public.rtf")
     } else {
         (&["UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "TEXT", "STRING"], "text/html", "text/rtf")
     };
-    let mut out: Vec<(&'static str, Vec<u8>)> = Vec::new();
-    for name in texts {
-        let name: &'static str = match *name {
-            "public.utf8-plain-text" => "public.utf8-plain-text",
-            "UTF8_STRING" => "UTF8_STRING",
-            "text/plain;charset=utf-8" => "text/plain;charset=utf-8",
-            "text/plain" => "text/plain",
-            "TEXT" => "TEXT",
-            _ => "STRING",
-        };
-        out.push((name, text.as_bytes().to_vec()));
-    }
+    let mut out: Vec<(&'static str, Vec<u8>)> = texts.iter().map(|&name| (name, text.as_bytes().to_vec())).collect();
     if let Plan::Styled { html, rtf } = plan {
         if let Some(h) = html {
             // Without it readers take the bytes for Latin-1.

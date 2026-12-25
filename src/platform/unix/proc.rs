@@ -663,19 +663,35 @@ impl crate::pwm_run::Runner for ProcessRunner {
     }
 }
 
-/// `$SHELL -c <line>` with the login shell's path. The values in a line were refused or quoted by
-/// `semantic::build_cmd_line`.
+/// `/bin/sh -c <line>` with the login shell's PATH, as iTerm2 runs a command
+/// (`iTermBackgroundCommandRunner.m`): an app started from the Dock or a launcher has a short one.
+/// The values in a line were quoted by `semantic::build_cmd_line`.
 pub fn command_for_line(line: &str) -> Result<std::process::Command, Unsupported> {
+    let env = crate::pwm_shell_env::ShellEnvironment::shared();
+    let path = env.cached();
+    env.prefetch();
+    Ok(sh_command(line, path))
+}
+
+/// `path` None (not read yet, or the shell could not be run) keeps the app's own PATH.
+fn sh_command(line: &str, path: Option<String>) -> std::process::Command {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(super::pty::default_shell_path());
+    let mut cmd = std::process::Command::new("/bin/sh");
     cmd.arg("-c").arg(line).stdin(std::process::Stdio::null()).process_group(0);
-    Ok(cmd)
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+/// Reads the login shell's PATH ahead of the first command. Never waits.
+pub fn prefetch_command_path() {
+    crate::pwm_shell_env::ShellEnvironment::shared().prefetch();
 }
 
 /// The command line a new window runs `line` with.
 pub fn window_command_line(line: &str) -> String {
-    let quote = crate::codecierge::sh_quote;
-    format!("{} -c {}", quote(&super::pty::default_shell_path()), quote(line))
+    format!("/bin/sh -c {}", crate::codecierge::sh_quote(line))
 }
 
 /// Waits for a started command on its own thread, so it leaves no zombie.
@@ -685,13 +701,7 @@ pub fn reap(mut child: std::process::Child) {
     });
 }
 
-/// What a value substituted into a command line may not hold beyond `semantic::cmd_unsafe`'s own
-/// list: in a POSIX shell these end a command, expand a variable or close the template's quotes.
-pub fn shell_unsafe(value: &str) -> bool {
-    value.contains(['\'', '$', ';'])
-}
-
-pub const COMMAND_REFUSED: &str = "Termurion did not run this command: a value in it holds a character the shell would read as more than text (& | ; < > ^ $ \" ' % ! ( ) `, a control character, a quote mark, or a trailing backslash).";
+pub const COMMAND_REFUSED: &str = "Termurion did not run this command: a value in it holds a control character, or it sits in a part of the command where it cannot be quoted safely.";
 
 /// A child never opens a console window on Unix.
 pub fn hide_console(_cmd: &mut std::process::Command) {}
@@ -703,24 +713,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn command_for_line_uses_the_login_shell() {
-        let shell = crate::posix_words::split(&crate::platform::pty::default_shell()).unwrap().remove(0);
-        let mut c = command_for_line("printf '%s' \"a b\"").unwrap();
-        assert_eq!(c.get_program().to_str(), Some(shell.as_str()));
-        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-c", "printf '%s' \"a b\""]);
-        let out = c.stdout(std::process::Stdio::piped()).output().unwrap();
-        assert_eq!(out.stdout, b"a b");
-    }
-
-    /// A value the builder quotes stays one argument in the shell that runs the line.
-    #[test]
-    fn a_substituted_value_cannot_add_a_command_to_a_shell_line() {
-        use crate::semantic::{build_cmd_line, CmdPiece};
-        let line = |t: &str, v: &str| build_cmd_line(&[CmdPiece::Text(t.into()), CmdPiece::Value(v.into())]);
-        for bad in ["a';id;'", "a;id", "$HOME", "${IFS}x", "it's"] {
-            assert_eq!(line("echo ", bad), None, "{bad}");
-        }
-        assert_eq!(line("echo ", "a b*#~").as_deref(), Some("echo \"a b*#~\""));
+    fn command_for_line_uses_the_login_shell_path() {
+        let mut c = sh_command("printf '%s' \"$PATH\"", Some("/opt/x/bin:/usr/bin".into()));
+        assert_eq!(c.get_program().to_str(), Some("/bin/sh"));
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-c", "printf '%s' \"$PATH\""]);
+        assert_eq!(c.stdout(std::process::Stdio::piped()).output().unwrap().stdout, b"/opt/x/bin:/usr/bin");
+        assert!(sh_command("true", None).get_envs().next().is_none(), "the app's own PATH");
+        assert_eq!(crate::posix_words::split(&window_command_line("echo 'a b'")).unwrap(), ["/bin/sh", "-c", "echo 'a b'"]);
     }
     const SH_I: &str = "env PS1=> ENV= /bin/sh -i";
 

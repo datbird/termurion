@@ -926,7 +926,7 @@ mod tests {
         ("git_run_win.rs", "start", "git for the status bar, Termurion's own arguments"),
         ("host_client.rs", "start_host_process", "starts Termurion's own session host by its fixed file name"),
         ("platform/windows/proc.rs", "command_for_line", "the builder itself: cmd.exe with the one argument builder (semantic::cmd_args, which refuses what cmd.exe reads as syntax); nothing is started here and its callers are checked through the command_for_line( token"),
-        ("platform/unix/proc.rs", "command_for_line", "the Unix backend: the login shell with the line as its one -c argument; nothing is started here and its callers are checked through the command_for_line( token"),
+        ("platform/unix/proc.rs", "sh_command", "command_for_line's builder: /bin/sh with the line as its one -c argument; nothing is started here and its callers are checked through the command_for_line( token"),
         ("platform/unix/dialog.rs", "choose_color_in", "zenity found on PATH, with --color-selection and a color written as #rrggbb; never pane text"),
         ("platform/unix/sysinfo.rs", "machine_identity", "runs sysctl -n kern.bootsessionuuid on macOS with fixed arguments to read the boot session UUID; never pane text"),
         ("platform/unix/clock.rs", "spawn_player", "starts the resolved Linux bell audio player (pw-play, paplay, or aplay) with -- and a judged sound file path; never pane text"),

@@ -7,9 +7,13 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use crate::palette::{Rgb, rgb};
 
-/// None when this is not the main thread; else the picked color, or None inside for Cancel.
-pub fn choose(initial: Option<Rgb>) -> Option<Option<Rgb>> {
-    let mtm = MainThreadMarker::new()?;
+/// The picked color, or None for Cancel. Every caller is on the UI thread; off it nothing can be
+/// shown, which is logged and reads as Cancel.
+pub fn choose(initial: Option<Rgb>) -> Option<Rgb> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        crate::dlog!("The color dialog needs the main thread");
+        return None;
+    };
     let app = NSApplication::sharedApplication(mtm);
     let panel = NSColorPanel::sharedColorPanel(mtm);
     if let Some(c) = initial {
@@ -36,7 +40,7 @@ pub fn choose(initial: Option<Rgb>) -> Option<Option<Rgb>> {
     panel.orderOut(None);
     panel.setAccessoryView(None);
     panel.setStyleMask(style);
-    Some((answer == NSModalResponseStop).then(|| rgb_of(&picked)).flatten())
+    (answer == NSModalResponseStop).then(|| rgb_of(&picked)).flatten()
 }
 
 fn ns_color(Rgb { r, g, b }: Rgb) -> objc2::rc::Retained<NSColor> {

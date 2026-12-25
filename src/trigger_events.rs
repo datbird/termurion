@@ -619,6 +619,7 @@ mod tests {
     /// a program reported, plain or interpolated).
     #[test]
     fn event_capture_commands_pass_the_cmd_refusal() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         for (param, interpolated) in [("notepad \\0", false), ("notepad \\(matches[0])", true), ("notepad \\(session.path)", true)] {
             let mut s = Screen::new(40, 6);
             let mut t = event(EventKind::DirectoryChanged, param, &[]);

@@ -249,6 +249,8 @@ mod tests {
 
     #[test]
     fn handler_variables_cannot_split_the_line() {
+        // The cmd.exe rules; elsewhere a variable is one argv entry whatever it holds.
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let vars = |n: &str| match n {
             "path" => Some(r#"C:\a" --evil "#.to_string()),
             "name" => Some("My Title  with spaces".to_string()),

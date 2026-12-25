@@ -207,6 +207,9 @@ pub fn debug_line(text: &str) {
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(wide.as_ptr()) };
 }
 
+/// cmd.exe finds programs on the app's own PATH.
+pub fn prefetch_command_path() {}
+
 /// The command line a new window runs `line` with.
 pub fn window_command_line(line: &str) -> String {
     crate::semantic::cmd_command_line(line)
@@ -214,11 +217,6 @@ pub fn window_command_line(line: &str) -> String {
 
 /// A dropped handle leaves no zombie on Windows.
 pub fn reap(_child: std::process::Child) {}
-
-/// cmd.exe's refusal list is `semantic::cmd_unsafe`'s own.
-pub fn shell_unsafe(_value: &str) -> bool {
-    false
-}
 
 pub const COMMAND_REFUSED: &str = "Termurion did not run this command: a value in it holds a character cmd.exe would read as more than text (& | < > ^ \" % ! ( ) `, a control character, a quote mark, or a trailing backslash).";
 

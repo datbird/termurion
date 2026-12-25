@@ -503,6 +503,7 @@ mod tests {
     /// captures a page's text gave.
     #[test]
     fn smart_actions_follow_iterm2() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         assert_eq!(RUN_HEADING, "Run command?");
         assert_eq!(OPEN_FILE_HEADING, "Open file?");
         assert_eq!(run_text("ls"), "OK to run:\nls");

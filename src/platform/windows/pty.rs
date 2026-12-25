@@ -304,6 +304,12 @@ fn coord(cols: u16, rows: u16) -> COORD {
 
 /// Windows shells have no login mode: the command runs as written.
 pub fn in_login_shell(_shell: &str, command: &str) -> String {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let why = crate::platform::Unsupported { feature: "Run command in login shell", plural: false };
+        // The feature name is fixed text, so the line is safe to log.
+        crate::dlog!("{} is not available on Windows yet", why.feature);
+    }
     command.to_string()
 }
 

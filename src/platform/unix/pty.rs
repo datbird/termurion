@@ -184,6 +184,9 @@ fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &
     let words = crate::posix_words::split(cmdline)?;
     let mut cmd = Command::new(&words[0]);
     cmd.args(&words[1..]);
+    if let Some(arg0) = login_arg0(&words) {
+        cmd.arg0(arg0);
+    }
     cmd.env_clear();
     cmd.envs(child_env(inherited, env));
     if let Some(dir) = working_folder(cwd) {
@@ -907,20 +910,22 @@ pub fn default_shell() -> String {
     login_shell(std::env::var("SHELL").ok().as_deref(), pw.as_deref())
 }
 
-/// The login shell's path alone, without its ` -l`.
-pub(crate) fn default_shell_path() -> String {
-    let line = default_shell();
-    crate::posix_words::split(&line).ok().and_then(|w| w.into_iter().next()).unwrap_or_else(|| "/bin/sh".into())
-}
-
 /// `command` run by the login shell `shell` (a `default_shell` line) as a login, interactive
-/// shell, so its startup files set PATH first (iTerm2's `-i -c` under `login`).
+/// shell, so its startup files set PATH first (iTerm2's `-i -c` under `login`). csh and tcsh
+/// take no `-l` here; `login_arg0` makes them login shells at spawn.
 pub fn in_login_shell(shell: &str, command: &str) -> String {
     let Some(path) = crate::posix_words::split(shell).ok().and_then(|w| w.into_iter().next()) else { return command.to_string() };
-    // csh and tcsh take -l only as their sole flag.
     let login = if matches!(path.rsplit('/').next(), Some("csh" | "tcsh")) { "" } else { "-l " };
     let quote = crate::codecierge::sh_quote;
     format!("{} {login}-i -c {}", quote(&path), quote(command))
+}
+
+/// The `argv[0]` that makes csh or tcsh a login shell (`-tcsh`, as `login` passes it): they
+/// take `-l` only as their sole flag. Only for the line `in_login_shell` builds.
+fn login_arg0(words: &[String]) -> Option<String> {
+    let [shell, i, c, _] = words else { return None };
+    let name = shell.rsplit('/').next()?;
+    (matches!(name, "csh" | "tcsh") && i == "-i" && c == "-c").then(|| format!("-{name}"))
 }
 
 /// The first absolute, executable candidate, else `/bin/sh`, followed by ` -l`. A path with a
@@ -1805,6 +1810,15 @@ mod tests {
         assert!(mode.as_ref().is_ok_and(|m| crate::pwm_prompt::at_prompt(*m)), "{mode:?}");
         assert_eq!(console_mode_unless(p.pid(), &AtomicBool::new(true)), Err("the console is paused".to_string()));
         assert!(console_mode_unless(1, &no).is_err());
+    }
+
+    #[test]
+    fn a_wrapped_tcsh_is_a_login_shell() {
+        let arg0 = |line: &str| login_arg0(&crate::posix_words::split(line).unwrap());
+        assert_eq!(arg0(&in_login_shell("/bin/tcsh -l", "ls -l")).as_deref(), Some("-tcsh"));
+        assert_eq!(arg0(&in_login_shell("/bin/csh -l", "ls")).as_deref(), Some("-csh"));
+        assert_eq!(arg0(&in_login_shell("/bin/zsh -l", "ls")), None, "zsh takes -l");
+        assert_eq!(arg0("/bin/tcsh script"), None);
     }
 
     #[test]

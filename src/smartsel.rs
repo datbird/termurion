@@ -247,6 +247,7 @@ mod tests {
 
     #[test]
     fn interpolated_actions_follow_iterm2() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let act = |action: &str, parameter: &str| RuleAction { title: "t".into(), action: action.into(), parameter: parameter.into() };
         let caps = vec!["x.y".to_string(), "x".to_string()];
         // The interpolation itself; a command line through the one builder.
@@ -291,6 +292,7 @@ mod tests {
 
     #[test]
     fn a_pre_quoted_capture_is_refused_when_it_holds_a_command() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let run = |param: &str, caps: &[&str], cwd: &str, host: &str| {
             let a = RuleAction { title: "t".into(), action: "runCommand:".into(), parameter: param.into() };
             let caps: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
@@ -371,6 +373,7 @@ mod tests {
     /// A run action's pre-quoted `\0` keeps a value with spaces one argument (no doubled quotes).
     #[test]
     fn a_pre_quoted_capture_stays_one_argument() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let a = RuleAction { title: "t".into(), action: "runCommand:".into(), parameter: "git log \"\\1\" \\d".into() };
         let caps = vec!["m".to_string(), "a --flag".to_string()];
         let eval = |_: &str, _: &[Option<&str>], _: bool| -> Result<String, String> { Err("unused".into()) };
@@ -381,6 +384,7 @@ mod tests {
 
     #[test]
     fn folder_host_and_user_are_quoted_for_cmd() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let a = RuleAction { title: "t".into(), action: "runCoprocess:".into(), parameter: "x \\d \\h \\u".into() };
         let caps = vec!["m".to_string()];
         let eval = |_: &str, _: &[Option<&str>], _: bool| -> Result<String, String> { Err("unused".into()) };

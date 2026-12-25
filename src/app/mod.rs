@@ -9389,6 +9389,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.embedding.is_some() && self.start_handoff.is_none() {
             return;
         }
+        // Triggers and other commands run with the login shell's PATH.
+        crate::platform::proc::prefetch_command_path();
         // Disable App Nap: opt out of EcoQoS once at start (effective after a restart).
         if self.globals.bool("DisableAppNap")
             && let Err(e) = crate::platform::shell_extras::opt_out_of_power_throttling() {

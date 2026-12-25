@@ -92,11 +92,12 @@ pub fn confirm_with_disclosure(_owner: Option<isize>, _topmost: bool, _title: &s
 /// custom swatches.
 pub fn choose_color(_hwnd: isize, initial: Option<Rgb>, _swatches: &[Rgb]) -> Result<Option<Rgb>, Unsupported> {
     #[cfg(target_os = "macos")]
-    return super::super::macos::color_panel::choose(initial).ok_or_else(no_color_dialog);
+    return Ok(super::super::macos::color_panel::choose(initial));
     #[cfg(not(target_os = "macos"))]
     choose_color_in(initial, &std::env::var_os("PATH").unwrap_or_default())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn no_color_dialog() -> Unsupported {
     Unsupported { feature: "The color dialog", plural: false }
 }

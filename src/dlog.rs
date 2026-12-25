@@ -402,6 +402,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/macos/blur.rs", 1),
     ("platform/macos/browser/adblock.rs", 1),
     ("platform/macos/browser/store.rs", 2),
+    ("platform/macos/color_panel.rs", 1),
     // The event tap call that failed (a fixed name).
     ("platform/macos/hotkey.rs", 1),
     // A missing private framework (fixed words).
@@ -414,6 +415,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/unix/ipc.rs", 4),
     ("platform/unix/pty.rs", 3),
     ("platform/unix/shell_open.rs", 2),
+    ("platform/windows/pty.rs", 1),
     ("settings_keys.rs", 2),
     ("tmux_controller.rs", 3),
     ("trigger_eval.rs", 1),

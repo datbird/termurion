@@ -606,6 +606,7 @@ pub mod session_env;
 pub mod session_end;
 pub mod session_params;
 pub mod start_dir;
+pub mod sh_line;
 pub mod shell_inject;
 pub mod sleep_guard;
 pub mod offscreen;

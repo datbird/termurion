@@ -750,6 +750,7 @@ mod tests {
 
     #[test]
     fn command_captures_with_shell_characters_are_refused() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         for bad in ["foo&calc", "a|b", "a>b", "a^b", "a(b)", "a!b", "a`b", "a\\", "a\u{ff02}b"] {
             assert_eq!(substitute_cmd("run \"\\1\"", &[Some(""), Some(bad)]), None, "{bad}");
         }
@@ -759,6 +760,7 @@ mod tests {
     /// A capture the parameter already quotes goes in bare: one argument for the program.
     #[test]
     fn a_pre_quoted_capture_stays_one_argument() {
+        let _cmd = crate::semantic::cmd_shell_in_test();
         let line = substitute_cmd("git log \"\\1\" \\1", &[Some(""), Some("a --flag")]).unwrap();
         assert_eq!(line, "git log \"a --flag\" \"a --flag\"");
         assert_eq!(crate::semantic::split_command_line(&line), ["git", "log", "a --flag", "a --flag"]);
