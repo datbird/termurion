@@ -4,7 +4,10 @@
 
 use std::cell::RefCell;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
@@ -21,6 +24,58 @@ use super::super::super::Unsupported;
 use super::super::super::drag::{Event, Payload, StartError};
 
 const BTN_LEFT: u32 = 0x110;
+/// The threads writing to readers at once, and how long one reader is given.
+const MAX_WRITERS: usize = 4;
+const WRITE_TIME: Duration = Duration::from_secs(30);
+static WRITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs `job` on its own thread unless `MAX_WRITERS` are busy.
+fn write_on_thread(busy: &'static AtomicUsize, job: impl FnOnce() + Send + 'static) -> bool {
+    struct Slot(&'static AtomicUsize);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    if busy.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_WRITERS).then_some(n + 1)).is_err() {
+        return false;
+    }
+    let slot = Slot(busy);
+    std::thread::Builder::new()
+        .name("wl-drag-write".into())
+        .spawn(move || {
+            let _slot = slot;
+            job();
+        })
+        .is_ok()
+}
+
+/// Writes `bytes` to a pipe, giving up on a reader that has not taken them within `time` (one that
+/// never reads would hold its thread for good).
+fn write_within(mut pipe: std::fs::File, mut bytes: &[u8], time: Duration) {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: flag calls on an open descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let deadline = Instant::now() + time;
+    while !bytes.is_empty() {
+        match pipe.write(bytes) {
+            Ok(0) => return,
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+                let mut wait = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                // SAFETY: one descriptor.
+                if left == 0 || unsafe { libc::poll(&mut wait, 1, left.min(1000) as i32) } < 0 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -194,10 +249,10 @@ impl Dispatch<WlDataSource, Arc<Vec<(String, Vec<u8>)>>> for State {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 let data = data.clone();
-                // A slow reader must not hold up the window.
-                std::thread::spawn(move || {
+                // A slow reader must not hold up the window; past the bound the pipe just closes.
+                write_on_thread(&WRITERS, move || {
                     if let Some((_, bytes)) = data.iter().find(|(m, _)| *m == mime_type) {
-                        let _ = std::fs::File::from(fd).write_all(bytes);
+                        write_within(std::fs::File::from(fd), bytes, WRITE_TIME);
                     }
                 });
             }
@@ -206,5 +261,39 @@ impl Dispatch<WlDataSource, Arc<Vec<(String, Vec<u8>)>>> for State {
             wl_data_source::Event::Cancelled => state.end(true),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn send_writers_are_bounded_and_give_up() {
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        for _ in 0..MAX_WRITERS {
+            let held = held.clone();
+            assert!(write_on_thread(&BUSY, move || {
+                let _ = held.lock().map(|h| h.recv());
+            }));
+        }
+        assert!(!write_on_thread(&BUSY, || {}), "one past the bound is refused");
+        drop(release);
+        let began = Instant::now();
+        while BUSY.load(Ordering::SeqCst) != 0 {
+            assert!(began.elapsed() < Duration::from_secs(10), "slots come back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A reader that takes nothing is left after the time given.
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let began = Instant::now();
+        write_within(std::fs::File::from(std::os::fd::OwnedFd::from(writer)), &vec![7; 1 << 20], Duration::from_millis(200));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert!(!got.is_empty() && got.len() < 1 << 20);
     }
 }

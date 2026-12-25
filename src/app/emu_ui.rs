@@ -272,11 +272,15 @@ impl App {
         // The pointer as the drop event saw it (`GetCursorPos`), not a later or an older one.
         let (cell, px) = self.dnd_place(point).filter(|(id, ..)| *id == pane).map_or(((0, 0), (0, 0)), |(_, c, p)| (c, p));
         let files: Vec<std::path::PathBuf> = dropped.into_iter().filter(|(id, ..)| *id == pane).map(|(_, f, _)| if is_plain_dir(&f) { f.join("") } else { f }).collect();
+        let remote = self.remote_text(pane);
         let Some(p) = self.panes.get_mut(&pane) else { return };
         if !p.own().dnd_accepting() {
             return;
         }
         let replies = p.own_mut().dnd.drop(cell, px, files, crate::kitty_dnd::Backing { size: dropped_size, read: read_dropped, entry: crate::kitty_dnd::local_entry });
+        if remote {
+            p.own_mut().dnd.drop_from_remote();
+        }
         // The pane that is dragging may not read files through its own drag.
         if self.kdnd.source() == Some(pane) {
             p.own_mut().dnd.refuse_reads();

@@ -342,7 +342,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/hdr_ui.rs", 1),
     ("app/hotkey_ui.rs", 3),
     // Why a drag out could not start: a feature name (fixed text) or the OS error as `private`.
-    ("app/kitty_drag_ui.rs", 2),
+    ("app/kitty_drag_ui.rs", 3),
     // A gesture setup failure (`private`).
     ("app/macinput_app.rs", 1),
     // The menu bar and menu command texts are Termurion's own fixed strings, a selector `name(..)` and window counts.

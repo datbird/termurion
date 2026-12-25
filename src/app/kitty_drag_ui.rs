@@ -21,6 +21,8 @@ pub(super) struct KittyDrag {
     source: Option<PaneId>,
     /// The drag ended; the drop events it left behind are handled first.
     ended: bool,
+    /// The person was told that drops do not reach programs here.
+    told_no_drops: bool,
 }
 
 impl KittyDrag {
@@ -73,8 +75,10 @@ impl App {
         }
         let mut ready = None;
         let mut offering = None;
+        let mut accepting = false;
         for p in self.panes.values() {
             let own = p.own();
+            accepting |= own.dnd_accepting();
             if own.trusted && own.dnd.offering() {
                 offering = Some(p.id);
                 if own.dnd.drag_ready() {
@@ -84,6 +88,9 @@ impl App {
         }
         if let Some(window) = offering.and(self.gpu.as_ref()).map(|g| g.window.clone()) {
             crate::platform::drag::prepare(&window);
+        }
+        if accepting && !self.kdnd.told_no_drops {
+            self.kdnd_tell_no_drops();
         }
         if self.kdnd.source.is_none()
             && let Some(id) = ready
@@ -103,6 +110,17 @@ impl App {
         Some(Instant::now() + if self.kdnd.ended { Duration::ZERO } else { POLL })
     }
 
+    /// A program registered for drops where none can arrive: said once.
+    fn kdnd_tell_no_drops(&mut self) {
+        let Some(window) = self.gpu.as_ref().map(|g| g.window.clone()) else { return };
+        self.kdnd.told_no_drops = true;
+        if let Err(u) = crate::platform::drag::drops(&window) {
+            crate::dlog!("{} is not available on {} yet", u.feature, crate::platform::OS_NAME);
+            self.banners.set("drop-in", u.to_string());
+            self.redraw();
+        }
+    }
+
     fn kdnd_start(&mut self, id: PaneId) {
         self.enter_pane_window(id);
         let remote = self.remote_text(id);
@@ -117,7 +135,7 @@ impl App {
         let started = crate::platform::drag::start(&window, payload);
         match &started {
             Err(StartError::Unsupported(u)) => {
-                crate::dlog!("kitty drag: {} is not available here", u.feature);
+                crate::dlog!("{} is not available on {} yet", u.feature, crate::platform::OS_NAME);
                 self.banners.set("drag-out", u.to_string());
             }
             Err(StartError::Failed(why)) => {

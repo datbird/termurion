@@ -4,6 +4,7 @@
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 
+use super::super::Unsupported;
 use super::super::drag::{Event, Payload, StartError};
 
 #[path = "wldnd.rs"]
@@ -15,6 +16,14 @@ fn wayland(window: &Window) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_v
     match (window.display_handle().ok()?.as_raw(), window.window_handle().ok()?.as_raw()) {
         (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(w)) => Some((d.display.as_ptr(), w.surface.as_ptr())),
         _ => None,
+    }
+}
+
+/// winit has no Wayland drag and drop, so nothing dropped on the window arrives there.
+pub fn drops(window: &Window) -> Result<(), Unsupported> {
+    match wayland(window) {
+        Some(_) => Err(Unsupported { feature: "Dropping files into a program", plural: false }),
+        None => Ok(()),
     }
 }
 

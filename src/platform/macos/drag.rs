@@ -11,6 +11,7 @@ use objc2_foundation::{NSArray, NSData, NSObject, NSObjectProtocol, NSPoint, NSR
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+use super::super::Unsupported;
 use super::super::drag::{DragImage, Event, Payload, StartError};
 
 thread_local! {
@@ -59,6 +60,10 @@ pub fn pointer_in(window: &Window) -> Option<(f32, f32)> {
     let y = if view.isFlipped() { at.y } else { view.bounds().size.height - at.y };
     let scale = window.scale_factor();
     Some(((at.x * scale) as f32, (y * scale) as f32))
+}
+
+pub fn drops(_window: &Window) -> Result<(), Unsupported> {
+    Ok(())
 }
 
 pub fn prepare(_window: &Window) {}

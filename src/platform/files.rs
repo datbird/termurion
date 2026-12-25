@@ -26,6 +26,24 @@ pub fn open_unfollowed(p: &Unfollowed, configure: impl FnOnce(&mut OpenOptions))
     imp::open_unfollowed(p, configure)
 }
 
+/// An entry reached from a folder without following a link on the way.
+pub enum Beneath {
+    File(File),
+    /// A link's own target text.
+    Link(PathBuf),
+    /// The names of a folder's files, folders and links, at most one past the limit asked for.
+    Dir(Vec<std::ffi::OsString>),
+    /// A device, pipe, socket or other reparse point.
+    Other,
+}
+
+/// Opens what `parts` (plain names) lead to under `root`, which must still be the folder `id` names.
+/// Every folder on the way is held open and none may be a link: Unix resolves each name from the
+/// folder's descriptor; Windows holds handles that block a rename or delete.
+pub fn open_beneath(root: &LocalPath, parts: &[&std::ffi::OsStr], id: crate::localfs::FileId, max: usize) -> io::Result<Beneath> {
+    imp::open_beneath(root, parts, id, max)
+}
+
 /// Makes a NEW file at the entry, readable and writable by this user alone, refusing an existing
 /// entry and never following a link at the name.
 pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {

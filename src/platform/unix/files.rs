@@ -1,10 +1,14 @@
 //! Unix twins of the file calls behind `localfs`. What has no Unix meaning yet says so.
 
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
-use crate::localfs::{LocalPath, Unfollowed};
+use super::super::files::Beneath;
+use crate::localfs::{FileId, LocalPath, Unfollowed};
 
 fn unsupported<T>(feature: &'static str) -> io::Result<T> {
     Err(io::Error::other(String::from(super::super::Unsupported { feature, plural: false })))
@@ -40,6 +44,88 @@ pub fn open_unfollowed(p: &Unfollowed, configure: impl FnOnce(&mut OpenOptions))
     let mut options = OpenOptions::new();
     configure(&mut options);
     options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(p.path())
+}
+
+fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor the call just returned, owned by no one else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_at(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+    // SAFETY: an open folder and a NUL-terminated name.
+    owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) })
+}
+
+/// The type bits of the entry `name` itself.
+fn kind_at(dir: &OwnedFd, name: &CStr) -> io::Result<libc::mode_t> {
+    // SAFETY: an open folder, a NUL-terminated name and room for the answer.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st.st_mode & libc::S_IFMT)
+}
+
+fn list_fd(dir: OwnedFd, max: usize) -> io::Result<Beneath> {
+    // A second descriptor for the stream, which closes the one it is given.
+    let copy = dir.try_clone()?.into_raw_fd();
+    // SAFETY: a folder descriptor handed over to the stream.
+    let stream = unsafe { libc::fdopendir(copy) };
+    if stream.is_null() {
+        let e = io::Error::last_os_error();
+        // SAFETY: the stream did not take it.
+        drop(unsafe { OwnedFd::from_raw_fd(copy) });
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    while names.len() <= max {
+        // SAFETY: an open stream; the entry is read before the next call.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        if kind_at(&dir, name).is_ok_and(|k| k == libc::S_IFREG || k == libc::S_IFDIR || k == libc::S_IFLNK) {
+            names.push(OsStr::from_bytes(name.to_bytes()).to_os_string());
+        }
+    }
+    // SAFETY: opened above, closed once.
+    unsafe { libc::closedir(stream) };
+    Ok(Beneath::Dir(names))
+}
+
+pub fn open_beneath(root: &LocalPath, parts: &[&OsStr], id: FileId, max: usize) -> io::Result<Beneath> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC).open(root.path())?;
+    if crate::localfs::file_id_of(&root) != Some(id) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut dir = OwnedFd::from(root);
+    let Some((last, way)) = parts.split_last() else { return list_fd(dir, max) };
+    let name = |n: &OsStr| CString::new(n.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::NotFound));
+    for part in way {
+        dir = open_at(&dir, &name(part)?, libc::O_DIRECTORY)?;
+    }
+    let last = name(last)?;
+    match kind_at(&dir, &last)? {
+        libc::S_IFLNK => {
+            let mut text = vec![0u8; 4096];
+            // SAFETY: an open folder, a NUL-terminated name and a buffer of the length given.
+            let n = unsafe { libc::readlinkat(dir.as_raw_fd(), last.as_ptr(), text.as_mut_ptr().cast(), text.len()) };
+            text.truncate(usize::try_from(n).map_err(|_| io::Error::last_os_error())?);
+            Ok(Beneath::Link(PathBuf::from(std::ffi::OsString::from_vec(text))))
+        }
+        libc::S_IFDIR => list_fd(open_at(&dir, &last, libc::O_DIRECTORY)?, max),
+        libc::S_IFREG => Ok(Beneath::File(File::from(open_at(&dir, &last, libc::O_NONBLOCK)?))),
+        _ => Ok(Beneath::Other),
+    }
 }
 
 /// Makes a NEW file at the entry, readable and writable by this user alone (mode 0600), refusing an

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::localfs::{self, LocalPath};
+use crate::localfs::{self, Beneath, FileId, LocalPath};
 pub use crate::platform::drag::{DragImage, Event, Payload, StartError};
 
 pub const MIME_URI_LIST: &str = "text/uri-list";
@@ -215,7 +215,9 @@ struct Drop {
     arrived: Instant,
     /// The program asked for the URI list (a file entry may be asked for only after it).
     uri_listed: bool,
-    entry: fn(&Path, &Path) -> Result<Entry, &'static str>,
+    entry: EntryFn,
+    /// Dropped on a pane a remote host writes: its paths mean nothing to the program.
+    remote: bool,
     /// Bytes served so far, against `MAX_DROP_BYTES`.
     served: usize,
     handles: BTreeMap<u32, Handle>,
@@ -227,6 +229,7 @@ struct Drop {
 /// A listed folder: the dropped folder it is in, itself, and the names listed.
 struct Handle {
     root: PathBuf,
+    id: Option<FileId>,
     dir: PathBuf,
     names: Vec<String>,
 }
@@ -234,8 +237,8 @@ struct Handle {
 enum File {
     /// A plain local file of this size (from metadata); read when a request asks.
     Local(PathBuf, usize),
-    /// A dropped folder; listed when a request asks.
-    Dir(PathBuf),
+    /// A dropped folder and which folder it was at the drop; listed when a request asks.
+    Dir(PathBuf, Option<FileId>),
     TooBig,
     Missing,
 }
@@ -247,8 +250,12 @@ enum File {
 pub struct Backing {
     pub size: fn(&Path) -> Option<u64>,
     pub read: fn(&Path) -> Option<Vec<u8>>,
-    pub entry: fn(&Path, &Path) -> Result<Entry, &'static str>,
+    pub entry: EntryFn,
 }
+
+/// Reads an entry of a dropped folder: the folder, which folder it was at the drop, the path to read
+/// (the folder or something under it) and the bytes the drop may still serve.
+pub type EntryFn = fn(&Path, Option<FileId>, &Path, usize) -> Result<Entry, &'static str>;
 
 /// One entry inside a dropped folder, as the protocol answers it.
 #[derive(Debug)]
@@ -260,76 +267,53 @@ pub enum Entry {
     Dir(Vec<String>),
 }
 
-/// Reads `path`, `root` itself or something under it. Every folder between the two must be a real
-/// folder (no link, no junction), and a link at the end answers its own target text, so nothing
-/// outside the dropped folder is ever opened. The error is the protocol's word.
-pub fn local_entry(root: &Path, path: &Path) -> Result<Entry, &'static str> {
+/// Reads `path`, `root` itself or something under it, without following a link anywhere: `root`
+/// must still be the folder `id` named at the drop, every folder on the way is opened as itself, and
+/// a link at the end answers its own target text. A file past `room` or the per-file bound is
+/// refused from its size, unread. The error is the protocol's word.
+pub fn local_entry(root: &Path, id: Option<FileId>, path: &Path, room: usize) -> Result<Entry, &'static str> {
     use std::io::Read;
+    let id = id.ok_or("ENOENT")?;
     let root_dir = LocalPath::judge(root).ok_or("ENOENT")?;
-    if !localfs::lstat(&root_dir).is_ok_and(|m| m.is_dir && !m.is_reparse) {
-        return Err("ENOENT");
-    }
-    let mut parts: Vec<_> = path.strip_prefix(root).map_err(|_| "EPERM")?.components().collect();
-    let Some(last) = parts.pop() else { return list(&root_dir) };
-    let mut dir = root_dir.clone();
-    for part in &parts {
-        let std::path::Component::Normal(name) = part else { return Err("EPERM") };
-        let entry = dir.unfollowed(name).ok_or("ENOENT")?;
-        if !localfs::lstat_entry(&entry).is_ok_and(|m| m.is_dir && !m.is_reparse) {
-            return Err("ENOENT");
+    let parts = path
+        .strip_prefix(root)
+        .map_err(|_| "EPERM")?
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(name) if !crate::scripts::is_device_name(Path::new(name)) => Ok(name),
+            _ => Err("ENOENT"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let found = localfs::open_beneath(&root_dir, &parts, id, MAX_DIR_ENTRIES).map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "EPERM" } else { "ENOENT" })?;
+    match found {
+        Beneath::Link(target) => Ok(Entry::Link(target.to_string_lossy().into_owned())),
+        Beneath::Dir(names) => {
+            if names.len() > MAX_DIR_ENTRIES {
+                return Err("EFBIG");
+            }
+            // A name that is not Unicode could not be asked for.
+            let mut names: Vec<String> = names.into_iter().filter_map(|n| n.into_string().ok()).collect();
+            names.sort();
+            Ok(Entry::Dir(names))
         }
-        dir = dir.child(name).ok_or("ENOENT")?;
+        Beneath::File(file) => {
+            let meta = localfs::file_stat(&file).map_err(|_| "EIO")?;
+            if !meta.is_file {
+                return Err("EINVAL");
+            }
+            let limit = MAX_FILE_BYTES.min(room);
+            if meta.len > limit as u64 {
+                return Err("EFBIG");
+            }
+            let mut bytes = Vec::new();
+            file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| "EIO")?;
+            if bytes.len() > limit {
+                return Err("EFBIG");
+            }
+            Ok(Entry::File(bytes))
+        }
+        Beneath::Other => Err("EINVAL"),
     }
-    // A folder swapped for a link after the walk above would lead outside: compare where it is now.
-    let now = localfs::canonicalize(&dir).zip(localfs::canonicalize(&root_dir));
-    if !now.is_some_and(|(d, r)| d.path() == parts.iter().fold(r.into_path_buf(), |p, c| p.join(c))) {
-        return Err("EPERM");
-    }
-    let std::path::Component::Normal(name) = last else { return Err("EPERM") };
-    let entry = dir.unfollowed(name).ok_or("ENOENT")?;
-    let meta = localfs::lstat_entry(&entry).map_err(|_| "ENOENT")?;
-    if meta.is_link {
-        let target = localfs::read_link_entry(&entry).map_err(|_| "EIO")?;
-        return Ok(Entry::Link(target.to_string_lossy().into_owned()));
-    }
-    if meta.is_reparse {
-        return Err("EINVAL");
-    }
-    if meta.is_dir {
-        return list(&dir.child(name).ok_or("ENOENT")?);
-    }
-    if !meta.is_file {
-        return Err("EINVAL");
-    }
-    let file = localfs::open_unfollowed(&entry, |o| {
-        o.read(true);
-    })
-    .map_err(|e| if e.kind() == std::io::ErrorKind::PermissionDenied { "EPERM" } else { "ENOENT" })?;
-    if !localfs::file_stat(&file).is_ok_and(|m| m.is_file) {
-        return Err("EINVAL");
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| "EIO")?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err("EFBIG");
-    }
-    Ok(Entry::File(bytes))
-}
-
-/// The files, folders and links of a judged folder by name (devices, pipes, sockets and other
-/// reparse points are left out, as is a name that is not Unicode: it could not be asked for).
-fn list(dir: &LocalPath) -> Result<Entry, &'static str> {
-    let entries = localfs::entries_upto(dir, MAX_DIR_ENTRIES + 1).map_err(|_| "EPERM")?;
-    if entries.len() > MAX_DIR_ENTRIES {
-        return Err("EFBIG");
-    }
-    let mut names: Vec<String> = entries
-        .into_iter()
-        .filter(|e| e.stat.is_link || (!e.stat.is_reparse && (e.stat.is_dir || e.stat.is_file)))
-        .filter_map(|e| e.name.into_string().ok())
-        .collect();
-    names.sort();
-    Ok(Entry::Dir(names))
 }
 
 /// What a program has registered for, and the drop it may read.
@@ -372,6 +356,27 @@ struct Offer {
 }
 
 impl Offer {
+    /// The types the OS drag may carry, by index: each MIME-shaped name once, the common ones and
+    /// the first `MAX_TYPES` others. Nothing else is asked for.
+    fn carried(&self) -> Vec<usize> {
+        use crate::platform::drag::{MAX_TYPES, is_common_type, is_mime_type};
+        let mut seen = std::collections::BTreeSet::new();
+        let mut others = 0;
+        (0..self.mimes.len())
+            .filter(|i| {
+                let name = self.mimes[*i].as_str();
+                if !is_mime_type(name) || !seen.insert(name) {
+                    return false;
+                }
+                if is_common_type(name) {
+                    return true;
+                }
+                others += 1;
+                others <= MAX_TYPES
+            })
+            .collect()
+    }
+
     fn held(&self) -> usize {
         self.data.values().map(Vec::len).sum::<usize>() + self.images.values().map(|i| i.data.len()).sum::<usize>()
     }
@@ -684,7 +689,9 @@ impl Controller {
                 // A folder's path ends with a separator: it is listed, not read.
                 let text = f.to_string_lossy();
                 if text.ends_with('\\') || text.ends_with('/') {
-                    return File::Dir(f.components().collect());
+                    let folder: PathBuf = f.components().collect();
+                    let id = LocalPath::judge(&folder).and_then(|p| localfs::file_id(&p, false));
+                    return File::Dir(folder, id);
                 }
                 match (backing.size)(f).map(|n| usize::try_from(n).unwrap_or(usize::MAX)) {
                     None => File::Missing,
@@ -698,7 +705,7 @@ impl Controller {
             .collect();
         // Joined with CR LF and nothing after the last (`KC:734`).
         let list = uris.join("\r\n");
-        self.drop = Some(Drop { uris: list.into_bytes(), files: data, read: backing.read, entry: backing.entry, arrived: now, uri_listed: false, served: 0, handles: BTreeMap::new(), next_handle: 2, refused: false });
+        self.drop = Some(Drop { uris: list.into_bytes(), files: data, read: backing.read, entry: backing.entry, arrived: now, uri_listed: false, served: 0, handles: BTreeMap::new(), next_handle: 2, refused: false, remote: false });
         self.last_move = None;
         vec![self.position("M", cell, px, Some(&[MIME_URI_LIST.to_string()]))]
     }
@@ -751,9 +758,9 @@ impl Controller {
             };
             match &drop.files[index] {
                 File::Local(path, size) => Some((path.clone(), *size)),
-                File::Dir(path) => {
-                    let path = path.clone();
-                    return self.entry_reply(&addressing, &path, &path);
+                File::Dir(path, id) => {
+                    let (path, id) = (path.clone(), *id);
+                    return self.entry_reply(&addressing, &path, id, &path);
                 }
                 File::TooBig => return vec![self.error(&addressing, "EFBIG")],
                 File::Missing => return vec![self.error(&addressing, "ENOENT")],
@@ -781,7 +788,7 @@ impl Controller {
         let drop = self.drop.as_ref().expect("checked above");
         // A program on another machine cannot open these paths: it is told to ask for the bytes.
         let mut addressing = addressing;
-        if pick.is_none() && self.peer_is_remote() {
+        if pick.is_none() && (drop.remote || self.peer_is_remote()) {
             addressing.push(("X", "1".into()));
         }
         self.data_reply(&addressing, bytes.as_deref().unwrap_or(&drop.uris))
@@ -808,36 +815,41 @@ impl Controller {
         let Some(name) = usize::try_from(x).ok().and_then(|x| x.checked_sub(1)).and_then(|x| listed.names.get(x)) else {
             return vec![self.error(addressing, "ENOENT")];
         };
-        let (root, path) = (listed.root.clone(), listed.dir.join(name));
-        self.entry_reply(addressing, &root, &path)
+        let (root, id, path) = (listed.root.clone(), listed.id, listed.dir.join(name));
+        self.entry_reply(addressing, &root, id, &path)
     }
 
     /// An entry of a dropped folder: a file's bytes, a link's target (`X=1`), or a folder's names
     /// (NUL between them) with a new handle (`X=handle`).
-    fn entry_reply(&mut self, addressing: &[(&str, String)], root: &Path, path: &Path) -> Vec<String> {
+    fn entry_reply(&mut self, addressing: &[(&str, String)], root: &Path, id: Option<FileId>, path: &Path) -> Vec<String> {
         let Some(drop) = &mut self.drop else { return Vec::new() };
         let mut addressing = addressing.to_vec();
-        let data = match (drop.entry)(root, path) {
+        // A spent budget refuses before anything is read.
+        let room = MAX_DROP_BYTES.saturating_sub(drop.served);
+        if room == 0 {
+            return vec![self.error(&addressing, "EFBIG")];
+        }
+        let (data, names) = match (drop.entry)(root, id, path, room) {
             Err(code) => return vec![self.error(&addressing, code)],
-            Ok(Entry::File(bytes)) => bytes,
+            Ok(Entry::File(bytes)) => (bytes, None),
             Ok(Entry::Link(target)) => {
                 addressing.push(("X", "1".into()));
-                target.into_bytes()
+                (target.into_bytes(), None)
             }
-            Ok(Entry::Dir(names)) => {
-                if drop.handles.len() >= MAX_HANDLES {
-                    return vec![self.error(&addressing, "ENOMEM")];
-                }
-                let handle = drop.next_handle;
-                drop.next_handle = drop.next_handle.saturating_add(1);
-                let joined = names.join("\0").into_bytes();
-                drop.handles.insert(handle, Handle { root: root.to_path_buf(), dir: path.to_path_buf(), names });
-                addressing.push(("X", handle.to_string()));
-                joined
-            }
+            Ok(Entry::Dir(names)) => (names.join("\0").into_bytes(), Some(names)),
         };
-        if drop.served + data.len() > MAX_DROP_BYTES {
+        // Refused before a handle is kept: the program would never learn of it.
+        if data.len() > room {
             return vec![self.error(&addressing, "EFBIG")];
+        }
+        if let Some(names) = names {
+            if drop.handles.len() >= MAX_HANDLES {
+                return vec![self.error(&addressing, "ENOMEM")];
+            }
+            let handle = drop.next_handle;
+            drop.next_handle = drop.next_handle.saturating_add(1);
+            drop.handles.insert(handle, Handle { root: root.to_path_buf(), id, dir: path.to_path_buf(), names });
+            addressing.push(("X", handle.to_string()));
         }
         drop.served += data.len();
         self.data_reply(&addressing, &data)
@@ -847,6 +859,14 @@ impl Controller {
     pub fn refuse_reads(&mut self) {
         if let Some(drop) = &mut self.drop {
             drop.refused = true;
+        }
+    }
+
+    /// The drop landed on a pane a remote host writes: the URI list is flagged (`X=1`) so the
+    /// program asks for the bytes (iTerm2 `isRemoteDrop`).
+    pub fn drop_from_remote(&mut self) {
+        if let Some(drop) = &mut self.drop {
+            drop.remote = true;
         }
     }
 
@@ -996,8 +1016,13 @@ impl Controller {
 
     /// Asks for the first type with no data, or marks the offer ready.
     fn pull_next(&mut self) -> Vec<String> {
+        // The data may come long after the button did: a later press must not start this drag
+        // (`KittyDnDViewDragHost.beginDrag`).
+        if !self.gesture_live && self.offer.is_some() {
+            return self.reject("EPERM:drag gesture ended");
+        }
         let Some(offer) = self.offer.as_mut() else { return Vec::new() };
-        match (0..offer.mimes.len()).find(|i| !offer.data.contains_key(i)) {
+        match offer.carried().into_iter().find(|i| !offer.data.contains_key(i)) {
             Some(index) => {
                 offer.pulling = Some((index, String::new()));
                 vec![self.send(msg(&[("t", "e".into()), ("x", "5".into()), ("y", index.to_string())], None))]
@@ -1048,6 +1073,9 @@ impl Controller {
     /// whose text a remote host writes: its files are not this machine's to drag.
     pub fn take_drag(&mut self, remote: bool) -> Option<Result<Payload, String>> {
         let peer_remote = self.peer_is_remote();
+        if !self.gesture_live && self.drag_ready() {
+            return Some(Err(self.reject("EPERM:drag gesture ended").remove(0)));
+        }
         let offer = self.offer.as_mut().filter(|o| o.ready)?;
         offer.ready = false;
         let mut out = Payload { files: Vec::new(), data: Vec::new(), operations: offer.operations, image: offer.images.last_key_value().map(|(_, i)| i.clone()) };
@@ -1059,7 +1087,9 @@ impl Controller {
             // A drag of files carries only files: strict targets refuse a mix.
             Some(files) if !files.is_empty() => out.files = files,
             Some(_) => return Some(Err(self.reject("EPERM:no usable files").remove(0))),
-            None => out.data = offer.mimes.iter().enumerate().filter(|(_, m)| *m != MIME_URI_LIST).filter_map(|(i, m)| Some((m.clone(), offer.data.get(&i)?.clone()))).collect(),
+            None => {
+                out.data = offer.carried().into_iter().filter(|i| offer.mimes[*i] != MIME_URI_LIST && crate::platform::drag::admit_type(&offer.mimes[*i])).filter_map(|i| Some((offer.mimes[i].clone(), offer.data.get(&i)?.clone()))).collect();
+            }
         }
         if out.files.is_empty() && out.data.is_empty() {
             return Some(Err(self.reject("EIO:could not start drag").remove(0)));
@@ -1705,5 +1735,161 @@ mod tests {
             c.drag_event(e);
         }
         assert_eq!(std::fs::read(td.join("desktop").join("a b.txt")).unwrap(), b"payload");
+    }
+
+    /// The button came up while the program was still being asked for data: its late answer starts
+    /// no drag, even though the person has pressed again since.
+    #[test]
+    fn a_late_pull_reply_starts_no_drag() {
+        let refused = vec!["\x1b]72;t=E;EPERM:drag gesture ended\x1b\\".to_string()];
+        let mut c = Controller::default();
+        c.inbound("t=o:x=1");
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/plain");
+        assert_eq!(c.inbound("t=P:x=-1"), vec!["\x1b]72;t=e:x=5:y=0\x1b\\".to_string()]);
+        c.gesture_ended();
+        let mut replies = c.inbound(&format!("t=e:y=0;{}", b64(b"late")));
+        replies.extend(c.inbound("t=e:y=0"));
+        assert_eq!(replies, refused);
+        assert!(!c.drag_ready());
+        assert!(c.take_drag(false).is_none());
+        // Complete while the button was down, released before the app looked.
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/plain");
+        c.inbound(&format!("t=p:x=0;{}", b64(b"x")));
+        c.inbound("t=P:x=-1");
+        c.gesture_ended();
+        assert_eq!(c.take_drag(false), Some(Err(refused[0].clone())));
+    }
+
+    /// Every type put on an OS drag may register a name that is never freed (a Windows clipboard
+    /// format, an X atom): an offer carries 32 at most, only MIME-shaped, and offers that keep
+    /// naming new ones stop being carried. The common types always are.
+    #[test]
+    fn offered_type_names_are_bounded() {
+        let mut carried = std::collections::BTreeSet::new();
+        for round in 0..20 {
+            let mut c = Controller::default();
+            c.inbound("t=o:x=1");
+            c.gesture((0, 0), (0, 0));
+            let custom: Vec<String> = (0..100).map(|i| format!("application/x-{round}-{i}")).collect();
+            c.inbound(&format!("t=o:o=1;TARGETS {} text/plain image/png", custom.join(" ")));
+            let mut asked = c.inbound("t=P:x=-1");
+            let mut pulls = 0;
+            while let Some(request) = asked.first().filter(|r| r.contains("t=e:x=5")) {
+                let y = request.split("y=").nth(1).unwrap().trim_end_matches("\x1b\\").to_string();
+                pulls += 1;
+                c.inbound(&format!("t=e:y={y};{}", b64(b"d")));
+                asked = c.inbound(&format!("t=e:y={y}"));
+            }
+            assert!(pulls <= 34, "asked for {pulls} types");
+            let payload = c.take_drag(false).expect("ready").expect("a payload");
+            assert!(payload.data.len() <= 34);
+            assert!(payload.data.iter().all(|(m, _)| m.contains('/')), "not a MIME type");
+            for common in ["text/plain", "image/png"] {
+                assert!(payload.data.iter().any(|(m, _)| m == common), "{common} in round {round}");
+            }
+            carried.extend(payload.data.into_iter().map(|(m, _)| m));
+        }
+        assert!(carried.len() <= 34, "{} names would be registered", carried.len());
+    }
+
+    /// A listing that no longer fits the drop's budget is refused and leaves no handle behind.
+    #[test]
+    fn a_listing_past_the_budget_keeps_no_handle() {
+        fn big(_: &Path, _: Option<FileId>, path: &Path, _: usize) -> Result<Entry, &'static str> {
+            Ok(match path.file_name().and_then(|n| n.to_str()) {
+                Some("f") => Entry::File(vec![0; MAX_FILE_BYTES]),
+                Some("d") => Entry::Dir(vec!["n".repeat(1 << 20); 20]),
+                _ => Entry::Dir(vec!["d".into(), "f".into()]),
+            })
+        }
+        let mut c = registered();
+        c.drop((0, 0), (0, 0), files(&["/nowhere/tree/"]), Backing { size: |_| None, read: |_| None, entry: big });
+        c.inbound("t=r:x=1");
+        c.inbound("t=r:x=1:y=1");
+        for _ in 0..3 {
+            c.inbound("t=r:Y=2:x=2");
+        }
+        assert_eq!(c.inbound("t=r:Y=2:x=1"), vec!["\x1b]72;t=R:Y=2:x=1;EFBIG\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:Y=3:x=1"), vec!["\x1b]72;t=R:Y=3:x=1;EINVAL\x1b\\".to_string()], "no handle was kept");
+    }
+
+    /// The walk under a dropped folder never follows a link: a folder swapped for one after it was
+    /// listed, the dropped folder itself replaced, and a handle of an ended drop are all refused.
+    #[test]
+    fn a_refused_traversal_reads_nothing() {
+        let td = crate::test_tmp::TempDir::new("kdnd-walk");
+        let (root, outside) = (td.join("tree"), td.join("outside"));
+        for dir in [root.join("sub"), outside.clone()] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("b.txt"), b"beta").unwrap();
+        }
+        let open = || {
+            let mut c = registered();
+            c.drop((0, 0), (0, 0), vec![root.join("")], Backing { size: |_| None, read: |_| None, entry: local_entry });
+            c.inbound("t=r:x=1");
+            c.inbound("t=r:x=1:y=1");
+            assert_eq!(data_of(&c.inbound("t=r:Y=2:x=1")), b"b.txt");
+            assert_eq!(data_of(&c.inbound("t=r:Y=3:x=1")), b"beta");
+            c
+        };
+        let gone = vec!["\x1b]72;t=R:Y=3:x=1;ENOENT\x1b\\".to_string()];
+        let mut c = open();
+        std::fs::rename(root.join("sub"), td.join("aside")).unwrap();
+        if crate::platform::util_console::test_symlink_dir(&outside, &root.join("sub")).is_ok() {
+            assert_eq!(c.inbound("t=r:Y=3:x=1"), gone, "a linked folder on the way");
+            std::fs::remove_file(root.join("sub")).or_else(|_| std::fs::remove_dir(root.join("sub"))).unwrap();
+        }
+        std::fs::rename(td.join("aside"), root.join("sub")).unwrap();
+        // The dropped folder replaced by another of the same name.
+        let mut c = open();
+        std::fs::rename(&root, td.join("was")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub").join("b.txt"), b"other").unwrap();
+        assert_eq!(c.inbound("t=r:Y=3:x=1"), gone, "not the folder that was dropped");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::rename(td.join("was"), &root).unwrap();
+        // The drop ends and its handles with it.
+        let mut c = open();
+        c.inbound("t=r");
+        assert_eq!(c.inbound("t=r:Y=2:x=1"), vec!["\x1b]72;t=R:Y=2:x=1;EINVAL\x1b\\".to_string()]);
+    }
+
+    #[test]
+    fn a_file_past_the_room_left_is_not_read() {
+        let td = crate::test_tmp::TempDir::new("kdnd-room");
+        std::fs::write(td.join("f"), b"12345678").unwrap();
+        let root = td.join("");
+        let root: PathBuf = root.components().collect();
+        let id = localfs::file_id(&LocalPath::judge(&root).unwrap(), false);
+        assert!(matches!(local_entry(&root, id, &root.join("f"), 7), Err("EFBIG")));
+        assert!(matches!(local_entry(&root, id, &root.join("f"), 8), Ok(Entry::File(b)) if b == b"12345678"));
+    }
+
+    /// Data asked for one type at a time counts against the same offer budget as data sent ahead.
+    #[test]
+    fn pulled_data_is_bounded() {
+        let mut c = Controller::default();
+        c.inbound("t=o:x=1");
+        c.gesture((0, 0), (0, 0));
+        c.inbound("t=o:o=1;text/plain image/png");
+        c.inbound(&format!("t=p:x=0;{}", b64(&vec![0; 11 << 20])));
+        assert_eq!(c.inbound("t=P:x=-1"), vec!["\x1b]72;t=e:x=5:y=1\x1b\\".to_string()]);
+        let part = "A".repeat(4 << 20);
+        assert!(c.inbound(&format!("t=e:y=1;{part}")).is_empty(), "14 MiB in all");
+        assert_eq!(c.inbound(&format!("t=e:y=1;{part}")), vec!["\x1b]72;t=E;EFBIG\x1b\\".to_string()]);
+        assert!(c.inbound("t=e:y=1").is_empty(), "the offer is gone");
+        assert!(c.take_drag(false).is_none());
+    }
+
+    /// iTerm2's `isRemoteDrop` counts a remote session as well as the machine id.
+    #[test]
+    fn a_drop_on_a_remote_pane_is_flagged() {
+        let mut c = registered();
+        dropped(&mut c, &["C:\\a.txt"]);
+        assert!(!c.inbound("t=r:x=1")[0].contains("X=1"));
+        c.drop_from_remote();
+        assert!(c.inbound("t=r:x=1").iter().all(|r| r.contains("X=1")));
     }
 }

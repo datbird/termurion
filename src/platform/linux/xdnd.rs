@@ -30,6 +30,7 @@ x11rb::atom_manager! {
 
 thread_local! {
     static RUNNING: RefCell<Option<Receiver<Event>>> = const { RefCell::new(None) };
+    static POINTER: RefCell<Option<RustConnection>> = const { RefCell::new(None) };
 }
 
 pub fn poll() -> Vec<Event> {
@@ -61,10 +62,18 @@ pub fn start(payload: Payload) -> Result<(), StartError> {
 }
 
 /// The pointer in `window`'s own pixels.
+/// One connection serves every ask (a drop asks once per file); a broken one is made again.
 pub fn pointer_in(window: Window) -> Option<(f32, f32)> {
-    let (conn, _) = x11rb::connect(None).ok()?;
-    let p = conn.query_pointer(window).ok()?.reply().ok()?;
-    Some((f32::from(p.win_x), f32::from(p.win_y)))
+    POINTER.with_borrow_mut(|kept| {
+        if kept.is_none() {
+            *kept = x11rb::connect(None).ok().map(|c| c.0);
+        }
+        let reply = kept.as_ref()?.query_pointer(window).ok().and_then(|c| c.reply().ok());
+        if reply.is_none() {
+            *kept = None;
+        }
+        reply.map(|p| (f32::from(p.win_x), f32::from(p.win_y)))
+    })
 }
 
 /// The window under the pointer that takes drops.

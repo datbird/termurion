@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use crate::platform::files::{create_new_like, create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, is_safe_ssh_include, link_count, open_unfollowed, rename_no_replace, watch_tree};
+pub use crate::platform::files::{open_beneath, Beneath, create_new_like, create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, is_safe_ssh_include, link_count, open_unfollowed, rename_no_replace, watch_tree};
 
 /// A path the judge found local: every folder from the root down was read for links (each link's
 /// target judged the same way) and no step touched the network. Only `LocalPath::judge` (and its
@@ -116,16 +116,6 @@ impl LocalPath {
         let plain = matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None));
         (plain && !crate::scripts::is_device_name(name)).then(|| Unfollowed(self.0.join(name)))
     }
-}
-
-/// The facts of an entry as itself: a link there is read, never followed.
-pub fn lstat_entry(p: &Unfollowed) -> io::Result<Stat> {
-    std::fs::symlink_metadata(&p.0).map(|m| Stat::of(&m))
-}
-
-/// The text a link holds, without going where it points.
-pub fn read_link_entry(p: &Unfollowed) -> io::Result<PathBuf> {
-    std::fs::read_link(&p.0)
 }
 
 /// Opens the SQLite database at a judged path (created when absent, no URI parsing, no shared
@@ -757,6 +747,10 @@ pub(crate) mod tests {
         ("platform/windows/files.rs", "watch_tree", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/unix/files.rs", "create_new_like", 3, "a path localfs judged, handed over as a judged Unfollowed: the new file is made exclusively and never through a link, with the mode of the file it replaces"),
         ("platform/windows/files.rs", "create_new_like", 1, "a path localfs judged, handed over as a judged Unfollowed: the new file is made exclusively and never through a link"),
+        ("platform/unix/files.rs", "open_beneath", 1, "walks under a folder localfs judged, handed over as a LocalPath: every name below it is opened as itself, no link followed"),
+        ("platform/windows/files.rs", "open_beneath", 10, "walks under a folder localfs judged, handed over as a LocalPath: every name below it is opened as itself, no link followed"),
+        ("platform/windows/files.rs", "hold_folder", 1, "walks under a folder localfs judged, handed over as a LocalPath: every name below it is opened as itself, no link followed"),
+        ("platform/windows/files.rs", "plain_folder", 2, "asked of a folder handle already open (no path is touched here)"),
         ("platform/unix/files.rs", "create_owner_only", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/unix/log_store.rs", "open_ours", 3, "the debug log of a judged Unfollowed: opened without following a link, then checked to be a plain file of this user, mode 0600, one name"),
         ("platform/unix/log_store.rs", "save_in_capped", 2, "the debug log of a judged Unfollowed: its size and presence read before it is appended to or moved aside"),

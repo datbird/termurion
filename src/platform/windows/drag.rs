@@ -21,6 +21,10 @@ pub fn pointer_in(_window: &Window) -> Option<(f32, f32)> {
     None
 }
 
+pub fn drops(_window: &Window) -> Result<(), Unsupported> {
+    Ok(())
+}
+
 pub fn prepare(_window: &Window) {}
 
 pub fn start(_window: &Window, payload: Payload) -> Result<(), StartError> {

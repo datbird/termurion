@@ -6,7 +6,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
-use crate::localfs::{file_stat, LocalPath, Unfollowed};
+use super::super::files::Beneath;
+use crate::localfs::{file_stat, FileId, LocalPath, Unfollowed};
 
 /// Opens the entry itself with the options `configure` sets; the reparse point is never followed
 /// (`FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` are always set, last).
@@ -16,6 +17,64 @@ pub fn open_unfollowed(p: &Unfollowed, configure: impl FnOnce(&mut OpenOptions))
     let mut options = OpenOptions::new();
     configure(&mut options);
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(p.path())
+}
+
+/// Holds a real folder (no junction or link) open: with no delete sharing it cannot be renamed or
+/// removed, so nothing can be put in its place while the handle lives.
+fn hold_folder(p: &std::path::Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let folder = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(p)?;
+    plain_folder(&folder)?;
+    Ok(folder)
+}
+
+fn plain_folder(folder: &File) -> io::Result<()> {
+    let m = folder.metadata()?;
+    if !m.is_dir() || entry_is_reparse(&m) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(())
+}
+
+pub fn open_beneath(root: &LocalPath, parts: &[&std::ffi::OsStr], id: FileId, max: usize) -> io::Result<Beneath> {
+    let held_root = hold_folder(root.path())?;
+    if id_of_file(&held_root) != Some(id) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut held = vec![held_root];
+    let mut path = root.path().to_path_buf();
+    let list = |path: &std::path::Path, folder: &File| -> io::Result<Beneath> {
+        let names = std::fs::read_dir(path)?
+            .flatten()
+            .filter(|e| e.metadata().is_ok_and(|m| m.file_type().is_symlink() || !entry_is_reparse(&m)))
+            .map(|e| e.file_name())
+            .take(max + 1)
+            .collect();
+        // An empty folder can be made a junction in place; what it then listed is thrown away.
+        plain_folder(folder)?;
+        Ok(Beneath::Dir(names))
+    };
+    let Some((last, way)) = parts.split_last() else { return list(&path, &held[0]) };
+    for part in way {
+        path.push(part);
+        held.push(hold_folder(&path)?);
+    }
+    path.push(last);
+    let m = std::fs::symlink_metadata(&path)?;
+    if m.file_type().is_symlink() {
+        Ok(Beneath::Link(std::fs::read_link(&path)?))
+    } else if entry_is_reparse(&m) {
+        Ok(Beneath::Other)
+    } else if m.is_dir() {
+        let folder = hold_folder(&path)?;
+        list(&path, &folder)
+    } else {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = OpenOptions::new().read(true).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+        let m = file.metadata()?;
+        Ok(if m.is_file() && !entry_is_reparse(&m) { Beneath::File(file) } else { Beneath::Other })
+    }
 }
 
 /// Makes a folder and the ones above it that are missing. A folder under the user's own profile
