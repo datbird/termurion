@@ -333,8 +333,8 @@ pub enum UserEvent {
     Launch(crate::launch::Request),
     /// A console handed over by the Windows default-terminal handoff (`handoff_win`, `default_term_ui`).
     Handoff(crate::platform::handoff::Handoff),
-    /// A signal asked Termurion to end (`platform::quit_signal`): quit, then set the flag.
-    SignalQuit(Arc<std::sync::atomic::AtomicBool>),
+    /// A signal asked Termurion to end (`platform::quit_signal`): quit, setting the flags.
+    SignalQuit(crate::host_client::QuitProgress),
     /// Windows is logging off: flush the logs and archives and end the hosted shells, then set
     /// the flag the window procedure is waiting on (`logout_ui`).
     Logoff(Arc<std::sync::atomic::AtomicBool>),
@@ -2942,10 +2942,11 @@ pub fn run() {
     // signal's thread leaves the host itself.
     let (signal_host, signal_proxy) = (host.clone(), proxy.clone());
     crate::platform::quit_signal::watch(Box::new(move || {
-        let post = |done| {
-            let _ = signal_proxy.lock().map(|p| p.send_event(UserEvent::SignalQuit(done)));
+        let post = |progress| {
+            let _ = signal_proxy.lock().map(|p| p.send_event(UserEvent::SignalQuit(progress)));
         };
-        crate::host_client::signal_quit(post, menu::SIGNAL_QUIT_LIMIT, signal_host.as_ref(), &menu::SIGNAL_KEEPS_JOBS);
+        use crate::host_client::{SIGNAL_ACK_LIMIT, SIGNAL_WRITE_LIMIT, signal_quit};
+        signal_quit(post, SIGNAL_ACK_LIMIT, SIGNAL_WRITE_LIMIT, signal_host.as_ref(), &menu::SIGNAL_KEEPS_JOBS);
     }));
     let git_worker = git_ui::GitWorker::new(Arc::new(crate::platform::gitrun::SystemGitRun), notify.clone());
     // Discovered Ollama models from the last run resolve at once while a refresh runs.
@@ -9975,7 +9976,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.logoff_now(&done);
                 return;
             }
-            UserEvent::SignalQuit(done) => return self.signal_quit(&done),
+            UserEvent::SignalQuit(progress) => return self.signal_quit(&progress),
             UserEvent::ShutdownQuery { done, end_now, hwnd } => {
                 self.shutdown_decide(hwnd, &end_now);
                 done.store(true, std::sync::atomic::Ordering::Release);

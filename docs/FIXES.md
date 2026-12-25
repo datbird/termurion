@@ -369,7 +369,7 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
    collation code, reached from a shell component; no dump existed), so the quit path never ran.
    Now: both exes write a minidump to %LOCALAPPDATA%\Termurion\crashes and log a `crash:` line
    (`crashdump.rs`); the app says goodbye on a clean quit (protocol 5; SIGTERM, SIGINT and SIGHUP
-   count as a quit, which saves and keeps or ends the shells as Quit does, asking nothing; SIGKILL
+   count as a quit, which saves and keeps or ends the shells as Quit does, asking nothing (the app has 5 s to start on it and 20 s more to finish); SIGKILL
    and crashes do not), and a host whose app
    vanished reopens termurion.exe after 3 s (at most once per 5 minutes) and ends the sessions
    after 1 h with no app (`host_watch.rs`); ended sessions alone keep the host at most 1 h.

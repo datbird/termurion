@@ -1939,7 +1939,7 @@ impl App {
 
     /// What a quit writes and what it does with the shells, asking nothing: Quit after its
     /// question, and a signal.
-    fn quit_write_out(&mut self, archive_wait: std::time::Duration) {
+    fn quit_write_out(&mut self) {
         crate::host_client::after_goodbye(self.host.clone(), || {
             self.save_pending_settings();
             // Before any window closes, so the saved state holds every window.
@@ -1956,7 +1956,7 @@ impl App {
             self.save_now();
         }
         // Logs are written out while the panes still hold them: `leave_host` empties the panes.
-        self.finish_archives(!keep, archive_wait);
+        self.finish_archives(!keep, std::time::Duration::from_secs(5));
         self.close_all_logs();
         self.leave_host(keep);
         self.give_back_all();
@@ -1965,13 +1965,15 @@ impl App {
     }
 
     /// A signal asked Termurion to end (`UserEvent::SignalQuit`): what a confirmed Quit does, with
-    /// no question. The signal's thread ends the process once `done` is set.
-    pub(super) fn signal_quit(&mut self, done: &std::sync::atomic::AtomicBool) {
+    /// no question. The signal's thread gives it longer once `started` is set, and ends the process
+    /// once `done` is.
+    pub(super) fn signal_quit(&mut self, progress: &crate::host_client::QuitProgress) {
+        progress.started.store(true, std::sync::atomic::Ordering::Release);
         // A quit that waits for the settings folder's question has written out already.
         if !self.prefs_exit_pending {
             // Before the first window nothing is restored yet: a write would empty the saved state.
             if self.gpu.is_some() {
-                self.quit_write_out(SIGNAL_ARCHIVE_WAIT);
+                self.quit_write_out();
                 self.prefs_before_exit(false);
                 self.catalog_flush();
             } else if let Some(host) = self.host.take() {
@@ -1980,7 +1982,7 @@ impl App {
         }
         self.quitting = true;
         super::teardown_process();
-        done.store(true, std::sync::atomic::Ordering::Release);
+        progress.done.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Keeps what a signal's time limit falls back on in step with the settings.
@@ -1997,7 +1999,7 @@ impl App {
             return;
         }
         crate::rlog!("quit confirmed with {} windows", self.registry.order().len());
-        self.quit_write_out(std::time::Duration::from_secs(5));
+        self.quit_write_out();
         let exits = self.prefs_before_exit(true);
         crate::host_base::log(&format!("quit: exits now {exits}"));
         if exits {
@@ -2034,12 +2036,6 @@ impl App {
         out
     }
 }
-
-/// How long a signal's quit waits for the app before it leaves the host and ends.
-pub(super) const SIGNAL_QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Its wait for the archives, inside that limit.
-const SIGNAL_ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// `keep_jobs_on_quit` as the app last saw it (`tick_signal_quit`).
 pub(super) static SIGNAL_KEEPS_JOBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);

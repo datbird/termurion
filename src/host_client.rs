@@ -149,11 +149,29 @@ pub fn after_goodbye<R>(host: Option<Client>, write_out: impl FnOnce() -> R) -> 
     write_out()
 }
 
-/// A signal asked Termurion to end. `post` hands the app thread a flag it sets once it has quit as
-/// the Quit command does. An app that has not after `limit` (a dialog is up, a save is stuck) still
-/// leaves the host as the settings say: `keep_jobs` is what the app last published.
-pub fn signal_quit(post: impl FnOnce(Arc<AtomicBool>), limit: Duration, host: Option<&Client>, keep_jobs: &AtomicBool) {
-    if crate::platform::logout::run_on_app(post, limit) {
+/// How long a signal's quit waits for the app thread to start on it (a dialog is up, the event
+/// loop is stuck).
+pub const SIGNAL_ACK_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long the started write-out may take. Inside the grace a system shutdown gives a process.
+pub const SIGNAL_WRITE_LIMIT: Duration = Duration::from_secs(20);
+
+/// What the app thread tells a signal's thread about its quit.
+#[derive(Clone, Default)]
+pub struct QuitProgress {
+    pub started: Arc<AtomicBool>,
+    pub done: Arc<AtomicBool>,
+}
+
+/// A signal asked Termurion to end. `post` hands the app thread the flags it sets as it quits, as
+/// the Quit command does. An app that has not started after `ack`, or not finished `write` after
+/// it started, still leaves the host as the settings say: `keep_jobs` is what the app last
+/// published.
+pub fn signal_quit(post: impl FnOnce(QuitProgress), ack: Duration, write: Duration, host: Option<&Client>, keep_jobs: &AtomicBool) {
+    let progress = QuitProgress::default();
+    let (started, done) = (progress.started.clone(), progress.done.clone());
+    post(progress);
+    if set_within(&started, ack) && set_within(&done, write) {
         return;
     }
     if let Some(host) = host {
@@ -162,6 +180,18 @@ pub fn signal_quit(post: impl FnOnce(Arc<AtomicBool>), limit: Duration, host: Op
         }
         host.farewell(Duration::from_secs(1));
     }
+}
+
+/// Waits until `flag` is set, at most `limit`; true when it was.
+fn set_within(flag: &AtomicBool, limit: Duration) -> bool {
+    let end = std::time::Instant::now() + limit;
+    while !flag.load(Ordering::Acquire) {
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Waits until nothing is queued for the host, at most `wait`; true when it is empty.

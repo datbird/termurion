@@ -86,11 +86,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use crate::host_client::{Client, after_goodbye, signal_quit};
+    use crate::host_client::{Client, QuitProgress, SIGNAL_ACK_LIMIT, SIGNAL_WRITE_LIMIT, after_goodbye, signal_quit};
     use crate::host_watch::{Action, Event, Watch};
 
     const CHILD: &str = "TERMURION_TEST_QUIT_SIGNAL_HOST";
-    /// How the child's app answers: `keep` or `end` jobs, or `stuck-keep` or `stuck-end` (never).
+    /// The child's app thread and its jobs setting, as `<how>-keep` or `<how>-end`: `quick`; `slow`
+    /// (starts, then writes for 7 s); `stuck` (never starts); `hung` (starts, never finishes).
     const MODE: &str = "TERMURION_TEST_QUIT_SIGNAL_MODE";
     const MARKER: &str = "TERMURION_TEST_QUIT_SIGNAL_MARKER";
 
@@ -109,17 +110,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         let mut pty = client.launch("cat", None, &[], 80, 24, Arc::new(|| {})).unwrap();
-        let keep = !mode.ends_with("end");
-        let stuck = mode.starts_with("stuck");
-        let (post, asked) = std::sync::mpsc::channel::<Arc<AtomicBool>>();
+        let (how, jobs) = mode.split_once('-').unwrap();
+        let keep = jobs == "keep";
+        let (post, asked) = std::sync::mpsc::channel::<QuitProgress>();
         let host = client.clone();
         super::watch(Box::new(move || {
-            let limit = Duration::from_secs(if stuck { 1 } else { 60 });
-            signal_quit(|done| drop(post.send(done)), limit, Some(&host), &AtomicBool::new(keep));
+            signal_quit(|progress| drop(post.send(progress)), SIGNAL_ACK_LIMIT, SIGNAL_WRITE_LIMIT, Some(&host), &AtomicBool::new(keep));
         }));
         println!("quit-signal-child-ready");
-        if !stuck {
-            let done = asked.recv_timeout(Duration::from_secs(60)).expect("asked to quit");
+        if how != "stuck" {
+            let progress = asked.recv_timeout(Duration::from_secs(60)).expect("asked to quit");
+            progress.started.store(true, Ordering::Release);
+            match how {
+                "slow" => std::thread::sleep(Duration::from_secs(7)),
+                "hung" => std::thread::sleep(Duration::from_secs(60)),
+                _ => {}
+            }
             after_goodbye(Some(client.clone()), || std::fs::write(std::env::var(MARKER).unwrap(), "saved").unwrap());
             if keep {
                 pty.detach();
@@ -128,7 +134,7 @@ mod tests {
             }
             drop(pty);
             client.close();
-            done.store(true, Ordering::Release);
+            progress.done.store(true, Ordering::Release);
         }
         std::thread::sleep(Duration::from_secs(60));
         drop(asked);
@@ -141,8 +147,9 @@ mod tests {
         watch.on(now + Duration::from_secs(3), Event::Tick { live: 1 }).contains(&Action::Reopen)
     }
 
-    /// Starts the child, signals it, and returns the host's name and whether the write-out ran.
-    fn signalled(mode: &str, sig: libc::c_int) -> (String, bool) {
+    /// Starts the child, signals it, and returns the host's name, whether the write-out ran, and
+    /// how long the child took to end.
+    fn signalled(mode: &str, sig: libc::c_int) -> (String, bool, Duration) {
         let (name, _host) = crate::host::tests::start_host(Duration::from_secs(30));
         let dir = crate::test_tmp::TempDir::new("quit-signal");
         let marker = dir.join("saved");
@@ -171,15 +178,16 @@ mod tests {
         assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
         let status = child.wait().unwrap();
         assert_eq!(status.signal(), Some(sig), "the process still ends by the signal");
-        // The child sleeps a minute: only the quit (or its time limit) ends it sooner.
-        assert!(asked.elapsed() < Duration::from_secs(30), "ended after {:?}", asked.elapsed());
-        (name, marker.exists())
+        // The child sleeps a minute: only the quit (or a time limit) ends it sooner.
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(45), "{mode}: ended after {took:?}");
+        (name, marker.exists(), took)
     }
 
     #[test]
     fn a_signalled_quit_is_not_reopened_and_a_kill_is() {
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGKILL] {
-            let (name, saved) = signalled("keep", sig);
+            let (name, saved, _) = signalled("quick-keep", sig);
             let clean = crate::host::tests::client_left_clean(&name);
             assert_eq!(clean, sig != libc::SIGKILL, "signal {sig}");
             assert_eq!(reopens(clean), sig == libc::SIGKILL, "signal {sig}");
@@ -187,23 +195,44 @@ mod tests {
         }
     }
 
+    /// The host saw a clean leave and runs `left` sessions.
+    fn left_the_host(name: &str, left: usize, mode: &str) {
+        assert!(crate::host::tests::client_left_clean(name), "{mode}");
+        assert_eq!(crate::host::tests::running_sessions(name, left), left, "{mode}");
+    }
+
     #[test]
     fn a_signalled_quit_writes_out_and_keeps_or_ends_the_jobs_as_set() {
-        for (mode, left) in [("keep", 1), ("end", 0)] {
-            let (name, saved) = signalled(mode, libc::SIGTERM);
+        for (mode, left) in [("quick-keep", 1), ("quick-end", 0)] {
+            let (name, saved, _) = signalled(mode, libc::SIGTERM);
             assert!(saved, "{mode}: the write-out ran");
-            assert!(crate::host::tests::client_left_clean(&name), "{mode}");
-            assert_eq!(crate::host::tests::running_sessions(&name, left), left, "{mode}");
+            left_the_host(&name, left, mode);
         }
     }
 
     #[test]
-    fn a_stuck_app_still_ends_and_follows_the_setting() {
+    fn an_app_that_never_starts_still_ends_and_follows_the_setting() {
         for (mode, left) in [("stuck-keep", 1), ("stuck-end", 0)] {
-            let (name, saved) = signalled(mode, libc::SIGTERM);
+            let (name, saved, took) = signalled(mode, libc::SIGTERM);
             assert!(!saved);
-            assert!(crate::host::tests::client_left_clean(&name), "{mode}");
-            assert_eq!(crate::host::tests::running_sessions(&name, left), left, "{mode}");
+            assert!(took >= SIGNAL_ACK_LIMIT && took < SIGNAL_WRITE_LIMIT, "{mode}: {took:?}");
+            left_the_host(&name, left, mode);
         }
+    }
+
+    #[test]
+    fn a_started_write_out_longer_than_the_ack_limit_completes() {
+        let (name, saved, took) = signalled("slow-end", libc::SIGTERM);
+        assert!(saved, "cut off after {took:?}");
+        assert!(took >= Duration::from_secs(7), "{took:?}");
+        left_the_host(&name, 0, "slow-end");
+    }
+
+    #[test]
+    fn a_started_write_out_that_hangs_still_ends() {
+        let (name, saved, took) = signalled("hung-end", libc::SIGTERM);
+        assert!(!saved);
+        assert!(took >= SIGNAL_WRITE_LIMIT, "{took:?}");
+        left_the_host(&name, 0, "hung-end");
     }
 }
