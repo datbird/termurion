@@ -1256,14 +1256,18 @@ mod tests {
     fn send_never_blocks_when_helper_stalls() {
         let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
         let (tx, rx) = mpsc::channel::<Posted>();
-        let helper = helper::Helper::for_test(parent_fd, 999_999);
-        let view = WebView::for_test(helper, 1, tx);
-        let start = Instant::now();
-        for tok in 1..=10_000u64 {
-            view.eval_in_page(None, "1+1", webhost::PageEval::default(), tok);
-        }
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_millis(50), "10000 calls took {elapsed:?}");
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let helper = helper::Helper::for_test(parent_fd, 999_999);
+            let view = WebView::for_test(helper, 1, tx);
+            for tok in 1..=10_000u64 {
+                view.eval_in_page(None, "1+1", webhost::PageEval::default(), tok);
+            }
+            let _ = done_tx.send(());
+        });
+        // The peer never reads, so a send that blocks never finishes: the 60 s is only the
+        // failure exit, however loaded the machine is.
+        done.recv_timeout(Duration::from_secs(60)).expect("a send blocked on the stalled helper");
         let mut busy = 0usize;
         while let Ok(p) = rx.try_recv() {
             if let Some(Event::ScriptDone { json: Err(why), .. }) = p.event

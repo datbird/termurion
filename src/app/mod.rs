@@ -9284,6 +9284,9 @@ impl ApplicationHandler<UserEvent> for App {
         // No panes: an idle embedding start or an already emptied app has nothing to save, and an empty state would wipe the last one.
         if !self.panes.is_empty() && crate::restore_state::exit_saves(self.quitting, self.state_frozen) {
             crate::rlog!("the loop ended without a quit: saving the windows");
+            if let Some(host) = &self.host {
+                host.goodbye();
+            }
             self.save_state_for_quit();
             let keep = self.keep_jobs_on_quit();
             self.leave_host(keep);

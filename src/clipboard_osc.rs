@@ -314,6 +314,24 @@ mod tests {
         }
     }
 
+    /// An ESC held at the end of a read inside an APC, followed by a new `ESC _`, begins nothing:
+    /// it is output, and the copy keeps it however the reads are cut.
+    #[test]
+    fn copy_capture_keeps_a_given_back_esc_before_another_apc() {
+        let head: &[u8] = b"\x1b]1337;CopyToClipboard=\x07";
+        let whole = [head, b"a\x1b_Gx\x1b\x1b_Gy\x1b\\b\x1b]1337;EndCopy\x07"].concat();
+        for first in head.len()..whole.len() {
+            for second in first..whole.len() {
+                let mut s = Screen::new(40, 4);
+                s.clipboard_allowed = true;
+                for part in [&whole[..first], &whole[first..second], &whole[second..]] {
+                    s.feed(part);
+                }
+                assert_eq!(s.take_requests(), vec![Request::ClipboardWrite("a\x1bb".into())], "split at {first} and {second}");
+            }
+        }
+    }
+
     #[test]
     fn no_capture_without_clipboard_access() {
         let mut s = Screen::new(20, 4);

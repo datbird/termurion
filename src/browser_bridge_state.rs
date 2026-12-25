@@ -4,7 +4,8 @@
 //! define `window.iTermNotificationHandler` and `window.iTermGeolocationHandler` itself, so the app
 //! makes a call into the main frame that nobody asked for only after that frame's script reported
 //! that it installed. A main frame commit forgets the report: a page shown again from the
-//! back-forward cache runs no script, so it reports nothing and gets no call.
+//! back-forward cache runs no script, so it reports nothing and gets no call. A mute is the one
+//! exception (`main_frame_audio`): it carries only a secret that reports nothing.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bridge {
@@ -21,8 +22,45 @@ pub struct BridgeState {
     audio: bool,
     /// The audio script reported at all (installed or not) in this document.
     audio_reported: bool,
-    /// The audio script was handed to this document already (`take_audio_injection`).
-    audio_injected: bool,
+}
+
+/// What a mute or unmute does in the main frame (`main_frame_audio`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainAudio {
+    /// Our script reported that it installed: call it.
+    Call,
+    /// Nothing reported: run a late copy where the page has no muting object, then call. This is
+    /// also a page back from the back-forward cache, whose late copy cannot report again.
+    InstallThenCall,
+    /// The script reported that it left the page alone.
+    Leave,
+}
+
+/// Whether a late mute copy's `scriptLoaded` counts: from the main frame, with the one-shot secret,
+/// once (the slot is emptied).
+pub fn take_late_report(late: &mut Option<String>, main: bool, provided: &str) -> bool {
+    let ok = main && late.as_deref().is_some_and(|s| secret_matches(s, provided));
+    if ok {
+        *late = None;
+    }
+    ok
+}
+
+/// Whether a message says audio started. Only the install-time secret counts, never a late copy's.
+pub fn audio_started(enabled: bool, audio_secret: &str, provided: &str, event: &str) -> bool {
+    enabled && secret_matches(audio_secret, provided) && matches!(event, "play" | "audioContextCreated")
+}
+
+/// Constant-time comparison for per-view 32-char secrets.
+pub fn secret_matches(expected: &str, provided: &str) -> bool {
+    if expected.is_empty() || expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(provided.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 impl BridgeState {
@@ -37,15 +75,12 @@ impl BridgeState {
         }
     }
 
-    /// A mute of a showing document whose audio script never reported (none was installed when it
-    /// loaded): true once per document, and the caller runs the script in it then. The script's
-    /// own report then lets the mute through, as at a load.
-    pub fn take_audio_injection(&mut self) -> bool {
-        if self.audio_reported || self.audio_injected {
-            return false;
+    pub fn main_frame_audio(&self) -> MainAudio {
+        match (self.audio, self.audio_reported) {
+            (true, _) => MainAudio::Call,
+            (false, true) => MainAudio::Leave,
+            (false, false) => MainAudio::InstallThenCall,
         }
-        self.audio_injected = true;
-        true
     }
 
     /// The main frame committed a document: whatever the old one reported no longer holds.
@@ -54,7 +89,6 @@ impl BridgeState {
         self.geolocation = false;
         self.audio = false;
         self.audio_reported = false;
-        self.audio_injected = false;
     }
 
     pub fn may_call(&self, bridge: Bridge) -> bool {
@@ -109,6 +143,37 @@ mod tests {
     }
 
     #[test]
+    fn a_late_secret_is_refused_a_second_time() {
+        let mut late = Some("once".to_string());
+        assert!(!take_late_report(&mut late, false, "once"), "a subframe's report never counts");
+        assert!(!take_late_report(&mut late, true, "other"));
+        assert!(take_late_report(&mut late, true, "once"), "neither refusal used it up");
+        assert!(!take_late_report(&mut late, true, "once"), "once only");
+    }
+
+    #[test]
+    fn a_late_secret_is_refused_for_play() {
+        assert!(audio_started(true, "long", "long", "play"));
+        assert!(audio_started(true, "long", "long", "audioContextCreated"));
+        assert!(!audio_started(true, "long", "once", "play"));
+        assert!(!audio_started(true, "long", "once", "audioContextCreated"));
+        assert!(!audio_started(false, "long", "long", "play"), "permissions off");
+        assert!(!audio_started(true, "long", "long", "pause"));
+    }
+
+    #[test]
+    fn a_mute_installs_the_script_only_where_nothing_reported() {
+        let mut s = BridgeState::default();
+        assert_eq!(s.main_frame_audio(), MainAudio::InstallThenCall, "never reported, or back from the cache");
+        s.on_report(Bridge::Audio, true);
+        assert_eq!(s.main_frame_audio(), MainAudio::Call);
+        s.on_report(Bridge::Audio, false);
+        assert_eq!(s.main_frame_audio(), MainAudio::Leave, "a skipped report: the page is left alone");
+        s.on_main_frame_commit();
+        assert_eq!(s.main_frame_audio(), MainAudio::InstallThenCall);
+    }
+
+    #[test]
     fn audio_report_is_its_own() {
         let mut s = BridgeState::default();
         s.on_report(Bridge::Audio, true);
@@ -116,20 +181,5 @@ mod tests {
         assert!(!s.may_call(Bridge::Notification));
         s.on_report(Bridge::Audio, false);
         assert!(!s.may_call(Bridge::Audio));
-    }
-
-    #[test]
-    fn a_document_with_no_audio_report_gets_the_script_once() {
-        let mut s = BridgeState::default();
-        assert!(s.take_audio_injection(), "nothing reported: run the script");
-        assert!(!s.take_audio_injection(), "once per document");
-        assert!(!s.may_call(Bridge::Audio), "the injection itself allows no call");
-        s.on_report(Bridge::Audio, true);
-        assert!(s.may_call(Bridge::Audio));
-        s.on_main_frame_commit();
-        s.on_report(Bridge::Audio, false);
-        assert!(!s.take_audio_injection(), "a skipped report is a report: the page is left alone");
-        s.on_main_frame_commit();
-        assert!(s.take_audio_injection(), "a new document starts over");
     }
 }

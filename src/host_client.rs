@@ -685,6 +685,16 @@ impl Client {
         }
     }
 
+    /// This client is ending on purpose, so the host must not take the end for a crash. Sent as
+    /// soon as a quit is confirmed, and again by `close`.
+    pub fn goodbye(&self) {
+        // A host that speaks version 5 tells a clean leave from a vanish by this (an older one
+        // would break on the unknown message, so it is not sent there).
+        if self.inner.version.load(Ordering::Acquire) >= 5 {
+            let _ = self.inner.send(&Msg::Goodbye);
+        }
+    }
+
     /// Leaves the host: the sessions keep running there. Waits (briefly) for queued frames.
     pub fn close(&self) {
         self.inner.closing.store(true, Ordering::Release);
@@ -711,11 +721,7 @@ impl Client {
                 let _ = self.inner.send(&Msg::Released { id });
             }
         }
-        // A host that speaks version 5 tells a clean leave from a vanish by this (an older one
-        // would break on the unknown message, so it is not sent there).
-        if self.inner.version.load(Ordering::Acquire) >= 5 {
-            let _ = self.inner.send(&Msg::Goodbye);
-        }
+        self.goodbye();
         wait_drained(&self.inner.queued, Duration::from_secs(2));
         self.inner.pipe.shutdown();
     }
@@ -1435,6 +1441,19 @@ pub(crate) mod tests {
         // Closing ends the fake host's reads, so a lost message fails here instead of hanging.
         client.close();
         assert_eq!(old_host.join().unwrap(), vec![Msg::Attach { id: 5, since: 7 }, Msg::KillAll], "KillAll follows the Attach: no Detach between");
+    }
+
+    /// A quit the person confirmed stays a quit however the process ends afterwards: the goodbye
+    /// is already sent, so a kill during the save does not make the host reopen the app.
+    #[test]
+    fn an_end_after_a_confirmed_quit_is_clean() {
+        let (name, _host) = start_host(Duration::from_secs(30));
+        let (client, _) = connect(&name);
+        client.goodbye();
+        // No `close`: the pipe just ends, as it does when the process dies.
+        assert!(wait_drained(&client.inner.queued, Duration::from_secs(60)));
+        client.inner.pipe.shutdown();
+        assert!(crate::host::tests::client_left_clean(&name));
     }
 
     #[test]

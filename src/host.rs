@@ -499,6 +499,32 @@ fn pump(host: &Shared, id: u64) {
     }
 }
 
+/// How long a failed send leaves the reader to finish before the pipe is closed under it.
+const READ_OUT: Duration = Duration::from_secs(2);
+
+/// A connection's writer: queued frames go to the client until the queue closes or a send fails.
+fn write_frames(writer: &Pipe, frames: mpsc::Receiver<Frame>, read_done: mpsc::Receiver<()>, #[cfg(unix)] gone: &Mutex<bool>) {
+    for f in frames {
+        let sent = match &f {
+            Frame::Bytes(b) => writer.write_all(b),
+            #[cfg(unix)]
+            Frame::WithFd(b, fd) => {
+                let g = gone.lock().unwrap();
+                if *g { Err("the client is gone".to_string()) } else { writer.write_all_with_fd(b, std::os::fd::AsFd::as_fd(fd)) }
+            }
+        };
+        // Our copy of a handed over fd closes here: the app holds its own.
+        drop(f);
+        if sent.is_err() {
+            // The client is usually gone, but what it sent last (its goodbye) may be unread, and
+            // closing now would drop it on Windows: the host would then reopen an app that quit.
+            let _ = read_done.recv_timeout(READ_OUT);
+            writer.shutdown();
+            break;
+        }
+    }
+}
+
 /// One connection: a writer thread for its frames and a reader thread for its requests.
 fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Sender<u64>) {
     let (out, frames) = mpsc::channel::<Frame>();
@@ -509,25 +535,19 @@ fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Send
     let gone = Arc::new(Mutex::new(false));
     #[cfg(unix)]
     let gone_w = gone.clone();
+    // Closed when the reader is done with the pipe.
+    let (reading, read_done) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        for f in frames {
-            let sent = match &f {
-                Frame::Bytes(b) => writer.write_all(b),
-                #[cfg(unix)]
-                Frame::WithFd(b, fd) => {
-                    let g = gone_w.lock().unwrap();
-                    if *g { Err("the client is gone".to_string()) } else { writer.write_all_with_fd(b, std::os::fd::AsFd::as_fd(fd)) }
-                }
-            };
-            // Our copy of a handed over fd closes here: the app holds its own.
-            drop(f);
-            if sent.is_err() {
-                writer.shutdown();
-                break;
-            }
-        }
+        write_frames(
+            &writer,
+            frames,
+            read_done,
+            #[cfg(unix)]
+            &gone_w,
+        )
     });
     std::thread::spawn(move || {
+        let _reading = reading;
         let mut d = Decoder::default();
         let mut buf = vec![0u8; 64 * 1024];
         let mut welcomed = false;
@@ -918,6 +938,23 @@ pub(crate) mod tests {
         let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
         let _held = host.lock().unwrap();
         f()
+    }
+
+    /// Whether the host on `name` saw its client leave on purpose.
+    pub(crate) fn client_left_clean(name: &str) -> bool {
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        let stop = Instant::now() + Duration::from_secs(60);
+        loop {
+            let gone = host.lock().unwrap().events.iter().find_map(|(_, e)| match e {
+                crate::host_watch::Event::ClientGone { clean, .. } => Some(*clean),
+                _ => None,
+            });
+            if let Some(clean) = gone {
+                return clean;
+            }
+            assert!(Instant::now() < stop, "the host never saw the client leave");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The end of session `id`'s ring in the host on `name`.
@@ -1410,6 +1447,57 @@ pub(crate) mod tests {
         assert!(more > 0, "the ack let more through");
         assert!(end <= at + WINDOW + 64 * 1024, "the window no longer holds: {end} after {at}");
         c.send(&Msg::KillAll);
+    }
+
+    /// A Termurion that said goodbye and closed while the host still had output for it: the send
+    /// fails, and what it sent must still be there to read, or the quit looks like a crash and the
+    /// host reopens the app.
+    #[test]
+    fn a_failed_send_keeps_the_goodbye_to_read() {
+        let name = crate::platform::ipc::test_name("host-bye");
+        let mut listener = crate::platform::ipc::Listener::bind(&name).unwrap();
+        let (accepted, go) = mpsc::channel::<()>();
+        let n2 = name.clone();
+        let client = std::thread::spawn(move || {
+            let p = crate::platform::ipc::connect(&n2, Duration::from_secs(5)).unwrap().expect("the listener is up");
+            go.recv().unwrap();
+            p.write_all(b"goodbye").unwrap();
+            p.shutdown();
+            // Kept open, as a quitting app keeps its end until its process ends.
+            p
+        });
+        let server = loop {
+            if let Some(p) = listener.accept(Duration::from_millis(100)).unwrap() {
+                break p;
+            }
+        };
+        accepted.send(()).unwrap();
+        let _client = client.join().unwrap();
+        let (out, frames) = mpsc::channel();
+        out.send(super::Frame::Bytes(b"more output".to_vec())).unwrap();
+        drop(out);
+        let server = Arc::new(server);
+        let (reading, read_done) = mpsc::channel::<()>();
+        let writer = server.clone();
+        let writing = std::thread::spawn(move || {
+            super::write_frames(
+                &writer,
+                frames,
+                read_done,
+                #[cfg(unix)]
+                &Mutex::new(false),
+            )
+        });
+        // Time for a writer that closes at once to do so before the read.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Ok(n @ 1..) = server.read(&mut buf) {
+            got.extend_from_slice(&buf[..n]);
+        }
+        drop(reading);
+        writing.join().unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), "goodbye");
     }
 
     #[test]

@@ -2083,10 +2083,12 @@ impl Screen {
                     }
                     crate::emu::Held::Esc => {
                         // A held ESC given back is output: the copy capture takes it, unless it
-                        // begins a sequence (an event here, or one still pending at the end).
-                        if pending == Some(start) {
+                        // begins a sequence (an event here, or one still pending at the end). A
+                        // sequence that starts here with its own ESC is not begun by this one.
+                        let begins = bytes.get(start) != Some(&0x1b);
+                        if begins && pending == Some(start) {
                             esc_before_pending = true;
-                        } else if !starts.contains(&start) {
+                        } else if !begins || !starts.contains(&start) {
                             self.capture_bytes(&[0x1b]);
                         }
                         vec![0x1b]

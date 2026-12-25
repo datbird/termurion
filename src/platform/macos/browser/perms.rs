@@ -24,7 +24,7 @@ use super::delegate::DelegateIvars;
 use super::held::Held;
 use super::world::{self, ScriptMessageHandler};
 use super::{Inner, Poster};
-use crate::browser_bridge_state::{Bridge, BridgeState};
+use crate::browser_bridge_state::{audio_started, secret_matches, take_late_report, Bridge, BridgeState, MainAudio};
 use crate::browser_js;
 use crate::browser_perms;
 use crate::platform::browser::NoteReport;
@@ -75,18 +75,6 @@ pub fn media_capture_kinds(capture_type: WKMediaCaptureType) -> &'static [i32] {
         ],
         _ => &[],
     }
-}
-
-/// Constant-time comparison for per-view 32-char secrets.
-fn secret_matches(expected: &str, provided: &str) -> bool {
-    if expected.is_empty() || expected.len() != provided.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in expected.bytes().zip(provided.bytes()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 /// JS guard injected before macOS 12 where WebKit's media capture delegate does not exist.
@@ -324,6 +312,8 @@ pub struct PermsState {
     /// one `scriptLoaded` there, never for audio events. A late script may run after page code
     /// that replaced what it posts with, so it never holds `audio_secret`.
     pub late_audio_secret: Option<String>,
+    /// The tab was muted at least once, so a page may still hold that state.
+    pub ever_muted: bool,
     pub perm_limit: webhost::PermissionLimiter,
     pub note_limit: webhost::NotificationLimiter,
     pub held_perms: Held<PendingPerm>,
@@ -345,6 +335,7 @@ impl PermsState {
             audio_secret: browser_js::new_secret(),
             audio_call_secret: browser_js::new_secret(),
             late_audio_secret: None,
+            ever_muted: false,
             perm_limit: webhost::PermissionLimiter::default(),
             note_limit: webhost::NotificationLimiter::default(),
             held_perms: Held::new(),
@@ -685,34 +676,16 @@ fn handle_audio_message(
         let main = unsafe { frame_info.isMainFrame() };
         let late = {
             let mut i = inner.borrow_mut();
-            let ok = main && i.perms.late_audio_secret.as_deref().is_some_and(|s| secret_matches(s, provided_secret));
-            if ok {
-                i.perms.late_audio_secret = None;
-                Some(i.perms.audio_secret.clone())
-            } else {
-                None
-            }
+            take_late_report(&mut i.perms.late_audio_secret, main, provided_secret).then(|| i.perms.audio_secret.clone())
         };
         on_script_loaded(inner, Bridge::Audio, obj, late.as_deref().unwrap_or(provided_secret), frame_info);
         return;
     }
     let to_post = {
         let i = inner.borrow();
-        if !i.perms.enabled || !secret_matches(&i.perms.audio_secret, provided_secret) {
-            None
-        } else {
-            let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
-            match ev {
-                "play" | "audioContextCreated" => Some((
-                    i.poster.clone(),
-                    Event::AudioPlaying {
-                        view: i.id,
-                        playing: true,
-                    },
-                )),
-                _ => None,
-            }
-        }
+        let ev = obj.get("event").and_then(Value::as_str).unwrap_or("");
+        audio_started(i.perms.enabled, &i.perms.audio_secret, provided_secret, ev)
+            .then(|| (i.poster.clone(), Event::AudioPlaying { view: i.id, playing: true }))
     };
     if let Some((poster, ev)) = to_post {
         poster.post(ev);
@@ -1238,7 +1211,8 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
     let (
         wv_opt,
         call_secret,
-        inject,
+        main_audio,
+        late_main,
         late_subframe,
         setup_web_message,
         setup_scripts,
@@ -1246,32 +1220,33 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         world_scripts,
         perms_cfg,
         subframes,
-        may_call_audio,
     ) = {
         let mut i = inner.borrow_mut();
         i.perms.muted = on;
+        i.perms.ever_muted |= on;
         let subframes: Vec<Retained<WKFrameInfo>> = i
             .page_frames
             .all_infos()
             .into_iter()
             .chain(i.frames.all_infos())
             .collect();
-        // A showing document that loaded with no mute script (permissions off, never muted)
-        // gets it now, so the mute reaches it at once and not at the next load.
-        let inject = if on && i.perms.bridges.take_audio_injection() {
-            let late = browser_js::new_secret();
-            i.perms.late_audio_secret = Some(late.clone());
-            Some(mute_script(&late, &i.perms.audio_call_secret))
-        } else {
-            None
-        };
+        // A showing document that reported no mute script gets one now, so a mute reaches it at
+        // once and an unmute reaches it after a restore from the back-forward cache. A tab that
+        // was never muted has nothing to undo.
+        let main_audio = i.perms.bridges.main_frame_audio();
+        let late_main = (main_audio == MainAudio::InstallThenCall && i.perms.ever_muted).then(|| {
+            // One secret waits at a time, so a second call cannot strand the first copy's report.
+            let late = i.perms.late_audio_secret.get_or_insert_with(browser_js::new_secret).clone();
+            mute_script(&late, &i.perms.audio_call_secret)
+        });
         // Subframes are muted unasked too, so one with no script gets a late copy first. Its report
         // secret is thrown away: a subframe's report never counts.
         let late_subframe = on.then(|| mute_script(&browser_js::new_secret(), &i.perms.audio_call_secret));
         (
             i.web_view.clone(),
             i.perms.audio_call_secret.clone(),
-            inject,
+            main_audio,
+            late_main,
             late_subframe,
             i.setup.web_message,
             i.setup.scripts.clone(),
@@ -1279,7 +1254,6 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
             i.world_scripts.clone(),
             i.perms.script_config(),
             subframes,
-            i.perms.bridges.may_call(Bridge::Audio),
         )
     };
     let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new()) else {
@@ -1300,17 +1274,15 @@ pub fn set_muted(inner: &Rc<RefCell<Inner>>, on: bool) {
         "if(window.iTerm2AudioMuting)window.iTerm2AudioMuting.unmute(s);"
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
-    // Its report says installed and on_script_loaded mutes it then.
-    if let Some(script) = inject {
-        call_page_js(wk, mtm, None, &script, json!({}));
+    // Only the call secret goes with these calls: WebKit names no frame across messages, so a
+    // lookalike frame may get one, and that secret lets it report nothing.
+    let guarded = |script: String| format!("if(!window.iTerm2AudioMuting){{\n{script}\n}}\n{body}");
+    match late_main.map(guarded) {
+        Some(late) => call_page_js(wk, mtm, None, &late, json!({ "s": call_secret })),
+        None if main_audio == MainAudio::Call => call_page_js(wk, mtm, None, body, json!({ "s": call_secret })),
+        None => {}
     }
-    // The main frame is called only where mute-audio.js reported that it installed. Subframes get
-    // only the call secret: WebKit names no frame across messages, so a lookalike frame may get
-    // the call, and that secret lets it report nothing.
-    if may_call_audio {
-        call_page_js(wk, mtm, None, body, json!({ "s": call_secret }));
-    }
-    let sub_body = late_subframe.map(|script| format!("if(!window.iTerm2AudioMuting){{\n{script}\n}}\n{body}"));
+    let sub_body = late_subframe.map(guarded);
     for frame in subframes {
         call_page_js(wk, mtm, Some(&frame), sub_body.as_deref().unwrap_or(body), json!({ "s": call_secret }));
     }

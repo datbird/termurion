@@ -3941,6 +3941,52 @@ srv.serve_forever()
         res
     }
 
+    /// Permissions off, muted only after the page loaded (a late copy of mute-audio.js), away and
+    /// back from the back-forward cache: the used one-shot secret cannot report again, and unmute
+    /// still reaches the page.
+    fn test_unmute_reaches_a_late_installed_page_back_from_the_cache(mtm: MainThreadMarker) -> Result<(), String> {
+        let html = "<!doctype html><html><body><audio id=\"a\" src=\"/tone.wav\" loop></audio></body></html>".to_string();
+        let (url, stop, srv) = start_audio_server(html);
+        let res = (|| {
+            let env = make_env()?;
+            let (_win, parent) = make_window(mtm)?;
+            let (tx, rx) = channel();
+            let setup = ViewSetup { guard_local_schemes: true, main_responses: true, permissions: false, ..Default::default() };
+            let view = WebView::create(&env, parent, 44, (0, 0, 800, 600), setup, tx);
+            let mut h = ProbeHarness::new(&view, &rx);
+            h.drive_setup(&[])?;
+            load(&mut h, &view, &url)?;
+            let _ = h.eval_page("window.__kept = 'A'; 'ok'")?;
+            view.set_muted(true);
+            if !media_muted_becomes(&mut h, true)? {
+                return Err("set_muted(true) did not reach page A".to_string());
+            }
+            load(&mut h, &view, &format!("{url}?b=1"))?;
+            h.main_ready = false;
+            h.events.clear();
+            view.go_back();
+            if !h.wait(Duration::from_secs(10), |h| h.events.iter().any(|e| matches!(e, Event::Navigated { ok: true, .. }))) {
+                return Err(format!("going back to A did not finish: {:?}", h.events));
+            }
+            let _ = h.wait(Duration::from_millis(300), |_| false);
+            if h.eval_page("window.__kept || null")? != json!("A") {
+                return Err("A was loaded again, not restored from the cache; the case proves nothing".to_string());
+            }
+            view.set_muted(false);
+            if !media_muted_becomes(&mut h, false)? {
+                return Err("set_muted(false) did not reach late-installed page A back from the cache".to_string());
+            }
+            view.set_muted(true);
+            if !media_muted_becomes(&mut h, true)? {
+                return Err("set_muted(true) did not reach late-installed page A back from the cache".to_string());
+            }
+            Ok(())
+        })();
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        res
+    }
+
     /// Serves `main` for every path except one that holds `marker`, which gets `frame`.
     fn start_frame_server(main: String, frame: String, marker: &'static str) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -4147,7 +4193,7 @@ srv.serve_forever()
             println!("SKIP webkit_probe: {why}");
             return 0;
         }
-        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 50] = [
+        let tests: [(&str, fn(MainThreadMarker) -> Result<(), String>); 51] = [
             ("webkit_probe::hello", test_hello),
             ("webkit_probe::notifications_in_frames_and_clicks", test_notifications_in_frames_and_clicks),
             ("webkit_probe::navigates_and_reports", test_navigates_and_reports),
@@ -4187,6 +4233,7 @@ srv.serve_forever()
             ("webkit_probe::mute_silences_media", test_mute_silences_media),
             ("webkit_probe::mute_reaches_a_showing_page_never_muted", test_mute_reaches_a_showing_page_never_muted),
             ("webkit_probe::unmute_reaches_a_page_back_from_the_cache", test_unmute_reaches_a_page_back_from_the_cache),
+            ("webkit_probe::unmute_reaches_a_late_installed_page_back_from_the_cache", test_unmute_reaches_a_late_installed_page_back_from_the_cache),
             ("webkit_probe::lookalike_subframe_cannot_report_audio_with_a_mute_call", test_lookalike_subframe_cannot_report_audio_with_a_mute_call),
             ("webkit_probe::audio_playing_is_reported", test_audio_playing_is_reported),
             ("webkit_probe::download_waits_for_a_destination", test_download_waits_for_a_destination),
