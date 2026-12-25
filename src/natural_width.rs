@@ -31,8 +31,13 @@ const TOLERANCE: f32 = 0.01;
 /// A cursor is never narrower than this fraction of the cells it covers.
 const MIN_CURSOR_FRACTION: f32 = 0.5;
 
-/// The most words the table keeps before it starts over.
+/// The most words the table keeps, and the most bytes their keys and groups take, before it
+/// starts over (a key can be a row-long word).
 const MAX_WORDS: usize = 8192;
+const MAX_WORD_BYTES: usize = 1 << 20;
+
+/// The most panes whose last drawn layouts are kept before the list starts over.
+const MAX_DRAWN: usize = 256;
 
 fn in_table(table: &[(u32, u32)], c: char) -> bool {
     let c = c as u32;
@@ -152,12 +157,14 @@ impl NCell<'_> {
     }
 }
 
-/// Whether a cell starting with `c` may hold part of a complex-script word: one comparison.
+/// Whether a cell whose text starts with `c` needs shaping across cells, upstream's row trigger
+/// (`ComplexShapingDetector.cellNeedsShaping`): one comparison rules out everything below
+/// U+0900, and only the rest is looked up, so CJK and emoji rows do no layout work.
 pub fn may_start_word(c: char) -> bool {
-    c >= FIRST
+    needs_cross_cell_shaping(c)
 }
 
-/// Whether any cell of the row may hold a complex-script word: one comparison per ordinary cell.
+/// Whether any cell of the row needs shaping across cells.
 pub fn may_need_layout(cells: &[NCell]) -> bool {
     cells.iter().any(|c| c.first().is_some_and(may_start_word))
 }
@@ -247,9 +254,27 @@ pub fn groups_of(glyphs: impl IntoIterator<Item = (usize, f32, f32)>, cuts: &[u1
 #[derive(Default)]
 pub struct Words {
     map: RwLock<HashMap<WordKey, Option<Arc<Vec<Group>>>>>,
+    /// The bytes `map`'s keys and groups take.
+    bytes: AtomicU64,
     misses: Mutex<HashSet<WordKey>>,
     /// Counts every change to `map`, so rows built before a word was shaped are built again.
     epoch: AtomicU64,
+    /// Each pane's row layouts as last drawn, by its text origin and cell width: the mouse reads
+    /// these, so it can never disagree with the screen.
+    drawn: Mutex<HashMap<DrawnKey, Arc<Vec<Option<Arc<RowLayout>>>>>>,
+}
+
+/// A pane as `drawn` knows it: its text origin and cell width (bits).
+type DrawnKey = (u32, u32, u32);
+
+fn drawn_key(origin: (f32, f32), cell: f32) -> DrawnKey {
+    (origin.0.to_bits(), origin.1.to_bits(), cell.to_bits())
+}
+
+/// What one table entry costs, roughly.
+fn entry_bytes(key: &WordKey, groups: &Option<Vec<Group>>) -> u64 {
+    let groups = groups.as_ref().map_or(0, |g| g.len() * std::mem::size_of::<Group>());
+    (std::mem::size_of::<WordKey>() + key.text.len() + key.cuts.len() * 2 + groups) as u64
 }
 
 /// What the table knows of a word.
@@ -281,13 +306,46 @@ impl Words {
     }
 
     pub fn insert(&self, key: WordKey, groups: Option<Vec<Group>>) {
+        let cost = entry_bytes(&key, &groups);
         if let Ok(mut m) = self.map.write() {
-            if m.len() >= MAX_WORDS {
+            if m.len() >= MAX_WORDS || self.bytes.load(Ordering::Relaxed) + cost > MAX_WORD_BYTES as u64 {
                 m.clear();
+                self.bytes.store(0, Ordering::Relaxed);
             }
-            m.insert(key, groups.map(Arc::new));
+            if m.insert(key, groups.map(Arc::new)).is_none() {
+                self.bytes.fetch_add(cost, Ordering::Relaxed);
+            }
         }
         self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The bytes the table's words take now.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Records the row layouts a pane at `origin` was just drawn with (by viewport row). A pane
+    /// with none on screen leaves no entry.
+    pub fn record_drawn(&self, origin: (f32, f32), cell: f32, rows: Vec<Option<Arc<RowLayout>>>) {
+        let key = drawn_key(origin, cell);
+        let any = rows.iter().any(Option::is_some);
+        if let Ok(mut m) = self.drawn.lock() {
+            if !any {
+                m.remove(&key);
+                return;
+            }
+            if m.len() >= MAX_DRAWN && !m.contains_key(&key) {
+                m.clear();
+            }
+            m.insert(key, Arc::new(rows));
+        }
+    }
+
+    /// The layout viewport row `row` of the pane at `origin` was last drawn with; None when it
+    /// was drawn on the grid.
+    pub fn drawn(&self, origin: (f32, f32), cell: f32, row: usize) -> Option<Arc<RowLayout>> {
+        let rows = self.drawn.lock().ok()?.get(&drawn_key(origin, cell)).cloned()?;
+        rows.get(row).cloned().flatten()
     }
 
     /// Forgets every word (the fonts changed).
@@ -295,7 +353,11 @@ impl Words {
         if let Ok(mut m) = self.map.write() {
             m.clear();
         }
+        self.bytes.store(0, Ordering::Relaxed);
         if let Ok(mut m) = self.misses.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.drawn.lock() {
             m.clear();
         }
         self.epoch.fetch_add(1, Ordering::Relaxed);
@@ -377,6 +439,20 @@ impl RowLayout {
         }
         (left, right)
     }
+}
+
+/// The column of a laid-out row drawn at `x` (from the pane's text origin), clamped to the
+/// row's `cols`, and where in it (0 to 1; past the right edge it is the last column's right
+/// half, as on the grid). This is how every pointer cell is found on a natural-width row.
+pub fn pointer(layout: &RowLayout, x: f32, cols: usize) -> (usize, f32) {
+    let (col, frac) = layout.geometry.hit(x);
+    if cols == 0 {
+        return (0, 0.0);
+    }
+    if col >= cols {
+        return (cols - 1, 1.0);
+    }
+    (col, frac)
 }
 
 /// The key a word of `cells` is shaped by, or None when its cells differ in font attributes
@@ -487,6 +563,39 @@ mod tests {
         assert!(!needs_cross_cell_shaping('a') && !needs_cross_cell_shaping('\u{5d0}') && !needs_cross_cell_shaping('\u{4e00}'));
         assert!(is_spacing_mark('\u{93e}') && is_spacing_mark('\u{93f}') && !is_spacing_mark('\u{94d}') && !is_spacing_mark('\u{915}'));
         assert!(CROSS_CELL.windows(2).all(|w| w[0].1 < w[1].0) && SPACING_MARKS.windows(2).all(|w| w[0].1 < w[1].0));
+        // Upstream's row trigger: CJK, emoji, Hebrew and Arabic rows do no layout work.
+        for c in ['\u{4e00}', '\u{1f600}', '\u{5d0}', '\u{627}', '\u{3042}'] {
+            assert!(!may_start_word(c), "{c:?}");
+        }
+        assert!(may_start_word('\u{915}') && may_start_word('\u{1780}'));
+    }
+
+    #[test]
+    fn the_word_table_is_capped_in_bytes() {
+        let words = Words::default();
+        let long = "\u{915}".repeat(2000);
+        for i in 0..2000u16 {
+            let key = WordKey { face: i, text: long.clone(), cuts: vec![3; 2000], bold: false, italic: false, level: 0 };
+            words.insert(key, Some(vec![Group { cell: 0, baseline: 0.0, extent: 1.0 }]));
+            assert!(words.bytes() <= MAX_WORD_BYTES as u64, "{} bytes after {i}", words.bytes());
+        }
+        assert!(words.len() < 2000, "old words were dropped");
+    }
+
+    #[test]
+    fn the_mouse_reads_the_last_drawn_layouts() {
+        let row = cells(&["\u{915}", "\u{93e}"]);
+        let words = Words::default();
+        words.insert(word_key(&row, 0).unwrap(), Some(vec![Group { cell: 0, baseline: 0.0, extent: 15.0 }]));
+        let l = Arc::new(row_layout(&row, 10.0, 0, &words, false).unwrap());
+        words.record_drawn((5.0, 7.0), 10.0, vec![None, Some(l.clone())]);
+        assert_eq!(words.drawn((5.0, 7.0), 10.0, 1).as_deref(), Some(&*l));
+        assert!(words.drawn((5.0, 7.0), 10.0, 0).is_none() && words.drawn((5.0, 7.0), 11.0, 1).is_none() && words.drawn((0.0, 7.0), 10.0, 1).is_none());
+        // Drawn again with nothing laid out, the pane is on the grid for the mouse too.
+        words.record_drawn((5.0, 7.0), 10.0, vec![None, None]);
+        assert!(words.drawn((5.0, 7.0), 10.0, 1).is_none());
+        // Past the right edge: the last column's right half.
+        assert_eq!(pointer(&l, 25.0, 2), (1, 1.0));
     }
 
     #[test]

@@ -6692,8 +6692,12 @@ pub(crate) mod natural_tests {
     }
 
     pub(crate) fn frame(r: &Renderer, s: &Screen) -> Frame {
+        frame_with(r, s, &crate::cursor_look::CursorLook::shown(true), None)
+    }
+
+    pub(crate) fn frame_with(r: &Renderer, s: &Screen, look: &crate::cursor_look::CursorLook, hl: Option<&crate::scene::Highlights>) -> Frame {
         let mut f = Frame::default();
-        crate::scene::pane_with(&mut f, s, rect(r, s), r.cell, true, &crate::cursor_look::CursorLook::shown(true), &prefs(r), None, DEFAULT_FACE, None);
+        crate::scene::pane_with(&mut f, s, rect(r, s), r.cell, true, look, &prefs(r), hl, DEFAULT_FACE, None);
         f
     }
 
@@ -6740,8 +6744,113 @@ pub(crate) mod natural_tests {
         cuts
     }
 
-    pub(crate) fn layout(r: &Renderer, s: &Screen) -> Option<crate::natural_width::RowLayout> {
-        crate::scene::natural_layout_at(s, 0, r.cell, &prefs(r), DEFAULT_FACE)
+    /// Row 0's layout as the pane at the origin was last drawn: what the mouse reads.
+    pub(crate) fn layout(r: &Renderer, _drawn: &Screen) -> Option<crate::natural_width::RowLayout> {
+        r.natural_words()?.0.drawn((0.0, 0.0), r.cell.0, 0).map(|l| (*l).clone())
+    }
+
+    /// Highlights with labels and a blink phase, nothing else.
+    fn highlights<'a>(labels: &'a [(crate::find::Pos, String)], blink_on: bool) -> crate::scene::Highlights<'a> {
+        let black = crate::palette::rgb(0, 0, 0);
+        crate::scene::Highlights { matches: &[], color: black, hover: None, link: black, labels, notes: &[], dim: crate::dim::Dim::LEGACY, key_cursor: false, bg_alpha: 1.0, opaque_colors: false, text_blink_on: blink_on, selections: &[], command_region: None, shade: None, outline: [black; 2] }
+    }
+
+    /// The mouse's layout of row 0 is exactly what the frame drew: every laid-out word is a row
+    /// of the frame at its column, and every complex-script piece of several cells is laid out.
+    fn mouse_matches_screen(r: &Renderer, f: &Frame, s: &Screen) {
+        let l = layout(r, s);
+        let words: Vec<&crate::natural_width::Laid> = l.as_ref().map_or(Vec::new(), |l| l.words.iter().collect());
+        for w in &words {
+            let x = l.as_ref().unwrap().geometry.x(w.cells.start) - w.first;
+            assert!(f.rows.iter().any(|row| row.spans[0].text == w.key.text && (row.x - x).abs() < 0.01), "the mouse lays out {:?} but the frame does not draw it there: {:?}", w.key.text, f.rows);
+        }
+        for row in f.rows.iter().filter(|row| row.y < r.cell.1 && row.spans.iter().any(|s| s.text.chars().count() > 1 && s.text.chars().any(crate::natural_width::needs_cross_cell_shaping))) {
+            let text: String = row.spans.iter().map(|s| s.text.as_str()).collect();
+            assert!(words.iter().any(|w| w.key.text == text), "the frame draws {text:?} at natural width but the mouse does not know it");
+        }
+    }
+
+    /// A pointer half a cell past the right edge of a natural-width row takes the last column's
+    /// right half, so a drag there keeps the last character (as on the grid).
+    #[test]
+    fn a_drag_past_the_right_edge_keeps_the_last_character() {
+        let mut r = renderer(true);
+        let mut s = Screen::new(8, 2);
+        // किनो fills columns 4 to 7, the last ones.
+        s.feed(format!("abc {SECOND}").as_bytes());
+        settled(&mut r, &s);
+        let l = layout(&r, &s).expect("the word is laid out");
+        let cw = r.cell.0;
+        for x in [8.0 * cw + 0.1, 8.5 * cw, 30.0 * cw] {
+            let (col, frac) = crate::natural_width::pointer(&l, x, 8);
+            assert_eq!(col, 7, "x {x}");
+            assert_eq!(crate::seltext::side_for(frac, 0.5), alacritty_terminal::index::Side::Right, "x {x}: the last character stays in the drag");
+        }
+        // Inside the word the side is that of the column under the pointer.
+        let mid = (l.geometry.x(7) + l.geometry.x(8)) / 2.0 + 0.01;
+        assert_eq!(crate::natural_width::pointer(&l, mid, 8).0, 7);
+    }
+
+    /// I4: the mouse reads the columns the frame drew, also for concealed text, a find label
+    /// over a word and blinking text in either phase.
+    #[test]
+    fn the_mouse_reads_the_columns_last_drawn() {
+        let mut r = renderer(true);
+        // Concealed (SGR 8) text draws its letters in the background color: laid out, and the
+        // mouse follows it.
+        let s = screen(&format!("\x1b[8m{SECOND}\x1b[0m ab"));
+        let f = settled(&mut r, &s);
+        assert!(layout(&r, &s).is_some(), "concealed text is drawn at natural width");
+        mouse_matches_screen(&r, &f, &s);
+        // A label over the first two cells: what is left is drawn and hit alike.
+        let s = screen(LINE);
+        settled(&mut r, &s);
+        let labels = [(crate::find::Pos { row: 0, col: 4 }, "xy".to_string())];
+        let hl = highlights(&labels, true);
+        let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&hl));
+        prepare(&mut r, &f);
+        let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&hl));
+        mouse_matches_screen(&r, &f, &s);
+        assert!(!f.rows.iter().any(|row| row.spans[0].text == SECOND), "the label hides part of the word");
+        // Blinking text: on screen in one phase, spaces in the other, and the mouse follows both.
+        let mut s = screen(&format!("\x1b[5m{SECOND}\x1b[0m ab"));
+        s.blink_allowed = true;
+        for on in [true, false, true] {
+            let hl = highlights(&[], on);
+            let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&hl));
+            prepare(&mut r, &f);
+            let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&hl));
+            mouse_matches_screen(&r, &f, &s);
+            assert_eq!(layout(&r, &s).is_some(), on, "blink phase {on}");
+        }
+    }
+
+    /// I2: the IME composition and caret and the copy-mode cursor go to their column's left edge
+    /// on a natural-width row and keep their size (438e97e06).
+    #[test]
+    fn ime_and_copy_mode_cursors_follow_the_drawn_columns() {
+        use crate::ime::{Drawn, Piece};
+        let mut r = renderer(true);
+        let s = screen(LINE);
+        settled(&mut r, &s);
+        let l = layout(&r, &s).unwrap();
+        let (cw, ch) = r.cell;
+        let yellow = crate::palette::rgb(255, 255, 0);
+        let mut look = crate::cursor_look::CursorLook::shown(true);
+        look.ime = Some(Drawn { pieces: vec![Piece { row: 0, col: 6, text: "x".to_string(), cells: 1 }], caret: (0, 6), caret_color: yellow });
+        let f = frame_with(&r, &s, &look, None);
+        let x = l.geometry.x(6);
+        assert!(f.popups.iter().any(|q| (q.rect.x - x).abs() < 0.01 && (q.rect.w - cw).abs() < 0.01), "composition at {x}: {:?}", f.popups);
+        assert!(f.overlay.iter().any(|q| q.color == rgba(yellow, 1.0) && (q.rect.x - x).abs() < 0.01), "caret at {x}: {:?}", f.overlay);
+        let mut f = Frame::default();
+        crate::scene::copy_cursor(&mut f, rect(&r, &s), r.cell, 0, 6, false, Some(&l));
+        let mut g = Frame::default();
+        crate::scene::copy_cursor(&mut g, rect(&r, &s), r.cell, 0, 6, false, None);
+        let shift = l.geometry.x(6) - 6.0 * cw;
+        assert_eq!(f.overlay.len(), g.overlay.len());
+        for (a, b) in f.overlay.iter().zip(&g.overlay) {
+            assert!((a.rect.x - b.rect.x - shift).abs() < 0.01 && a.rect.w == b.rect.w && a.rect.y == b.rect.y && a.rect.y < ch, "{a:?} {b:?}");
+        }
     }
 
     #[test]

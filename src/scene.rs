@@ -1911,10 +1911,16 @@ pub fn paste_hint(frame: &mut Frame, target: Rect, bounds: Rect, cell: (f32, f32
 
 /// iTerm2's Copy Mode cursor: a flag in the lower third of the cell at `row`, `col` (on
 /// screen), white, or light blue while selecting, with a black edge.
-pub fn copy_cursor(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool) {
+/// `layout` is the row's natural-width layout as last drawn: the cursor goes to its column's
+/// left edge and keeps its size.
+pub fn copy_cursor(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool, layout: Option<&crate::natural_width::RowLayout>) {
     const SLICES: usize = 4;
     let (cw, ch) = cell;
-    let (x, y) = (rect.x + col as f32 * cw, rect.y + row as f32 * ch);
+    let x = match layout {
+        Some(l) => rect.x + l.geometry.x(col),
+        None => rect.x + col as f32 * cw,
+    };
+    let y = rect.y + row as f32 * ch;
     let (top, h) = (y + ch * 2.0 / 3.0, ch / 3.0 / SLICES as f32);
     let fill = if selecting { rgb(0xc1, 0xde, 0xff) } else { rgb(0xff, 0xff, 0xff) };
     // A triangle pointing up at the text, drawn as slices that widen toward the bottom.
@@ -2348,36 +2354,6 @@ fn natural_layout(cells: &[CellLook], cw: f32, face: u16, natural: Option<&crate
         .map(|c| crate::natural_width::NCell { text: c.text.as_str(), blank: c.text.as_str() == " ", plain: !c.wide && !c.joins && c.table.is_none(), bold: c.bold, italic: c.italic, level: c.level })
         .collect();
     crate::natural_width::row_layout(&cells, cw, face, words, queue)
-}
-
-/// The natural-width layout of viewport row `row` of `screen` as `pane_with` lays it out with
-/// `draw`, for the mouse; None when the row is on the grid. It never asks for words.
-pub fn natural_layout_at(screen: &Screen, row: usize, cell: (f32, f32), draw: &DrawPrefs, face: u16) -> Option<crate::natural_width::RowLayout> {
-    let natural = draw.natural.as_ref()?;
-    if screen.viewport_reordered(row) {
-        return None;
-    }
-    let term = screen.term();
-    let grid = term.grid();
-    if row >= grid.screen_lines() {
-        return None;
-    }
-    let line = alacritty_terminal::index::Line(row as i32 - grid.display_offset() as i32);
-    let cells = &grid[line];
-    if !(0..grid.columns()).any(|col| crate::natural_width::may_start_word(cells[alacritty_terminal::index::Column(col)].c)) {
-        return None;
-    }
-    let table = draw.table.as_deref().filter(|t| !t.entries.is_empty());
-    let looks: Vec<CellLook> = (0..grid.columns())
-        .map(|col| {
-            let c = &cells[alacritty_terminal::index::Column(col)];
-            let text = draw_text(c, c.flags.contains(Flags::HIDDEN), screen.normalization);
-            let level = cell_level(text.as_str(), draw);
-            let table = table.and_then(|t| table_cell(t, text.as_str()));
-            CellLook { ul: None, text, fg: rgb(0, 0, 0), bg: rgb(0, 0, 0), bold: c.flags.contains(Flags::BOLD), italic: c.flags.contains(Flags::ITALIC), selected: false, level, mask: 0, wide: c.flags.contains(Flags::WIDE_CHAR) || c.image().is_some(), joins: false, table }
-        })
-        .collect();
-    natural_layout(&looks, cell.0, face, Some(natural), false)
 }
 
 /// The text a cell draws: a space when it is hidden (concealed, blinked out, a placeholder),
@@ -3237,6 +3213,10 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
     }
 
+    // The mouse reads these, so it finds exactly the columns this frame drew.
+    if let Some(n) = &draw.natural {
+        n.0.record_drawn((rect.x, rect.y), cw, layouts.clone());
+    }
     let layout_of = |row: usize| layouts.get(row).and_then(|l| l.as_deref());
     let cursor_layout = cursor.and_then(|(row, _)| layout_of(row));
     // A run of columns of `row` as drawn: its left edge and width.
@@ -3405,7 +3385,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             // On a right-to-left row the cells the composition covers are drawn where the row's
             // order puts them: the piece starts at the first of their visual pieces.
             let col = visual_start(orders.get(piece.row).and_then(|o| o.as_deref()), piece.col, piece.cells);
-            let r = Rect { x: rect.x + col as f32 * cw, y: rect.y + piece.row as f32 * ch, w: piece.cells as f32 * cw, h: ch };
+            // On a natural-width row it starts at its column's left edge and keeps its size.
+            let r = Rect { x: columns(piece.row, col, 1).0, y: rect.y + piece.row as f32 * ch, w: piece.cells as f32 * cw, h: ch };
             cut_out(frame, r, ch);
             frame.popups.push(Quad { rect: r, color: rgba(palette.bg, 1.0) });
             let span = Span { text: piece.text.clone(), color: palette.fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
@@ -3415,7 +3396,12 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
         if d.caret.0 < lines {
             let caret = (d.caret.0, visual_col(d.caret.0, d.caret.1));
-            frame.overlay.push(Quad { rect: crate::ime::caret_rect(caret, (rect.x, rect.y), cell, look.geometry.base_cell.1, cols, look.geometry.scale), color: rgba(d.caret_color, 1.0) });
+            let mut r = crate::ime::caret_rect(caret, (rect.x, rect.y), cell, look.geometry.base_cell.1, cols, look.geometry.scale);
+            // The caret goes to its column's left edge on a natural-width row.
+            if let Some(l) = layout_of(caret.0) {
+                r.x = (rect.x + l.geometry.x(caret.1)).min(rect.x + cols as f32 * cw - r.w);
+            }
+            frame.overlay.push(Quad { rect: r, color: rgba(d.caret_color, 1.0) });
         }
     }
 
@@ -12044,7 +12030,7 @@ mod tests {
     #[test]
     fn copy_mode_cursor_is_a_flag() {
         let mut f = Frame::default();
-        copy_cursor(&mut f, RECT, CELL, 2, 3, false);
+        copy_cursor(&mut f, RECT, CELL, 2, 3, false, None);
         let white = rgba(rgb(0xff, 0xff, 0xff), 1.0);
         let fills: Vec<Rect> = f.overlay.iter().filter(|q| q.color == white).map(|q| q.rect).collect();
         assert!(fills.len() >= 3, "{fills:?}");
@@ -12054,7 +12040,7 @@ mod tests {
             assert!(r.y >= cell.y + cell.h * 2.0 / 3.0 - 0.01 && r.y + r.h <= cell.y + cell.h + 0.01, "{r:?}");
         }
         let mut g = Frame::default();
-        copy_cursor(&mut g, RECT, CELL, 2, 3, true);
+        copy_cursor(&mut g, RECT, CELL, 2, 3, true, None);
         assert!(g.overlay.iter().any(|q| q.color == rgba(rgb(0xc1, 0xde, 0xff), 1.0)));
     }
 

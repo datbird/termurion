@@ -6913,7 +6913,7 @@ impl App {
         let term = screen.term();
         let (col, row, side) = fonts_ui::pointer_cell(self.pane_cell(id), (inner.x, inner.y), x, y, term.columns() as u32, term.screen_lines() as u32, self.neighbor_fraction());
         // A natural-width row: the column whose glyphs are drawn under the pointer.
-        let (col, side) = self.natural_col(id, &screen, row, x - inner.x, term.columns() as u32).map_or((col, side), |(c, f)| (c, crate::seltext::side_for(f, self.neighbor_fraction())));
+        let (col, side) = self.natural_col(id, inner, row, x - inner.x, term.columns() as u32).map_or((col, side), |(c, f)| (c, crate::seltext::side_for(f, self.neighbor_fraction())));
         // A right-to-left row: the pointer's visual cell is a different logical cell, and its
         // halves turn over (the left half of the cell is the character's end).
         let right = side == Side::Right;
@@ -6931,7 +6931,7 @@ impl App {
         let screen = self.panes[&id].screen();
         let term = screen.term();
         let (col, row) = mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32);
-        let col = self.natural_col(id, &screen, row, x - inner.x, term.columns() as u32).map_or(col, |(c, _)| c);
+        let col = self.natural_col(id, inner, row, x - inner.x, term.columns() as u32).map_or(col, |(c, _)| c);
         screen.mouse_report_coord(col, row)
     }
 
@@ -6944,7 +6944,7 @@ impl App {
         let term = screen.term();
         let (col, row) = mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32);
         let mut right = crate::seltext::side_for(((x - inner.x) - col as f32 * cw) / cw, self.neighbor_fraction()) == Side::Right;
-        let col = match self.natural_col(id, &screen, row, x - inner.x, term.columns() as u32) {
+        let col = match self.natural_col(id, inner, row, x - inner.x, term.columns() as u32) {
             Some((c, f)) => {
                 right = crate::seltext::side_for(f, self.neighbor_fraction()) == Side::Right;
                 c
@@ -6955,18 +6955,20 @@ impl App {
         (row as i32 - offset, col as usize, right)
     }
 
-    /// The column of viewport row `row` drawn at `x` (from the pane's text origin) and where in
-    /// it (0 to 1), when `NaturalWidthComplexScripts` lays the row out; None on the grid.
-    /// `screen` is the pane's, already locked by the caller.
-    fn natural_col(&self, id: PaneId, screen: &crate::screen::Screen, row: u32, x: f32, cols: u32) -> Option<(u32, f32)> {
-        if !self.globals.bool(crate::natural_width::KEY) {
-            return None;
-        }
-        let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
-        let draw = self.draw_prefs_for(face);
-        let layout = scene::natural_layout_at(screen, row as usize, self.pane_cell(id), &draw, face)?;
-        let (col, frac) = layout.geometry.hit(x);
-        Some(((col as u32).min(cols.saturating_sub(1)), frac))
+    /// The column of viewport row `row` drawn at `x` (from the pane's text origin `inner`) and
+    /// where in it (0 to 1), when the row was last drawn at natural width
+    /// (`NaturalWidthComplexScripts`); None when it was drawn on the grid.
+    fn natural_col(&self, id: PaneId, inner: Rect, row: u32, x: f32, cols: u32) -> Option<(u32, f32)> {
+        let layout = self.drawn_layout(id, inner, row)?;
+        let (col, frac) = crate::natural_width::pointer(&layout, x, cols as usize);
+        Some((col as u32, frac))
+    }
+
+    /// The natural-width layout viewport row `row` of pane `id` (text origin `inner`) was last
+    /// drawn with, from the renderer's shaped-word table.
+    fn drawn_layout(&self, id: PaneId, inner: Rect, row: u32) -> Option<Arc<crate::natural_width::RowLayout>> {
+        let words = self.gpu.as_ref()?.win.renderer().natural_words()?;
+        words.0.drawn((inner.x, inner.y), self.pane_cell(id).0, row as usize)
     }
 
     fn grid_point(&self, id: PaneId, col: u32, row: u32) -> Point {
@@ -8586,7 +8588,9 @@ impl App {
                 if let Some((row, col, selecting)) = self.copy_cursor_on_screen(id) {
                     // Drawn where the row's display order puts the cell.
                     let col = self.panes.get(&id).map_or(col, |p| p.screen().visual_col(row, col));
-                    scene::copy_cursor(&mut frame, self.text_rect(id, rect), cell, row, col, selecting);
+                    let inner = self.text_rect(id, rect);
+                    let layout = self.drawn_layout(id, inner, row as u32);
+                    scene::copy_cursor(&mut frame, inner, cell, row, col, selecting, layout.as_deref());
                 }
                 if self.shot.as_ref().is_some_and(|s| s.pane == id) {
                     scene::camera_sign(&mut frame, self.text_rect(id, rect), cell);

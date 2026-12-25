@@ -1006,6 +1006,11 @@ mod tests {
                 }
             }
         }
+        // The column comes from the layouts the frame was drawn with, never a second layout.
+        let n = body(MOD, "natural_col");
+        assert!(n.contains("self.drawn_layout(") && n.contains("natural_width::pointer("), "{n}");
+        let d = body(MOD, "drawn_layout");
+        assert!(d.contains(".drawn(") && !d.contains("row_layout("), "{d}");
     }
 
     #[test]

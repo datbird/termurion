@@ -23,6 +23,10 @@
 //! - `KEYS_REMAPPER`, then `KEYS_EXEMPTING`, then `KEYS_EXEMPT_MAP`: the Windows keyboard hook.
 //! - `PTY_BUDGET`, then `CONSOLE_WANTED`: a Windows reader asks whether its console is wanted.
 //! - `AI_KEYS`, then the system credential store's own locks.
+//! - A pane's screen cell, then one of `natural_width::Words`' locks (its words, its misses or its
+//!   drawn layouts): `scene::build_pane` asks for and records natural-width words while the pane
+//!   is read, and the app's pointer cell reads the drawn layouts under the cell. Each `Words`
+//!   method takes one of them and drops it before it returns, never two and never over a call.
 //! - Within one subsystem only, each with no path the other way: `host` then its output queue or
 //!   its gone list (`host.rs`), a session log's ready result then its ready flag, the Linux work
 //!   area cache then its failure mark, the global hotkey state then its pause flag, ids and
