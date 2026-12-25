@@ -439,6 +439,40 @@ mod tests {
         }
     }
 
+    /// R-E6a: the Services glue itself, on a real pasteboard: a registered view with a selection
+    /// answers for text, writes its selection, and reads a service's text back to the sink; one
+    /// with no source writes nothing.
+    #[test]
+    fn services_glue_moves_text_through_a_pasteboard() {
+        let view = objc2::runtime::NSObject::new();
+        let obj: &AnyObject = &view;
+        let key = obj as *const AnyObject as usize;
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        // SAFETY: a constant the framework defines.
+        let text = unsafe { NSPasteboardTypeString };
+        let types = NSArray::from_slice(&[text]);
+        assert!(!write_selection(obj, sel!(writeSelectionToPasteboard:types:), &board, &types).as_bool(), "no source: nothing to give");
+        VIEWS.with_borrow_mut(|v| v.insert(key));
+        set_services_source(key as isize, Source { has_selection: Box::new(|| true), selection: Box::new(|| Some("picked".to_string())) });
+        let answer = valid_requestor(obj, sel!(validRequestorForSendType:returnType:), Some(text), None);
+        assert_eq!(answer, obj as *const AnyObject, "the view answers for its selection");
+        assert!(write_selection(obj, sel!(writeSelectionToPasteboard:types:), &board, &types).as_bool());
+        assert_eq!(board.stringForType(text).map(|s| s.to_string()).as_deref(), Some("picked"));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink = got.clone();
+        *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |v, input| sink.lock().unwrap().push((v, input))));
+        board.clearContents();
+        assert!(!read_selection(obj, sel!(readSelectionFromPasteboard:), &board).as_bool(), "an empty pasteboard gives nothing");
+        board.setString_forType(&NSString::from_str("from a service"), text);
+        assert!(read_selection(obj, sel!(readSelectionFromPasteboard:), &board).as_bool());
+        assert!(matches!(&got.lock().unwrap()[..], [(v, MacInput::ServicesText(t))] if *v == key as isize && t == "from a service"));
+        forget(key as isize);
+        assert!(!read_selection(obj, sel!(readSelectionFromPasteboard:), &board).as_bool(), "a view gone takes nothing");
+        *SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // SAFETY: a pasteboard this test made, released once.
+        let _: () = unsafe { msg_send![&*board, releaseGlobally] };
+    }
+
     /// The private calls may go away in a later macOS: without them nothing is actuated, so
     /// `haptic` takes the system's performer.
     #[test]
