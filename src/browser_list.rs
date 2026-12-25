@@ -231,6 +231,25 @@ fn local_exe(path: &str) -> bool {
 /// A registry `shell\open\command` line as program and arguments, `%1` and `%L` standing for the
 /// link (added at the end when the line has neither). An unquoted program may hold spaces: it
 /// ends at its `.exe`.
+/// `arg` with each `code` replaced by `with`, None when it has none. A code with a letter or digit
+/// right after it is a percent escape in a literal argument (`%20`, `%2F`) and stays.
+fn replace_code(arg: &str, code: &str, with: &str) -> Option<String> {
+    let (mut out, mut rest, mut hit) = (String::new(), arg, false);
+    while let Some(at) = rest.find(code) {
+        let after = &rest[at + code.len()..];
+        out.push_str(&rest[..at]);
+        if after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            out.push_str(code);
+        } else {
+            out.push_str(with);
+            hit = true;
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    hit.then_some(out)
+}
+
 pub fn windows_command(line: &str) -> Option<Vec<String>> {
     let line = line.trim();
     let (program, rest) = match line.strip_prefix('"') {
@@ -278,21 +297,20 @@ pub fn windows_command(line: &str) -> Option<Vec<String>> {
     let others = ["%*", "%2", "%3", "%4", "%5", "%6", "%7", "%8", "%9"];
     let mut args = out.split_off(1);
     args.retain_mut(|a| {
-        if !others.iter().any(|code| a.contains(code)) {
-            return true;
-        }
+        let mut coded = false;
         for code in others {
-            *a = a.replace(code, "");
+            if let Some(r) = replace_code(a, code, "") {
+                (*a, coded) = (r, true);
+            }
         }
-        !a.is_empty()
+        !coded || !a.is_empty()
     });
     out.append(&mut args);
     let mut slot = false;
     for a in out.iter_mut().skip(1) {
         for code in ["%1", "%L", "%l"] {
-            if a.contains(code) {
-                *a = a.replace(code, URL_SLOT);
-                slot = true;
+            if let Some(r) = replace_code(a, code, URL_SLOT) {
+                (*a, slot) = (r, true);
             }
         }
     }
@@ -432,6 +450,9 @@ mod tests {
         let c = |s: &str| windows_command(s).unwrap();
         assert_eq!(c(r#"C:\x\b.exe %* -- "%1" %2 %9"#), [r"C:\x\b.exe", "--", URL_SLOT]);
         assert_eq!(c(r#""C:\x\b.exe" --rest=%*"#), [r"C:\x\b.exe", "--rest=", URL_SLOT]);
+        // R-D6c: a percent escape in a literal argument is not a code.
+        assert_eq!(c(r#"C:\x\b.exe --page=a%20b%2Fc "%1""#), [r"C:\x\b.exe", "--page=a%20b%2Fc", URL_SLOT]);
+        assert_eq!(c(r#"C:\x\b.exe --u=a%1Fb"#), [r"C:\x\b.exe", "--u=a%1Fb", URL_SLOT]);
     }
 
     #[test]

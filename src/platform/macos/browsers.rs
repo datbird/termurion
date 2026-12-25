@@ -52,11 +52,23 @@ fn apps() -> Vec<Browser> {
 
 pub fn open_with(b: &Browser, url: &str) -> Result<(), String> {
     let Launch::App(app) = &b.launch else { return Err("not an app".to_string()) };
+    use std::process::Stdio;
     let mut cmd = std::process::Command::new("/usr/bin/open");
-    cmd.arg("-a").arg(app).arg(url);
-    // `open` ends at once, and says why it could not.
-    let out = cmd.stdin(std::process::Stdio::null()).output().map_err(|e| format!("open: {e}"))?;
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+    cmd.arg("-a").arg(app).arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // `open` ends at once, and says why it could not. Its pipes are made under the spawn gate,
+    // so a pty child forked meanwhile never holds them.
+    let child = crate::platform::pty::spawn_gated(|| cmd.spawn()).map_err(|e| format!("open: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("open: {e}"))?;
+    open_result(out.status, &out.stderr)
+}
+
+/// `open`'s answer: what it wrote on failure, or how it ended when it wrote nothing.
+fn open_result(status: std::process::ExitStatus, stderr: &[u8]) -> Result<(), String> {
+    if status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(stderr).trim().to_string();
+    Err(if why.is_empty() { format!("open failed ({status})") } else { why })
 }
 
 #[cfg(test)]
@@ -69,6 +81,24 @@ mod tests {
         let b = Browser { name: "Gone".into(), launch: Launch::App("/Applications/No Such Browser.app".into()) };
         assert!(!open_with(&b, "https://a.test/").unwrap_err().is_empty());
         assert!(!crate::browser_list::present(&b));
+    }
+
+    /// R-D6b: an `open` that fails and says nothing still gives a reason.
+    #[test]
+    fn open_with_a_silent_failure_says_how_it_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        assert_eq!(open_result(failed, b" \n"), Err("open failed (exit status: 1)".to_string()));
+        assert_eq!(open_result(failed, b"Unable to find application named 'X'\n"), Err("Unable to find application named 'X'".to_string()));
+        assert_eq!(open_result(std::process::ExitStatus::from_raw(0), b""), Ok(()));
+    }
+
+    /// R-D6a: `open`'s pipes are made under the spawn gate, so a pty child forked meanwhile
+    /// never holds them (macOS sets close-on-exec after making them).
+    #[test]
+    fn open_with_makes_its_pipes_under_the_spawn_gate() {
+        let body = include_str!("browsers.rs").split("pub fn open_with(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(body.contains("spawn_gated(") && !body.contains(".output()"), "{body}");
     }
 
     /// Every Mac has Safari.
