@@ -1369,6 +1369,41 @@ fn mux_wall(term: &alacritty_terminal::Term<crate::screen::Listener>, display_of
     })
 }
 
+/// Whether row `r` is mostly line glyphs across columns (left, right), as an input box's line:
+/// no frame corner (`╰──╯` is a framed box's edge).
+fn input_line(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, r: usize, (left, right): (usize, usize), rules: &BoxRule) -> bool {
+    let cells = || (left..=right).map(|c| glyph(term, display_offset, r, c));
+    cells().filter(|g| rules.line_glyphs.contains(g)).count() as f32 >= (right - left + 1) as f32 * rules.line_fill && !cells().any(is_corner_glyph)
+}
+
+/// Whether row `r` is a multiplexer's border over the pane columns (left, right): lines and
+/// junctions only, or with a pane's title on it (tmux's `pane-border-status`, which leaves two
+/// line cells at each end). `rows` are the first and last content rows.
+fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, r: usize, (left, right): (usize, usize), (first, last): (usize, usize)) -> bool {
+    let cols = term.columns();
+    let at = |r: usize, c: usize| glyph(term, display_offset, r, c);
+    let line = |g: char| matches!(g, '\u{2500}' | '\u{2501}' | '\u{2550}') || is_junction_glyph(g);
+    // tmux has no frame around the screen: a rule that joins one is a program's own.
+    if (left == 0 && is_junction_glyph(at(r, 0))) || (right == cols - 1 && is_junction_glyph(at(r, right))) {
+        return false;
+    }
+    if (left..=right).all(|c| line(at(r, c))) {
+        return true;
+    }
+    let ends = |r: usize| right >= left + 4 && [left, left + 1, right - 1, right].into_iter().all(|c| line(at(r, c)));
+    if !ends(r) {
+        return false;
+    }
+    if (left, right) != (0, cols - 1) {
+        // Beside another pane, a border meets the dividers in junctions.
+        return (left == 0 || is_junction_glyph(at(r, left - 1))) && (right == cols - 1 || is_junction_glyph(at(r, right + 1)));
+    }
+    // Over the whole width nothing joins it. A quoted title is tmux's default; otherwise its
+    // first or last content row carries a title too, which a program's captioned rule rarely has.
+    let captioned = |r: usize| ends(r) && !line(at(r, left + 2));
+    title_row(term, display_offset, r) || (captioned(r) && (captioned(first) || captioned(last)))
+}
+
 /// The split multiplexer pane holding the cursor cell, as the pixels (left, top, right, bottom)
 /// the effects may draw in; a side with no border is open. None without a split, and on the
 /// primary screen, where a rule in the output is no border (tmux uses the alternate one). The
@@ -1384,8 +1419,10 @@ fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, displ
     let right = (col + 1..cols).find(|&c| mux_wall(term, display_offset, c, row, (first, last)));
     let span = (left.map_or(0, |c| c + 1), right.map_or(cols - 1, |c| c - 1));
     let cells = |r: usize| (span.0..=span.1).map(move |c| glyph(term, display_offset, r, c));
-    let border = |r: usize| cells(r).all(|g| matches!(g, '\u{2500}' | '\u{2501}' | '\u{2550}') || is_junction_glyph(g)) || (span == (0, cols - 1) && title_row(term, display_offset, r));
-    let box_row = |r: usize| cells(r).filter(|g| rules.boxes.line_glyphs.contains(g)).count() as f32 >= (span.1 - span.0 + 1) as f32 * rules.boxes.line_fill && !cells(r).any(is_corner_glyph);
+    let border = |r: usize| mux_border(term, display_offset, r, span, (first, last));
+    // A line whose ends join a divider is the multiplexer's, not an input box's.
+    let joined = |r: usize| (span.0 > 0 && is_junction_glyph(glyph(term, display_offset, r, span.0 - 1))) || (span.1 + 1 < cols && is_junction_glyph(glyph(term, display_offset, r, span.1 + 1)));
+    let box_row = |r: usize| !joined(r) && input_line(term, display_offset, r, span, &rules.boxes);
     // The cursor's input box: its lines are not borders. Only a tight one counts (text on every
     // row, the prompt mark or the cursor on its first), so a shell between two borders is not one.
     let input_box = (row + 1..(last + 1).min(row + 1 + rules.boxes.bottom_within)).find(|&r| box_row(r)).and_then(|bottom| {
@@ -1429,8 +1466,7 @@ pub fn output_watch(screen: &Screen, rules: &FxRules) -> Option<(usize, usize, u
     let right = (col + 1..cols).find(|&c| wall(c)).map_or(cols - 1, |c| c - 1);
     let cells = |r: usize| (left..=right).map(move |c| glyph(term, offset, r, c));
     let line = |g: char| matches!(g, '\u{2500}' | '\u{2501}');
-    // An input box's line: mostly line glyphs, and no frame corner (`╰──╯` is a framed box's edge).
-    let box_row = |r: usize| cells(r).filter(|g| rules.boxes.line_glyphs.contains(g)).count() as f32 >= (right - left + 1) as f32 * rules.boxes.line_fill && !cells(r).any(is_corner_glyph);
+    let box_row = |r: usize| input_line(term, offset, r, (left, right), &rules.boxes);
     // A pane border: line glyphs or junctions in every cell (a program's rules carry text or gaps).
     let border = |r: usize| cells(r).all(|g| line(g) || is_junction_glyph(g));
     // A line just under the cursor closes its input box; the box's top line is then skipped too.
@@ -14765,6 +14801,76 @@ mod pane_clip_tests {
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Real tmux 3.4 client output with titled borders (`pane-border-status`), with tmux's pane
+    /// table: the clip holds all of the cursor's pane and no cell of another.
+    #[test]
+    fn pane_clip_stops_at_titled_tmux_borders() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tmux-titled/");
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".raw").map(String::from)).collect();
+        names.sort();
+        assert_eq!(names.len(), 24);
+        let mut bad = Vec::new();
+        for name in &names {
+            // index, left, top, width, height, active
+            let panes: Vec<Vec<usize>> = std::fs::read_to_string(format!("{dir}{name}.panes")).unwrap().lines().map(|l| l.split(' ').map(|w| w.parse().unwrap()).collect()).collect();
+            let own = panes.iter().find(|p| p[5] == 1).expect("an active pane");
+            let mut s = crate::screen::Screen::new(80, 30);
+            s.feed(&std::fs::read(format!("{dir}{name}.raw")).unwrap());
+            assert_eq!(cursor_cell(&s).map(|(r, c, _)| (r, c)), Some((own[2], own[1] + 2)), "{name}: tmux's cursor, after the prompt");
+            let Some(clip) = fx_with(&s, RECT, None).clip else {
+                bad.push(format!("{name}: no clip"));
+                continue;
+            };
+            let at = |c: usize, r: usize| holds(clip, (c as f32 + 0.5) * 10.0, (r as f32 + 0.5) * 20.0);
+            for p in &panes {
+                let cells = (p[2]..p[2] + p[4]).flat_map(|r| (p[1]..p[1] + p[3]).map(move |c| (c, r)));
+                let inside = cells.filter(|&(c, r)| at(c, r)).count();
+                let want = if p[5] == 1 { p[3] * p[4] } else { 0 };
+                if inside != want {
+                    bad.push(format!("{name}: {inside} cells of pane {} in {clip:?}, want {want}", p[0]));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// A pane two rows high between two borders is no input box: its borders join a junction.
+    #[test]
+    fn pane_clip_keeps_a_short_side_pane_to_its_borders() {
+        let mut s = crate::screen::Screen::new(80, 30);
+        let line = "\u{2500}".repeat(39);
+        let walls: String = (1..=30).map(|r| format!("\x1b[{r};40H\u{2502}")).collect();
+        s.feed(format!("\x1b[?1049h\x1b[2J{walls}\x1b[11;1H{line}\u{2524}\x1b[14;1H{line}\u{2524}\x1b[13;1Houtput\x1b[12;1H$ ").as_bytes());
+        let c = fx_with(&s, RECT, None).clip.expect("a split");
+        assert_eq!((c[1], c[3]), (200.0, 280.0), "{c:?}");
+    }
+
+    /// A full-screen program's own rules are no tmux borders: a frame's rule joins the frame at
+    /// the screen's edges, and a captioned rule has no titled first or last row to go with it.
+    #[test]
+    fn pane_clip_ignores_a_programs_own_rules() {
+        let line = "\u{2500}".repeat(78);
+        let framed = format!("\x1b[1;1H\u{250c}{line}\u{2510}\x1b[10;1H\u{251c}{line}\u{2524}\x1b[30;1H\u{2514}{line}\u{2518}\x1b[5;3H");
+        let captioned = format!("\x1b[10;1H\u{2500}\u{2500} Section {}\x1b[5;3H", "\u{2500}".repeat(69));
+        for o in [framed, captioned] {
+            let mut s = crate::screen::Screen::new(80, 30);
+            s.feed(format!("\x1b[?1049h\x1b[2J{o}").as_bytes());
+            assert_eq!(fx_with(&s, RECT, None).clip, None, "{o:?}");
+        }
+    }
+
+    /// Hours into a run the clock's f32 steps are coarse: the wait after a jump is still past.
+    #[test]
+    fn pane_clip_switch_is_past_the_jump_settle_after_days() {
+        for time in [40_000.0f32, 100_000.0, 200_000.0] {
+            let mut u = crate::render_fx::Uniforms { time, time_cursor_change: time, resolution: [800.0, 600.0, 1.0], ..Default::default() };
+            u.pane_clip = [0.0, 0.0, 390.0, 600.0];
+            (u.current_cursor, u.previous_cursor) = ([420.0, 20.0, 10.0, 20.0], [20.0, 20.0, 10.0, 20.0]);
+            u.enter_pane(Some([400.0, 0.0, 800.0, 600.0]));
+            assert!(u.time - u.time_cursor_change >= 0.12, "at {time} s: {}", u.time - u.time_cursor_change);
+        }
     }
 
     /// The uniforms after the cursor lands in `to` having been in `from`, as `fx_ui` fills them.

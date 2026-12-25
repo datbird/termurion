@@ -978,8 +978,8 @@ impl Uniforms {
         let from = (new[2].min(self.resolution[0]) - unit).max(x + 8.0 * unit);
         self.previous_cursor = [from, y, w, h];
         self.previous_cursor_color = self.current_cursor_color;
-        // Just over the built-ins' JUMP_SETTLE.
-        self.time_cursor_change = self.time - 0.121;
+        // Over the built-ins' JUMP_SETTLE (0.12) by more than an f32 clock's step after days.
+        self.time_cursor_change = self.time - 0.13;
     }
 
     /// The uniform buffer's bytes for `layout`. Members the layout lacks are skipped.
