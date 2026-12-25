@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use glib::prelude::*;
@@ -11,7 +11,8 @@ use webkit2gtk::{
     AuthenticationRequest, AuthenticationRequestExt, AuthenticationScheme, Credential,
     CredentialPersistence, GeolocationPermissionRequest, Notification, NotificationExt,
     NotificationPermissionRequest, PermissionRequest, PermissionRequestExt,
-    UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebView, WebViewExt,
+    SecurityOrigin, UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebContextExt,
+    WebView, WebViewExt,
 };
 
 use crate::conn::Conn;
@@ -485,5 +486,76 @@ pub fn close_view(state: &Rc<RefCell<PermsState>>) {
     }
     for a in auths {
         a.cancel();
+    }
+}
+
+/// The saved notification answers of one web context, as Termurion's store has them
+/// (`STATE_ALLOW` 1, `STATE_DENY` 2, anything else forgets the origin).
+#[derive(Debug, Default, PartialEq)]
+pub struct NoteGrants {
+    pub allowed: BTreeSet<String>,
+    pub denied: BTreeSet<String>,
+}
+
+impl NoteGrants {
+    /// Records `state` for `origin`; true when the lists changed.
+    pub fn set(&mut self, origin: &str, state: i32) -> bool {
+        let (add, other) = match state {
+            1 => (Some(&mut self.allowed), &mut self.denied),
+            2 => (Some(&mut self.denied), &mut self.allowed),
+            _ => (None, &mut self.allowed),
+        };
+        let mut changed = other.remove(origin);
+        match add {
+            Some(set) => changed |= set.insert(origin.to_string()),
+            None => changed |= self.denied.remove(origin),
+        }
+        changed
+    }
+}
+
+thread_local! {
+    /// By web context: the store's grants, so a page reads `Notification.permission` as saved.
+    static NOTE_GRANTS: RefCell<HashMap<usize, NoteGrants>> = RefCell::new(HashMap::new());
+}
+
+/// `SetPermissionState` for notifications: WebKitGTK keeps no permission store of its own, so
+/// the context is told every saved answer, which it hands its web processes.
+pub fn set_permission_state(webview: &WebView, kind: i32, origin: &str, state: i32) {
+    if kind != PERMISSION_KIND_NOTIFICATIONS {
+        return;
+    }
+    let Some(context) = webview.context() else { return };
+    let key = context.as_ptr() as usize;
+    let lists = NOTE_GRANTS.with_borrow_mut(|m| {
+        let grants = m.entry(key).or_default();
+        grants.set(origin, state).then(|| (grants.allowed.clone(), grants.denied.clone()))
+    });
+    let Some((allowed, denied)) = lists else { return };
+    let origins = |set: &BTreeSet<String>| set.iter().map(|o| SecurityOrigin::for_uri(o)).collect::<Vec<_>>();
+    let (allowed, denied) = (origins(&allowed), origins(&denied));
+    let allowed: Vec<&SecurityOrigin> = allowed.iter().collect();
+    let denied: Vec<&SecurityOrigin> = denied.iter().collect();
+    context.initialize_notification_permissions(&allowed, &denied);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-D7a: an answer moves between the lists, and forgetting takes it off both.
+    #[test]
+    fn saved_notification_answers_are_kept_per_origin() {
+        let mut g = NoteGrants::default();
+        assert!(g.set("https://a.test", 1));
+        assert!(!g.set("https://a.test", 1), "no change");
+        assert!(g.set("https://b.test", 2));
+        assert_eq!((g.allowed.len(), g.denied.len()), (1, 1));
+        assert!(g.set("https://a.test", 2));
+        assert!(g.allowed.is_empty() && g.denied.contains("https://a.test"));
+        assert!(g.set("https://a.test", 0));
+        assert!(g.set("https://b.test", 0));
+        assert_eq!(g, NoteGrants::default());
+        assert!(!g.set("https://c.test", 0));
     }
 }

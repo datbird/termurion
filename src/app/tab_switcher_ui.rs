@@ -1078,9 +1078,7 @@ impl App {
     }
 
     pub(super) fn tab_switcher_gate(&self) -> Option<tab_switcher::SwitcherGate> {
-        let switcher = &self.tab_switcher.as_ref()?.switcher;
-        let map = switcher.highlighted_id().and_then(|id| self.tab_key_map(id)).cloned().unwrap_or_default();
-        Some(tab_switcher::SwitcherGate::new(switcher, map, self.globals.bool("LanguageAgnosticKeyBindings")))
+        Some(tab_switcher::SwitcherGate::new(&self.tab_switcher.as_ref()?.switcher))
     }
 
     /// A key a web page raised while the switcher is open. True when it was the switcher's to
@@ -1094,12 +1092,32 @@ impl App {
         match (tab_switcher::page_switcher_act(cycles, binds, vk), chord) {
             (Some(tab_switcher::PageAct::PassOn), Some(chord)) => {
                 self.commit_tab_switcher();
-                self.run_chord(&chord, event_loop);
+                if binds {
+                    self.run_chord(&chord, event_loop);
+                } else {
+                    self.switcher_pass_on(&chord, vk, mods, event_loop);
+                }
             }
             (Some(tab_switcher::PageAct::Key(key)), _) => self.run_switcher_key(key, event_loop),
             _ => return false,
         }
         true
+    }
+
+    /// A key the switcher passed on that the tab switched to does not bind: a global binding or a
+    /// menu chord runs (a browser tab's Copy and Paste among them); in a terminal tab it is typed.
+    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, event_loop: &ActiveEventLoop) {
+        let press = crate::keyroute::press_from_chord(chord);
+        let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
+        let routed = !matches!(self.with_route(|ctx| keyroute::route(ctx, &press)), keyroute::Route::Terminal)
+            || !matches!(keyroute::terminal_chord(&shortcuts, chord), keyroute::ChordAction::Nothing);
+        if routed || self.focused_is_browser() {
+            return self.run_chord(chord, event_loop);
+        }
+        let typed = crate::browser_keys::layout_text(vk, mods);
+        if let Some(text) = crate::browser_keys::own_char(chord, typed.as_deref()) {
+            self.send_to_focused(text.as_bytes());
+        }
     }
 
     /// Window events targeting either floating switcher window (`SwitcherWin` or `PreviewWindow`).

@@ -626,6 +626,9 @@ impl View {
             Op::SetMuted { on } => {
                 webview.set_is_muted(on);
             }
+            Op::SetPermissionState { kind, origin, state, .. } => {
+                perms::set_permission_state(webview, kind, &origin, state);
+            }
             Op::NotificationReport { report_token, report } => {
                 perms::notification_report(perms, report_token, report);
             }
@@ -716,7 +719,6 @@ impl View {
             Op::WatchFrames
             | Op::PostJson { .. }
             | Op::AllowScriptDialogs
-            | Op::SetPermissionState { .. }
             | Op::ReadPermissionStates
             | Op::InsertText { .. }
             | Op::DispatchKey { .. }

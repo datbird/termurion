@@ -1421,7 +1421,8 @@ mod tests {
     #[test]
     fn frame_calls_check_the_documents_origin() {
         let perms = include_str!("platform/macos/browser/perms.rs");
-        assert_eq!(perms.matches("if(window.origin===o&&window.iTermNotificationHandler)").count(), 2, "click and close");
+        // R-D7c: an http document's origin cannot be faked; only an opaque one falls back to window.origin.
+        assert_eq!(perms.matches("if((location.origin===o||(location.origin==='null'&&window.origin===o))&&window.iTermNotificationHandler)").count(), 2, "click and close");
         assert!(!perms.contains("location.protocol==='about:'"));
     }
 

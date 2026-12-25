@@ -1002,10 +1002,12 @@ impl WebEngine for WebView {
         self.muted.load(Ordering::Relaxed)
     }
 
-    fn set_permission_state(&self, seq: u64, _kind: i32, _origin: &str, _state: i32) {
+    fn set_permission_state(&self, seq: u64, kind: i32, origin: &str, state: i32) {
         // Linux has `native_permission_store: false`: Termurion's own SQLite store is the
         // authority, so mirror macOS (`perms::set_permission_state`) and complete the write
-        // immediately so `perm_queue` advances.
+        // immediately so `perm_queue` advances. The helper hands the answer to WebKitGTK, so a
+        // page reads a saved grant from `Notification.permission` after a reload.
+        self.send_call_op(0, Op::SetPermissionState { seq, kind, origin: origin.to_string(), state }, None, false);
         let _ = self.sink.send(Posted::event(
             Event::PermissionWritten { view: self.id, seq, ok: true },
             None,
@@ -3177,6 +3179,24 @@ mod tests {
         assert!(input::forward_key(&view, phys, logical.clone(), Some("a"), true, Mods::default()));
         input::forward_focus(&view, false);
         assert!(!input::forward_key(&view, phys, logical, None, false, Mods::default()));
+    }
+
+    /// R-D7a: a saved answer also reaches the helper, which hands it to WebKitGTK, so
+    /// `Notification.permission` reads it after a reload.
+    #[test]
+    fn a_saved_answer_reaches_the_helper() {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let view = WebView::for_test(helper, 42, tx);
+        view.set_permission_state(7, 4, "https://example.com", 1);
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        let got = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("recv").expect("the op went out");
+        assert!(matches!(
+            termurion_web_ipc::decode_to_helper(&buf[..got.0]).expect("decode"),
+            termurion_web_ipc::ToHelper::Call { view: 42, op: termurion_web_ipc::Op::SetPermissionState { seq: 7, kind: 4, ref origin, state: 1 }, .. } if origin == "https://example.com"
+        ));
+        assert_eq!(rx.try_recv().ok().and_then(|p| p.event), Some(Event::PermissionWritten { view: 42, seq: 7, ok: true }));
     }
 
     #[test]

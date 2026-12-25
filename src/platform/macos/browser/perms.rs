@@ -1158,8 +1158,10 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
             wk,
             mtm,
             Some(&held.frame),
-            // Not into a document of another origin the frame has since moved to.
-            "if(window.origin===o&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+            // Not into a document of another origin the frame has since moved to. An http document
+            // cannot fake `location.origin`; only an opaque one (about:blank, srcdoc) falls back to
+            // its inherited `window.origin`.
+            "if((location.origin===o||(location.origin==='null'&&window.origin===o))&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
             json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin }),
         );
     }
@@ -1190,7 +1192,7 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
         wk,
         mtm,
         Some(&frame),
-        "if(window.origin===o&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
+        "if((location.origin===o||(location.origin==='null'&&window.origin===o))&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
         json!({ "s": secret, "id": js_id, "o": origin }),
     );
 }
