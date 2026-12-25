@@ -13,7 +13,7 @@ use crate::scene_rows::{RowCache, RowKey, RowOut};
 use crate::screen::Screen;
 
 mod frame_copy;
-pub use frame_copy::{Deferred, KeptHighlights, List, Mark, PaneCopy, shows_images};
+pub use frame_copy::{Deferred, KeptHighlights, List, Mark, NaturalCursor, PaneCopy, shows_images};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
@@ -875,11 +875,14 @@ pub struct DrawPrefs {
     /// words are drawn at their natural width (`natural_width`). None (the default) draws every
     /// row on the grid.
     pub natural: Option<crate::natural_width::Natural>,
+    /// The live window draws the pane: its natural-width row layouts are recorded for the mouse.
+    /// Previews and screenshots leave it off, so they never replace a live pane's layouts.
+    pub live: bool,
 }
 
 impl Default for DrawPrefs {
     fn default() -> Self {
-        DrawPrefs { fx_clip: None, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default(), natural: None }
+        DrawPrefs { fx_clip: None, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default(), natural: None, live: false }
     }
 }
 
@@ -890,7 +893,7 @@ impl DrawPrefs {
     /// The prefs the live frame and a screenshot both draw with: the two Advanced switches from
     /// `globals`, the renderer's face metrics and the window's scale.
     pub fn from_globals(globals: &crate::globals::Globals, metrics: crate::underline::Metrics, scale: f32) -> DrawPrefs {
-        DrawPrefs { fx_clip: None, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default(), natural: None }
+        DrawPrefs { fx_clip: None, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default(), natural: None, live: false }
     }
 
     /// The metrics to draw with in a cell of height `ch`: the face's, or (none measured) an
@@ -1911,6 +1914,18 @@ pub fn paste_hint(frame: &mut Frame, target: Rect, bounds: Rect, cell: (f32, f32
 
 /// iTerm2's Copy Mode cursor: a flag in the lower third of the cell at `row`, `col` (on
 /// screen), white, or light blue while selecting, with a black edge.
+/// The copy-mode cursor as the live window draws it: on the grid, and with
+/// `NaturalWidthComplexScripts` (`natural`) moved to its column's drawn left edge once the
+/// pane's rows are built (a deferred pane builds them only when the frame settles).
+pub fn copy_cursor_live(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool, natural: Option<&crate::natural_width::Natural>) {
+    let from = frame.mark(List::Overlay);
+    copy_cursor(frame, rect, cell, row, col, selecting, None);
+    if let Some(n) = natural {
+        let to = frame.mark(List::Overlay);
+        frame.follow_natural(NaturalCursor { from, to, words: n.0.clone(), origin: (rect.x, rect.y), cw: cell.0, row, col });
+    }
+}
+
 /// `layout` is the row's natural-width layout as last drawn: the cursor goes to its column's
 /// left edge and keeps its size.
 pub fn copy_cursor(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize, col: usize, selecting: bool, layout: Option<&crate::natural_width::RowLayout>) {
@@ -3214,7 +3229,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     }
 
     // The mouse reads these, so it finds exactly the columns this frame drew.
-    if let Some(n) = &draw.natural {
+    if let Some(n) = draw.natural.as_ref().filter(|_| draw.live) {
         n.0.record_drawn((rect.x, rect.y), cw, layouts.clone());
     }
     let layout_of = |row: usize| layouts.get(row).and_then(|l| l.as_deref());

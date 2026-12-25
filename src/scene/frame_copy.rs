@@ -303,6 +303,22 @@ pub struct Pending {
     log: Vec<Insert>,
     /// Whether any `cut_*` or `lay_over` trimmed/reordered vectors after pane drawing.
     cut: bool,
+    /// Cursors drawn over a pane on the grid that move to the pane's natural-width columns once
+    /// its rows are built (`follow_natural`).
+    natural_cursors: Vec<NaturalCursor>,
+}
+
+/// Overlay quads drawn for one cell of a pane (the copy-mode cursor) at the grid's x, to move
+/// to where the pane's rows draw that column (`NaturalWidthComplexScripts`).
+pub struct NaturalCursor {
+    pub from: Mark,
+    pub to: Mark,
+    pub words: std::sync::Arc<crate::natural_width::Words>,
+    /// The pane's text origin and cell width, as `build_pane` records its layouts.
+    pub origin: (f32, f32),
+    pub cw: f32,
+    pub row: usize,
+    pub col: usize,
 }
 
 impl Clone for Pending {
@@ -368,6 +384,28 @@ impl Frame {
 
     /// Builds every deferred pane's rows from its copy, in pane order, into its slot.
     pub fn settle(&mut self) {
+        self.settle_rows();
+        self.place_natural_cursors();
+    }
+
+    /// Moves the overlay quads `c` names to their cell's drawn column once the pane's rows are
+    /// built: a deferred pane records its layouts only when it settles.
+    pub fn follow_natural(&mut self, c: NaturalCursor) {
+        self.pending.natural_cursors.push(c);
+    }
+
+    fn place_natural_cursors(&mut self) {
+        for c in std::mem::take(&mut self.pending.natural_cursors) {
+            let (a, b) = (self.at(c.from), self.at(c.to));
+            let Some(l) = c.words.drawn(c.origin, c.cw, c.row) else { continue };
+            let dx = l.geometry.x(c.col) - c.col as f32 * c.cw;
+            for q in self.overlay.get_mut(a..b).into_iter().flatten() {
+                q.rect.x += dx;
+            }
+        }
+    }
+
+    fn settle_rows(&mut self) {
         if self.pending.waiting.is_empty() {
             return;
         }

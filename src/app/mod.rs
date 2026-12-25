@@ -8409,6 +8409,8 @@ impl App {
                 let cell = self.pane_cell(id);
                 let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
                 let mut draw = self.draw_prefs_for(face);
+                // Only the live panes' layouts are what the mouse hits.
+                draw.live = true;
                 draw.hdr = self.pane_hdr_for(id);
                 // Among several panes (tmux -CC ones too) the effects stay in the focused one.
                 draw.fx_clip = (tab.layout.panes().len() > 1 || !tab.floats.is_empty()).then(|| {
@@ -8588,9 +8590,8 @@ impl App {
                 if let Some((row, col, selecting)) = self.copy_cursor_on_screen(id) {
                     // Drawn where the row's display order puts the cell.
                     let col = self.panes.get(&id).map_or(col, |p| p.screen().visual_col(row, col));
-                    let inner = self.text_rect(id, rect);
-                    let layout = self.drawn_layout(id, inner, row as u32);
-                    scene::copy_cursor(&mut frame, inner, cell, row, col, selecting, layout.as_deref());
+                    let natural = self.gpu.as_ref().and_then(|g| g.win.renderer().natural_words());
+                    scene::copy_cursor_live(&mut frame, self.text_rect(id, rect), cell, row, col, selecting, natural.as_ref());
                 }
                 if self.shot.as_ref().is_some_and(|s| s.pane == id) {
                     scene::camera_sign(&mut frame, self.text_rect(id, rect), cell);

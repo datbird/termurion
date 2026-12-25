@@ -6677,7 +6677,7 @@ pub(crate) mod natural_tests {
     }
 
     pub(crate) fn prefs(r: &Renderer) -> crate::scene::DrawPrefs {
-        crate::scene::DrawPrefs { natural: r.natural_words(), monospace: r.face_monospace(DEFAULT_FACE), ..Default::default() }
+        crate::scene::DrawPrefs { natural: r.natural_words(), live: true, monospace: r.face_monospace(DEFAULT_FACE), ..Default::default() }
     }
 
     pub(crate) fn screen(text: &str) -> Screen {
@@ -6823,6 +6823,58 @@ pub(crate) mod natural_tests {
             mouse_matches_screen(&r, &f, &s);
             assert_eq!(layout(&r, &s).is_some(), on, "blink phase {on}");
         }
+    }
+
+    /// N1: under Parse While Drawing the pane is deferred, and its rows (and the layouts the mouse
+    /// and the copy-mode cursor read) are built only when the frame settles. The copy-mode cursor
+    /// drawn before that still ends on the column the settled rows draw.
+    #[test]
+    fn the_copy_mode_cursor_follows_a_deferred_pane() {
+        let mut r = renderer(true);
+        let s = screen(LINE);
+        settled(&mut r, &s);
+        let cell = r.cell;
+        // A pane at another origin, never drawn before.
+        let rect = Rect { x: 40.0, y: 30.0, ..rect(&r, &s) };
+        let draw = prefs(&r);
+        let look = crate::cursor_look::CursorLook::shown(true);
+        let natural = r.natural_words().unwrap();
+        let mut f = Frame::default();
+        let mut copy = Box::<crate::scene::PaneCopy>::default();
+        copy.take(&s, rect, cell, true, &look, &draw, false, true);
+        f.defer(crate::scene::Deferred::new(1, copy, None, rect, cell, true, look.clone(), draw.clone(), DEFAULT_FACE));
+        // What the old order read: nothing yet for this pane, so the cursor stayed on the grid.
+        assert!(natural.0.drawn((rect.x, rect.y), cell.0, 0).is_none(), "the deferred pane has recorded nothing before it settles");
+        crate::scene::copy_cursor_live(&mut f, rect, cell, 0, 5, false, Some(&natural));
+        f.settle();
+        let l = natural.0.drawn((rect.x, rect.y), cell.0, 0).expect("the settled pane recorded its layouts");
+        let dx = l.geometry.x(5) - 5.0 * cell.0;
+        assert!(dx.abs() > 0.01, "column 5 (inside \u{915}\u{93f}) is off the grid here: {dx}");
+        let mut g = Frame::default();
+        crate::scene::copy_cursor(&mut g, rect, cell, 0, 5, false, None);
+        for q in &g.overlay {
+            assert!(f.overlay.iter().any(|o| (o.rect.x - (q.rect.x + dx)).abs() < 0.01 && o.rect.y == q.rect.y && o.rect.w == q.rect.w && o.color == q.color), "{q:?} moved by {dx}: {:?}", f.overlay);
+        }
+        assert!(!g.overlay.iter().any(|q| f.overlay.iter().any(|o| o.rect == q.rect && o.color == q.color)), "nothing of the cursor is left on the grid");
+    }
+
+    /// N2: a preview or a screenshot of a pane (draw settings not `live`) never replaces or
+    /// flushes what the live pane recorded for the mouse.
+    #[test]
+    fn previews_leave_the_live_layouts_alone() {
+        let mut r = renderer(true);
+        let s = screen(LINE);
+        settled(&mut r, &s);
+        let live = layout(&r, &s).expect("the live pane recorded its layouts");
+        let preview = crate::scene::DrawPrefs { live: false, ..prefs(&r) };
+        // The same origin with other text, and another origin.
+        let other = screen("plain");
+        for (sc, rc) in [(&other, rect(&r, &other)), (&s, Rect { x: 500.0, ..rect(&r, &s) })] {
+            let mut f = Frame::default();
+            crate::scene::pane_with(&mut f, sc, rc, r.cell, false, &crate::cursor_look::CursorLook::shown(true), &preview, None, DEFAULT_FACE, None);
+        }
+        assert_eq!(layout(&r, &s), Some(live), "the live entry stands");
+        assert!(r.natural_words().unwrap().0.drawn((500.0, 0.0), r.cell.0, 0).is_none(), "the preview recorded nothing");
     }
 
     /// I2: the IME composition and caret and the copy-mode cursor go to their column's left edge
