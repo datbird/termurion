@@ -333,6 +333,8 @@ pub enum UserEvent {
     Launch(crate::launch::Request),
     /// A console handed over by the Windows default-terminal handoff (`handoff_win`, `default_term_ui`).
     Handoff(crate::platform::handoff::Handoff),
+    /// A signal asked Termurion to end (`platform::quit_signal`): quit, then set the flag.
+    SignalQuit(Arc<std::sync::atomic::AtomicBool>),
     /// Windows is logging off: flush the logs and archives and end the hosted shells, then set
     /// the flag the window procedure is waiting on (`logout_ui`).
     Logoff(Arc<std::sync::atomic::AtomicBool>),
@@ -2936,11 +2938,15 @@ pub fn run() {
     } else {
         (None, None)
     };
-    // A signal that ends Termurion is a quit: the host is told, so it does not reopen the app.
-    if let Some(c) = &host {
-        let c = c.clone();
-        crate::platform::quit_signal::watch(Box::new(move || c.farewell(std::time::Duration::from_secs(1))));
-    }
+    // A signal that ends Termurion is a quit: the app thread runs it, and past a time limit the
+    // signal's thread leaves the host itself.
+    let (signal_host, signal_proxy) = (host.clone(), proxy.clone());
+    crate::platform::quit_signal::watch(Box::new(move || {
+        let post = |done| {
+            let _ = signal_proxy.lock().map(|p| p.send_event(UserEvent::SignalQuit(done)));
+        };
+        crate::host_client::signal_quit(post, menu::SIGNAL_QUIT_LIMIT, signal_host.as_ref(), &menu::SIGNAL_KEEPS_JOBS);
+    }));
     let git_worker = git_ui::GitWorker::new(Arc::new(crate::platform::gitrun::SystemGitRun), notify.clone());
     // Discovered Ollama models from the last run resolve at once while a refresh runs.
     let ai_discovery = crate::ai_discovery::Cache::load(&crate::ai_discovery::default_path());
@@ -6717,7 +6723,7 @@ impl App {
                 if self.save_due.is_some() {
                     self.save_now();
                 }
-                if self.prefs_before_exit() {
+                if self.prefs_before_exit(true) {
                     self.catalog_flush();
                     event_loop.exit();
                 }
@@ -9751,6 +9757,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.open_git_log(event_loop);
         let pwm_due = [self.tick_pwm(), self.basic_auth_tick(event_loop)].into_iter().flatten().min();
         self.tick_logout();
+        self.tick_signal_quit();
         self.open_pwm_windows(event_loop);
         self.open_autofill_windows(event_loop);
         self.api_tick(event_loop);
@@ -9968,6 +9975,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.logoff_now(&done);
                 return;
             }
+            UserEvent::SignalQuit(done) => return self.signal_quit(&done),
             UserEvent::ShutdownQuery { done, end_now, hwnd } => {
                 self.shutdown_decide(hwnd, &end_now);
                 done.store(true, std::sync::atomic::Ordering::Release);

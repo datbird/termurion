@@ -332,8 +332,8 @@ mod tests {
     fn archives_finish_before_the_process_ends() {
         let m = include_str!("mod.rs");
         let menu = include_str!("menu.rs");
-        let quit = body(menu, "pub(super) fn quit_confirmed(");
-        assert!(quit.contains("self.finish_archives(!keep, std::time::Duration::from_secs(5));"), "Quit archives the sessions that end with it (iTerm2 saves archives on app quit)");
+        let quit = body(menu, "    fn quit_write_out(");
+        assert!(quit.contains("self.finish_archives(!keep, archive_wait);"), "Quit archives the sessions that end with it (iTerm2 saves archives on app quit)");
         assert!(quit.find("self.finish_archives(").unwrap() < quit.find("self.leave_host(keep);").unwrap(), "before leave_host empties the panes");
         let last = body(m, "    fn close_pane(");
         assert!(last.find("self.finish_archives(false, std::time::Duration::from_secs(5));").unwrap() < last.find("self.leave_host(false);").unwrap(), "the last close waits for its archive");

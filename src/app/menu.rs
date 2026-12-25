@@ -1937,13 +1937,9 @@ impl App {
         }
     }
 
-    /// Quit once confirmed (the restart after Import All asks nothing).
-    pub(super) fn quit_confirmed(&mut self, event_loop: &ActiveEventLoop) {
-        // Already ending, waiting for the settings folder's quit question.
-        if self.prefs_exit_pending {
-            return;
-        }
-        crate::rlog!("quit confirmed with {} windows", self.registry.order().len());
+    /// What a quit writes and what it does with the shells, asking nothing: Quit after its
+    /// question, and a signal.
+    fn quit_write_out(&mut self, archive_wait: std::time::Duration) {
         crate::host_client::after_goodbye(self.host.clone(), || {
             self.save_pending_settings();
             // Before any window closes, so the saved state holds every window.
@@ -1960,13 +1956,49 @@ impl App {
             self.save_now();
         }
         // Logs are written out while the panes still hold them: `leave_host` empties the panes.
-        self.finish_archives(!keep, std::time::Duration::from_secs(5));
+        self.finish_archives(!keep, archive_wait);
         self.close_all_logs();
         self.leave_host(keep);
         self.give_back_all();
         self.panes.clear();
         self.focus_order.clear();
-        let exits = self.prefs_before_exit();
+    }
+
+    /// A signal asked Termurion to end (`UserEvent::SignalQuit`): what a confirmed Quit does, with
+    /// no question. The signal's thread ends the process once `done` is set.
+    pub(super) fn signal_quit(&mut self, done: &std::sync::atomic::AtomicBool) {
+        // A quit that waits for the settings folder's question has written out already.
+        if !self.prefs_exit_pending {
+            // Before the first window nothing is restored yet: a write would empty the saved state.
+            if self.gpu.is_some() {
+                self.quit_write_out(SIGNAL_ARCHIVE_WAIT);
+                self.prefs_before_exit(false);
+                self.catalog_flush();
+            } else if let Some(host) = self.host.take() {
+                host.close();
+            }
+        }
+        self.quitting = true;
+        super::teardown_process();
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Keeps what a signal's time limit falls back on in step with the settings.
+    pub(super) fn tick_signal_quit(&self) {
+        if self.host.is_some() {
+            SIGNAL_KEEPS_JOBS.store(self.keep_jobs_on_quit(), std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Quit once confirmed (the restart after Import All asks nothing).
+    pub(super) fn quit_confirmed(&mut self, event_loop: &ActiveEventLoop) {
+        // Already ending, waiting for the settings folder's quit question.
+        if self.prefs_exit_pending {
+            return;
+        }
+        crate::rlog!("quit confirmed with {} windows", self.registry.order().len());
+        self.quit_write_out(std::time::Duration::from_secs(5));
+        let exits = self.prefs_before_exit(true);
         crate::host_base::log(&format!("quit: exits now {exits}"));
         if exits {
             self.catalog_flush();
@@ -2002,6 +2034,15 @@ impl App {
         out
     }
 }
+
+/// How long a signal's quit waits for the app before it leaves the host and ends.
+pub(super) const SIGNAL_QUIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Its wait for the archives, inside that limit.
+const SIGNAL_ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `keep_jobs_on_quit` as the app last saw it (`tick_signal_quit`).
+pub(super) static SIGNAL_KEEPS_JOBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// How long a confirmed quit waits for the event loop to return.
 const QUIT_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2604,6 +2645,16 @@ mod tests {
         let quit = body("    pub(super) fn quit(&mut self");
         assert!(quit.contains("if self.quit_asking {") && quit.find("if self.quit_asking {") < quit.find("confirm_close("), "a second system quit while the question shows asks nothing");
         assert!(include_str!("prefs_ui.rs").contains("answer_terminate(true)"), "the settings question's exit says yes too");
+    }
+
+    /// A signal's quit is Quit's own write-out (the app cannot be built in a test).
+    #[test]
+    fn a_signal_quits_through_quits_write_out() {
+        let src = include_str!("menu.rs");
+        for name in ["    pub(super) fn signal_quit(", "    pub(super) fn quit_confirmed("] {
+            let body = src.split(name).nth(1).unwrap().split("\n    }\n").next().unwrap();
+            assert!(body.contains("self.quit_write_out("), "{name}");
+        }
     }
 
     /// Every path that destroys a terminal window goes through `window_gone`, which drops the

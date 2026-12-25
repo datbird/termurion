@@ -149,6 +149,21 @@ pub fn after_goodbye<R>(host: Option<Client>, write_out: impl FnOnce() -> R) -> 
     write_out()
 }
 
+/// A signal asked Termurion to end. `post` hands the app thread a flag it sets once it has quit as
+/// the Quit command does. An app that has not after `limit` (a dialog is up, a save is stuck) still
+/// leaves the host as the settings say: `keep_jobs` is what the app last published.
+pub fn signal_quit(post: impl FnOnce(Arc<AtomicBool>), limit: Duration, host: Option<&Client>, keep_jobs: &AtomicBool) {
+    if crate::platform::logout::run_on_app(post, limit) {
+        return;
+    }
+    if let Some(host) = host {
+        if !keep_jobs.load(Ordering::Acquire) {
+            host.kill_all();
+        }
+        host.farewell(Duration::from_secs(1));
+    }
+}
+
 /// Waits until nothing is queued for the host, at most `wait`; true when it is empty.
 fn wait_drained(queued: &AtomicUsize, wait: Duration) -> bool {
     let end = std::time::Instant::now() + wait;

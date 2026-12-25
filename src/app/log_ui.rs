@@ -311,7 +311,7 @@ mod tests {
         assert!(body(include_str!("session_end_ui.rs"), "pub(super) fn session_exited(").contains("p.stop_log();"), "the end stops it");
         let menu = include_str!("menu.rs");
         assert!(menu.contains("\"startStopLogging:\" => self.start_stop_logging()"));
-        let quit = body(menu, "pub(super) fn quit_confirmed(");
+        let quit = body(menu, "    fn quit_write_out(");
         assert!(quit.find("self.close_all_logs();").unwrap() < quit.find("self.leave_host(keep);").unwrap(), "quit writes the queue out BEFORE leave_host empties the panes");
         let last = body(m, "    fn close_pane(");
         assert!(last.find("self.close_all_logs();").unwrap() < last.find("self.leave_host(false);").unwrap(), "the last window's close does too");

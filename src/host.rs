@@ -957,6 +957,20 @@ pub(crate) mod tests {
         }
     }
 
+    /// How many sessions the host on `name` runs once it is `want`, or after 60 s.
+    #[cfg(unix)]
+    pub(crate) fn running_sessions(name: &str, want: usize) -> usize {
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        let stop = Instant::now() + Duration::from_secs(60);
+        loop {
+            let running = host.lock().unwrap().running();
+            if running == want || Instant::now() >= stop {
+                return running;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The end of session `id`'s ring in the host on `name`.
     fn ring_end(name: &str, id: u64) -> u64 {
         let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");

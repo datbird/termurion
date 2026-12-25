@@ -6,6 +6,11 @@ use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+#[cfg(target_os = "linux")]
+use libc::__errno_location as errno_at;
+#[cfg(not(target_os = "linux"))]
+use libc::__error as errno_at;
+
 const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
 /// The socket the handler writes to, and the process that set it up.
@@ -14,6 +19,9 @@ static OWNER: AtomicI32 = AtomicI32::new(0);
 
 /// Only async-signal-safe calls here.
 extern "C" fn on_signal(sig: libc::c_int) {
+    // The interrupted code's `errno` is put back.
+    // SAFETY: the pointer is this thread's own `errno`.
+    let errno = unsafe { *errno_at() };
     // SAFETY: `getpid`, `signal`, `raise` and `write` are async-signal-safe.
     unsafe {
         // A forked child not yet at its exec shares this handler: it just takes the signal.
@@ -24,6 +32,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
         }
         let byte = sig as u8;
         libc::write(WAKE.load(Ordering::SeqCst), (&byte as *const u8).cast(), 1);
+        *errno_at() = errno;
     }
 }
 
@@ -73,17 +82,24 @@ pub fn watch(on_quit: Box<dyn FnOnce() + Send>) {
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use crate::host_client::Client;
+    use crate::host_client::{Client, after_goodbye, signal_quit};
     use crate::host_watch::{Action, Event, Watch};
 
     const CHILD: &str = "TERMURION_TEST_QUIT_SIGNAL_HOST";
+    /// How the child's app answers: `keep` or `end` jobs, or `stuck-keep` or `stuck-end` (never).
+    const MODE: &str = "TERMURION_TEST_QUIT_SIGNAL_MODE";
+    const MARKER: &str = "TERMURION_TEST_QUIT_SIGNAL_MARKER";
 
-    /// The child half of the test below: a client of the host that waits to be signalled.
+    /// The child half of the tests below: a client of the host with one session, and a main thread
+    /// that stands for the app's, waiting to be asked to quit.
     #[test]
     fn quit_signal_child() {
         let Ok(name) = std::env::var(CHILD) else { return };
+        let mode = std::env::var(MODE).unwrap();
         let end = Instant::now() + Duration::from_secs(10);
         let (client, _) = loop {
             if let Some(c) = Client::connect(&name, Duration::from_secs(1)).unwrap() {
@@ -92,10 +108,30 @@ mod tests {
             assert!(Instant::now() < end, "no host");
             std::thread::sleep(Duration::from_millis(20));
         };
-        let told = client.clone();
-        super::watch(Box::new(move || told.farewell(Duration::from_secs(1))));
+        let mut pty = client.launch("cat", None, &[], 80, 24, Arc::new(|| {})).unwrap();
+        let keep = !mode.ends_with("end");
+        let stuck = mode.starts_with("stuck");
+        let (post, asked) = std::sync::mpsc::channel::<Arc<AtomicBool>>();
+        let host = client.clone();
+        super::watch(Box::new(move || {
+            let limit = Duration::from_secs(if stuck { 1 } else { 60 });
+            signal_quit(|done| drop(post.send(done)), limit, Some(&host), &AtomicBool::new(keep));
+        }));
         println!("quit-signal-child-ready");
+        if !stuck {
+            let done = asked.recv_timeout(Duration::from_secs(60)).expect("asked to quit");
+            after_goodbye(Some(client.clone()), || std::fs::write(std::env::var(MARKER).unwrap(), "saved").unwrap());
+            if keep {
+                pty.detach();
+            } else {
+                client.kill_all();
+            }
+            drop(pty);
+            client.close();
+            done.store(true, Ordering::Release);
+        }
         std::thread::sleep(Duration::from_secs(60));
+        drop(asked);
     }
 
     /// Whether the host reopens the app after a client left this way with a session running.
@@ -105,35 +141,69 @@ mod tests {
         watch.on(now + Duration::from_secs(3), Event::Tick { live: 1 }).contains(&Action::Reopen)
     }
 
+    /// Starts the child, signals it, and returns the host's name and whether the write-out ran.
+    fn signalled(mode: &str, sig: libc::c_int) -> (String, bool) {
+        let (name, _host) = crate::host::tests::start_host(Duration::from_secs(30));
+        let dir = crate::test_tmp::TempDir::new("quit-signal");
+        let marker = dir.join("saved");
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "platform::unix::quit_signal::tests::quit_signal_child", "--nocapture"])
+            .env(CHILD, &name)
+            .env(MODE, mode)
+            .env(MARKER, &marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped());
+        // A test run in the background ignores SIGINT, and the child would inherit that.
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                    libc::signal(s, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        let mut child = crate::platform::pty::spawn_gated(|| cmd.spawn()).expect("the child starts");
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("quit-signal-child-ready")), "the child never became ready");
+        let asked = Instant::now();
+        // SAFETY: a signal to our own child.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(sig), "the process still ends by the signal");
+        // The child sleeps a minute: only the quit (or its time limit) ends it sooner.
+        assert!(asked.elapsed() < Duration::from_secs(30), "ended after {:?}", asked.elapsed());
+        (name, marker.exists())
+    }
+
     #[test]
     fn a_signalled_quit_is_not_reopened_and_a_kill_is() {
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGKILL] {
-            let (name, _host) = crate::host::tests::start_host(Duration::from_secs(30));
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "platform::unix::quit_signal::tests::quit_signal_child", "--nocapture"])
-                .env(CHILD, &name)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped());
-            // A test run in the background ignores SIGINT, and the child would inherit that.
-            // SAFETY: `signal` is async-signal-safe.
-            unsafe {
-                cmd.pre_exec(|| {
-                    for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-                        libc::signal(s, libc::SIG_DFL);
-                    }
-                    Ok(())
-                });
-            }
-            let mut child = crate::platform::pty::spawn_gated(|| cmd.spawn()).expect("the child starts");
-            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-            assert!(lines.any(|l| l.unwrap().contains("quit-signal-child-ready")), "the child never became ready");
-            // SAFETY: a signal to our own child.
-            assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
-            let status = child.wait().unwrap();
-            assert_eq!(status.signal(), Some(sig), "the process still ends by the signal");
+            let (name, saved) = signalled("keep", sig);
             let clean = crate::host::tests::client_left_clean(&name);
             assert_eq!(clean, sig != libc::SIGKILL, "signal {sig}");
             assert_eq!(reopens(clean), sig == libc::SIGKILL, "signal {sig}");
+            assert_eq!(saved, sig != libc::SIGKILL, "signal {sig}");
+        }
+    }
+
+    #[test]
+    fn a_signalled_quit_writes_out_and_keeps_or_ends_the_jobs_as_set() {
+        for (mode, left) in [("keep", 1), ("end", 0)] {
+            let (name, saved) = signalled(mode, libc::SIGTERM);
+            assert!(saved, "{mode}: the write-out ran");
+            assert!(crate::host::tests::client_left_clean(&name), "{mode}");
+            assert_eq!(crate::host::tests::running_sessions(&name, left), left, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_stuck_app_still_ends_and_follows_the_setting() {
+        for (mode, left) in [("stuck-keep", 1), ("stuck-end", 0)] {
+            let (name, saved) = signalled(mode, libc::SIGTERM);
+            assert!(!saved);
+            assert!(crate::host::tests::client_left_clean(&name), "{mode}");
+            assert_eq!(crate::host::tests::running_sessions(&name, left), left, "{mode}");
         }
     }
 }

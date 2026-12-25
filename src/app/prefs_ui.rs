@@ -522,8 +522,9 @@ impl App {
     /// alert is showing or queued; `prefs_tick` ends Termurion once it and any alert after it are
     /// answered. Only those two branches wait: the others (nothing to do, remembering or
     /// clearing the URL) end at once, whatever alerts are queued. Skipped, ending at once, when
-    /// the location was edited this session (`iTermApplicationDelegate.m:1115-1117`).
-    pub(super) fn prefs_before_exit(&mut self) -> bool {
+    /// the location was edited this session (`iTermApplicationDelegate.m:1115-1117`). Without
+    /// `may_ask` (a signal's quit) nothing is asked and only what needs no answer is saved.
+    pub(super) fn prefs_before_exit(&mut self, may_ask: bool) -> bool {
         self.prefs_note_location();
         if self.prefs_launch_folder.is_none() {
             return true;
@@ -546,6 +547,9 @@ impl App {
                     self.data_files_push(&folder, false);
                     return true;
                 }
+                if !may_ask {
+                    return true;
+                }
                 self.ask_scripts(data_quit_ask(&folder.display().to_string()));
                 self.prefs_exit_pending = true;
                 return false;
@@ -565,7 +569,8 @@ impl App {
                 return true;
             }
             QuitStep::SaveSilently => self.prefs_save_now(false),
-            QuitStep::Ask => self.ask_scripts(quit_ask(&text, data)),
+            QuitStep::Ask if may_ask => self.ask_scripts(quit_ask(&text, data)),
+            QuitStep::Ask => return true,
         }
         if self.prefs_quit_question_open() {
             self.prefs_exit_pending = true;

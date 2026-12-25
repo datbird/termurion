@@ -679,7 +679,7 @@ mod tests {
     #[test]
     fn links_watches_and_timers_survive_a_restoring_quit() {
         let menu = include_str!("menu.rs");
-        let quit = &menu[menu.find("quit confirmed with").unwrap()..];
+        let quit = &menu[menu.find("    fn quit_write_out(").unwrap()..];
         let quit = &quit[..quit.find("/// The rectangles the active tab shows").unwrap()];
         assert!(quit.contains("self.save_state_for_quit()"), "the windows are saved first");
         for closes in ["pane_gone(", "chat_pane_gone", "chat_reference_gone", "unlink_chat", "orch_watch_drop", "orch_chat_ended"] {
