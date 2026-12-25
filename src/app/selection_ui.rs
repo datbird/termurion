@@ -100,6 +100,7 @@ fn make_live(pane: &mut crate::pane::Pane, a: Pos, b: Pos, mode: Mode, window: O
     pane.set_selection(Some(sel), mode);
     pane.screen().sel.window = window;
     pane.screen().sel.anchor = Some((a, b));
+    pane.screen().extend_live_past_blanks();
 }
 
 /// How a selection the person just made is copied.

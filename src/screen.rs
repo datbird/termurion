@@ -1540,7 +1540,40 @@ impl Screen {
     /// Reshapes the live selection a drag is extending, keeping its mode, window and anchor.
     pub fn reshape_selection(&mut self, sel: alacritty_terminal::selection::Selection) {
         self.sel.connected = false;
+        self.sel.unselected.clear();
         self.term_mut().selection = Some(sel);
+        self.extend_live_past_blanks();
+    }
+
+    /// `extendPastNulls` (`iTermSelection.m:887-904`): once the live selection covers a cell, an
+    /// end in its line's trailing blanks moves to the width and a start in them back to the
+    /// text's end (`absRangeByExtendingRangePastNulls:`, either way round). A box and a visual
+    /// (bidi) selection are left alone; a right-to-left row counts as full (`text_length`).
+    pub fn extend_live_past_blanks(&mut self) {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::SelectionType;
+        if self.sel.live_mode == crate::seltext::Mode::Box || self.live_is_empty() {
+            return;
+        }
+        let Some(sel) = self.term.selection.as_ref().filter(|s| s.ty == SelectionType::Simple && s.runs.is_empty()) else { return };
+        let [a, b] = sel.anchors();
+        let (history, width) = (self.term.grid().history_size() as i64, self.term.columns());
+        // An anchor as iTerm2 counts it: the edge between two cells.
+        let edge = |(p, side): (Point, Side)| (p.line.0, p.column.0 + usize::from(side == Side::Right));
+        let (ea, eb) = (edge(a), edge(b));
+        let flipped = eb < ea;
+        let (first, last) = if flipped { (eb, ea) } else { (ea, eb) };
+        let len = |line: i32| self.text_length(i64::from(line) + history).max(0) as usize;
+        let first = (first.0, first.1.min(len(first.0)));
+        let last = if last.1 > len(last.0) { (last.0, width) } else { last };
+        let starts = |(line, x): (i32, usize)| if x < width { (Point::new(Line(line), Column(x)), Side::Left) } else { (Point::new(Line(line), Column(width - 1)), Side::Right) };
+        let ends = |(line, x): (i32, usize)| if x > 0 { (Point::new(Line(line), Column(x - 1)), Side::Right) } else { (Point::new(Line(line), Column(0)), Side::Left) };
+        let anchors = if flipped { [ends(last), starts(first)] } else { [starts(first), ends(last)] };
+        if anchors != [a, b]
+            && let Some(sel) = self.term_mut().selection.as_mut()
+        {
+            sel.set_anchors(anchors);
+        }
     }
 
     /// The columns of buffer row `row` before its trailing blanks. A right-to-left row and one
@@ -1567,7 +1600,10 @@ impl Screen {
     /// Moves the live selection's end; false with no live selection.
     pub fn update_selection(&mut self, point: alacritty_terminal::index::Point, side: alacritty_terminal::index::Side) -> bool {
         self.sel.connected = false;
-        self.term_mut().selection.as_mut().map(|sel| sel.update(point, side)).is_some()
+        self.sel.unselected.clear();
+        let live = self.term_mut().selection.as_mut().map(|sel| sel.update(point, side)).is_some();
+        self.extend_live_past_blanks();
+        live
     }
 
     /// What numbered extra selections depend on (B2).
@@ -1582,12 +1618,13 @@ impl Screen {
     /// its oldest line needs nothing: extras are numbered lines, read back against `dropped`.
     pub fn sync_selection(&mut self) {
         if self.term.selection.is_none() {
-            if self.sel.extras.is_empty() && self.sel.window.is_none() {
+            if self.sel.extras.is_empty() && self.sel.window.is_none() && self.sel.unselected.is_empty() {
                 return;
             }
             self.sel = crate::seltext::State { live_mode: self.sel.live_mode, epoch: self.epoch(), ..Default::default() };
         } else if self.sel.epoch != self.epoch() {
             self.sel.extras.clear();
+            self.sel.unselected.clear();
             self.sel.epoch = self.epoch();
         }
     }
@@ -7480,7 +7517,6 @@ mod tests {
         s.set_selection(Some(sel), crate::seltext::Mode::Character);
     }
 
-    /// Review I2: subs from a client are clamped to the buffer; a huge BOX cannot hang a copy.
     /// `iTermSelection.m:249-255`: extending a selection the API made drops its connected flag.
     #[test]
     fn extending_drops_the_connected_flag() {
@@ -7499,6 +7535,70 @@ mod tests {
         assert!(!s.subs()[0].connected);
     }
 
+    /// R-D5a, `extendPastNulls` (`iTermSelection.m:887-904`): once a drag covers a cell, an end in
+    /// a line's trailing blanks goes to the width and a start in them back to the text's end.
+    #[test]
+    fn a_drag_extends_past_trailing_blanks() {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        let span = |s: &Screen| s.subs().iter().map(|x| ((x.start.row, x.start.col), (x.end.row, x.end.col))).collect::<Vec<_>>();
+        let mut s = Screen::new(10, 3);
+        s.feed(b"one\r\ntwo two");
+        let p = |line, col| Point::new(Line(line), Column(col));
+        // A press alone covers nothing and is not extended.
+        s.set_selection(Some(Selection::new(SelectionType::Simple, p(0, 0), Side::Left)), crate::seltext::Mode::Character);
+        assert!(s.live_is_empty());
+        assert!(s.update_selection(p(0, 5), Side::Right));
+        assert_eq!(span(&s), [((0, 0), (0, 9))]);
+        // Inside the text nothing moves.
+        assert!(s.update_selection(p(0, 1), Side::Right));
+        assert_eq!(span(&s), [((0, 0), (0, 1))]);
+        // A drag that starts in the blanks starts at the text's end, and stays there.
+        s.set_selection(Some(Selection::new(SelectionType::Simple, p(0, 7), Side::Left)), crate::seltext::Mode::Character);
+        assert!(s.update_selection(p(0, 8), Side::Right));
+        assert_eq!(span(&s), [((0, 3), (0, 9))]);
+        assert!(s.update_selection(p(1, 2), Side::Right));
+        assert_eq!(span(&s), [((0, 3), (1, 2))]);
+        // Backwards: the drag's end is the start now, the anchor in the blanks the end.
+        s.set_selection(Some(Selection::new(SelectionType::Simple, p(0, 7), Side::Left)), crate::seltext::Mode::Character);
+        assert!(s.update_selection(p(0, 5), Side::Left));
+        assert_eq!(span(&s), [((0, 3), (0, 9))]);
+        // A box is left as it is.
+        s.set_selection(Some(Selection::new(SelectionType::Block, p(0, 0), Side::Left)), crate::seltext::Mode::Box);
+        assert!(s.update_selection(p(0, 5), Side::Right));
+        assert_eq!(span(&s), [((0, 0), (0, 5))]);
+        // A word or line drag (reshaped) is extended too.
+        let mut sel = Selection::new(SelectionType::Simple, p(1, 4), Side::Left);
+        sel.update(p(1, 8), Side::Right);
+        s.set_selection(None, crate::seltext::Mode::Word);
+        s.reshape_selection(sel);
+        assert_eq!(span(&s), [((1, 4), (1, 9))]);
+    }
+
+    /// D5 review minor: a selection change or a resize drops the empty ranges SetSelection kept.
+    #[test]
+    fn the_kept_empty_ranges_go_with_the_selection() {
+        let mut s = Screen::new(10, 3);
+        s.feed(b"one");
+        let empty = crate::api_misc::Sel { ty: alacritty_terminal::selection::SelectionType::Simple, mode: crate::seltext::Mode::Character, start: (0, 2), end: (0, 2), window: None, connected: false };
+        s.sel.unselected = vec![(0, empty)];
+        s.resize(8, 3);
+        s.sync_selection();
+        assert!(s.sel.unselected.is_empty(), "a resize");
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        let at = |col| Point::new(Line(0), Column(col));
+        s.set_selection(Some(alacritty_terminal::selection::Selection::new(alacritty_terminal::selection::SelectionType::Simple, at(0), Side::Left)), crate::seltext::Mode::Character);
+        s.sel.unselected = vec![(0, empty)];
+        assert!(s.update_selection(at(1), Side::Right));
+        assert!(s.sel.unselected.is_empty(), "a drag");
+        // Output that takes the selection away takes them too.
+        s.sel.unselected = vec![(0, empty)];
+        s.term_mut().selection = None;
+        s.sync_selection();
+        assert!(s.sel.unselected.is_empty(), "output");
+    }
+
+    /// Review I2: subs from a client are clamped to the buffer; a huge BOX cannot hang a copy.
     #[test]
     fn set_subs_clamps_to_the_buffer() {
         use crate::seltext::{Mode, Sub};

@@ -362,4 +362,8 @@ test data) is left out. Changes:
     `insert_blank_lines`, and `delete_lines` record stream-ordered ops so placements follow their
     screen across scrolls, ED 2, ED 3, RIS, resize, and alternate-screen transitions.
 
+59. `selection.rs`: `Selection::anchors` and `Selection::set_anchors` read and replace the
+    region's two anchors (point and side) and keep everything else, so Termurion can move a
+    drag's ends past a line's trailing blanks as iTerm2's `extendPastNulls` does.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

@@ -149,18 +149,27 @@ pub fn from_runs(runs: &[((i64, i32), (i64, i32))], lost: i64, width: i32) -> Ve
         .collect()
 }
 
+/// The API line number of the shown grid's oldest kept row (buffer row 0). GetBuffer numbers
+/// the alternate screen's rows under the main history (iTerm2 keeps one line buffer), while the
+/// selection's rows index the shown grid, which on the alternate screen has no history.
+fn line_base(screen: &crate::screen::Screen) -> i64 {
+    use alacritty_terminal::grid::Dimensions;
+    crate::api_buffer::facts(screen).above - screen.term().grid().history_size() as i64
+}
+
 /// GetSelection's payload from `screen`: every sub-selection in the order it was made or
 /// set, None with no selection.
 pub fn get_selection(screen: &crate::screen::Screen) -> Option<pb::Selection> {
     let f = crate::api_buffer::facts(screen);
-    let mut sub_selections: Vec<pb::SubSelection> = screen.subs().iter().map(|s| from_sub(s, f.lost(), f.cols)).collect();
+    let base = line_base(screen);
+    let mut sub_selections: Vec<pb::SubSelection> = screen.subs().iter().map(|s| from_sub(s, base, f.cols)).collect();
     // The ones that cover no cell go back where SetSelection had them.
     if screen.sel.epoch == screen.epoch() {
         let dropped = screen.term().grid().dropped() as i64;
         for (at, s) in &screen.sel.unselected {
             if s.start.0.max(s.end.0) >= dropped {
                 let at = (*at).min(sub_selections.len());
-                sub_selections.insert(at, as_sent(s, f.lost() - dropped));
+                sub_selections.insert(at, as_sent(s, base - dropped));
             }
         }
     }
@@ -187,7 +196,7 @@ fn as_sent(s: &Sel, lost: i64) -> pb::SubSelection {
 /// is refused (nothing changes then), else whether more than `seltext::MAX_SUBS` were cut.
 pub fn set_selection(screen: &mut crate::screen::Screen, subs: &[pb::SubSelection]) -> Option<bool> {
     let f = crate::api_buffer::facts(screen);
-    let mut sels = subs.iter().map(|s| to_sel(s, f.cols, f.lost())).collect::<Option<Vec<_>>>()?;
+    let mut sels = subs.iter().map(|s| to_sel(s, f.cols, line_base(screen))).collect::<Option<Vec<_>>>()?;
     let capped = sels.len() > crate::seltext::MAX_SUBS;
     sels.truncate(crate::seltext::MAX_SUBS);
     let mut covering = Vec::new();
@@ -412,6 +421,31 @@ mod tests {
         assert_eq!(set((0, 1), (4, 1), M::Character), ((0, 1), (4, 1)));
         // A right-to-left row is left alone.
         assert_eq!(set((0, 2), (6, 2), M::Character), ((0, 2), (6, 2)));
+    }
+
+    /// R-D5b: on the alternate screen GetBuffer numbers its rows under the main history, so
+    /// SetSelection and GetSelection use the same numbers there.
+    #[test]
+    fn alternate_screen_selection_uses_get_buffer_line_numbers() {
+        use pb::SelectionMode as M;
+        let mut s = screen(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\x1b[?1049h\x1b[Habc\r\nxyz");
+        assert!(s.alt_screen());
+        let all = pb::LineRange { trailing_lines: Some(100), ..Default::default() };
+        let buf = crate::api_buffer::get_buffer(&s, Some(&all), false).unwrap();
+        let top = buf.windowed_coord_range.and_then(|w| w.coord_range).and_then(|c| c.start).map(|c| c.y()).unwrap();
+        let first_alt = top + crate::api_buffer::facts(&s).history;
+        assert_eq!(buf.contents[crate::api_buffer::facts(&s).history as usize].text(), "abc");
+        let mut a = sub((0, first_alt + 1), (3, first_alt + 1), None, M::Character);
+        a.connected = Some(false);
+        assert_eq!(set_selection(&mut s, &[a]), Some(false));
+        assert_eq!(s.selection_text().as_deref(), Some("xyz"));
+        assert_eq!(get(&s), [a]);
+        // The blank extension reads the alternate rows too.
+        let mut b = sub((0, first_alt), (5, first_alt), None, M::Character);
+        b.connected = Some(false);
+        set_selection(&mut s, &[b]);
+        let end = get(&s)[0].windowed_coord_range.unwrap().coord_range.unwrap().end.unwrap();
+        assert_eq!((end.x(), end.y()), (10, first_alt));
     }
 
     /// `addSubSelections:` appends what was sent, so an empty or reversed range reads back.

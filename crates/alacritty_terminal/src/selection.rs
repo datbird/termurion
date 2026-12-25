@@ -198,6 +198,16 @@ impl Selection {
         self.visual_anchor = Some((Point::new(Line(line), Column(column)), right));
     }
 
+    // Termurion patch: the region's two anchors as (point, side), the one the selection began at
+    // first; `set_anchors` puts them back, keeping the type, the runs and the visual anchor.
+    pub fn anchors(&self) -> [(Point, Side); 2] {
+        [(self.region.start.point, self.region.start.side), (self.region.end.point, self.region.end.side)]
+    }
+
+    pub fn set_anchors(&mut self, [start, end]: [(Point, Side); 2]) {
+        self.region = Range { start: Anchor::new(start.0, start.1), end: Anchor::new(end.0, end.1) };
+    }
+
     pub fn visual_anchor(&self) -> Option<(i32, usize, bool)> {
         self.visual_anchor.map(|(p, right)| (p.line.0, p.column.0, right))
     }
