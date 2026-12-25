@@ -413,6 +413,7 @@ impl App {
             prefs.table = g.win.renderer().face_table(face);
             prefs.monospace = g.win.renderer().face_monospace(face);
             prefs.fx_cursor = g.fx.as_ref().and_then(|f| f.cursor_color());
+            prefs.natural = g.win.renderer().natural_words();
         }
         prefs.fx_find = Some(self.fx_find.clone());
         prefs

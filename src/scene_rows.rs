@@ -30,6 +30,11 @@ pub struct RowOut {
     pub placeholder_anchors: Vec<(u32, u32, usize)>,
     /// Columns of the row's hovered cells.
     pub hovered: Vec<usize>,
+    /// The row's natural-width layout (`NaturalWidthComplexScripts`), None on the grid.
+    pub natural: Option<Arc<crate::natural_width::RowLayout>>,
+    /// The text rows (index into `rows`) of a natural-width word drawn in several colors, each
+    /// with the left and right x it is clipped to.
+    pub word_clips: Vec<(usize, f32, f32)>,
 }
 
 impl RowOut {
@@ -44,10 +49,15 @@ impl RowOut {
         frame.quads.extend(self.quads.iter().map(quad));
         frame.underlines.extend(self.underlines.iter().map(quad));
         frame.strikes.extend(self.strikes.iter().map(quad));
-        frame.rows.extend(self.rows.iter().map(|r| {
+        frame.rows.extend(self.rows.iter().enumerate().map(|(i, r)| {
             let mut r = r.clone();
             r.y += top;
             r.clip = clip;
+            // A natural-width word drawn in several colors keeps to its own columns of the pane.
+            if let Some(&(_, left, right)) = self.word_clips.iter().find(|w| w.0 == i) {
+                let (l, rr) = (left.max(clip.x), right.min(clip.x + clip.w));
+                r.clip = Rect { x: l, w: (rr - l).max(0.0), ..clip };
+            }
             r
         }));
         frame.glyphs.extend(self.glyphs.iter().map(|g| {

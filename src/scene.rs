@@ -871,11 +871,15 @@ pub struct DrawPrefs {
     /// The pane's HDR text and cursor settings against the window's headroom. Off (the default)
     /// draws a pane exactly as an SDR window does.
     pub hdr: crate::hdr::PaneHdr,
+    /// `NaturalWidthComplexScripts`: the renderer's shaped-word table, by which complex-script
+    /// words are drawn at their natural width (`natural_width`). None (the default) draws every
+    /// row on the grid.
+    pub natural: Option<crate::natural_width::Natural>,
 }
 
 impl Default for DrawPrefs {
     fn default() -> Self {
-        DrawPrefs { fx_clip: None, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default() }
+        DrawPrefs { fx_clip: None, underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default(), natural: None }
     }
 }
 
@@ -886,7 +890,7 @@ impl DrawPrefs {
     /// The prefs the live frame and a screenshot both draw with: the two Advanced switches from
     /// `globals`, the renderer's face metrics and the window's scale.
     pub fn from_globals(globals: &crate::globals::Globals, metrics: crate::underline::Metrics, scale: f32) -> DrawPrefs {
-        DrawPrefs { fx_clip: None, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default() }
+        DrawPrefs { fx_clip: None, underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default(), natural: None }
     }
 
     /// The metrics to draw with in a cell of height `ch`: the face's, or (none measured) an
@@ -929,14 +933,17 @@ fn underline_runs(cells: &[CellLook], profile: Option<Rgb>) -> Vec<Run> {
 
 /// Pushes one run's strokes into `frame.underlines`. Dashes are phased by x from the pane's
 /// left edge, so a split run keeps the pattern.
-fn emit_run(frame: &mut Frame, rect: Rect, row: usize, cell: (f32, f32), run: &Run, draw: &DrawPrefs) {
+fn emit_run(frame: &mut Frame, rect: Rect, row: usize, cell: (f32, f32), run: &Run, draw: &DrawPrefs, geo: Option<&crate::natural_width::ColumnGeometry>) {
     let (cw, ch) = cell;
     let scale = draw.scale.max(1.0);
     let m = draw.metrics_for(ch);
     let top = rect.y + row as f32 * ch;
     let t = crate::underline::thickness(&m, scale);
     let all = crate::underline::strokes(run.style, top + crate::underline::underline_y(&m, ch, scale), top + ch, t, scale);
-    let (x0, x1) = (run.first as f32 * cw, (run.last + 1) as f32 * cw);
+    let (x0, x1) = match geo {
+        Some(g) => (g.x(run.first), g.x(run.last + 1)),
+        None => (run.first as f32 * cw, (run.last + 1) as f32 * cw),
+    };
     for s in &all {
         for (a, b) in crate::underline::dash_pieces(x0, x1, s) {
             frame.underlines.push(Quad { rect: Rect { x: rect.x + a, y: s.y, w: b - a, h: s.h }, color: rgba(run.color, 1.0) });
@@ -2260,24 +2267,9 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, an
         // neighbors' lines, but the cell's own underline and strikethrough go with its glyph.
         let blink_off = cx.blink_allowed && c.flags.contains(Flags::BLINK) && !highlights.is_none_or(|h| h.text_blink_on);
         let is_placeholder = c.c == '\u{10EEEE}';
-        let mut text = crate::cell_text::CellText::new();
-        if hidden || blink_off || is_placeholder {
-            text.push(' ');
-        } else if !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            // U+200B in a cell of its own (13o, Zero-Width Space Advances Cursor) draws as a
-            // space: a zero-advance glyph in a shaped run would pull the text after it one cell
-            // left (S3). A tab's first cell also draws as a space: the shaper gives a tab its
-            // own width, which pulls the rest of the row off the grid.
-            text.push(if matches!(c.c, '\u{200B}' | '\t') { ' ' } else { c.c });
-            if let Some(extra) = c.zerowidth() {
-                text.extend(extra.iter().copied());
-            }
-        }
+        let text = draw_text(c, hidden || blink_off || is_placeholder, cx.normalization);
         // No underline under a label, a picture or a spacer's missing text; a faint cell's SGR 58
         // color is faint too (`iTermMetalPerFrameState.m:1613-1620`), nothing else touches it.
-        // The cell's text in the profile's Unicode Normalization form, before anything below
-        // classifies it (S1: `cell_level`, `cell_mask`, the box-glyph and ligature tests).
-        text.normalize(cx.normalization);
         let (style, strike) = crate::underline::style_for(c.flags, !hover && c.hyperlink().is_some(), draw.underline_hyperlinks);
         let overline = c.flags.contains(Flags::OVERLINE);
         let sgr = palette.underline_of(c).map(|u| {
@@ -2335,6 +2327,81 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, an
     }
 }
 
+/// The text row a natural-width word draws as, at `pos` in `color`; the renderer shapes the
+/// same row to lay the word out (`render::Renderer::resolve_natural`), so the widths it measures
+/// are the widths drawn.
+pub fn natural_row(key: &crate::natural_width::WordKey, pos: (f32, f32), color: Rgb, mask: u8, hdr: bool, clip: Rect) -> TextRow {
+    let span = Span { text: key.text.clone(), color, bold: key.bold, italic: key.italic, alt_font: true, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: key.bold, ligatures: key.level, mask, font: 0, hdr };
+    TextRow { x: pos.0, y: pos.1, spans: vec![span].into(), clip, scale: 1.0, face: key.face, gain: 1.0 }
+}
+
+/// A row's natural-width layout from its looks (display order), when `natural` is set and the
+/// row has no display order (iTerm2 lays out only rows without bidi text).
+fn natural_layout(cells: &[CellLook], cw: f32, face: u16, natural: Option<&crate::natural_width::Natural>, queue: bool) -> Option<crate::natural_width::RowLayout> {
+    let words = &natural?.0;
+    // Most rows hold nothing at or past U+0900: one comparison per cell, nothing allocated.
+    if !cells.iter().any(|c| c.text.as_str().chars().next().is_some_and(crate::natural_width::may_start_word)) {
+        return None;
+    }
+    let cells: Vec<crate::natural_width::NCell> = cells
+        .iter()
+        .map(|c| crate::natural_width::NCell { text: c.text.as_str(), blank: c.text.as_str() == " ", plain: !c.wide && !c.joins && c.table.is_none(), bold: c.bold, italic: c.italic, level: c.level })
+        .collect();
+    crate::natural_width::row_layout(&cells, cw, face, words, queue)
+}
+
+/// The natural-width layout of viewport row `row` of `screen` as `pane_with` lays it out with
+/// `draw`, for the mouse; None when the row is on the grid. It never asks for words.
+pub fn natural_layout_at(screen: &Screen, row: usize, cell: (f32, f32), draw: &DrawPrefs, face: u16) -> Option<crate::natural_width::RowLayout> {
+    let natural = draw.natural.as_ref()?;
+    if screen.viewport_reordered(row) {
+        return None;
+    }
+    let term = screen.term();
+    let grid = term.grid();
+    if row >= grid.screen_lines() {
+        return None;
+    }
+    let line = alacritty_terminal::index::Line(row as i32 - grid.display_offset() as i32);
+    let cells = &grid[line];
+    if !(0..grid.columns()).any(|col| crate::natural_width::may_start_word(cells[alacritty_terminal::index::Column(col)].c)) {
+        return None;
+    }
+    let table = draw.table.as_deref().filter(|t| !t.entries.is_empty());
+    let looks: Vec<CellLook> = (0..grid.columns())
+        .map(|col| {
+            let c = &cells[alacritty_terminal::index::Column(col)];
+            let text = draw_text(c, c.flags.contains(Flags::HIDDEN), screen.normalization);
+            let level = cell_level(text.as_str(), draw);
+            let table = table.and_then(|t| table_cell(t, text.as_str()));
+            CellLook { ul: None, text, fg: rgb(0, 0, 0), bg: rgb(0, 0, 0), bold: c.flags.contains(Flags::BOLD), italic: c.flags.contains(Flags::ITALIC), selected: false, level, mask: 0, wide: c.flags.contains(Flags::WIDE_CHAR) || c.image().is_some(), joins: false, table }
+        })
+        .collect();
+    natural_layout(&looks, cell.0, face, Some(natural), false)
+}
+
+/// The text a cell draws: a space when it is hidden (concealed, blinked out, a placeholder),
+/// none for a wide character's spacer, else its characters in the profile's normalization.
+fn draw_text(c: &alacritty_terminal::term::cell::Cell, hidden: bool, normalization: crate::encoding::Form) -> crate::cell_text::CellText {
+    let mut text = crate::cell_text::CellText::new();
+    if hidden {
+        text.push(' ');
+    } else if !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        // U+200B in a cell of its own (13o, Zero-Width Space Advances Cursor) draws as a
+        // space: a zero-advance glyph in a shaped run would pull the text after it one cell
+        // left (S3). A tab's first cell also draws as a space: the shaper gives a tab its
+        // own width, which pulls the rest of the row off the grid.
+        text.push(if matches!(c.c, '\u{200B}' | '\t') { ' ' } else { c.c });
+        if let Some(extra) = c.zerowidth() {
+            text.extend(extra.iter().copied());
+        }
+    }
+    // The cell's text in the profile's Unicode Normalization form, before anything classifies
+    // it (S1: `cell_level`, `cell_mask`, the box-glyph and ligature tests).
+    text.normalize(normalization);
+    text
+}
+
 /// One viewport row: its background runs, cursor box, text pieces, box glyphs, underlines and
 /// strikes, and the pictures of its cells. Every `y` is measured from the whole pixel the row's
 /// top is on (the row is built as row 0 of a pane at y `frac`) and every clip is a placeholder:
@@ -2349,6 +2416,10 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
     let cells: &mut Vec<CellLook> = shared.as_deref_mut().unwrap_or(&mut own);
     row_looks(cx, row, frac, &mut out.images, &mut out.placeholder_anchors, &mut out.hovered, cells);
     let cells = &*cells;
+    // NaturalWidthComplexScripts: a row with no display order draws its complex-script words at
+    // their natural width, and every x below goes through the row's column edges.
+    let natural = draw.natural.as_ref().filter(|_| cx.orders.get(row).is_none_or(|o| o.is_none())).and_then(|n| natural_layout(cells, cw, face, Some(n), true));
+    let geo = natural.as_ref().map(|l| &l.geometry);
     let mut scratch = Frame::default();
     let frame = &mut scratch;
     {
@@ -2367,7 +2438,10 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
             col += 1;
         }
         if bg != palette.bg || alpha < 1.0 {
-            let r = Rect { x: rect.x + start as f32 * cw, y, w: (col - start) as f32 * cw, h: ch };
+            let r = match geo {
+                Some(g) => Rect { x: rect.x + g.x(start), y, w: g.span(start, col - start), h: ch },
+                None => Rect { x: rect.x + start as f32 * cw, y, w: (col - start) as f32 * cw, h: ch },
+            };
             let color = if alpha < 1.0 { crate::transparency::premultiplied([bg.r, bg.g, bg.b], alpha) } else { rgba(bg, 1.0) };
             frame.quads.push(Quad { rect: r, color });
         }
@@ -2375,6 +2449,11 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
     if block_cursor && cursor.is_some_and(|(r, _)| r == row) {
         let (_, col) = cursor.unwrap();
         let mut r = box_rect(&look.geometry, (rect.x, frac), cell, 0, col, wide_cursor);
+        if let Some(l) = &natural {
+            // The box covers what its columns draw (`NaturalWidthCursorBox`).
+            let (a, b) = l.cursor_edges(col, 1 + usize::from(wide_cursor));
+            (r.x, r.w) = (rect.x + a, b - a);
+        }
         r.x += look.offset.0;
         r.y += look.offset.1;
         let color = cursor_white.map_or_else(|| rgba(cursor_box, look.alpha), |v| [v, v, v, look.alpha]);
@@ -2389,7 +2468,11 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
                 spans.pop();
             }
             if !spans.is_empty() {
-                frame.rows.push(TextRow { x: rect.x + start as f32 * cw, y, spans: spans.into(), clip: rect, scale: 1.0, face, gain: 1.0 });
+                let x = match geo {
+                    Some(g) => rect.x + g.x(start),
+                    None => rect.x + start as f32 * cw,
+                };
+                frame.rows.push(TextRow { x, y, spans: spans.into(), clip: rect, scale: 1.0, face, gain: 1.0 });
             }
         }
     };
@@ -2402,6 +2485,36 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         let c = &cells[col];
         if c.text.is_empty() {
             col += 1;
+            continue;
+        }
+        if let Some(word) = natural.as_ref().and_then(|l| l.word_at(col)) {
+            // A natural-width word is one piece from its first cell, shaped whole. Where its
+            // colors change it is drawn whole again in each color, clipped to those columns.
+            flush(&mut piece, frame);
+            let g = geo.expect("a laid-out row has a geometry");
+            let x = rect.x + g.x(word.cells.start) - word.first;
+            let hdr_at = |at: usize| {
+                let under_cursor = cursor_white.is_some() && block_cursor && cursor.is_some_and(|(r, col)| r == row && at >= col && at <= col + usize::from(wide_cursor));
+                text_gain > 1.0 && !under_cursor && crate::tab_theme::perceived(cells[at].bg) < 0.5
+            };
+            let mut from = word.cells.start;
+            while from < word.cells.end {
+                let look_at = |at: usize| (cells[at].fg, cells[at].mask, hdr_at(at));
+                let mut to = from + 1;
+                while to < word.cells.end && look_at(to) == look_at(from) {
+                    to += 1;
+                }
+                let left = if from == word.cells.start { rect.x } else { rect.x + g.x(from) };
+                let right = if to == word.cells.end { rect.x + rect.w } else { rect.x + g.x(to) };
+                let (fg, mask, hdr) = look_at(from);
+                if from != word.cells.start || to != word.cells.end {
+                    out.word_clips.push((frame.rows.len(), left, right));
+                }
+                frame.rows.push(natural_row(&word.key, (x, y), fg, mask, hdr, rect));
+                from = to;
+            }
+            col = word.cells.end;
+            before = None;
             continue;
         }
         let at = col;
@@ -2418,7 +2531,11 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
                 // A wide Powerline symbol draws over the next cell too; the grid keeps one cell
                 // (the next cell's text still lays out at its own column), as in iTerm2.
                 let span = if draw.powerline && crate::powerline::wide(u32::from(drawn), draw.powerline_wide) { 2.0 } else { 1.0 };
-                frame.glyphs.push(CellGlyph { c: drawn, rect: Rect { x: rect.x + at as f32 * cw, y, w: cw * span, h: ch }, color: c.fg, face, clip: rect });
+                let x = match geo {
+                    Some(g) => rect.x + g.x(at),
+                    None => rect.x + at as f32 * cw,
+                };
+                frame.glyphs.push(CellGlyph { c: drawn, rect: Rect { x, y, w: cw * span, h: ch }, color: c.fg, face, clip: rect });
                 before = None;
                 continue;
             }
@@ -2428,7 +2545,10 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         let shown = shown_text(c);
         // The previous cell, when it is the one right before (a wide character's spacer is empty).
         let prev = before.filter(|b| *b + 1 == at).map(|b| &cells[b]);
-        if !prev.is_some_and(|p| piece_continues(p, c, group)) {
+        // A piece advances one cell per column, so on a natural-width row it ends after a column
+        // that is not one cell wide (a blank a word took room from).
+        let off_grid = geo.is_some_and(|g| at > 0 && (g.span(at - 1, 1) - cw).abs() > 0.001);
+        if !prev.is_some_and(|p| piece_continues(p, c, group)) || off_grid {
             flush(&mut piece, frame);
         }
         let (_, spans) = piece.get_or_insert_with(|| (at, Vec::new()));
@@ -2465,7 +2585,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
     }
     flush(&mut piece, frame);
     for run in underline_runs(cells, palette.underline_color) {
-        emit_run(frame, rect, 0, cell, &run, draw);
+        emit_run(frame, rect, 0, cell, &run, draw, geo);
     }
 
     }
@@ -2474,6 +2594,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
     out.glyphs = scratch.glyphs;
     out.underlines = scratch.underlines;
     out.strikes = scratch.strikes;
+    out.natural = natural.map(std::sync::Arc::new);
     out
 }
 
@@ -3044,6 +3165,12 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     let (rows_mark, glyphs_mark, images_mark) = (frame.mark(List::Rows), frame.mark(List::Glyphs), frame.mark(List::Images));
     let first_visible_abs_line = src.dropped as i64 + (history - display_offset) as i64;
     let mut anchors: std::collections::HashMap<(u32, u32), (i64, i32)> = std::collections::HashMap::new();
+    // Each row's natural-width layout (`NaturalWidthComplexScripts`): the cursor, the hover
+    // underline and notes drawn after the rows follow its columns. Empty with the setting off.
+    let mut layouts: Vec<Option<std::sync::Arc<crate::natural_width::RowLayout>>> = Vec::new();
+    if draw.natural.is_some() {
+        layouts.resize(lines, None);
+    }
     for row in 0..lines {
         // Every row is built near y 0 and moved to its place, so a reused row and a new one do
         // the same arithmetic.
@@ -3059,6 +3186,9 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             // A kept row was not an image row, and a clean row has not become one.
             if let Some(kept) = clean.as_ref().filter(|c| c[row]).and_then(|_| cache.kept(row, context, extra)) {
                 kept.place(frame, base, rect, row, &mut hovered);
+                if let Some(l) = layouts.get_mut(row) {
+                    *l = kept.natural.clone();
+                }
                 continue;
             }
             if !cells.iter().any(|c| c.image().is_some() || c.c == '\u{10EEEE}') {
@@ -3069,6 +3199,9 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                     cache.put(RowKey { context, cells: cells.to_vec(), extra }, out)
                 };
                 out.place(frame, base, rect, row, &mut hovered);
+                if let Some(l) = layouts.get_mut(row) {
+                    *l = out.natural.clone();
+                }
                 cache.note_row(row, Some((context, extra, out)));
                 continue;
             }
@@ -3077,6 +3210,9 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             c.note_row(row, None);
         }
         let out = build_row(&cx, row, frac);
+        if let Some(l) = layouts.get_mut(row) {
+            *l = out.natural.clone();
+        }
         if !out.placeholder_anchors.is_empty() {
             let abs_line = first_visible_abs_line + row as i64;
             for &(img_id, pid, first_col) in &out.placeholder_anchors {
@@ -3101,8 +3237,19 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
     }
 
+    let layout_of = |row: usize| layouts.get(row).and_then(|l| l.as_deref());
+    let cursor_layout = cursor.and_then(|(row, _)| layout_of(row));
+    // A run of columns of `row` as drawn: its left edge and width.
+    let columns = |row: usize, start: usize, count: usize| match layout_of(row) {
+        Some(l) => (rect.x + l.geometry.x(start), l.geometry.span(start, count)),
+        None => (rect.x + start as f32 * cw, count as f32 * cw),
+    };
     if split_cursor && let Some((cursor_row, cursor_col)) = cursor {
         let mut box_r = box_rect(&look.geometry, (rect.x, rect.y), cell, cursor_row, cursor_col, wide_cursor);
+        if let Some(l) = cursor_layout {
+            let (a, b) = l.cursor_edges(cursor_col, 1 + usize::from(wide_cursor));
+            (box_r.x, box_r.w) = (rect.x + a, b - a);
+        }
         box_r.x += look.offset.0;
         box_r.y += look.offset.1;
         let row_y = rect.y + cursor_row as f32 * ch;
@@ -3144,7 +3291,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                     None => vec![a..b + 1],
                 };
                 for piece in pieces {
-                    frame.overlay.push(Quad { rect: Rect { x: rect.x + piece.start as f32 * cw, y, w: (piece.end - piece.start) as f32 * cw, h: 1.0 }, color: rgba(NOTE, 1.0) });
+                    let (x, w) = columns(row as usize, piece.start, piece.end - piece.start);
+                    frame.overlay.push(Quad { rect: Rect { x, y, w, h: 1.0 }, color: rgba(NOTE, 1.0) });
                 }
             }
             // A note on show: its text in a box after the annotated text.
@@ -3174,7 +3322,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                 i += 1;
                 end += 1;
             }
-            let r = Rect { x: rect.x + start as f32 * cw, y: underline_y(row), w: (end - start + 1) as f32 * cw, h: 1.0 };
+            let (x, w) = columns(row, start, end - start + 1);
+            let r = Rect { x, y: underline_y(row), w, h: 1.0 };
             frame.overlay.push(Quad { rect: r, color: rgba(h.link, 1.0) });
             i += 1;
         }
@@ -3184,15 +3333,25 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         // Drawn over the cell, as iTerm2 draws its key image: light on a dark background, dark
         // on a light one (`key-light`, `key-dark`), sized to the cell (the icon font's em is
         // about the line height over 1.2).
-        let r = Rect { x: rect.x + col as f32 * cw, y: rect.y + row as f32 * ch, w: cw, h: ch };
+        let r = Rect { x: columns(row, col, 1).0, y: rect.y + row as f32 * ch, w: cw, h: ch };
         let bg = { let mut v = Vec::new(); row_looks(&cx, row, 0.0, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut v); v }.get(col).map_or(palette.bg, |c| c.bg);
         let scale = (cw * 1.2 / ch.max(1.0)).min(1.0);
         let span = Span { text: crate::pwm_prompt::KEY_GLYPH.to_string(), color: match_text(bg), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         frame.rows.push(TextRow { x: r.x, y: r.y + (ch - ch * scale) / 2.0, spans: vec![span].into(), clip: r, scale, face, gain: 1.0 });
     } else if let Some((row, col)) = cursor {
         let origin = (rect.x, rect.y);
-        let r = box_rect(&look.geometry, origin, cell, row, col, wide_cursor);
+        let mut r = box_rect(&look.geometry, origin, cell, row, col, wide_cursor);
         let mut solid = cursor_rect(&look.geometry, shape, origin, cell, row, col, wide_cursor);
+        if let Some(l) = cursor_layout {
+            // A box or underline covers what its columns draw; a bar goes to its column's left
+            // edge and keeps its width.
+            let (a, b) = l.cursor_edges(col, 1 + usize::from(wide_cursor));
+            (r.x, r.w) = (rect.x + a, b - a);
+            solid.x = rect.x + if shape == CursorShape::Beam { l.geometry.x(col) } else { a };
+            if shape != CursorShape::Beam {
+                solid.w = b - a;
+            }
+        }
         // A sliding bar or underline is drawn at its slid place, with its shadow and outline.
         solid.x += look.offset.0;
         solid.y += look.offset.1;

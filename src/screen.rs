@@ -1223,6 +1223,11 @@ impl Screen {
         self.row_order(row as i32 - grid.display_offset() as i32).filter(|o| o.lut.len() <= grid.columns())
     }
 
+    /// Whether viewport row `row` is drawn in a display order of its own (a bidi row).
+    pub fn viewport_reordered(&self, row: usize) -> bool {
+        self.viewport_order(row).is_some()
+    }
+
     /// The visual column at which logical column `col` of viewport row `row` is drawn.
     pub fn visual_col(&self, row: usize, col: usize) -> usize {
         crate::bidi::visual_for_logical(self.viewport_order(row).as_deref(), col)

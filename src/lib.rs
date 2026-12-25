@@ -322,6 +322,7 @@ pub mod font_table;
 pub mod special_exceptions_ui;
 pub mod bidi;
 pub mod bidi_mirror;
+pub mod natural_width;
 pub mod paste;
 pub mod paste_history;
 pub mod popup_filter;

@@ -993,6 +993,21 @@ mod tests {
         assert!(v.contains("mouse::cell_at(") && !v.contains("mouse_report_coord("), "{v}");
     }
 
+    /// NaturalWidthComplexScripts (iTerm2 33ea85c75): clicks, mouse reports and visual drags take
+    /// the column whose glyphs are drawn under the pointer, before any bidi mapping.
+    #[test]
+    fn every_pointer_cell_follows_natural_width_columns() {
+        for name in ["cell_at", "report_cell", "visual_pos"] {
+            let b = body(MOD, name);
+            let natural = b.find("self.natural_col(").unwrap_or_else(|| panic!("{name} asks the natural-width layout: {b}"));
+            for bidi in ["logical_col(", "mouse_report_coord("] {
+                if let Some(at) = b.find(bidi) {
+                    assert!(natural < at, "{name} maps the drawn column before {bidi}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn globals_changed_propagates_bidi_rules_and_redraws() {
         let g = body(MOD, "globals_changed");

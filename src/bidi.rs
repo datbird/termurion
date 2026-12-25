@@ -534,4 +534,38 @@ mod tests {
         assert!(!order_with_dir(&he_first, detect(), false, LineDir::Ltr).unwrap().paragraph_rtl);
         assert!(order_with_dir(&he_first, detect(), false, LineDir::Default).unwrap().paragraph_rtl);
     }
+
+    /// NaturalWidthComplexScripts (iTerm2 33ea85c75, 6d7dafcb5): a click lands on the column
+    /// whose glyphs are drawn under it, and a row with right-to-left text stays on the grid,
+    /// where the pointer's visual cell maps to its logical cell.
+    #[test]
+    fn click_maps_to_the_drawn_glyph() {
+        use crate::render::natural_tests as nt;
+        let mut r = nt::renderer(true);
+        let s = nt::screen(nt::LINE);
+        let f = nt::settled(&mut r, &s);
+        let l = nt::layout(&r, &s).expect("a laid-out row");
+        let (x, groups) = nt::drawn_groups(&r, &f, nt::SECOND);
+        // A click inside the glyphs drawn from a group's cell is in that group's columns.
+        for (i, g) in groups.iter().enumerate() {
+            let left = x + g.baseline;
+            let right = groups.get(i + 1).map_or(x + g.extent, |n| x + n.baseline);
+            let (col, _) = l.geometry.hit((left + right) / 2.0);
+            let end = groups.get(i + 1).map_or(8, |n| 4 + n.cell);
+            assert!((4 + g.cell..end).contains(&col), "a click at {} of group {i} maps to column {col}", (left + right) / 2.0);
+            assert_eq!(l.geometry.hit(left + 0.01).0, 4 + g.cell, "the group's left edge is its first cell");
+        }
+        // Past the words the grid is unchanged.
+        let cw = r.cell.0;
+        assert_eq!(l.geometry.hit(9.5 * cw).0, 9);
+        // A row with right-to-left text is not laid out; its pointer cell is the logical one.
+        let mut s = crate::screen::Screen::new(30, 2);
+        s.feed("ab \u{5d0}\u{5d1} \u{915}\u{93e}".as_bytes());
+        let f = nt::frame(&r, &s);
+        nt::prepare(&mut r, &f);
+        assert!(!r.take_natural_resolved(), "a bidi row asks for no words");
+        assert!(nt::layout(&r, &s).is_none(), "a bidi row stays on the grid");
+        assert_eq!(s.logical_col(0, 3), (4, true));
+        assert_eq!(s.logical_col(0, 4), (3, true));
+    }
 }

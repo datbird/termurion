@@ -6912,6 +6912,8 @@ impl App {
         let screen = self.panes[&id].screen();
         let term = screen.term();
         let (col, row, side) = fonts_ui::pointer_cell(self.pane_cell(id), (inner.x, inner.y), x, y, term.columns() as u32, term.screen_lines() as u32, self.neighbor_fraction());
+        // A natural-width row: the column whose glyphs are drawn under the pointer.
+        let (col, side) = self.natural_col(id, &screen, row, x - inner.x, term.columns() as u32).map_or((col, side), |(c, f)| (c, crate::seltext::side_for(f, self.neighbor_fraction())));
         // A right-to-left row: the pointer's visual cell is a different logical cell, and its
         // halves turn over (the left half of the cell is the character's end).
         let right = side == Side::Right;
@@ -6929,6 +6931,7 @@ impl App {
         let screen = self.panes[&id].screen();
         let term = screen.term();
         let (col, row) = mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32);
+        let col = self.natural_col(id, &screen, row, x - inner.x, term.columns() as u32).map_or(col, |(c, _)| c);
         screen.mouse_report_coord(col, row)
     }
 
@@ -6940,9 +6943,30 @@ impl App {
         let screen = self.panes[&id].screen();
         let term = screen.term();
         let (col, row) = mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32);
-        let right = crate::seltext::side_for(((x - inner.x) - col as f32 * cw) / cw, self.neighbor_fraction()) == Side::Right;
+        let mut right = crate::seltext::side_for(((x - inner.x) - col as f32 * cw) / cw, self.neighbor_fraction()) == Side::Right;
+        let col = match self.natural_col(id, &screen, row, x - inner.x, term.columns() as u32) {
+            Some((c, f)) => {
+                right = crate::seltext::side_for(f, self.neighbor_fraction()) == Side::Right;
+                c
+            }
+            None => col,
+        };
         let offset = term.grid().display_offset() as i32;
         (row as i32 - offset, col as usize, right)
+    }
+
+    /// The column of viewport row `row` drawn at `x` (from the pane's text origin) and where in
+    /// it (0 to 1), when `NaturalWidthComplexScripts` lays the row out; None on the grid.
+    /// `screen` is the pane's, already locked by the caller.
+    fn natural_col(&self, id: PaneId, screen: &crate::screen::Screen, row: u32, x: f32, cols: u32) -> Option<(u32, f32)> {
+        if !self.globals.bool(crate::natural_width::KEY) {
+            return None;
+        }
+        let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
+        let draw = self.draw_prefs_for(face);
+        let layout = scene::natural_layout_at(screen, row as usize, self.pane_cell(id), &draw, face)?;
+        let (col, frac) = layout.geometry.hit(x);
+        Some(((col as u32).min(cols.saturating_sub(1)), frac))
     }
 
     fn grid_point(&self, id: PaneId, col: u32, row: u32) -> Point {
@@ -9119,6 +9143,11 @@ impl App {
             } else {
                 gpu.scene.invalidate();
             }
+            // Complex-script words this frame drew on the grid are shaped now: draw them again.
+            if gpu.win.renderer_mut().take_natural_resolved() {
+                gpu.scene.invalidate();
+                gpu.redraw();
+            }
             if let (Some(d), Some(p)) = (drawn.draw, drawn.present) {
                 self.draw_timers.stats[2].add(d.as_secs_f64(), 1);
                 self.draw_timers.stats[3].add(p.as_secs_f64(), 1);
@@ -11130,6 +11159,7 @@ impl App {
 /// Applies `RedrawOnlyChangedRows` to a renderer.
 pub(crate) fn apply_row_switch(renderer: &mut Renderer, globals: &Globals) {
     renderer.set_row_instances(globals.bool("RedrawOnlyChangedRows"));
+    renderer.set_natural_width(globals.bool(crate::natural_width::KEY));
 }
 
 /// How a banner goes away on its own. Each `set` call declares it, so no banner is put up that

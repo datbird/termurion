@@ -462,6 +462,13 @@ pub struct Renderer {
     capped: bool,
     /// How many faces the table holds (`MAX_FACES`; tests lower it).
     face_cap: usize,
+    /// `NaturalWidthComplexScripts`: the shaped-word table the scene lays complex-script words
+    /// out by (`natural_width`); None with the setting off.
+    natural: Option<std::sync::Arc<crate::natural_width::Words>>,
+    /// The `look` the table's words were shaped under: any other look starts it over.
+    natural_look: u64,
+    /// The last `prepare` shaped words a frame was waiting for: the frame is drawn again.
+    natural_resolved: bool,
 }
 
 impl Renderer {
@@ -596,6 +603,9 @@ impl Renderer {
             blank,
             capped: false,
             face_cap: MAX_FACES,
+            natural: None,
+            natural_look: 0,
+            natural_resolved: false,
         };
         r.prose_family = if r.has_family("Segoe UI Variable") { "Segoe UI Variable" } else { "Segoe UI" }.to_string();
         r.icon_family = if r.has_family("Segoe Fluent Icons") {
@@ -1396,6 +1406,71 @@ impl Renderer {
         self.look
     }
 
+    /// `NaturalWidthComplexScripts`: lay complex-script words out at their natural width. Called
+    /// every frame; a font or drawing change since the words were shaped starts the table over.
+    pub fn set_natural_width(&mut self, on: bool) {
+        if on != self.natural.is_some() {
+            self.natural = on.then(Default::default);
+            self.look += 1;
+        }
+        if let Some(words) = &self.natural
+            && self.natural_look != self.look
+        {
+            words.clear();
+        }
+        self.natural_look = self.look;
+    }
+
+    /// The shaped-word table for the scene's draw settings; None with the setting off.
+    pub fn natural_words(&self) -> Option<crate::natural_width::Natural> {
+        self.natural.clone().map(crate::natural_width::Natural)
+    }
+
+    /// Whether the last `prepare` shaped words a frame waited for (the window draws again).
+    pub fn take_natural_resolved(&mut self) -> bool {
+        std::mem::take(&mut self.natural_resolved)
+    }
+
+    /// Shapes the words the scene asked for since the last frame, exactly as `prepare` shapes a
+    /// row holding only that word, and records each word's glyph groups.
+    fn resolve_natural(&mut self) {
+        let Some(words) = self.natural.clone() else { return };
+        let misses = words.take_misses();
+        if misses.is_empty() {
+            return;
+        }
+        let badge_weight = self.badge_weight();
+        let mut scratch = std::mem::take(&mut self.row_scratch);
+        let mut buffer = self.spare_rows.pop().unwrap_or_else(|| self.new_row_buffer());
+        for key in misses {
+            let groups = self.shape_word(&mut buffer, &key, badge_weight, &mut scratch);
+            words.insert(key, groups);
+        }
+        self.spare_rows.push(buffer);
+        self.row_scratch = scratch;
+        self.natural_resolved = true;
+    }
+
+    /// The glyph groups of one natural-width word in its face, or None when it has no left-to-right
+    /// layout (a right-to-left glyph, or nothing drawn).
+    fn shape_word(&mut self, buffer: &mut Buffer, key: &crate::natural_width::WordKey, badge_weight: Weight, scratch: &mut RowScratch) -> Option<Vec<crate::natural_width::Group>> {
+        let face = self.faces.get(key.face as usize)?;
+        let (cw, ch) = face.cell;
+        let family = self.drawn_family(&face.key.family);
+        let row = crate::scene::natural_row(key, (0.0, 0.0), crate::palette::rgb(255, 255, 255), 0, false, crate::layout::Rect { x: 0.0, y: 0.0, w: (key.cuts.len() as f32 + 8.0) * cw * 4.0, h: ch });
+        self.shape_row(buffer, &row, &family, badge_weight, scratch);
+        let mut glyphs = Vec::new();
+        for run in buffer.layout_runs() {
+            for g in run.glyphs {
+                if g.level.is_rtl() {
+                    return None;
+                }
+                glyphs.push((g.start, g.x, g.w));
+            }
+        }
+        crate::natural_width::groups_of(glyphs, &key.cuts).filter(|g| !g.is_empty())
+    }
+
     /// Says whether the card can view a texture in a second format (`render_fx_gpu::view_formats_supported`).
     pub fn set_view_formats(&mut self, ok: bool) {
         self.look += u64::from(ok != self.view_formats);
@@ -1860,6 +1935,7 @@ impl Renderer {
     /// GPU falls behind for good. A failed glyph prepare (a full atlas) keeps what it wrote for
     /// the next frame.
     pub(crate) fn prepare(&mut self, frame: &Frame, width: u32, height: u32) -> Result<(DrawList, Uploads), String> {
+        self.resolve_natural();
         let mixed = frame.rows.iter().any(|r| r.spans.windows(2).any(|w| w[0].ligatures != w[1].ligatures));
         let split;
         let rows: &[TextRow] = if mixed {
@@ -6570,5 +6646,204 @@ pub(crate) mod tests {
             assert!(c.bytes <= WIDTH_CACHE_BYTES);
         }
         assert_eq!(c.get("ab", 1), None, "past the cap the cache starts over");
+    }
+}
+
+/// NaturalWidthComplexScripts (iTerm2 89ed9c888 and its group): what the renderer and the scene
+/// draw for complex-script words, with the setting on and off.
+#[cfg(test)]
+pub(crate) mod natural_tests {
+    use super::*;
+    use crate::layout::Rect;
+    use crate::scene::rgba;
+    use crate::screen::Screen;
+    use alacritty_terminal::grid::Dimensions;
+
+    /// क्या (three cells: क्, य, ा) and किनो (four: क, ि, न, ो), then ASCII.
+    pub(crate) const LINE: &str = "\u{915}\u{94d}\u{92f}\u{93e} \u{915}\u{93f}\u{928}\u{94b} ab";
+    pub(crate) const FIRST: &str = "\u{915}\u{94d}\u{92f}\u{93e}";
+    pub(crate) const SECOND: &str = "\u{915}\u{93f}\u{928}\u{94b}";
+
+    /// Monospace faces the three OSes ship (Linux, Windows, macOS).
+    const MONOS: [&str; 3] = ["DejaVu Sans Mono", "Consolas", "Menlo"];
+
+    pub(crate) fn renderer(on: bool) -> Renderer {
+        let mut r = Renderer::cpu_only(MONOS[0], 16.0);
+        if let Some(f) = MONOS.into_iter().find(|f| r.has_family(f)).filter(|f| *f != MONOS[0]) {
+            r.set_fonts(f, None, 16.0, 1.0, 1.0);
+        }
+        r.set_natural_width(on);
+        r
+    }
+
+    pub(crate) fn prefs(r: &Renderer) -> crate::scene::DrawPrefs {
+        crate::scene::DrawPrefs { natural: r.natural_words(), monospace: r.face_monospace(DEFAULT_FACE), ..Default::default() }
+    }
+
+    pub(crate) fn screen(text: &str) -> Screen {
+        let mut s = Screen::new(30, 2);
+        s.feed(text.as_bytes());
+        s
+    }
+
+    pub(crate) fn rect(r: &Renderer, s: &Screen) -> Rect {
+        let t = s.term();
+        Rect { x: 0.0, y: 0.0, w: t.columns() as f32 * r.cell.0, h: t.screen_lines() as f32 * r.cell.1 }
+    }
+
+    pub(crate) fn frame(r: &Renderer, s: &Screen) -> Frame {
+        let mut f = Frame::default();
+        crate::scene::pane_with(&mut f, s, rect(r, s), r.cell, true, &crate::cursor_look::CursorLook::shown(true), &prefs(r), None, DEFAULT_FACE, None);
+        f
+    }
+
+    pub(crate) fn prepare(r: &mut Renderer, f: &Frame) {
+        let (list, up) = r.prepare(f, 1024, 256).expect("prepare");
+        r.recycle(list, up);
+    }
+
+    /// The frame once its words are shaped: the first frame asks for them and its prepare
+    /// shapes them, so the window draws again.
+    pub(crate) fn settled(r: &mut Renderer, s: &Screen) -> Frame {
+        let first = frame(r, s);
+        prepare(r, &first);
+        assert!(r.take_natural_resolved(), "the first frame asked for its words");
+        let f = frame(r, s);
+        prepare(r, &f);
+        assert!(!r.take_natural_resolved(), "nothing is left to shape");
+        f
+    }
+
+    /// The glyph groups the renderer drew the row holding `text` with, and the row's x.
+    pub(crate) fn drawn_groups(r: &Renderer, f: &Frame, text: &str) -> (f32, Vec<crate::natural_width::Group>) {
+        let i = f.rows.iter().position(|row| row.spans.iter().map(|s| s.text.as_str()).collect::<String>() == text).unwrap_or_else(|| panic!("a row draws {text:?}: {:?}", f.rows));
+        let mut glyphs = Vec::new();
+        for run in r.buffers[i].0.layout_runs() {
+            for g in run.glyphs {
+                assert_ne!(g.glyph_id, 0, "this test needs a font with Devanagari ({text:?} drew a missing glyph)");
+                glyphs.push((g.start, g.x, g.w));
+            }
+        }
+        (f.rows[i].x, crate::natural_width::groups_of(glyphs, &cells_of(text)).expect("glyphs inside the text"))
+    }
+
+    /// The byte length of each cell `text` takes (a virama rides on its consonant).
+    fn cells_of(text: &str) -> Vec<u16> {
+        let mut cuts: Vec<u16> = Vec::new();
+        for c in text.chars() {
+            if unicode_width::UnicodeWidthChar::width(c) == Some(0) && !cuts.is_empty() {
+                *cuts.last_mut().unwrap() += c.len_utf8() as u16;
+            } else {
+                cuts.push(c.len_utf8() as u16);
+            }
+        }
+        cuts
+    }
+
+    pub(crate) fn layout(r: &Renderer, s: &Screen) -> Option<crate::natural_width::RowLayout> {
+        crate::scene::natural_layout_at(s, 0, r.cell, &prefs(r), DEFAULT_FACE)
+    }
+
+    #[test]
+    fn devanagari_word_draws_at_natural_width() {
+        let mut r = renderer(true);
+        let s = screen(LINE);
+        let f = settled(&mut r, &s);
+        let cw = r.cell.0;
+        let l = layout(&r, &s).expect("both words are laid out");
+        assert_eq!(l.words.iter().map(|w| w.cells.clone()).collect::<Vec<_>>(), vec![0..3, 4..8]);
+        // Each word is one piece from its own first cell, shaped whole: no mark drawn alone.
+        for (text, start) in [(FIRST, 0), (SECOND, 4)] {
+            let (x, groups) = drawn_groups(&r, &f, text);
+            let first = groups[0].baseline;
+            assert!((x + first - start as f32 * cw).abs() < 0.01, "{text:?} starts at its cell: {x} + {first}");
+            // Every column edge is where the shaper put the glyph group drawn from that cell.
+            for g in &groups {
+                let want = x + g.baseline;
+                let edge = l.geometry.x(start + g.cell);
+                assert!((edge - want).abs() < 0.01, "{text:?} cell {}: column edge {edge}, drawn at {want}", g.cell);
+            }
+        }
+        assert!(!f.rows.iter().any(|row| row.spans.iter().any(|s| s.text == "\u{93e}" || s.text == "\u{93f}" || s.text == "\u{94b}")), "no vowel sign is drawn on its own: {:?}", f.rows);
+        // कि and नो are one group each: their two cells share its width.
+        let (_, groups) = drawn_groups(&r, &f, SECOND);
+        assert_eq!(groups.iter().map(|g| g.cell).collect::<Vec<_>>(), vec![0, 2], "{groups:?}");
+        // The ASCII after the words stays on the grid.
+        let ab = f.rows.iter().find(|row| row.spans.iter().any(|s| s.text.ends_with("ab"))).expect("the ASCII piece");
+        let lead = ab.spans[0].text.len() - ab.spans[0].text.trim_start().len();
+        assert!((ab.x + lead as f32 * cw - 9.0 * cw).abs() < 0.01, "ab at {} after {lead} spaces", ab.x);
+    }
+
+    #[test]
+    fn selection_covers_whole_clusters() {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        let mut r = renderer(true);
+        let mut s = screen(LINE);
+        s.palette.selection = crate::palette::rgb(10, 20, 30);
+        let selected = rgba(s.palette.selection, 1.0);
+        let select = |s: &mut Screen, a: usize, b: usize| {
+            let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(a)), Side::Left);
+            sel.update(Point::new(Line(0), Column(b)), Side::Right);
+            s.term_mut().selection = Some(sel);
+        };
+        // The cells of कि: the selection is the drawn cluster, not two grid cells.
+        select(&mut s, 4, 5);
+        let f = settled(&mut r, &s);
+        let l = layout(&r, &s).unwrap();
+        let (x, groups) = drawn_groups(&r, &f, SECOND);
+        let quads: Vec<Rect> = f.quads.iter().filter(|q| q.color == selected).map(|q| q.rect).collect();
+        assert_eq!(quads.len(), 1, "{quads:?}");
+        let q = quads[0];
+        assert!((q.x - (x + groups[0].baseline)).abs() < 0.01 && (q.x + q.w - (x + groups[1].baseline)).abs() < 0.01, "selection {q:?}, cluster from {} to {}", x + groups[0].baseline, x + groups[1].baseline);
+        // The word stays whole: drawn in the selection's text color over the selected columns
+        // and in its own beside them, each clipped where the selection ends.
+        let pieces: Vec<&crate::scene::TextRow> = f.rows.iter().filter(|row| row.spans[0].text == SECOND).collect();
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        assert!((pieces[0].clip.x + pieces[0].clip.w - (q.x + q.w)).abs() < 0.01 && (pieces[1].clip.x - (q.x + q.w)).abs() < 0.01, "{pieces:?}");
+        assert_ne!(pieces[0].spans[0].color, pieces[1].spans[0].color);
+        // The whole word: the selection reaches the end of what it draws.
+        select(&mut s, 4, 7);
+        let f = frame(&r, &s);
+        let quads: Vec<Rect> = f.quads.iter().filter(|q| q.color == selected).map(|q| q.rect).collect();
+        assert_eq!(quads.len(), 1, "{quads:?}");
+        let ink_end = x + groups.iter().map(|g| g.extent).fold(0.0, f32::max);
+        assert!((quads[0].x - l.geometry.x(4)).abs() < 0.01 && quads[0].x + quads[0].w >= ink_end - 0.01, "selection {:?}, word drawn to {ink_end}", quads[0]);
+    }
+
+    #[test]
+    fn setting_off_is_byte_identical_scene() {
+        let s = screen(LINE);
+        let mut hebrew = Screen::new(30, 2);
+        hebrew.feed("ab \u{5d0}\u{5d1}\u{5d2} \u{915}\u{93e} cd".as_bytes());
+        let ascii = screen("plain text, no complex script");
+        let off = renderer(false);
+        assert!(off.natural_words().is_none() && prefs(&off).natural.is_none());
+        let text = |f: &Frame| format!("{f:?}");
+        // Off, a Devanagari row draws as before: every cell its own piece at its cell.
+        let f = frame(&off, &s);
+        let cw = off.cell.0;
+        for (col, cell) in [(0usize, "\u{915}\u{94d}"), (1, "\u{92f}"), (2, "\u{93e}"), (5, "\u{93f}")] {
+            assert!(f.rows.iter().any(|row| row.spans.len() == 1 && row.spans[0].text == cell && (row.x - col as f32 * cw).abs() < 0.001), "{cell:?} at column {col}: {:?}", f.rows);
+        }
+        // On, a row the layout leaves alone (no complex script, a bidi row, a word not shaped
+        // yet) is the same frame, byte for byte.
+        let mut on = renderer(true);
+        for sc in [&s, &hebrew, &ascii] {
+            assert_eq!(text(&frame(&on, sc)), text(&frame(&off, sc)), "before any word is shaped");
+        }
+        let _ = settled(&mut on, &s);
+        for sc in [&hebrew, &ascii] {
+            assert_eq!(text(&frame(&on, sc)), text(&frame(&off, sc)), "rows without words to lay out");
+        }
+        // Turned off again, the scene and the shaped glyphs are those of a renderer that never had it.
+        on.set_natural_width(false);
+        let (a, b) = (frame(&on, &s), frame(&off, &s));
+        assert_eq!(text(&a), text(&b));
+        let mut off = off;
+        prepare(&mut on, &a);
+        prepare(&mut off, &b);
+        let glyphs = |r: &Renderer| r.buffers.iter().map(|(b, ..)| b.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| format!("{:?}", (g.start, g.end, g.x, g.w, g.glyph_id)))).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(glyphs(&on), glyphs(&off));
     }
 }
