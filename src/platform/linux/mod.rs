@@ -1,5 +1,6 @@
 //! Linux-only implementations (what macOS does differently).
 
+pub mod a11y;
 pub mod activation;
 pub mod app_entry;
 pub mod blur;

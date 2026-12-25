@@ -67,8 +67,9 @@ pub(super) fn view_shown(p: &Pane) -> bool {
     p.state().live.is_some() || p.replay.is_some()
 }
 
-/// The current window's title, rectangle and shown panes at the last publish.
-pub(super) type AccessWindow = (String, (i32, i32, i32, i32), Vec<PaneId>);
+/// The current window's title, rectangle and shown panes at the last publish, its tabs' titles and
+/// the shown tab.
+pub(super) type AccessWindow = (String, (i32, i32, i32, i32), Vec<PaneId>, Vec<String>, usize);
 
 /// The rows a snapshot covers (`PTYTextView.m:7474-7477`): the last `lines` lines of history plus
 /// screen, capped to what exists. `lines` reads as `access::clamp_lines` does (P16).
@@ -148,7 +149,8 @@ impl App {
     /// Puts the screen reader's host on the current window (after its GPU is up): it answers
     /// `WM_GETOBJECT` from then on and builds nothing until a client listens.
     pub(super) fn access_install_host(&mut self) {
-        let (Some(key), Some(hwnd)) = (self.windows.current(), self.hwnd()) else { return };
+        // The HWND on Windows; the window's view elsewhere (AccessKit's adapter on macOS sits on it).
+        let (Some(key), Some(hwnd)) = (self.windows.current(), self.hwnd().or_else(|| self.view())) else { return };
         if self.uia_hosts.contains_key(&key) {
             return;
         }
@@ -207,8 +209,8 @@ impl App {
             return;
         }
         let now = Instant::now();
-        // Every pty wake inside a frame folds into the next frame's build.
-        self.access_hold = build_wait(self.access_built, now, BUILD_GAP);
+        // Every pty wake inside a frame (100 ms where an AccessKit tree is rebuilt) folds into one build.
+        self.access_hold = build_wait(self.access_built, now, BUILD_GAP.max(crate::platform::a11y::PUBLISH_GAP));
         if self.access_hold.is_none() {
             self.access_update(now);
         }
@@ -242,8 +244,8 @@ impl App {
 
     /// The current window as the provider sees it, from what was built at the last publish.
     pub(super) fn access_snapshot(&self) -> WindowSnapshot {
-        let Some((title, rect, ids)) = &self.access_window else { return WindowSnapshot::default() };
-        WindowSnapshot { title: title.clone(), rect: *rect, panes: ids.iter().filter_map(|id| self.access_trackers.get(id).and_then(|s| s.snap.clone())).collect() }
+        let Some((title, rect, ids, tabs, active)) = &self.access_window else { return WindowSnapshot::default() };
+        WindowSnapshot { title: title.clone(), rect: *rect, panes: ids.iter().filter_map(|id| self.access_trackers.get(id).and_then(|s| s.snap.clone())).collect(), tabs: tabs.clone(), active_tab: *active }
     }
 
     /// Builds the panes whose signal changed, publishes, and raises their events.
@@ -283,8 +285,16 @@ impl App {
                 }
             }
         }
+        // A title or a lock changes nothing the tick sees (VoiceOver and Orca read both).
+        for (id, _) in &signals {
+            let held = self.access_trackers.get(id).and_then(|s| s.snap.as_ref()).filter(|p| p.label.is_none());
+            if held.is_some_and(|p| p.locked != self.pane_locked(*id) || p.title != self.session_title(*id)) && !changed.contains(id) {
+                changed.push(*id);
+            }
+        }
         let ids: Vec<PaneId> = shown.iter().map(|(id, _)| *id).collect();
-        let window = (title, (wx, wy, wx + size.width as i32, wy + size.height as i32), ids.clone());
+        let tabs: Vec<String> = self.tabs.iter().map(|t| crate::tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()))).collect();
+        let window = (title, (wx, wy, wx + size.width as i32, wy + size.height as i32), ids.clone(), tabs, self.active);
         if changed.is_empty() && self.access_window.as_ref() == Some(&window) {
             return;
         }
@@ -384,6 +394,9 @@ impl App {
             focused: sig.focused,
             secure,
             label: None,
+            first_line: used.first_line,
+            title: self.session_title(id),
+            locked: self.pane_locked(id),
         });
         st.signal = Some(sig.clone());
         events

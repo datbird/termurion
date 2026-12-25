@@ -120,6 +120,7 @@ Core features (including browser panes, coprocesses, Dynamic Profiles, printing,
 - **Browser extensions:** Supported on Windows (WebView2) and macOS 15.4+ (`WKWebExtension`). Older macOS versions and Linux report that browser extensions are not available there yet.
 - **Linux browser IME:** In-page IME preedit is not shown on Linux.
 - **macOS Spaces:** Public AppKit APIs support All Spaces pinning and active-space checks, but not moving a window to a specific Space by number.
-- **Windows-only paths:** The `Run Command...` trigger action (`cmd.exe`), Copy with Styles as RTF, UI Automation screen reader support, and double-tap modifier hotkeys remain Windows-only.
+- **Screen readers:** Narrator and NVDA (UI Automation) on Windows, VoiceOver on macOS and Orca (AT-SPI) on Linux read each shown pane's visible text, the cursor's line when it moves, the tab and pane titles, and a pane's lock. Selecting text or scrolling a pane from the screen reader works on Windows only.
+- **Windows-only paths:** The `Run Command...` trigger action (`cmd.exe`), Copy with Styles as RTF, and double-tap modifier hotkeys remain Windows-only.
 
 The full status record is in [unix-test-gaps.md](../port/unix-test-gaps.md).

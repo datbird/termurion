@@ -504,6 +504,7 @@ pub mod menu_tips;
 pub mod menu_tip_win;
 pub mod licenses;
 pub mod access;
+pub mod a11y_text;
 #[cfg(windows)]
 pub mod uia_win;
 pub mod dynamic_profiles;

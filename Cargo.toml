@@ -30,6 +30,9 @@ railroad = { version = "0.3", default-features = false }
 bytemuck = "1"
 egui = "0.36"
 egui-winit = "0.36"
+# The screen reader tree of macOS and Linux (src/a11y_text.rs, pure so it is tested everywhere); the
+# version egui already brings in on every OS, so it adds nothing to the Windows build.
+accesskit = "0.24.1"
 plist = "1"
 prost = "0.14"
 rfd = "0.17"
@@ -79,6 +82,9 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 # connection (src/platform/unix/clipboard.rs); wl-clipboard-rs only tells which. Both already in the tree.
 smithay-clipboard = "0.7"
 wl-clipboard-rs = "0.9"
+# Orca and other AT-SPI clients read the panes through it (src/platform/linux/a11y.rs); its zbus and
+# async-io are the ones the notifications already use.
+accesskit_unix = "0.22.1"
 # The menu model only: the bar is drawn in the window (src/menu_overlay.rs), so no GTK and no libxdo.
 muda = { version = "0.20", default-features = false }
 # Desktop notifications over the session bus (src/platform/linux/notify.rs): one shared connection.
@@ -101,6 +107,8 @@ termurion-web-ipc = { path = "crates/web-ipc" }
 # The user's locale on macOS (CFLocaleCopyCurrent); already in the tree through winit.
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "0.8.7"
+# VoiceOver reads the panes through it (src/platform/macos/a11y.rs); its objc2 0.5 is winit's.
+accesskit_macos = "0.26.3"
 # The menu bar, pop-ups and the view's key path (src/platform/macos). objc2 0.6 is muda's; winit's own
 # 0.5 stays inside winit, and nothing here may add a third.
 objc2 = "0.6"

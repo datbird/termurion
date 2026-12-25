@@ -1061,7 +1061,7 @@ mod tests {
     }
 
     fn win_snap(panes: Vec<PaneSnapshot>) -> WindowSnapshot {
-        WindowSnapshot { title: "Termurion".into(), rect: (100, 200, 600, 600), panes }
+        WindowSnapshot { title: "Termurion".into(), rect: (100, 200, 600, 600), panes, ..Default::default() }
     }
 
     type Sent = Arc<Mutex<Vec<Request>>>;
