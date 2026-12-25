@@ -6,11 +6,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
-use accesskit_unix::Adapter;
+use accesskit_unix::Adapter as AtSpi;
 
 use super::super::Unsupported;
-use super::super::a11y::{Request, WindowSnapshot, mark_reading, readers};
-use crate::a11y_text::Speech;
+use super::super::a11y::{Request, WindowSnapshot, deliver, mark_reading, readers};
+use crate::a11y_text::{Speech, route};
 
 pub fn available() -> Result<(), Unsupported> {
     Ok(())
@@ -43,15 +43,25 @@ impl DeactivationHandler for Deactivation {
     }
 }
 
-/// Clients read; nothing they ask changes Termurion yet.
-struct Actions;
+/// The last published snapshot, read by the action handler on the adapter's thread (never under
+/// the host's own lock, which is held while the adapter is updated).
+type Shown = Arc<Mutex<Arc<WindowSnapshot>>>;
+
+/// A client's action goes to the window thread as the request the Windows provider sends.
+struct Actions {
+    shown: Shown,
+    send: Sink,
+}
 
 impl ActionHandler for Actions {
-    fn do_action(&mut self, _request: ActionRequest) {}
+    fn do_action(&mut self, request: ActionRequest) {
+        let snap = self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        deliver(&*self.send, route(&snap, &request));
+    }
 }
 
 struct Inner {
-    adapter: Adapter,
+    adapter: AtSpi,
     speech: Speech,
     focused: Option<bool>,
     rect: Option<(i32, i32, i32, i32)>,
@@ -61,14 +71,17 @@ struct Inner {
 pub struct Host {
     inner: Mutex<Inner>,
     active: Arc<AtomicBool>,
+    shown: Shown,
 }
 
 impl Host {
     pub fn install(_view: isize, send: Box<dyn Fn(Request) + Send + Sync>) -> Result<Host, String> {
         let send: Sink = Arc::from(send);
         let active = Arc::new(AtomicBool::new(false));
-        let adapter = Adapter::new(Activation { send, active: active.clone() }, Actions, Deactivation { active: active.clone() });
-        Ok(Host { inner: Mutex::new(Inner { adapter, speech: Speech::default(), focused: None, rect: None }), active })
+        let shown = Shown::default();
+        let actions = Actions { shown: shown.clone(), send: send.clone() };
+        let adapter = AtSpi::new(Activation { send, active: active.clone() }, actions, Deactivation { active: active.clone() });
+        Ok(Host { inner: Mutex::new(Inner { adapter, speech: Speech::default(), focused: None, rect: None }), active, shown })
     }
 
     fn with(&self, f: impl FnOnce(&mut Inner)) {
@@ -80,6 +93,7 @@ impl Host {
         self.with(|i| {
             i.speech.set_reading(reading);
             i.speech.publish(snap);
+            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = i.speech.snapshot();
             let focused = i.speech.focused();
             if i.focused != Some(focused) {
                 i.focused = Some(focused);
@@ -133,5 +147,20 @@ mod tests {
     #[test]
     fn linux_a11y_is_available() {
         assert!(available().is_ok());
+    }
+
+    /// Every action AT-SPI can send reaches the window thread as a request, or as the Unsupported
+    /// text, never nowhere.
+    #[test]
+    fn linux_actions_are_routed() {
+        let got: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let g = got.clone();
+        let shown = Shown::default();
+        *shown.lock().unwrap() = Arc::new(crate::a11y_text::sample_window());
+        let mut a = Actions { shown, send: Arc::new(move |r| g.lock().unwrap().push(r)) };
+        for r in crate::a11y_text::sample_requests() {
+            a.do_action(r);
+        }
+        assert_eq!(*got.lock().unwrap(), crate::a11y_text::sample_routes());
     }
 }

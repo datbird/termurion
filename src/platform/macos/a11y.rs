@@ -10,18 +10,18 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
-use accesskit_macos::Adapter;
+use accesskit_macos::Adapter as AxTree;
 use objc2::encode::Encode;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_foundation::{NSPoint, NSRect};
 
 use super::super::Unsupported;
-use super::super::a11y::{Request, WindowSnapshot, mark_reading, readers};
-use crate::a11y_text::Speech;
+use super::super::a11y::{Request, WindowSnapshot, deliver, mark_reading, readers};
+use crate::a11y_text::{Speech, route};
 
 pub fn available() -> Result<(), Unsupported> {
     Ok(())
@@ -42,15 +42,25 @@ impl ActivationHandler for Activation {
     }
 }
 
-/// Clients read; nothing they ask changes Termurion yet.
-struct Actions;
+/// The last published snapshot, for the action handler (AppKit calls it on the main thread, never
+/// while a publish holds the window's state).
+type Shown = Arc<Mutex<Arc<WindowSnapshot>>>;
+
+/// A client's action goes to the window thread as the request the Windows provider sends.
+struct Actions {
+    shown: Shown,
+    send: Arc<dyn Fn(Request) + Send + Sync>,
+}
 
 impl ActionHandler for Actions {
-    fn do_action(&mut self, _request: ActionRequest) {}
+    fn do_action(&mut self, request: ActionRequest) {
+        let snap = self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        deliver(&*self.send, route(&snap, &request));
+    }
 }
 
 struct State {
-    adapter: Adapter,
+    adapter: AxTree,
     activation: Activation,
     speech: Speech,
     focused: Option<bool>,
@@ -66,8 +76,22 @@ fn state_of(view: isize) -> Option<Rc<RefCell<State>>> {
 
 /// The view class given the methods, and its superclass (what a view with no host asks).
 static PATCHED: OnceLock<(usize, usize)> = OnceLock::new();
-/// The window class given the focus forwarder, and its superclass.
-static WINDOW_PATCHED: OnceLock<(usize, usize)> = OnceLock::new();
+/// Every window class given the focus forwarder, with its superclass (terminal windows and the
+/// hotkey window's panel may differ).
+static WINDOW_CLASSES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// The superclass to ask for a window of `class` or a subclass of one that was given the forwarder.
+fn window_sup(mut class: Option<&AnyClass>) -> Option<&'static AnyClass> {
+    let list = WINDOW_CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(c) = class {
+        if let Some((_, s)) = list.iter().find(|(k, _)| *k == c as *const AnyClass as usize) {
+            // SAFETY: a class pointer stored at patch time; classes live as long as the process.
+            return Some(unsafe { &*(*s as *const AnyClass) });
+        }
+        class = c.superclass();
+    }
+    None
+}
 
 fn sup(p: &OnceLock<(usize, usize)>) -> Option<&'static AnyClass> {
     // SAFETY: a class pointer stored at patch time; classes live as long as the process.
@@ -128,14 +152,18 @@ fn on_subview(this: &AnyObject, point: NSPoint) -> bool {
             let frame: NSRect = msg_send![&*v, frame];
             let in_window: NSRect = msg_send![this, convertRect: frame, toView: std::ptr::null::<AnyObject>()];
             let on_screen: NSRect = msg_send![&*window, convertRectToScreen: in_window];
-            point.x >= on_screen.origin.x && point.x < on_screen.origin.x + on_screen.size.width && point.y >= on_screen.origin.y && point.y < on_screen.origin.y + on_screen.size.height
+            let (o, z) = (on_screen.origin, on_screen.size);
+            (o.x..o.x + z.width).contains(&point.x) && (o.y..o.y + z.height).contains(&point.y)
         })
     }
 }
 
 extern "C-unwind" fn hit_test(this: &AnyObject, _sel: Sel, point: NSPoint) -> *mut AnyObject {
     let Some(s) = sup(&PATCHED) else { return std::ptr::null_mut() };
-    if !on_subview(this, point)
+    // SAFETY: NSView's window getter. Without a window the adapter cannot place the point.
+    let window: *mut AnyObject = unsafe { msg_send![this, window] };
+    if !window.is_null()
+        && !on_subview(this, point)
         && let Some(st) = state_of(key(this))
         && let Ok(mut g) = st.try_borrow_mut()
     {
@@ -152,7 +180,7 @@ extern "C-unwind" fn hit_test(this: &AnyObject, _sel: Sel, point: NSPoint) -> *m
 /// The window forwards its focused element to the view while the terminal has the keyboard (a web
 /// view that has it answers as AppKit would).
 extern "C-unwind" fn window_focused(this: &AnyObject, _sel: Sel) -> *mut AnyObject {
-    let Some(s) = sup(&WINDOW_PATCHED) else { return std::ptr::null_mut() };
+    let Some(s) = window_sup(Some(this.class())) else { return std::ptr::null_mut() };
     // SAFETY: NSWindow getters on the main thread.
     unsafe {
         let content: *mut AnyObject = msg_send![this, contentView];
@@ -176,16 +204,20 @@ fn patch(slot: &OnceLock<(usize, usize)>, class: &AnyClass, methods: &[(Sel, Imp
         return Err(format!("the window view is a {}, not the view screen reader support was set up for", class.name().to_string_lossy()));
     }
     if fresh {
-        for (sel, imp, types) in methods {
-            let Ok(types) = CString::new(types.as_str()) else { continue };
-            // SAFETY: each function matches its type string; the class lives forever.
-            let added = unsafe { objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, *sel, *imp, types.as_ptr()) };
-            if !added.as_bool() {
-                crate::dlog!("access: the {} class already answers {}", crate::dlog::name(&class.name().to_string_lossy()), crate::dlog::name(&sel.name().to_string_lossy()));
-            }
-        }
+        add_methods(class, methods);
     }
     Ok(())
+}
+
+fn add_methods(class: &AnyClass, methods: &[(Sel, Imp, String)]) {
+    for (sel, imp, types) in methods {
+        let Ok(types) = CString::new(types.as_str()) else { continue };
+        // SAFETY: each function matches its type string; the class lives forever.
+        let added = unsafe { objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, *sel, *imp, types.as_ptr()) };
+        if !added.as_bool() {
+            crate::dlog!("access: the {} class already answers {}", crate::dlog::name(&class.name().to_string_lossy()), crate::dlog::name(&sel.name().to_string_lossy()));
+        }
+    }
 }
 
 fn patch_classes(view: &AnyObject) -> Result<(), String> {
@@ -198,14 +230,19 @@ fn patch_classes(view: &AnyObject) -> Result<(), String> {
     let w: extern "C-unwind" fn(&AnyObject, Sel) -> *mut AnyObject = window_focused;
     // SAFETY: same-size function pointers.
     let (c, f, h, w): (Imp, Imp, Imp, Imp) = unsafe { (std::mem::transmute(c), std::mem::transmute(f), std::mem::transmute(h), std::mem::transmute(w)) };
-    patch(&PATCHED, view.class(), &[(sel!(accessibilityChildren), c, id_sel.clone()), (sel!(accessibilityFocusedUIElement), f, id_sel.clone()), (sel!(accessibilityHitTest:), h, point)])?;
+    let view_methods = [(sel!(accessibilityChildren), c, id_sel.clone()), (sel!(accessibilityFocusedUIElement), f, id_sel.clone()), (sel!(accessibilityHitTest:), h, point)];
+    patch(&PATCHED, view.class(), &view_methods)?;
     // SAFETY: NSView's window getter.
     let window: *mut AnyObject = unsafe { msg_send![view, window] };
     if !window.is_null() {
         // SAFETY: a live window.
         let class = unsafe { &*window }.class();
-        if patch(&WINDOW_PATCHED, class, &[(sel!(accessibilityFocusedUIElement), w, id_sel)]).is_err() {
-            crate::dlog!("access: the window {} is not the class the focus forwarder was set up for", crate::dlog::name(&class.name().to_string_lossy()));
+        let key = class as *const AnyClass as usize;
+        let mut list = WINDOW_CLASSES.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.iter().any(|(k, _)| *k == key) {
+            list.push((key, class.superclass().map_or(0, |s| s as *const AnyClass as usize)));
+            drop(list);
+            add_methods(class, &[(sel!(accessibilityFocusedUIElement), w, id_sel)]);
         }
     }
     Ok(())
@@ -215,6 +252,7 @@ fn patch_classes(view: &AnyObject) -> Result<(), String> {
 pub struct Host {
     view: isize,
     active: Arc<AtomicBool>,
+    shown: Shown,
 }
 
 impl Host {
@@ -229,11 +267,14 @@ impl Host {
         // SAFETY: `view` is the live NSView of a window the app holds.
         patch_classes(unsafe { &*(view as *const AnyObject) })?;
         let active = Arc::new(AtomicBool::new(false));
+        let send: Arc<dyn Fn(Request) + Send + Sync> = Arc::from(send);
+        let shown = Shown::default();
+        let actions = Actions { shown: shown.clone(), send: send.clone() };
         // SAFETY: as above; the adapter keeps only a weak reference to the view.
-        let adapter = unsafe { Adapter::new(view as *mut c_void, false, Actions) };
-        let state = State { adapter, activation: Activation { send: Arc::from(send), active: active.clone() }, speech: Speech::default(), focused: None };
+        let adapter = unsafe { AxTree::new(view as *mut c_void, false, actions) };
+        let state = State { adapter, activation: Activation { send, active: active.clone() }, speech: Speech::default(), focused: None };
         HOSTS.with(|h| h.borrow_mut().insert(view, Rc::new(RefCell::new(state))));
-        Ok(Host { view, active })
+        Ok(Host { view, active, shown })
     }
 
     /// Runs `f` on this window's state and raises the events it queued once the state is free
@@ -254,6 +295,7 @@ impl Host {
         self.with(|s| {
             s.speech.set_reading(reading);
             s.speech.publish(snap);
+            *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = s.speech.snapshot();
             let mut out = Vec::new();
             let focused = s.speech.focused();
             if s.focused != Some(focused) {
@@ -307,5 +349,20 @@ mod tests {
     fn macos_a11y_is_available_and_needs_a_view() {
         assert!(available().is_ok());
         assert!(Host::install(0, Box::new(|_| {})).is_err());
+    }
+
+    /// Every action VoiceOver can send reaches the window thread as a request, or as the
+    /// Unsupported text, never nowhere.
+    #[test]
+    fn macos_actions_are_routed() {
+        let got: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let g = got.clone();
+        let shown = Shown::default();
+        *shown.lock().unwrap() = Arc::new(crate::a11y_text::sample_window());
+        let mut a = Actions { shown, send: Arc::new(move |r| g.lock().unwrap().push(r)) };
+        for r in crate::a11y_text::sample_requests() {
+            a.do_action(r);
+        }
+        assert_eq!(*got.lock().unwrap(), crate::a11y_text::sample_routes());
     }
 }

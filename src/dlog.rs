@@ -320,7 +320,7 @@ pub fn scrub(text: &str) -> String {
 
 /// Every file holding `dlog!` calls and how many: a new call site is a review of what it passes.
 pub const CALL_SITES: &[(&str, usize)] = &[
-    ("app/access_app.rs", 1),
+    ("app/access_app.rs", 2),
     ("app/adblock_app.rs", 5),
     ("app/api_ui.rs", 2),
     ("app/bell_ui.rs", 2),
@@ -389,6 +389,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/linux/tray.rs", 5),
     // What the OS has not (fixed words).
     ("platform/mac_input.rs", 1),
+    // A class and selector name the screen reader hooks found already answered (fixed names).
+    ("platform/macos/a11y.rs", 1),
     ("platform/macos/blur.rs", 1),
     ("platform/macos/browser/adblock.rs", 1),
     ("platform/macos/browser/store.rs", 2),

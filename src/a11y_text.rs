@@ -8,11 +8,12 @@
 //! as "Pane is locked" (`SessionTitleView.m:89-91`), and the tab bar's tabs.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use accesskit::{Live, Node, NodeId, Rect, Role, TextPosition, TextSelection, Tree, TreeId, TreeUpdate};
+use accesskit::{Action, ActionData, ActionRequest, Live, Node, NodeId, Rect, Role, ScrollUnit, TextPosition, TextSelection, Tree, TreeId, TreeUpdate};
 
 use crate::access::{self, Event};
-use crate::platform::a11y::{PaneSnapshot, WindowSnapshot};
+use crate::platform::a11y::{PaneSnapshot, Request, WindowSnapshot};
 
 /// A pane's text area label (`iTermTextViewAccessibilityHelper.m:338`).
 pub const TEXT_LABEL: &str = "shell";
@@ -114,6 +115,13 @@ fn pane_node(pane: u64, part: u64) -> NodeId {
     NodeId(((pane & 0xf_ffff_ffff) + 1) << 24 | (part & 0xff_ffff))
 }
 
+/// The pane (its id as `pane_node` keeps it) and part a node stands for; None for the window's
+/// own nodes and what is spoken.
+fn pane_part(id: NodeId) -> Option<(u64, u64)> {
+    let hi = id.0 >> 24;
+    (id.0 >> 61 == 0 && hi != 0).then(|| (hi - 1, id.0 & 0xff_ffff))
+}
+
 /// The text area node of `pane` (the tree's focus when the pane has it).
 pub fn text_node(pane: u64) -> NodeId {
     pane_node(pane, 0)
@@ -132,11 +140,26 @@ fn runs_of(line: &str) -> Vec<(usize, String)> {
     chars.chunks(RUN).enumerate().map(|(i, c)| (i * RUN, c.iter().collect())).collect()
 }
 
-fn text_run(value: &str, first_in_row: bool) -> Node {
+/// Every text run of a pane in tree order: (visible row, first character, text). Its index is the
+/// run's part, less 3; the tree and the routing of a client's positions both read it.
+fn run_layout(t: &PaneText) -> Vec<(usize, usize, String)> {
+    let empty = [String::new()];
+    let lines: &[String] = if t.lines.is_empty() { &empty } else { &t.lines };
+    lines.iter().enumerate().flat_map(|(r, line)| runs_of(line).into_iter().map(move |(start, text)| (r, start, text))).collect()
+}
+
+/// A run's node. `before` is the character before the run in its row (None at the row's start,
+/// where a word starts by itself): a word starts at a non-space after a space.
+fn text_run(value: &str, before: Option<char>) -> Node {
     let mut n = Node::new(Role::TextRun);
     let lengths: Vec<u8> = value.chars().map(|c| c.len_utf8() as u8).collect();
     let chars: Vec<char> = value.chars().collect();
-    let words: Vec<u8> = (0..chars.len()).filter(|&i| !chars[i].is_whitespace() && if i == 0 { !first_in_row } else { chars[i - 1].is_whitespace() }).map(|i| i as u8).collect();
+    let starts_word = |i: usize| {
+        let prev = if i == 0 { before } else { Some(chars[i - 1]) };
+        !chars[i].is_whitespace() && prev.is_some_and(char::is_whitespace)
+    };
+    let words: Vec<u8> = (0..chars.len()).filter(|&i| starts_word(i)).map(|i| i as u8).collect();
+    n.add_action(Action::ScrollIntoView);
     n.set_value(value);
     n.set_character_lengths(lengths);
     n.set_word_starts(words);
@@ -169,29 +192,36 @@ fn pane_nodes(p: &PaneSnapshot, win: (i32, i32), nodes: &mut Vec<(NodeId, Node)>
     let mut area = Node::new(Role::Terminal);
     area.set_label(TEXT_LABEL);
     area.set_bounds(rect(p.rect, win));
-    let lines = if t.lines.is_empty() { vec![String::new()] } else { t.lines.clone() };
+    // A terminal's text is not set through accessibility; it can be selected and scrolled.
+    area.set_read_only();
+    area.add_action(Action::SetTextSelection);
+    area.add_action(Action::ScrollIntoView);
+    area.add_action(Action::ScrollUp);
+    area.add_action(Action::ScrollDown);
+    let layout = run_layout(&t);
+    let rows = t.lines.len().max(1);
     let mut kids = Vec::new();
     let mut caret = None;
     let (cw, ch) = (f64::from(p.cell.0), f64::from(p.cell.1));
     let (ox, oy) = (f64::from(p.origin.0 - win.0), f64::from(p.origin.1 - win.1));
-    for (r, line) in lines.iter().enumerate() {
-        let runs = runs_of(line);
-        let last_row = r + 1 == lines.len();
-        for (k, (start, text)) in runs.iter().enumerate() {
-            let id = pane_node(p.id, 3 + kids.len() as u64);
-            let last_run = k + 1 == runs.len();
-            let value = if last_run && !last_row { format!("{text}\n") } else { text.clone() };
-            let mut run = text_run(&value, k == 0);
-            let y = oy + r as f64 * ch;
-            run.set_bounds(Rect::new(ox + *start as f64 * cw, y, ox + (start + text.chars().count()) as f64 * cw, y + ch));
-            // The caret: a run holds it from its first character to its end; past a row's text it is
-            // on the newline, which is the row's last run's last character.
-            if r == t.cursor.0 && caret.is_none() && (t.cursor.1 < start + text.chars().count() || last_run) {
-                caret = Some(TextPosition { node: id, character_index: t.cursor.1.saturating_sub(*start).min(value.chars().count()) });
-            }
-            nodes.push((id, run));
-            kids.push(id);
+    for (i, (r, start, text)) in layout.iter().enumerate() {
+        let id = pane_node(p.id, 3 + i as u64);
+        let count = text.chars().count();
+        let last_run = layout.get(i + 1).is_none_or(|n| n.0 != *r);
+        let value = if last_run && r + 1 < rows { format!("{text}\n") } else { text.clone() };
+        let before = (*start > 0).then(|| layout[i - 1].2.chars().last()).flatten();
+        let mut run = text_run(&value, before);
+        let y = oy + *r as f64 * ch;
+        let x = ox + *start as f64 * cw;
+        run.set_bounds(Rect::new(x, y, x + count as f64 * cw, y + ch));
+        // The caret: a run holds it from its first character to its end; past a row's text it is
+        // on the newline, which is the row's last run's last character.
+        if *r == t.cursor.0 && caret.is_none() && (t.cursor.1 < start + count || last_run) {
+            let at = t.cursor.1.saturating_sub(*start).min(value.chars().count());
+            caret = Some(TextPosition { node: id, character_index: at });
         }
+        nodes.push((id, run));
+        kids.push(id);
     }
     area.set_children(kids);
     if let Some(c) = caret {
@@ -248,12 +278,77 @@ pub fn tree(w: &WindowSnapshot, said: Option<(u64, &str)>) -> TreeUpdate {
     TreeUpdate { nodes, tree: Some(Tree::new(ROOT)), tree_id: TreeId::ROOT, focus }
 }
 
+/// Changing a pane's text from a screen reader (VoiceOver's set value, AT-SPI's editable text).
+pub const EDIT_FEATURE: &str = "Changing a pane's text from a screen reader";
+/// Scrolling a pane to a point or an offset a screen reader names.
+pub const POINT_SCROLL_FEATURE: &str = "Scrolling a pane to a point from a screen reader";
+
+fn shown_pane(w: &WindowSnapshot, pane: u64) -> Option<&PaneSnapshot> {
+    w.panes.iter().find(|p| p.label.is_none() && p.id & 0xf_ffff_ffff == pane)
+}
+
+/// The text offset of character `col` of visible row `r` (past the row's text, its end).
+fn offset_at(p: &PaneSnapshot, r: usize, col: usize) -> usize {
+    let (start, end) = access::line_range(&p.text, p.first_visible_row.saturating_add(r));
+    let mut o = start;
+    for ch in char::decode_utf16(p.text.text[start..end].iter().copied()).take(col) {
+        let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if ch == '\n' {
+            break;
+        }
+        o += ch.len_utf16();
+    }
+    o
+}
+
+/// A client's text position as (pane, text offset): a run node and a character in it.
+fn position(w: &WindowSnapshot, pos: &TextPosition) -> Option<(u64, usize)> {
+    let (pane, part) = pane_part(pos.node)?;
+    let p = shown_pane(w, pane)?;
+    let layout = run_layout(&pane_text(p));
+    let (r, start, _) = layout.get(usize::try_from(part.checked_sub(3)?).ok()?)?;
+    Some((p.id, offset_at(p, *r, start.saturating_add(pos.character_index))))
+}
+
+/// What a screen reader's action asks of Termurion, as the request the Windows provider sends for
+/// the same thing (Select, Scroll Into View), a scroll by lines, or the Unsupported text for what
+/// a terminal cannot do. None for actions that need nothing (focus is the window's own).
+pub fn route(w: &WindowSnapshot, req: &ActionRequest) -> Option<Request> {
+    let target = pane_part(req.target_node).and_then(|(pane, part)| shown_pane(w, pane).map(|p| (p, part)));
+    match req.action {
+        Action::SetTextSelection => {
+            let Some(ActionData::SetTextSelection(sel)) = &req.data else { return None };
+            let ((pa, a), (pf, f)) = (position(w, &sel.anchor)?, position(w, &sel.focus)?);
+            // One pane's text holds both ends; a selection across panes cannot be made.
+            (pa == pf).then(|| Request::Select { pane: pa, start: a.min(f), end: a.max(f) })
+        }
+        Action::ScrollIntoView => {
+            let (p, part) = target?;
+            let offset = if part >= 3 { position(w, &TextPosition { node: req.target_node, character_index: 0 })?.1 } else { p.cursor };
+            Some(Request::ScrollIntoView { pane: p.id, offset })
+        }
+        Action::ScrollUp | Action::ScrollDown => {
+            let (p, _) = target?;
+            let n = match req.data {
+                Some(ActionData::ScrollUnit(ScrollUnit::Page)) => p.visible_rows.max(1),
+                _ => 1,
+            };
+            let n = i32::try_from(n).unwrap_or(i32::MAX);
+            // Positive scrolls back into history, as the mouse wheel up does.
+            Some(Request::ScrollBy { pane: p.id, lines: if req.action == Action::ScrollUp { n } else { -n } })
+        }
+        Action::SetValue | Action::ReplaceSelectedText => Some(Request::Unsupported(EDIT_FEATURE)),
+        Action::ScrollToPoint | Action::SetScrollOffset => Some(Request::Unsupported(POINT_SCROLL_FEATURE)),
+        _ => None,
+    }
+}
+
 /// A window's screen reader state between publishes: the last snapshot, what each pane's cursor and
 /// lock were, and the last thing spoken (in the next tree only, so a reader that comes later or a
 /// later update never speaks it again). Nothing is spoken while no reader reads the window.
 #[derive(Default)]
 pub struct Speech {
-    snap: WindowSnapshot,
+    snap: Arc<WindowSnapshot>,
     cursor: HashMap<u64, CursorLine>,
     locked: HashMap<u64, bool>,
     said: Option<(u64, String)>,
@@ -282,6 +377,11 @@ impl Speech {
         if text.is_empty() || !self.reading {
             return false;
         }
+        // Two things to say before the next tree (two panes locked at once) are said together.
+        let text = match self.said.take() {
+            Some((_, before)) if self.pending => format!("{before}\n{text}"),
+            _ => text,
+        };
         self.seq += 1;
         self.said = Some((self.seq, text));
         self.pending = true;
@@ -299,7 +399,12 @@ impl Speech {
         let shown = |id: &u64| snap.panes.iter().any(|p| p.id == *id);
         self.locked.retain(|id, _| shown(id));
         self.cursor.retain(|id, _| shown(id));
-        self.snap = snap;
+        self.snap = Arc::new(snap);
+    }
+
+    /// The last published snapshot (what a client's action refers to).
+    pub fn snapshot(&self) -> Arc<WindowSnapshot> {
+        self.snap.clone()
     }
 
     /// An event the pane's tracker raised: output and deletions are spoken, and when the focused
@@ -343,13 +448,57 @@ impl Speech {
     }
 }
 
+/// A window with one pane (id 1) whose visible rows are "$ ls 😀x", "a b" and "$", for the
+/// hosts' routing tests.
+#[cfg(test)]
+pub(crate) fn sample_window() -> WindowSnapshot {
+    tests::window(vec![tests::snap(1, &["old", "$ ls \u{1F600}x", "a b", "$ "], 3, (3, 2))])
+}
+
+#[cfg(test)]
+fn request(action: Action, node: NodeId, data: Option<ActionData>) -> ActionRequest {
+    ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data }
+}
+
+/// Every kind of action a screen reader can send to `sample_window`, and (below) what each becomes.
+#[cfg(test)]
+pub(crate) fn sample_requests() -> Vec<ActionRequest> {
+    let at = |part: u64, i: usize| TextPosition { node: pane_node(1, part), character_index: i };
+    let sel = |a, f| Some(ActionData::SetTextSelection(TextSelection { anchor: a, focus: f }));
+    vec![
+        request(Action::SetTextSelection, text_node(1), sel(at(3, 7), at(3, 5))),
+        request(Action::ScrollIntoView, pane_node(1, 4), None),
+        request(Action::ScrollIntoView, text_node(1), None),
+        request(Action::ScrollUp, text_node(1), None),
+        request(Action::ScrollDown, text_node(1), Some(ActionData::ScrollUnit(ScrollUnit::Page))),
+        request(Action::SetValue, text_node(1), Some(ActionData::Value("x".into()))),
+        request(Action::SetScrollOffset, text_node(1), None),
+        request(Action::Focus, text_node(1), None),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn sample_routes() -> Vec<Request> {
+    vec![
+        // Characters 5 to 7 of "$ ls 😀x": the emoji is two UTF-16 units, row 1 starts at 4.
+        Request::Select { pane: 1, start: 9, end: 12 },
+        Request::ScrollIntoView { pane: 1, offset: 13 },
+        // The text area itself: its cursor, past the last row's text.
+        Request::ScrollIntoView { pane: 1, offset: 18 },
+        Request::ScrollBy { pane: 1, lines: 1 },
+        Request::ScrollBy { pane: 1, lines: -3 },
+        Request::Unsupported(EDIT_FEATURE),
+        Request::Unsupported(POINT_SCROLL_FEATURE),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A pane over `rows` (each char a cell), the last `visible` of them on screen, the cursor at
     /// (row, column) of the text.
-    fn snap(id: u64, rows: &[&str], visible: usize, cursor: (usize, usize)) -> PaneSnapshot {
+    pub(super) fn snap(id: u64, rows: &[&str], visible: usize, cursor: (usize, usize)) -> PaneSnapshot {
         // "~" is the spacer cell after a wide character.
         let r = access::Rows { rows: rows.iter().map(|s| (s.chars().map(|c| if c == '~' { String::new() } else { c.to_string() }).collect(), false)).collect(), cursor, first_line: 100 };
         let text = access::build(&r);
@@ -358,7 +507,7 @@ mod tests {
         PaneSnapshot { id, text, cursor: at, rect: (10, 20, 410, 220), cell: (8.0, 16.0), origin: (12, 24), first_visible_row: n.saturating_sub(visible), visible_rows: visible.min(n), focused: true, first_line: 100, title: "bash".into(), ..Default::default() }
     }
 
-    fn window(panes: Vec<PaneSnapshot>) -> WindowSnapshot {
+    pub(super) fn window(panes: Vec<PaneSnapshot>) -> WindowSnapshot {
         WindowSnapshot { title: "Termurion".into(), rect: (10, 20, 410, 220), panes, tabs: vec!["one".into(), "two".into()], active_tab: 1 }
     }
 
@@ -516,5 +665,62 @@ mod tests {
         let u = tree(&window(vec![b]), None);
         let g = u.nodes.iter().find(|(i, _)| *i == text_node(5)).unwrap().1.clone();
         assert_eq!((g.role(), g.label(), g.children().len()), (Role::Group, Some("Browser: T"), 0));
+    }
+
+    #[test]
+    fn screen_reader_actions_reach_the_pane() {
+        let w = sample_window();
+        let routed: Vec<Request> = sample_requests().iter().filter_map(|r| route(&w, r)).collect();
+        assert_eq!(routed, sample_routes(), "every action but focus becomes a request");
+        // The text is UTF-16 as the Windows provider's: the offsets are those Select already takes.
+        assert_eq!(String::from_utf16_lossy(&w.panes[0].text.text[9..12]), "\u{1F600}x");
+        // A selection whose ends are in two panes, a position on a title, or a pane that is gone
+        // asks for nothing.
+        let mut two = sample_window();
+        two.panes.push(snap(2, &["b"], 1, (0, 0)));
+        let across = Some(ActionData::SetTextSelection(TextSelection {
+            anchor: TextPosition { node: pane_node(1, 3), character_index: 0 },
+            focus: TextPosition { node: pane_node(2, 3), character_index: 0 },
+        }));
+        assert_eq!(route(&two, &request(Action::SetTextSelection, text_node(1), across)), None);
+        let title = Some(ActionData::SetTextSelection(TextSelection { anchor: TextPosition { node: pane_node(1, 1), character_index: 0 }, focus: TextPosition { node: pane_node(1, 1), character_index: 0 } }));
+        assert_eq!(route(&w, &request(Action::SetTextSelection, text_node(1), title)), None);
+        assert_eq!(route(&w, &request(Action::ScrollUp, text_node(9), None)), None);
+        // The tree offers what is routed, and says the text is not set through it.
+        let u = tree(&w, None);
+        let area = u.nodes.iter().find(|(i, _)| *i == text_node(1)).unwrap().1.clone();
+        assert!(area.is_read_only());
+        for a in [Action::SetTextSelection, Action::ScrollIntoView, Action::ScrollUp, Action::ScrollDown] {
+            assert!(area.supports_action(a), "{a:?}");
+        }
+        assert!(!area.supports_action(Action::SetValue));
+    }
+
+    /// A run that starts inside a word starts no word; one that starts after a space does.
+    #[test]
+    fn long_rows_keep_their_words() {
+        let first = |line: &str| {
+            let u = tree(&window(vec![snap(1, &[line], 1, (0, 0))]), None);
+            let area = u.nodes.iter().find(|(i, _)| *i == text_node(1)).unwrap().1.clone();
+            let second = area.children()[1];
+            u.nodes.iter().find(|(i, _)| *i == second).unwrap().1.word_starts().to_vec()
+        };
+        assert_eq!(first(&"x".repeat(300)), Vec::<u8>::new());
+        assert_eq!(first(&format!("{} bcd", "a".repeat(RUN - 1))), vec![0]);
+    }
+
+    /// Two panes locked in one publish are both spoken.
+    #[test]
+    fn two_locks_at_once_are_both_spoken() {
+        let mut s = Speech::default();
+        s.set_reading(true);
+        let (mut a, mut b) = (snap(1, &["$ "], 1, (0, 2)), snap(2, &["$ "], 1, (0, 2)));
+        s.publish(window(vec![a.clone(), b.clone()]));
+        a.locked = true;
+        b.locked = true;
+        s.publish(window(vec![a, b]));
+        assert_eq!(s.said().map(|(_, t)| t), Some("Pane is locked\nPane is locked"));
+        s.tree();
+        assert!(s.say("next") && s.said().map(|(_, t)| t) == Some("next"), "a new tree starts a new text");
     }
 }

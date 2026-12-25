@@ -2,6 +2,7 @@
 //! (VoiceOver) and Linux (Orca, through AT-SPI) are handed an AccessKit tree built by `a11y_text`.
 //! The plain data a host is fed is here, so the app builds it on every OS.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -75,6 +76,29 @@ pub enum Request {
     /// A client asked the window for its root provider: the window thread publishes a snapshot
     /// now (nothing else would wake it, and nothing is built until a client is there).
     Attach,
+    /// Scroll the pane by lines (positive: back into history), as VoiceOver's and Orca's scroll
+    /// actions ask (AccessKit's adapters; UI Automation scrolls through ScrollIntoView only).
+    ScrollBy { pane: u64, lines: i32 },
+    /// A screen reader asked for something a pane cannot do on this OS (the feature's name, as
+    /// `Unsupported` takes it); posted once per feature.
+    Unsupported(&'static str),
+}
+
+/// Features reported through `Request::Unsupported` so far.
+static REPORTED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Hands a routed screen reader action to the window thread; an Unsupported feature only the first
+/// time, so a reader that repeats the action does not raise a banner on every key.
+pub fn deliver(send: &dyn Fn(Request), r: Option<Request>) {
+    let Some(r) = r else { return };
+    if let Request::Unsupported(f) = r {
+        let mut seen = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&f) {
+            return;
+        }
+        seen.push(f);
+    }
+    send(r);
 }
 
 /// Windows a screen reader reads now (AccessKit adapters, macOS and Linux).
@@ -105,6 +129,18 @@ pub fn available() -> Result<(), Unsupported> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsupported_action_is_reported_once() {
+        let got = Mutex::new(Vec::new());
+        let send = |r: Request| got.lock().unwrap().push(r);
+        deliver(&send, None);
+        deliver(&send, Some(Request::Unsupported("A test feature")));
+        deliver(&send, Some(Request::Unsupported("A test feature")));
+        deliver(&send, Some(Request::ScrollBy { pane: 1, lines: 2 }));
+        deliver(&send, Some(Request::ScrollBy { pane: 1, lines: 2 }));
+        assert_eq!(*got.lock().unwrap(), vec![Request::Unsupported("A test feature"), Request::ScrollBy { pane: 1, lines: 2 }, Request::ScrollBy { pane: 1, lines: 2 }]);
+    }
 
     #[test]
     fn readers_are_counted_once_each_way() {

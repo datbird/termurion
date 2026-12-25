@@ -339,6 +339,8 @@ impl App {
             st.signal = Some(sig.clone());
             return Vec::new();
         }
+        // Read before the screen's guard: a title can read the screen itself.
+        let (title, locked) = (self.session_title(id), self.pane_locked(id));
         let p = &self.panes[&id];
         let screen = access_screen(p);
         let grid = screen.term().grid();
@@ -395,8 +397,8 @@ impl App {
             secure,
             label: None,
             first_line: used.first_line,
-            title: self.session_title(id),
-            locked: self.pane_locked(id),
+            title,
+            locked,
         });
         st.signal = Some(sig.clone());
         events
@@ -460,6 +462,16 @@ impl App {
                 let line = (st.first_abs + row as i64 - base).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 super::find_ui::show_line(p, line);
                 self.redraw();
+            }
+            Request::ScrollBy { pane, lines } => {
+                let Some(p) = self.panes.get_mut(&pane).filter(|p| !p.text_is_secure() && !view_shown(p)) else { return };
+                p.scroll(alacritty_terminal::grid::Scroll::Delta(lines));
+                self.redraw();
+            }
+            Request::Unsupported(feature) => {
+                let u = crate::platform::Unsupported { feature, plural: false };
+                crate::dlog!("access: {} is not available on {} yet", feature, crate::platform::OS_NAME);
+                self.banners.set("access", u.to_string());
             }
         }
     }
