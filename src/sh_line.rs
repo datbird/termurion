@@ -3,8 +3,9 @@
 //! lands in, so it reaches the program as written (iTerm2 escapes values the same way).
 //!
 //! The scanner fails closed: it quotes only where it follows the template with certainty.
-//! Anything else (`${x:-...}`, comments, heredocs, subscripts, assignments, any builtin outside
-//! `SAFE_COMMANDS`, a command name made by an expansion) takes only a plain word.
+//! Anything else (`${x:-...}`, comments, heredocs, subscripts, assignments, a builtin outside
+//! `SAFE_COMMANDS` as a command, a `RUNNABLE` one anywhere, `printf` or `test` with any
+//! expansion, a command name made by an expansion) takes only a plain word.
 
 use crate::codecierge::sh_quote;
 use crate::semantic::CmdPiece;
@@ -235,7 +236,7 @@ fn assignment_name(word: &str) -> bool {
 const VALUE: char = '\u{1}';
 
 /// The builtins and keywords that do not evaluate their words again (`printf`, `test` and `[`
-/// only without `-v`), with the control words the scanner follows.
+/// only under the option rule in `evaluates_words`), with the control words the scanner follows.
 const SAFE_COMMANDS: &[&str] = &[
     "echo", "cd", "pwd", "true", "false", ":", "exit", "shift", "printf", "test", "[", "if", "then", "else", "elif", "fi", "for", "in", "do", "done",
     "while", "until", "case", "esac", "{", "}", "!",
@@ -252,17 +253,134 @@ const SHELL_WORDS: &[&str] = &[
     "[[", "]]", "coproc",
 ];
 
+/// Refused wherever they appear, not only as a command. macOS and Fedora ship `/usr/bin/read`
+/// and the rest of POSIX's regular builtins as `/bin/sh` scripts that run `builtin <own name>
+/// "$@"` (lowercased on macOS, whose disk ignores case), so `env READ`, `xargs read` or
+/// `find -exec /usr/bin/read` reach the bash builtin. `cd` is one of them but evaluates nothing.
+/// `builtin`, `exec`, `time` and `coproc` run the words after them.
+const RUNNABLE: &[&str] = &[
+    "alias", "bg", "command", "fc", "fg", "getopts", "hash", "jobs", "kill", "newgrp", "read", "type", "ulimit", "umask", "unalias", "wait",
+    "builtin", "exec", "time", "coproc",
+];
+
+/// Builtins with an option that evaluates a name: `printf -v`, `test -v` and `test -R`.
+const NAME_OPTIONS: &[&str] = &["printf", "test", "["];
+
 /// Variables whose text the shell evaluates, when assigned or when used.
 const SPECIAL_NAMES: &[&str] = &[
     "RANDOM", "SRANDOM", "OPTIND", "OPTERR", "HISTCMD", "SECONDS", "LINENO", "MAILCHECK", "BASHPID", "EPOCHSECONDS", "EPOCHREALTIME", "PS0",
-    "PS1", "PS2", "PS3", "PS4", "BASH_ENV", "ENV", "PROMPT_COMMAND",
+    "PS1", "PS2", "PS3", "PS4", "BASH_ENV", "ENV", "PROMPT_COMMAND", "BASH_ALIASES", "BASH_CMDS",
 ];
 
-/// Whether a command's name is made by an expansion or a value, so it cannot be told. `words`
-/// is the template without its quoting. Errs toward yes.
-fn built_command_name(words: &str) -> bool {
-    // Backticks read as an expansion: `` `printf ev`al ``.
-    let mut text = words.replace('`', " $ ");
+/// The template as the shell reads it when it looks a command up: quoting removed, a quoted
+/// character that would be syntax unquoted written as `%`, and each backtick pair as `$( )`. The
+/// flag says whether anything outside single quotes expands: `$`, a backtick, a glob, a `~`, or
+/// a brace or bracket that is not a word of its own (`{ a; }` and `[ x ]` are commands).
+fn unquote(template: &str) -> (String, bool) {
+    /// What a `"`, `$(` or backtick opened: inside the last two, commands are read again.
+    #[derive(PartialEq)]
+    enum Frame {
+        Double,
+        /// `$(`, with the plain `(` open inside it.
+        Sub(u32),
+        Tick,
+    }
+    let chars: Vec<char> = template.chars().collect();
+    let edge = |c: Option<&char>| c.is_none_or(|c| " \t\n;&|()".contains(*c));
+    let alone = |i: usize| edge(i.checked_sub(1).and_then(|p| chars.get(p))) && edge(chars.get(i + 1));
+    let literal = |c: char| if " \t\n;&|()<>`$*?{}~#\\'\"".contains(c) { '%' } else { c };
+    let (mut out, mut expands, mut single) = (String::new(), false, false);
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
+        i += 1;
+        if single {
+            if c == '\'' {
+                single = false;
+            } else {
+                out.push(literal(c));
+            }
+            continue;
+        }
+        let double = stack.last() == Some(&Frame::Double);
+        match c {
+            // In double quotes a backslash escapes only these; before anything else it is a character.
+            '\\' => match chars.get(i) {
+                Some(&n) if !double || "$`\"\\\n".contains(n) => {
+                    out.push(literal(n));
+                    i += 1;
+                }
+                _ => out.push('%'),
+            },
+            '"' if double => {
+                stack.pop();
+            }
+            '"' => stack.push(Frame::Double),
+            '\'' if !double => single = true,
+            '`' => {
+                if stack.last() == Some(&Frame::Tick) {
+                    stack.pop();
+                    out.push_str(")$");
+                } else {
+                    stack.push(Frame::Tick);
+                    out.push_str("$(");
+                }
+                expands = true;
+            }
+            '$' => {
+                out.push('$');
+                expands = true;
+                if chars.get(i) == Some(&'(') {
+                    i += 1;
+                    out.push('(');
+                    stack.push(Frame::Sub(0));
+                }
+            }
+            _ if double => out.push(literal(c)),
+            '(' => {
+                if let Some(Frame::Sub(open)) = stack.last_mut() {
+                    *open += 1;
+                }
+                out.push(c);
+            }
+            ')' => {
+                match stack.last_mut() {
+                    Some(Frame::Sub(0)) => {
+                        stack.pop();
+                    }
+                    Some(Frame::Sub(open)) => *open -= 1,
+                    _ => {}
+                }
+                out.push(c);
+            }
+            '*' | '?' | '~' => {
+                out.push(c);
+                expands = true;
+            }
+            '{' | '}' | '[' | ']' => {
+                expands |= !alone(i - 1);
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    (out, expands)
+}
+
+/// What `evaluates_words` reads off the commands of a template.
+struct Commands {
+    /// The words in command position.
+    names: Vec<String>,
+    /// A value comes after an argument that may name a `RUNNABLE` file once expanded, in a
+    /// command that may run its arguments (`x=read; env $x {}`).
+    runnable_value: bool,
+}
+
+/// The commands of `unquote`'s text (assignments and redirections skipped), or None when a
+/// command's name is made by an expansion or a value, so it cannot be told. Errs toward calling
+/// a word a command.
+fn command_words(words: &str) -> Option<Commands> {
+    let mut text = words.to_string();
     // `((` holds numbers here (`evaluates_words` checked that), not a command.
     while let Some((before, rest)) = text.split_once("((")
         && let Some((_, after)) = rest.split_once("))")
@@ -270,7 +388,12 @@ fn built_command_name(words: &str) -> bool {
         text = format!("{before} 0 {after}");
     }
     let cases = text.contains("case");
-    let (mut command, mut target, mut around) = (true, false, Vec::new());
+    let (mut command, mut target, mut around, mut names) = (true, false, Vec::new(), Vec::new());
+    // The command word of the simple command being read.
+    let mut current: Option<String> = None;
+    // `gadget`: an argument read so far may name a `RUNNABLE` file. `pending`: one does once
+    // the `$(` at that depth closes (a value inside it is that command's, not the outer one's).
+    let (mut gadget, mut pending, mut runnable_value) = (false, None, false);
     let mut chars = text.chars().peekable();
     let mut word = String::new();
     loop {
@@ -283,59 +406,147 @@ fn built_command_name(words: &str) -> bool {
         }
         if !word.is_empty() {
             let descriptor = matches!(c, Some('<' | '>')) && word.chars().all(|d| d.is_ascii_digit());
+            let is_target = std::mem::take(&mut target);
             if ["if", "then", "else", "elif", "do", "while", "until", "!", "{"].contains(&word.as_str()) {
                 command = true;
-            } else if !std::mem::take(&mut target) && !descriptor && command && !word.split_once('=').is_some_and(|(n, _)| assignment_name(n)) {
+                current = None;
+            } else if !is_target && !descriptor && command && !word.split_once('=').is_some_and(|(n, _)| assignment_name(n)) {
                 if word != "[" && word.contains([VALUE, '$', '*', '?', '{', '[']) {
-                    return true;
+                    return None;
                 }
+                names.push(word.clone());
+                current = Some(word.clone());
                 command = false;
+            } else if !is_target && !descriptor && current.as_deref().is_none_or(|w| !SAFE_COMMANDS.contains(&w)) && may_name_runnable(&word) {
+                if c == Some('(') && word.ends_with('$') {
+                    pending = Some(around.len());
+                } else {
+                    gadget = true;
+                }
             }
+            runnable_value |= gadget && word.contains(VALUE);
             word.clear();
         }
         match c {
-            None => return false,
+            None => return Some(Commands { names, runnable_value }),
             Some('<' | '>') => {
                 // `>&`, `>|`, `<>` and `>>` are one operator; its word is a file or descriptor.
                 while chars.next_if(|n| "<>&|".contains(*n)).is_some() {}
                 target = true;
             }
             Some('(') => {
-                around.push(command);
+                around.push((command, current.take()));
                 command = true;
             }
             // In a `case`, the `)` ends a pattern and a command follows.
-            Some(')') => command = around.pop().unwrap_or(true) || cases,
-            Some(';' | '&' | '|' | '\n') => command = true,
+            Some(')') => {
+                let (outer, name) = around.pop().unwrap_or((true, None));
+                command = outer || cases;
+                current = name;
+                if pending == Some(around.len()) {
+                    pending = None;
+                    gadget = true;
+                }
+            }
+            Some(';' | '&' | '|' | '\n') => {
+                command = true;
+                current = None;
+            }
             _ => {}
         }
     }
 }
 
+/// Whether an argument may name one of the `RUNNABLE` files once the shell expands it: each
+/// expansion, glob or brace in its last path part stands for any text.
+fn may_name_runnable(word: &str) -> bool {
+    let last = word.rsplit('/').next().unwrap_or(word);
+    if !last.contains(['$', '*', '?', '[', '{', '~']) {
+        return false;
+    }
+    let mut pattern = Vec::new();
+    let mut chars = last.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' => {
+                pattern.push('*');
+                if chars.next_if_eq(&'{').is_some() {
+                    while chars.next().is_some_and(|n| n != '}') {}
+                } else if chars.next_if(|n| "-?#@*$!".contains(*n) || n.is_ascii_digit()).is_none() {
+                    while chars.next_if(|n| n.is_ascii_alphanumeric() || *n == '_').is_some() {}
+                }
+            }
+            '{' => {
+                let mut open = 1;
+                while open > 0
+                    && let Some(n) = chars.next()
+                {
+                    open += i32::from(n == '{') - i32::from(n == '}');
+                }
+                pattern.push('*');
+            }
+            '[' => {
+                while chars.next().is_some_and(|n| n != ']') {}
+                pattern.push('?');
+            }
+            '*' | '~' | '}' | ']' => pattern.push('*'),
+            c => pattern.extend(c.to_lowercase()),
+        }
+    }
+    fn matches(p: &[char], s: &[char]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some(('*', rest)) => (0..=s.len()).any(|i| matches(rest, &s[i..])),
+            Some(('?', rest)) => !s.is_empty() && matches(rest, &s[1..]),
+            Some((c, rest)) => s.first() == Some(c) && matches(rest, &s[1..]),
+        }
+    }
+    RUNNABLE.iter().any(|name| matches(&pattern, &name.chars().collect::<Vec<_>>()))
+}
+
+/// A word's name as a program: the last part of a path, lowercased (macOS's disk ignores case).
+fn program_name(word: &str) -> String {
+    word.rsplit('/').next().unwrap_or(word).to_lowercase()
+}
+
+fn tokens(words: &str) -> impl Iterator<Item = &str> {
+    words.split(|c: char| " \t\n;&|()<>".contains(c)).filter(|w| !w.is_empty())
+}
+
+/// Whether the template names `printf`, `test` or `[` anywhere (as a command, or a program
+/// another one runs).
+fn names_options(words: &str) -> bool {
+    tokens(words).any(|w| NAME_OPTIONS.contains(&program_name(w).as_str()))
+}
+
 /// Whether the template holds something that could evaluate a value again in this shell: then
 /// none is quoted. Read off the text, so it errs toward refusing.
+///
+/// A quoted value reaches its program as one literal word, so it runs only if that program
+/// evaluates it. In this shell that is a builtin or keyword, which bash looks up only in command
+/// position: there the full list applies. Elsewhere a builtin runs only through a file of its
+/// name (`RUNNABLE`), written or made by an expansion. Outside the shell nothing evaluates a word
+/// unless the template hands it to a second parser (`sh -c`, `ssh`, `xargs` reading a command),
+/// which is the template's own choice, as in iTerm2.
 fn evaluates_words(template: &str) -> bool {
-    // The shell drops quoting before it looks a command up (`e\val`, `ev''al`).
-    let words: String = template.chars().filter(|c| !matches!(c, '\\' | '\'' | '"')).collect();
+    let (words, expands) = unquote(template);
     // Arithmetic over a name evaluates what the variable holds.
     let arithmetic = template.split("((").skip(1).any(|a| a.split("))").next().is_some_and(|b| !b.chars().all(|c| c == VALUE || c.is_ascii_digit() || " \t+-*/%".contains(c))));
-    let tokens = || words.split(|c: char| " \t\n;&|()<>`".contains(c)).filter(|w| !w.is_empty());
+    let Some(commands) = command_words(&words) else { return true };
     arithmetic
         || template.contains("[[")
         || template.contains("$[")
         || template.contains("\\\n")
-        || tokens().any(|w| SHELL_WORDS.contains(&w) && !SAFE_COMMANDS.contains(&w))
+        || commands.names.iter().any(|w| SHELL_WORDS.contains(&w.as_str()) && !SAFE_COMMANDS.contains(&w.as_str()))
+        || commands.runnable_value
+        || tokens(&words).any(|w| RUNNABLE.contains(&program_name(w).as_str()))
         || words.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| SPECIAL_NAMES.contains(&w))
-        // `-v`, written or put together, makes `printf` and `test` evaluate a subscript.
-        || (takes_dash_v(&words) && tokens().any(|w| w.replace(VALUE, "").contains("-v") || (w.starts_with('-') && w.contains([VALUE, '$', '{', '*', '?']))))
-        || built_command_name(&words)
+        // `-v` or `-R`, written, glued to a value or made by any expansion at run time (`${x}v`,
+        // `"$@"`, a glob matching a file named `-v`), makes `printf` or `test` evaluate a subscript.
+        || (names_options(&words)
+            && (expands || tokens(&words).any(|w| w.replace(VALUE, "").contains("-v") || w.replace(VALUE, "").contains("-R") || (w.starts_with('-') && w.contains(VALUE)))))
         // A `case` pattern's `)` would be read as closing a `$(`.
-        || (tokens().any(|w| w == "case") && template.contains(')'))
-}
-
-/// Whether the template uses a builtin that reads `-v` as "evaluate this name".
-fn takes_dash_v(words: &str) -> bool {
-    words.split(|c: char| " \t\n;&|()<>`".contains(c)).any(|w| matches!(w, "printf" | "test" | "["))
+        || (tokens(&words).any(|w| w == "case") && template.contains(')'))
 }
 
 /// A word nothing in a shell reads as syntax, wherever it lands.
@@ -347,13 +558,14 @@ fn plain(v: &str) -> bool {
 /// command), or one that needs quoting where the template is not followed.
 pub fn build(pieces: &[CmdPiece]) -> Option<String> {
     let template: String = pieces.iter().map(|p| if let CmdPiece::Text(t) = p { t.clone() } else { VALUE.to_string() }).collect();
-    // A value that starts with `-` would be an option to `printf`, `test` or `[` (`-v`).
-    let options = takes_dash_v(&template.chars().filter(|c| !matches!(c, '\\' | '\'' | '"')).collect::<String>());
+    let evaluates = evaluates_words(&template);
+    // A value that starts with `-` would be an option: `printf -v`, `test -v`, `compgen -C`.
+    let options = evaluates || names_options(&unquote(&template).0);
     let mut scan = Scan {
         stack: Vec::new(),
         span: None,
         duplicate: None,
-        unsure: evaluates_words(&template),
+        unsure: evaluates,
         escaped: false,
         dollar: false,
         word_start: true,
@@ -439,12 +651,15 @@ mod tests {
         assert_eq!(line("a \"{}\"", "$x \"y\" `z` \\").as_deref(), Some("a \"\\$x \\\"y\\\" \\`z\\` \\\\\""));
         assert_eq!(line("a '{}'", "it's").as_deref(), Some("a 'it'\\''s'"));
         assert_eq!(line("a \"$(b {})\"", "x;y").as_deref(), Some("a \"$(b 'x;y')\""));
-        assert_eq!(line("[ -f {} ] && b ${HOME} $1 \"c$\"", "x;y").as_deref(), Some("[ -f 'x;y' ] && b ${HOME} $1 \"c$\""));
+        assert_eq!(line("[ -f {} ] && b", "x;y").as_deref(), Some("[ -f 'x;y' ] && b"));
+        assert_eq!(line("cd {} && b ${HOME} $1 \"c$\"", "x;y").as_deref(), Some("cd 'x;y' && b ${HOME} $1 \"c$\""));
         // A `$` right before a value stays a literal `$`.
         assert_eq!(line("a ${}", "x y").as_deref(), Some("a \\$'x y'"));
         assert_eq!(line("a \"${}\"", "HOME").as_deref(), Some("a \"\\$HOME\""));
         // A closed backtick pair or sum is followed past (only numbers or words inside).
-        assert_eq!(line("a `date` $((1 + 2)) \"`pwd`\" {}", "x;y").as_deref(), Some("a `date` $((1 + 2)) \"`pwd`\" 'x;y'"));
+        assert_eq!(line("echo `date` $((1 + 2)) \"`pwd`\" {}", "x;y").as_deref(), Some("echo `date` $((1 + 2)) \"`pwd`\" 'x;y'"));
+        // A value inside a `$( )` belongs to its own command, not to the one the output goes to.
+        assert_eq!(line("a \"$(b {})\" c", "x;y").as_deref(), Some("a \"$(b 'x;y')\" c"));
         for bad in ["a\nb", "a\rb", "a\0b", "a\u{1b}b"] {
             assert_eq!(line("a {}", bad), None, "{bad:?}");
         }
@@ -549,7 +764,92 @@ mod tests {
         "a 2>&1{}",
         "read {}",
         "export {}",
+        // Round 3's re-review: `-v` or `-R` made by an expansion for `printf`, `test` or `[`.
+        "x=-; printf ${x}v {} y",
+        "x=-; printf \"${x}v\" {} y",
+        "x=-; [ ${x}v {} ]",
+        "x=-; test \"${x}v\" {}",
+        "printf $(echo -)v {} y",
+        "printf \"$(echo -)v\" {} y",
+        "[ \"$(echo -)v\" {} ]",
+        "printf `echo -`v {} y",
+        "for o in -; do printf ${o}v {} y; done",
+        "x=-; f() { printf ${x}v \"$1\" y; }; f {}",
+        "x=-; [ ${x}R {} ]",
+        "[ -R {} ]",
+        ": -v; printf $_ {} y",
+        "set -- -v; printf \"$@\" {} y",
+        "f() { printf \"$@\"; }; f -v {} y",
+        "f() { printf \"$1$2\" \"$3\" y; }; f - v {}",
+        "printf {-v,} {} y",
+        "[ {,-v} {} ]",
+        "printf -{v,} {} y",
+        "printf * {} y",
+        "printf [-]v {} y",
+        "printf ?v {} y",
+        "printf ~-v {} y",
+        "'printf' -v {} y",
+        "'[' -v {} ]",
+        "x=-; env printf ${x}v {} y",
+        "x=-; echo x | xargs printf ${x}v {}",
+        // A builtin a program runs as a file (macOS's `/usr/bin/read` scripts), in any case or path.
+        "echo x | env read {}",
+        "echo x | nice read {}",
+        "echo x | xargs read {}",
+        "echo x | env READ {}",
+        "echo x | env Read {}",
+        "echo x | READ {}",
+        "echo x | /usr/bin/read {}",
+        "echo x | env /usr/bin/read {}",
+        "echo x | env ./read {}",
+        "echo x | env re\\ad {}",
+        "find . -name x -exec read {} \\;",
+        "timeout 5 read {}",
+        "env command printf -v {} x",
+        "env COMMAND eval {}",
+        "env jobs -x eval {}",
+        "env getopts a {}",
+        "env wait -p {}",
+        "env hash -p /bin/true {}",
+        "env type -a {}",
+        // A command inside `"$( )"` or backticks in double quotes is still a command.
+        "a \"$(eval {})\"",
+        "a \"`eval {}`\"",
+        "a \"$(b \"$(eval {})\")\"",
+        "a \"$( (eval {}) )\"",
+        // An argument that names a builtin's file once expanded, before a value.
+        "x=read; echo x | env $x {}",
+        "echo x | env \"$x\" {}",
+        "echo x | env re$y {}",
+        "echo x | env ${x}ad {}",
+        "echo x | env \"$(echo read)\" {}",
+        "echo x | env `echo read` {}",
+        "echo x | env /usr/bin/r* {}",
+        "echo x | env /usr/bin/rea? {}",
+        "echo x | env /usr/bin/[r]ead {}",
+        "echo x | env {r,x}ead {}",
+        "echo x | env ~ {}",
+        "env \"$x\" eval {}",
+        "x=command; env $x eval \"$(echo {})\"",
+        // A command bash runs from its alias or hash table.
+        "BASH_ALIASES[x]=eval\nx {}",
+        "BASH_CMDS[x]=/bin/sh\nx -c {}",
     ];
+
+    /// Round 3's ruling: a builtin's name outside command position no longer limits a template,
+    /// so the common ones take any value.
+    #[test]
+    fn a_builtin_name_as_an_argument_takes_any_value() {
+        assert_eq!(line("find . -name {}", "a b").as_deref(), Some("find . -name 'a b'"));
+        assert_eq!(line("cp {} .", "Bob's file").as_deref(), Some("cp 'Bob'\\''s file' ."));
+        assert_eq!(line("grep -r {} . --include=*.rs", "x y").as_deref(), Some("grep -r 'x y' . --include=*.rs"));
+        // `~` makes a path, never a builtin's name.
+        assert_eq!(line("~/bin/tool {}", "x y").as_deref(), Some("~/bin/tool 'x y'"));
+        // As a command, or a file of its name, it still does.
+        for t in [". {}", "env read {}", "/usr/bin/read {}", "READ {}"] {
+            assert_eq!(line(t, "a b"), None, "{t}");
+        }
+    }
 
     #[test]
     fn where_quoting_is_not_followed_only_plain_values_go_in() {
@@ -564,6 +864,10 @@ mod tests {
             assert!(line(t, "dir/file-2.txt").is_some(), "{t}");
         }
         assert_eq!(line("a $(({}))", "12").as_deref(), Some("a $((12))"));
+        // A value that starts with `-` is an option where the template already evaluates.
+        for t in ["compgen {} x", "echo a | mapfile {} -c1 x", "compgen -A function {} x", "eval {}", "printf {}", "[ {} ]"] {
+            assert_eq!(line(t, "-Ctouch"), None, "{t}");
+        }
         assert_eq!(line("a $(({}))", "x"), None);
     }
 
@@ -587,8 +891,11 @@ mod tests {
             }
         };
         // Two values that together make an option and its operand.
-        for t in ["printf {} {} x", "[ {} {} ]", "test {} {}", "[ -n x -a {} {} ]", "printf \"{}\" '{}' x", "printf -{} {} x", "test -{} {}", "{} {}", "x={}; printf $x {}"] {
-            for first in ["-v", "v", "eval", "-", ""] {
+        for t in [
+            "printf {} {} x", "[ {} {} ]", "test {} {}", "[ -n x -a {} {} ]", "printf \"{}\" '{}' x", "printf -{} {} x", "test -{} {}", "{} {}", "x={}; printf $x {}",
+            "x=-; printf ${x}{} {} y", "x=-{}; printf \"$x\" {} y", "x=-{}; [ \"$x\" {} ]", "x={}; printf \"-$x\" {} y", ": {}; printf $_ {} y", ": -{}; printf $_ {} y",
+        ] {
+            for first in ["-v", "v", "eval", "-", "", "-R", "R"] {
                 for second in &values {
                     let Some(built) = fill(t, &[first, second]) else { continue };
                     run(&built);
@@ -596,8 +903,10 @@ mod tests {
             }
         }
         let followed = [
-            "printf %s {}", "printf %s \"{}\"", "printf %s '{}'", "printf %s \"$(printf %s {})\"", "(printf %s {})", "[ -n {} ] && true",
-            "x=1; printf %s \"${x}{}\"", "printf %s \"a$\"{}", "printf %s `date` {}", "printf %s $((1+1)) {}", "printf %s \"`pwd`\" \"{}\"", "printf %s {} 2>&1 >&2", "printf %s {} >/dev/null 2>&-", "printf %d {}", "exit {}", "shift {}", "cd {}", "for x in {}; do echo \"$x\"; done",
+            "printf %s {}", "printf %s \"{}\"", "printf %s '{}'", "echo \"$(echo {})\"", "(printf %s {})", "[ -n {} ] && true",
+            "x=1; echo \"${x}{}\"", "echo \"a$\"{}", "echo `date` {}", "echo $((1+1)) {}", "echo \"`pwd`\" \"{}\"", "printf %s {} 2>&1 >&2", "printf %s {} >/dev/null 2>&-", "printf %d {}", "exit {}", "shift {}", "cd {}", "for x in {}; do echo \"$x\"; done",
+            // A builtin's name as an argument, not a command: nothing runs it.
+            "find . -name {}", "find . -name {} -print", "cp {} .", "ls -d . {}", "echo eval source {}", "env . {}", "printf '%s\\n' {}",
         ];
         let mut ran = 0;
         for t in followed.iter().chain(UNFOLLOWED) {
@@ -620,7 +929,8 @@ mod tests {
             "Bob's file", "Report (1).pdf", "Tom & Jerry", "100%", "$HOME", "$(touch pwned)", "`touch pwned`", "x;touch pwned",
             "a';touch pwned;'", "a\";touch pwned;\"", "a|touch pwned", "a>pwned", "a\\", "\\'; touch pwned #", "*", "~", "!x", "", "a (1)", "a&b", "x;id",
         ];
-        for t in ["printf %s {}", "printf %s \"{}\"", "printf %s '{}'", "printf %s \"$(printf %s {})\""] {
+        // With an expansion `printf` takes only plain words (its `-v` could be made at run time).
+        for t in ["printf %s {}", "printf %s \"{}\"", "printf %s '{}'", "/bin/echo -n \"$(/bin/echo -n {})\""] {
             for v in values {
                 let built = line(t, v).unwrap_or_else(|| panic!("{t} {v}"));
                 let out = std::process::Command::new("/bin/sh").arg("-c").arg(&built).current_dir(dir.path()).output().unwrap();
