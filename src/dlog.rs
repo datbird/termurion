@@ -381,6 +381,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("jobwatch.rs", 2),
     ("pane.rs", 3),
     ("perm_queue.rs", 1),
+    // A drag type left off (private) and the cap (a constant).
+    ("platform/drag.rs", 1),
     ("platform/linux/app_entry.rs", 6),
     ("platform/linux/browser/frames.rs", 10),
     ("platform/linux/browser/helper.rs", 18),

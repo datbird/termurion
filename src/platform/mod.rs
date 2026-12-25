@@ -290,9 +290,16 @@ pub struct Unsupported {
     pub plural: bool,
 }
 
+impl Unsupported {
+    /// "is" or "are", agreeing with the feature.
+    pub fn verb(&self) -> &'static str {
+        if self.plural { "are" } else { "is" }
+    }
+}
+
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} not available on {} yet", self.feature, if self.plural { "are" } else { "is" }, OS_NAME)
+        write!(f, "{} {} not available on {} yet", self.feature, self.verb(), OS_NAME)
     }
 }
 

@@ -115,7 +115,7 @@ impl App {
         let Some(window) = self.gpu.as_ref().map(|g| g.window.clone()) else { return };
         self.kdnd.told_no_drops = true;
         if let Err(u) = crate::platform::drag::drops(&window) {
-            crate::dlog!("{} is not available on {} yet", u.feature, crate::platform::OS_NAME);
+            crate::dlog!("{} {} not available on {} yet", u.feature, u.verb(), crate::platform::OS_NAME);
             self.banners.set("drop-in", u.to_string());
             self.redraw();
         }
@@ -135,7 +135,7 @@ impl App {
         let started = crate::platform::drag::start(&window, payload);
         match &started {
             Err(StartError::Unsupported(u)) => {
-                crate::dlog!("{} is not available on {} yet", u.feature, crate::platform::OS_NAME);
+                crate::dlog!("{} {} not available on {} yet", u.feature, u.verb(), crate::platform::OS_NAME);
                 self.banners.set("drag-out", u.to_string());
             }
             Err(StartError::Failed(why)) => {
@@ -188,5 +188,14 @@ mod tests {
         assert!(app.find("self.pump_panes(event_loop);").unwrap() < app.find("let kdnd_due = self.kdnd_pump();").unwrap());
         assert!(app.contains("kdnd_due, sel_scroll_due, "), "a running drag wakes the loop");
         assert!(include_str!("emu_ui.rs").contains("self.kdnd.source() == Some(pane)"));
+    }
+
+    /// R-F2b: the log lines are `Unsupported`'s own text, which picks "is" or "are".
+    #[test]
+    fn unsupported_drags_log_the_unsupported_text() {
+        let src = include_str!("kitty_drag_ui.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(!code.contains(concat!("is not available", " on")), "a hard-coded verb");
+        assert_eq!(code.matches("u.feature, u.verb(), crate::platform::OS_NAME").count(), 2);
     }
 }

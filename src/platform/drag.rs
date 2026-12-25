@@ -88,12 +88,24 @@ thread_local! {
     static NAMES: std::sync::Mutex<std::collections::BTreeSet<String>> = const { std::sync::Mutex::new(std::collections::BTreeSet::new()) };
 }
 
+#[cfg(not(test))]
+static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TOLD: std::sync::atomic::AtomicBool = const { std::sync::atomic::AtomicBool::new(false) };
+}
+
 /// Whether `name` may go on an OS drag: a common type, or one of the first `MAX_TYPES` other names
-/// this process has put on one.
+/// this process has put on one. The first name left off is logged.
 pub fn admit_type(name: &str) -> bool {
-    fn admit(names: &std::sync::Mutex<std::collections::BTreeSet<String>>, name: &str) -> bool {
+    fn admit(names: &std::sync::Mutex<std::collections::BTreeSet<String>>, told: &std::sync::atomic::AtomicBool, name: &str) -> bool {
         let mut names = names.lock().unwrap_or_else(|e| e.into_inner());
-        names.contains(name) || (names.len() < MAX_TYPES && names.insert(name.to_string()))
+        let ok = names.contains(name) || (names.len() < MAX_TYPES && names.insert(name.to_string()));
+        if !ok && !told.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::dlog!("drag type {} left off: this run already put {} custom drag types on the system", crate::dlog::private(name), MAX_TYPES);
+        }
+        ok
     }
     if is_common_type(name) {
         return true;
@@ -102,9 +114,15 @@ pub fn admit_type(name: &str) -> bool {
         return false;
     }
     #[cfg(not(test))]
-    return admit(&NAMES, name);
+    return admit(&NAMES, &TOLD, name);
     #[cfg(test)]
-    NAMES.with(|names| admit(names, name))
+    NAMES.with(|names| TOLD.with(|told| admit(names, told, name)))
+}
+
+/// Whether a custom type was left off a drag because the names ran out (logged once).
+#[cfg(test)]
+pub(crate) fn type_cap_told() -> bool {
+    TOLD.with(|t| t.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether files dropped on `window` can reach a program there.
@@ -132,4 +150,23 @@ pub fn start(window: &Window, payload: Payload) -> Result<(), StartError> {
 /// What happened to the running drag. On Windows the drag itself runs here (OLE's modal loop).
 pub fn poll() -> Vec<Event> {
     os::poll()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R-F2a: past `MAX_TYPES` custom names a type is left off, and that is logged once.
+    #[test]
+    fn a_full_type_cap_is_told_once() {
+        for i in 0..MAX_TYPES {
+            assert!(admit_type(&format!("application/x-t{i}")));
+        }
+        assert!(!type_cap_told());
+        assert!(!admit_type("application/x-late"));
+        assert!(type_cap_told());
+        assert!(!admit_type("application/x-later"));
+        assert!(admit_type("application/x-t0"), "a name already in stays in");
+        assert!(admit_type(COMMON_TYPES[0]), "common types are never refused");
+    }
 }
