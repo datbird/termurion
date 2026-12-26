@@ -1421,8 +1421,13 @@ mod tests {
     #[test]
     fn frame_calls_check_the_documents_origin() {
         let perms = include_str!("platform/macos/browser/perms.rs");
-        // R-D7c: an http document's origin cannot be faked; only an opaque one falls back to window.origin.
-        assert_eq!(perms.matches("if((location.origin===o||(location.origin==='null'&&window.origin===o))&&window.iTermNotificationHandler)").count(), 2, "click and close");
+        // R-D7c, review I4: the origin is read in Termurion's content world, where a page cannot
+        // replace window.origin, before the page's handler is called.
+        let code = &perms[..perms.find("#[cfg(test)]").unwrap_or(perms.len())];
+        assert!(code.contains("const FRAME_ORIGIN_CHECK: &str = \"return window.origin===o;\";"));
+        assert!(code.contains("call_js_in_world(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK"), "the check runs in the client world");
+        assert_eq!(code.matches("call_note_handler(\n").count(), 2, "click and close");
+        assert!(!code.contains("window.origin===o&&window.iTermNotificationHandler"), "no check in the page world");
         assert!(!perms.contains("location.protocol==='about:'"));
     }
 

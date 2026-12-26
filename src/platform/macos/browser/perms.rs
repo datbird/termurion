@@ -407,6 +407,26 @@ fn call_js_in_world(
     }
 }
 
+/// Checks the frame's origin in Termurion's own content world, where a page's script cannot
+/// replace `window.origin` (it is `[Replaceable]` only in the world that assigns it).
+const FRAME_ORIGIN_CHECK: &str = "return window.origin===o;";
+
+/// Calls the page's notification handler in `frame` with `args` only while the document there
+/// still has the posting origin `args.o`, as read from Termurion's content world: a document of
+/// another origin the frame has since moved to (or one that set its own `window.origin`) gets no
+/// call and no secret.
+fn call_note_handler(wv: &objc2_web_kit::WKWebView, mtm: MainThreadMarker, frame: &WKFrameInfo, body: &'static str, args: Value) {
+    use objc2::Message;
+    let check = json!({ "o": args.get("o").cloned().unwrap_or(Value::Null) });
+    let (view, held_frame) = (wv.retain(), frame.retain());
+    let then: Box<dyn Fn(bool)> = Box::new(move |same| {
+        if let (true, Some(mtm)) = (same, MainThreadMarker::new()) {
+            call_page_js(&view, mtm, Some(&held_frame), body, args.clone());
+        }
+    });
+    call_js_in_world(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK, check, Some(then));
+}
+
 fn call_page_js(
     wv: &objc2_web_kit::WKWebView,
     mtm: MainThreadMarker,
@@ -1154,14 +1174,11 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
         && let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new())
     {
         let wk: &objc2_web_kit::WKWebView = &wv;
-        call_page_js(
+        call_note_handler(
             wk,
             mtm,
-            Some(&held.frame),
-            // Not into a document of another origin the frame has since moved to. An http document
-            // cannot fake `location.origin`; only an opaque one (about:blank, srcdoc) falls back to
-            // its inherited `window.origin`.
-            "if((location.origin===o||(location.origin==='null'&&window.origin===o))&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+            &held.frame,
+            "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
             json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin }),
         );
     }
@@ -1188,11 +1205,11 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
         return;
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
-    call_page_js(
+    call_note_handler(
         wk,
         mtm,
-        Some(&frame),
-        "if((location.origin===o||(location.origin==='null'&&window.origin===o))&&window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
+        &frame,
+        "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
         json!({ "s": secret, "id": js_id, "o": origin }),
     );
 }
