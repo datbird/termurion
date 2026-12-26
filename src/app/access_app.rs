@@ -162,8 +162,14 @@ impl App {
         }
         let proxy = self.proxy.clone();
         let pending = self.access_attach.clone();
+        // A client asked this window for its tree: from then on it is built (never before).
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.access_asked.insert(key, asked.clone());
         // Runs on UI Automation's threads: it only posts (an Attach is posted once until handled).
         let send = Box::new(move |r: Request| {
+            if r == Request::Attach {
+                asked.store(true, Ordering::SeqCst);
+            }
             if r == Request::Attach && pending.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -180,6 +186,7 @@ impl App {
     /// A window's host goes with it, before the window is destroyed.
     pub(super) fn access_forget_window(&mut self, key: u64) {
         self.uia_hosts.remove(&key);
+        self.access_asked.remove(&key);
         if self.access_focus_sent.is_some_and(|(k, _)| k == key) {
             self.access_focus_sent = None;
         }
@@ -199,7 +206,7 @@ impl App {
     /// `about_to_wait`: while a client listens, publishes what changed and says what to announce;
     /// otherwise it forgets everything and arms nothing.
     pub(super) fn access_tick(&mut self) {
-        if !Host::listening() {
+        if !Host::listening() || !self.access_asked_any() {
             self.access_trackers.clear();
             self.access_window = None;
             self.access_focus_sent = None;
@@ -216,6 +223,11 @@ impl App {
         }
         self.access_raise_focus();
         self.access_settle(now);
+    }
+
+    /// Some window's tree was asked for by a client (`access_asked`).
+    fn access_asked_any(&self) -> bool {
+        self.access_asked.values().any(|a| a.load(Ordering::SeqCst))
     }
 
     /// The window or pane focus changed: the focused pane is announced to clients.
@@ -252,6 +264,11 @@ impl App {
     fn access_update(&mut self, now: Instant) {
         let Some(key) = self.windows.current() else { return };
         if !self.uia_hosts.contains_key(&key) {
+            return;
+        }
+        // On Windows "listening" is true whenever any UI Automation client runs anywhere: a window
+        // no client asked for its tree costs nothing.
+        if !self.access_asked.get(&key).is_some_and(|a| a.load(Ordering::SeqCst)) {
             return;
         }
         let lines = self.globals.int("NumberOfLinesForAccessibility");
@@ -690,6 +707,25 @@ mod tests {
         assert!(body(&read("transparency_ui.rs"), "fn recreate_window_for_alpha", "\n    }\n").contains("access_reinstall_host"));
         assert!(body(&read("windows_ui.rs"), "fn open_window_with(", "self.registry.open(").contains("access_install_host"));
         assert!(body(&m, "fn teardown_process()", "\n}\n").contains("a11y::disconnect_all"));
+    }
+
+    /// R1 I6: on Windows any UI Automation client running anywhere (a launcher, a mouse tool) makes
+    /// UiaClientsAreListening true, and the launch window's host then built a snapshot every frame
+    /// (stream20 2% to 16% of a core, flood 176 to 95 MB/s on the bench). Nothing is built for a
+    /// window until a client asked it for its tree (WM_GETOBJECT, AccessKit's activation).
+    #[test]
+    fn nothing_is_built_for_a_window_no_client_asked() {
+        let me = include_str!("access_app.rs");
+        let me = &me[..me.find(concat!("#[cfg(", "test)]\nmod tests")).unwrap_or(me.len())];
+        let tick = &me[me.find("pub(super) fn access_tick(").unwrap()..];
+        assert!(tick[..300].contains("if !Host::listening() || !self.access_asked_any() {"), "idle unless some window was asked");
+        let update = &me[me.find("fn access_update(&mut self").unwrap()..];
+        assert!(update[..500].contains("if !self.access_asked.get(&key).is_some_and(|a| a.load(Ordering::SeqCst)) {"), "only the asked window builds");
+        let install = &me[me.find("pub(super) fn access_install_host(").unwrap()..];
+        let install = &install[..install.find("\n    }\n").unwrap()];
+        assert!(install.contains("asked.store(true, Ordering::SeqCst)") && install.contains("self.access_asked.insert(key, "), "an Attach marks its own window");
+        let forget = &me[me.find("pub(super) fn access_forget_window(").unwrap()..];
+        assert!(forget[..300].contains("self.access_asked.remove(&key);"));
     }
 
     /// Every window that joins the window list gets its screen reader host in the same function,

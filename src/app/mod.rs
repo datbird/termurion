@@ -2124,6 +2124,8 @@ pub struct App {
     access_window: Option<access_app::AccessWindow>,
     access_focus_sent: Option<(u64, PaneId)>,
     access_attach: Arc<std::sync::atomic::AtomicBool>,
+    /// Per window (its key): a client asked it for its tree; nothing is built before.
+    access_asked: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     /// Locale questions waiting for the picker: the start-time prompts, and Settings' Change
     /// Locale requests (`locale_ui`).
     locale_asks: VecDeque<locale_ui::Ask>,
@@ -3591,6 +3593,7 @@ pub fn run() {
         access_window: None,
         access_focus_sent: None,
         access_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        access_asked: HashMap::new(),
         locale_asks: VecDeque::new(),
         locale_window: None,
         suppressed,
