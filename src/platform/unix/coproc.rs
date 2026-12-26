@@ -350,23 +350,59 @@ mod tests {
         true
     }
 
+    /// Kills what a failed test left in a process group: the children outlive every wait here.
+    struct GroupGuard(u32);
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if let Ok(p) = libc::pid_t::try_from(self.0)
+                && p > 0
+            {
+                // SAFETY: SIGKILL to the test's own coprocess group.
+                unsafe { libc::kill(-p, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// I2: a grandchild that holds no pipe does not hold `stop` up, so only the group kill ends it.
+    /// It sleeps far past `pg_gone`'s failure exit, so a missed kill fails the check.
+    #[test]
+    fn unix_coprocess_stop_kills_a_detached_grandchild() {
+        let td = TempDir::new("coproc-detached");
+        let mut co = Coprocess::start("(sleep 300 >/dev/null 2>&1 &)", false, td.path(), Arc::new(|| {})).unwrap();
+        let pg = co.pid();
+        let _guard = GroupGuard(pg);
+        // The shell has exited once stdout closes; the grandchild is in the group by then.
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end && !co.finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(co.finished(), "stdout should finish once the shell exits");
+        assert!(pg_alive(pg), "the grandchild should be running in group {pg}");
+        co.stop();
+        assert!(pg_gone(pg), "grandchild in process group {pg} still alive");
+    }
+
     #[test]
     fn unix_coprocess_stop_kills_grandchild_holding_pipes() {
         let td = TempDir::new("coproc-grandchild");
 
-        // Case 1: shell exits immediately while grandchild holds stdout and stderr open.
-        let mut co = Coprocess::start("(sleep 30 &)", false, td.path(), Arc::new(|| {})).unwrap();
+        // Case 1: shell exits immediately while grandchild holds stdout and stderr open. The
+        // grandchild sleeps far past every wait below, so a missed kill fails them.
+        let mut co = Coprocess::start("(sleep 300 &)", false, td.path(), Arc::new(|| {})).unwrap();
         let pg = co.pid();
+        let _guard = GroupGuard(pg);
         std::thread::sleep(Duration::from_millis(150));
         let start = Instant::now();
         co.stop();
-        // A stop that waited for the grandchild would take its 30 s.
+        // A stop that waited for the grandchild would take its 300 s.
         assert!(start.elapsed() < Duration::from_secs(20), "stop hung on grandchild: {:?}", start.elapsed());
         assert!(pg_gone(pg), "grandchild in process group {pg} still alive");
 
         // Case 2: shell closes stdout so finished() becomes true while grandchild still holds stderr.
-        let mut co = Coprocess::start("(sleep 30 >/dev/null &)", false, td.path(), Arc::new(|| {})).unwrap();
+        let mut co = Coprocess::start("(sleep 300 >/dev/null &)", false, td.path(), Arc::new(|| {})).unwrap();
         let pg = co.pid();
+        let _guard2 = GroupGuard(pg);
         let end = Instant::now() + Duration::from_secs(60);
         while Instant::now() < end && !co.finished() {
             std::thread::sleep(Duration::from_millis(10));
@@ -403,13 +439,14 @@ mod tests {
     #[test]
     fn unix_coprocess_stop_kills_process_group() {
         let td = TempDir::new("coproc-stop");
-        let mut co = Coprocess::start("sleep 60", false, td.path(), Arc::new(|| {})).unwrap();
+        let mut co = Coprocess::start("sleep 300", false, td.path(), Arc::new(|| {})).unwrap();
         let root_pid = co.pid();
+        let _guard = GroupGuard(root_pid);
         std::thread::sleep(Duration::from_millis(150));
         let desc_pids: Vec<u32> = crate::platform::proc::descendants_now(root_pid).unwrap_or_default().into_iter().map(|p| p.pid).collect();
         let start = Instant::now();
         co.stop();
-        // A stop that waited for the sleep would take its 60 s.
+        // A stop that waited for the sleep would take its 300 s.
         assert!(start.elapsed() < Duration::from_secs(30), "stop should finish promptly");
         let gone = |pid: u32| {
             let end = Instant::now() + Duration::from_secs(60);
