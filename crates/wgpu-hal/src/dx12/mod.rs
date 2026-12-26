@@ -619,6 +619,9 @@ struct SwapChain {
     // DXGI_ERROR_WAS_STILL_DRAWING so the next acquire_texture reconfigures
     // the swapchain and resets the waitable semaphore cleanly.
     needs_reconfigure: bool,
+    // Termurion patch: the alpha mode it was created with. ResizeBuffers
+    // cannot change it, so `configure` makes a new swapchain when it differs.
+    alpha_mode: wgt::CompositeAlphaMode,
 }
 
 enum SurfaceTarget {
@@ -1504,7 +1507,17 @@ impl crate::Surface for Surface {
         // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
         let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
 
-        let swap_chain = match self.swap_chain.write().take() {
+        // Termurion patch: ResizeBuffers keeps the swapchain's alpha mode, so a
+        // window switched from opaque to see-through (or back) gets a new
+        // swapchain; otherwise premultiplied frames show over black.
+        let old = match self.swap_chain.write().take() {
+            Some(sc) if sc.alpha_mode != config.composite_alpha_mode => {
+                drop(unsafe { sc.release_resources() });
+                None
+            }
+            other => other,
+        };
+        let swap_chain = match old {
             //Note: this path doesn't properly re-initialize all of the things
             Some(sc) => {
                 let raw = unsafe { sc.release_resources() };
@@ -1707,6 +1720,7 @@ impl crate::Surface for Surface {
             format: config.format,
             size: config.extent,
             needs_reconfigure: false,
+            alpha_mode: config.composite_alpha_mode,
         });
 
         Ok(())

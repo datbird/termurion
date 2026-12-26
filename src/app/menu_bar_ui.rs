@@ -1,6 +1,7 @@
-//! The menu bar drawn in the terminal window (Linux). `menu_overlay` owns the state and the
-//! layout; this is the window side: the strip the layout keeps free, the events that reach the
-//! overlay first, and drawing its egui output on the frame after the terminal.
+//! The menu bar drawn in the terminal window (Linux, and a see-through window on Windows).
+//! `menu_overlay` owns the state and the layout; this is the window side: the strip the layout
+//! keeps free, the events that reach the overlay first, and drawing its egui output on the frame
+//! after the terminal.
 
 use super::*;
 use crate::menu_overlay::{Consumed, Overlay};
@@ -235,13 +236,13 @@ impl App {
     /// The strip the in-window bar takes at the top of this window, in pixels; None when no bar
     /// shows (another OS, no menus built, hidden, a Minimal or Compact window, full screen).
     pub(super) fn bar_strip(&self) -> Option<f32> {
-        (crate::platform::chrome::IN_WINDOW_BAR && self.menu_bar.is_some() && !self.want_menu_hidden() && !self.full_screen()).then(|| Overlay::bar_height(self.scale()))
+        (self.in_window_bar() && self.menu_bar.is_some() && !self.want_menu_hidden() && !self.full_screen()).then(|| Overlay::bar_height(self.scale()))
     }
 
     /// Gives a window event to the overlay first while it is open or can be under the pointer.
     /// True when the event is the menu's and goes no further.
     pub(super) fn bar_event(&mut self, event: &WindowEvent) -> bool {
-        if !crate::platform::chrome::IN_WINDOW_BAR {
+        if !self.in_window_bar() {
             return false;
         }
         let shown = self.bar_strip().is_some();

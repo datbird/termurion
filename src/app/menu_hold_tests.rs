@@ -85,3 +85,23 @@ fn the_window_reports_its_own_bar() {
     drop(b);
     unsafe { DestroyWindow(w as _) };
 }
+
+/// HC-W4: a see-through window on Windows has no redirection bitmap, so the native bar (drawn with
+/// GDI in the non-client area) cannot show: the row was clear. Its bar is the one drawn in the
+/// window, as on Linux, and the native one is kept hidden.
+#[test]
+fn a_see_through_windows_window_draws_its_own_bar() {
+    use super::bar_in_window;
+    assert!(bar_in_window(true, false, false), "Linux always draws its bar");
+    assert!(bar_in_window(true, false, true));
+    assert!(!bar_in_window(false, true, false), "an opaque Windows window keeps the native bar");
+    assert!(bar_in_window(false, true, true), "a see-through Windows window draws its own");
+    assert!(!bar_in_window(false, false, true), "macOS has the screen's bar");
+    let ui = live(include_str!("menu_bar_ui.rs"));
+    assert!(body(ui, "pub(super) fn bar_strip").contains("self.in_window_bar()"));
+    assert!(body(ui, "pub(super) fn bar_event").contains("self.in_window_bar()"));
+    let chrome = live(include_str!("chrome_ui.rs"));
+    assert!(body(chrome, "pub(super) fn sync_menu_hidden").contains("self.native_bar_hidden()"));
+    let install = body(live(include_str!("menu.rs")), "pub(super) fn install_menus");
+    assert!(install.contains("self.want_menu_hidden() || self.in_window_bar()"), "a bar built for such a window attaches hidden");
+}

@@ -24,6 +24,12 @@ Each changed site carries a `// Termurion patch:` comment. Changes:
    `WaitForSingleObject(event.0, INFINITE)` is replaced with `PRESENT_QUEUE_IDLE_TIMEOUT_MS = 2000`,
    returning `Ok(())` on `WAIT_OBJECT_0` and `Err(crate::DeviceError::Lost)` with `log::error!`
    on `WAIT_TIMEOUT`, `WAIT_ABANDONED`, `WAIT_FAILED`, or any unexpected wait status.
+4. DX12 `Surface::configure` makes a new swapchain when the alpha mode changes. Stock `configure`
+   reuses an existing swapchain through `ResizeBuffers`, which cannot change `AlphaMode`, so a
+   DirectComposition surface first configured `Opaque` (`DXGI_ALPHA_MODE_IGNORE`) and then
+   `PreMultiplied` kept ignoring alpha: a see-through window drew its premultiplied colors over
+   black. `SwapChain` keeps `alpha_mode`; `configure` releases a swapchain whose mode differs and
+   creates one with the new mode (a composition swapchain is set as the visual's content again).
 
 To update wgpu-hal, copy the new version here and apply these changes again (or drop the patches once
 upstream fixes them).

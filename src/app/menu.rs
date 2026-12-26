@@ -629,7 +629,8 @@ impl App {
         // after the new one is attached, muda takes the window's menu away, the new bar with it.
         let earlier = self.menu_bar.take().map(|b| b.menu);
         self.menu_refused = None;
-        if let Err(e) = crate::platform::chrome::replace_menu_bar(earlier, &menu, view, self.want_menu_hidden()) {
+        // A window that draws its own bar keeps the system's hidden (`native_bar_hidden`).
+        if let Err(e) = crate::platform::chrome::replace_menu_bar(earlier, &menu, view, self.want_menu_hidden() || self.in_window_bar()) {
             self.banners.set("menu", format!("Could not attach the menu bar: {e}"));
         }
         // Linux draws the bar in the window, so a pop-up needs the window to ask for its frame.

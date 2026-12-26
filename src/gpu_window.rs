@@ -1676,6 +1676,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// HC-W4: `ResizeBuffers` keeps a swapchain's alpha mode, so a DirectComposition surface first
+    /// configured opaque and then premultiplied kept ignoring alpha (a see-through window drew over
+    /// black). Vendored wgpu-hal makes a new swapchain when the alpha mode changes.
+    #[test]
+    fn dx12_configure_remakes_the_swapchain_for_a_new_alpha_mode() {
+        let src = include_str!("../crates/wgpu-hal/src/dx12/mod.rs");
+        let sc = &src[src.find("struct SwapChain {").unwrap()..];
+        assert!(sc[..sc.find("\n}\n").unwrap()].contains("alpha_mode: wgt::CompositeAlphaMode"), "the swapchain keeps its alpha mode");
+        let configure = &src[src.find("unsafe fn configure(").unwrap()..];
+        let configure = &configure[..configure.find("unsafe fn unconfigure(").unwrap()];
+        let check = configure.find("sc.alpha_mode != config.composite_alpha_mode").expect("an alpha change is seen");
+        assert!(check < configure.find("raw.ResizeBuffers(").unwrap(), "before the swapchain is resized");
+        assert!(configure.contains("alpha_mode: config.composite_alpha_mode,"), "a new swapchain records its mode");
+    }
+
     /// Vendored wgpu-hal must propagate WAIT_TIMEOUT from DX12 `SwapChain::wait` as
     /// `SurfaceError::Timeout` so a stalled swapchain never falls through into blocking Present.
     #[test]

@@ -13,6 +13,13 @@ pub(super) fn menu_needs_change(hide: bool, attached: bool) -> bool {
     hide == attached
 }
 
+/// Whether a window draws its menu bar itself (`menu_overlay`) instead of the system's: always where
+/// the OS has no window menus of its own (`in_window_os`, Linux), and on Windows for a see-through
+/// window, which has no redirection bitmap for the native bar's GDI drawing (the row showed clear).
+pub(super) fn bar_in_window(in_window_os: bool, windows: bool, see_through_surface: bool) -> bool {
+    in_window_os || (windows && see_through_surface)
+}
+
 /// Moves and sizes a window to an outer frame; the inner size leaves the borders out.
 pub(super) fn set_outer_frame(w: &winit::window::Window, r: Rect) {
     let (outer, inner) = (w.outer_size(), w.inner_size());
@@ -65,6 +72,17 @@ impl App {
         (menu_should_hide(self.full_screen(), self.globals.bool("HideMenuBarInFullscreen")) && !self.menu_peek.shown()) || self.compact_window()
     }
 
+    /// This window's menu bar is the one drawn in it (`bar_in_window`).
+    pub(super) fn in_window_bar(&self) -> bool {
+        bar_in_window(crate::platform::chrome::IN_WINDOW_BAR, crate::platform::IS_WINDOWS, self.win_alpha_surface == crate::transparency::SurfaceKind::Alpha)
+    }
+
+    /// The system's own bar stays off this window: hidden as `want_menu_hidden` says, and always
+    /// where the window draws its bar itself.
+    pub(super) fn native_bar_hidden(&self) -> bool {
+        self.want_menu_hidden() || self.in_window_bar()
+    }
+
     /// Whether the bar is hidden because of full screen, so Alt or the top edge can bring it back.
     fn full_screen_hides_menu(&self) -> bool {
         menu_should_hide(self.full_screen(), self.globals.bool("HideMenuBarInFullscreen")) && !self.compact_window()
@@ -110,7 +128,7 @@ impl App {
         if self.menu_peek.shown() && !self.full_screen() {
             self.menu_peek.clear();
         }
-        let hide = self.want_menu_hidden();
+        let hide = self.native_bar_hidden();
         let (Some(hwnd), Some(bar)) = (self.view(), self.menu_bar.as_ref()) else { return };
         if !menu_needs_change(hide, menu_attached(hwnd)) || self.menu_refused == Some(hide) {
             return;
