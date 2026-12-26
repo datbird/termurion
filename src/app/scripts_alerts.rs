@@ -25,6 +25,8 @@ pub(super) struct Ask {
     /// label (iTerm2's `savedSelectionLabel`); the text explains it and "Permanently Forget
     /// Saved Selection" follows the buttons.
     remembered: Option<String>,
+    /// The window that raised it (its key), which owns it when it shows (R1 M8).
+    window: Option<u64>,
 }
 
 /// An alert: iTerm2's heading, text, button labels, identifier (None when it is never
@@ -48,7 +50,7 @@ impl Ask {
     /// An alert for a warning built in full: for the object API's warnings, whose "Cancel" is
     /// not the cancel button (restart session).
     pub(super) fn new(spec: Spec, then: Then) -> Ask {
-        Ask { spec, then, remembered: None }
+        Ask { spec, then, remembered: None, window: None }
     }
 }
 
@@ -496,6 +498,8 @@ impl App {
             Preempt::Show => {}
             Preempt::ShowRemembered { saved_label } => ask.remembered = Some(saved_label),
         }
+        // Raised now, by the window that is current: that window owns it when it shows.
+        ask.window = ask.window.or(self.windows.current());
         if let Some(dropped) = push_capped(&mut self.scripts_alerts, ask) {
             self.scripts_dropped(dropped.then);
         }
@@ -611,8 +615,9 @@ impl App {
         let Some(shared) = gpu else { return };
         let Some(ask) = self.scripts_alerts.remove(at) else { return };
         let underline = self.globals.bool("AlertsIndicateShortcuts");
-        // Owned by the window that is current, so a click on it never buries the question.
-        match super::warnings_app::open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline, self.hwnd()) {
+        // Owned by the window that raised it, so a click on that window never buries the question.
+        let owner = self.dialog_owner(ask.window);
+        match super::warnings_app::open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline, owner) {
             Ok(mut w) => {
                 // The entry question's Enter waits until the whole body has been shown (13y1 review).
                 if matches!(ask.then, Then::EnterWorkgroup { .. } | Then::RestoreWorkgroup { .. }) {
@@ -643,6 +648,18 @@ impl App {
                 self.scripts_dropped(ask.then);
             }
         }
+    }
+
+    /// The window `key` names (the current one when None or gone) as a dialog's owner: its HWND, or
+    /// its view where there is none (macOS, as the password manager takes it), and where its client
+    /// area is, for the sheet placement.
+    fn dialog_owner(&self, key: Option<u64>) -> Option<crate::egui_host::DialogOwner> {
+        let current = self.gpu.as_ref().map(|g| &g.window);
+        let parked = key.filter(|k| Some(*k) != self.windows.current()).and_then(|k| self.windows.parked().find(|(id, _)| **id == k)).and_then(|(_, s)| s.gpu.as_ref().map(|g| &g.window));
+        let w = parked.or(current)?;
+        let handle = super::menu::hwnd_of(w).or_else(|| crate::platform::window::view_of(w));
+        let frame = w.inner_position().ok().map(|p| (p.x, p.y, w.inner_size().width));
+        Some(crate::egui_host::DialogOwner { handle, frame })
     }
 
     /// Events for the showing alert. False for other windows.
@@ -958,14 +975,29 @@ mod tests {
     #[test]
     fn alerts_are_owned_by_the_window_that_raised_them() {
         let src = include_str!("scripts_alerts.rs");
+        // R1 M8: the raiser's window is kept with the ask, and its handle (the HWND, or the view on
+        // macOS, as the password manager takes it) owns the alert; R1 I3: placed as a sheet.
+        // Split, so this line itself never satisfies the search.
+        assert!(src.contains(concat!("ask.window = ask.window", ".or(self.windows.current());")), "the queue keeps the raiser's window");
         let open = &src[src.find("let underline = self.globals.bool(\"AlertsIndicateShortcuts\");").unwrap()..];
-        assert!(open[..400].contains("open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline, self.hwnd())"), "the current window owns it");
+        assert!(open[..600].contains("let owner = self.dialog_owner(ask.window);"), "the raiser's window owns it");
+        assert!(open[..900].contains("open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline, owner)"));
+        let owner = &src[src.find("fn dialog_owner(").unwrap()..];
+        let owner = &owner[..owner.find("\n    }\n").unwrap()];
+        assert!(owner.contains("hwnd_of") && owner.contains("view_of"), "the HWND, else the view (macOS)");
+        assert!(owner.contains("inner_position") && owner.contains("inner_size"), "and where it is, for the sheet");
+        let host = include_str!("../egui_host.rs");
+        let opened = &host[host.find("pub fn open_dialog_owned(").unwrap()..];
+        assert!(opened[..1800].contains("sheet_origin") && opened[..1800].contains("set_outer_position"), "placed over its owner before it shows");
         let ev = &src[src.find("pub(super) fn scripts_alert_event(").unwrap()..];
         assert!(ev[..600].contains("WindowEvent::CloseRequested | WindowEvent::Destroyed"), "an alert its owner took with it is a closed one");
         let w = include_str!("warnings_app.rs");
         assert!(w.contains("ConfirmWindow::actions_owned("), "the owner reaches the window");
         let p = include_str!("../prompt_ui.rs");
         assert!(p.contains("EguiHost::open_dialog_owned(event_loop, gpu, heading, 480.0, window_height(text), owner)"));
+        // A sheet is placed from the owner's frame: centered on it, at the top of its client area.
+        assert_eq!(crate::egui_host::sheet_place((100, 50, 1000), 480), (360, 50));
+        assert_eq!(crate::egui_host::sheet_place((100, 50, 300), 480), (100, 50), "never left of a narrow owner");
     }
 
     /// The entry question's default (Return) is Cancel; Return, Escape and a closed window all cancel,

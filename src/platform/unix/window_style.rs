@@ -24,6 +24,10 @@ pub fn owner_window(attrs: WindowAttributes, _owner: isize) -> WindowAttributes 
     attrs
 }
 
+pub fn owner_window_available() -> Result<(), super::super::Unsupported> {
+    if cfg!(target_os = "macos") { Ok(()) } else { Err(super::super::Unsupported { feature: "Keeping a question over its window", plural: false }) }
+}
+
 /// Popups are opened with `with_active(false)`; there is no extended style to set.
 pub fn no_activate(_window: &Window) {}
 

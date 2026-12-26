@@ -40,7 +40,7 @@ pub(super) fn record_answer(spec: &Spec, index: usize, store: &dyn Store, catalo
 /// `App::open_warning_window` with the GPU handles and "AlertsIndicateShortcuts" (`underline`)
 /// given, for a caller that holds part of the app borrowed.
 /// `owner`: the window it stays above (the one that raised it), where the OS has owned windows.
-pub(super) fn open_warning(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, spec: &Spec, remembered: Option<&str>, underline: bool, owner: Option<isize>) -> Result<ConfirmWindow, String> {
+pub(super) fn open_warning(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, spec: &Spec, remembered: Option<&str>, underline: bool, owner: Option<crate::egui_host::DialogOwner>) -> Result<ConfirmWindow, String> {
     let labels: Vec<&str> = spec.labels.iter().map(String::as_str).collect();
     let heading = spec.shown_heading();
     let shown = spec.shown_text();

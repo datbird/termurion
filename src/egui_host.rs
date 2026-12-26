@@ -163,6 +163,20 @@ impl Canvas {
     }
 }
 
+/// The window a dialog belongs to: its native handle (the HWND, or the view on macOS) and its
+/// client area's top-left and width in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogOwner {
+    pub handle: Option<isize>,
+    pub frame: Option<(i32, i32, u32)>,
+}
+
+/// Where a sheet `width` wide goes over an owner whose client area is `(x, y, w)`: centered,
+/// at its top, never left of it.
+pub fn sheet_place((x, y, w): (i32, i32, u32), width: u32) -> (i32, i32) {
+    (x + (w.saturating_sub(width) / 2) as i32, y)
+}
+
 pub struct EguiHost {
     /// First, so it goes before the window it draws in.
     canvas: Canvas,
@@ -211,22 +225,36 @@ impl EguiHost {
         Self::open_dialog_owned(event_loop, gpu, title, w, h, None)
     }
 
-    /// `open_dialog` owned by the window `owner` (a native handle): it stays above that window, as
-    /// iTerm2's warnings stay over the app, where the OS has owned windows (Windows).
+    /// `open_dialog` owned by `owner`'s window: it stays above that window where the OS has owned
+    /// windows (Windows; a child window on macOS), as iTerm2's warnings stay over the app, and opens
+    /// as a sheet: centered on it at the top of its client area (Wayland places windows itself).
     pub fn open_dialog_owned(
         event_loop: &ActiveEventLoop,
         gpu: &crate::gpu_shared::GpuShared,
         title: &str,
         w: f64,
         h: f64,
-        owner: Option<isize>,
+        owner: Option<DialogOwner>,
     ) -> Result<EguiHost, String> {
         let attrs = crate::dialog_frame::attributes(title, w, h);
-        let attrs = match owner {
+        let attrs = match owner.and_then(|o| o.handle) {
             Some(o) => crate::platform::window_style::owner_window(attrs, o),
             None => attrs,
         };
+        // Said once in the log where the OS cannot keep it over its window (Linux).
+        if let (Some(_), Err(why)) = (owner, crate::platform::window_style::owner_window_available()) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| crate::rlog!("{} is not available on {} yet", why.feature, crate::platform::OS_NAME));
+        }
         let host = Self::open_with(event_loop, gpu, attrs)?;
+        // Placed before it shows (a dialog stays hidden until its first frame has measured it).
+        if let Some(o) = owner {
+            let width = host.window.outer_size().width;
+            let at = o.handle.and_then(|h| crate::platform::display::sheet_origin(h, width)).or_else(|| o.frame.map(|f| sheet_place(f, width)));
+            if let Some((x, y)) = at {
+                host.window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+            }
+        }
         host.track_taskbar();
         Ok(host.as_dialog(title, h))
     }

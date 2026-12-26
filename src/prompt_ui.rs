@@ -567,7 +567,7 @@ impl ConfirmWindow {
         gpu: &crate::gpu_shared::GpuShared,
         heading: &str,
         text: &str,
-        owner: Option<isize>,
+        owner: Option<crate::egui_host::DialogOwner>,
     ) -> Result<ConfirmWindow, String> {
         // Windows words (Explorer, taskbar) read as the Mac's on macOS.
         let (heading, text) = (crate::platform::native_words(heading), std::borrow::Cow::<str>::Owned(dialog_words(text)));
@@ -641,7 +641,7 @@ impl ConfirmWindow {
         shortcuts: &[Option<(usize, char)>],
         underline: bool,
         forget: bool,
-        owner: Option<isize>,
+        owner: Option<crate::egui_host::DialogOwner>,
     ) -> Result<ConfirmWindow, String> {
         let mut w = ConfirmWindow::open_owned(event_loop, gpu, heading, text, owner)?;
         w.checkbox = checkbox.is_some();

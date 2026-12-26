@@ -11,6 +11,10 @@ pub fn owner_window(attrs: WindowAttributes, owner: isize) -> WindowAttributes {
     attrs.with_owner_window(owner)
 }
 
+pub fn owner_window_available() -> Result<(), super::super::Unsupported> {
+    Ok(())
+}
+
 pub fn no_activate(window: &Window) {
     if let Some(h) = super::window::hwnd_of(window) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE};

@@ -376,6 +376,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("browser_onboarding.rs", 1),
     ("browser_pages.rs", 3),
     ("browser_settings_page.rs", 1),
+    ("egui_host.rs", 1),
     ("file_serve.rs", 1),
     ("globals.rs", 1),
     // The handover and the host link: session ids, protocol numbers, byte counts, errno and `name(..)` of an error.
@@ -385,7 +386,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("perm_queue.rs", 1),
     // A drag type left off (private) and the cap (a constant).
     ("platform/drag.rs", 1),
-    ("platform/linux/app_entry.rs", 6),
+    ("platform/linux/app_entry.rs", 7),
     ("platform/linux/browser/frames.rs", 10),
     ("platform/linux/browser/helper.rs", 18),
     ("platform/linux/hotkey.rs", 1),

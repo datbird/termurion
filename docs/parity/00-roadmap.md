@@ -843,6 +843,10 @@ Milestone 13 closed (2026-10-11, with 13y2: the gaps sweep). What the sub-parts 
 
 ## Pending after 1.1.21
 
+- Alerts as sheets on Linux: a question a window raises (such as "Open in Termurion?") opens over
+  that window on Windows (an owned window) and macOS (a child window), placed as a sheet. On Linux
+  it is a plain top-level window: winit 0.30 gives no X11 transient-for or Wayland parent, so a
+  click on the terminal can raise the terminal over it. Owned alerts are not available on Linux yet.
 - Natural-width complex scripts (`NaturalWidthComplexScripts`): upstream `689f9ab4b` and `d3d3ee714`
   are not ported yet; they change how rows draw with the setting off, so they get a task of their
   own (R-F3a).

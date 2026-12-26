@@ -18,6 +18,12 @@ pub fn owner_window(attrs: WindowAttributes, owner: isize) -> WindowAttributes {
     imp::owner_window(attrs, owner)
 }
 
+/// Whether `owner_window` can keep a window over its owner here: Windows (owned windows) and macOS
+/// (child windows). Linux has no owner handle in winit (no X11 transient-for, no Wayland parent).
+pub fn owner_window_available() -> Result<(), super::Unsupported> {
+    imp::owner_window_available()
+}
+
 /// Marks a popup so a click on it does not take the focus.
 pub fn no_activate(window: &Window) {
     imp::no_activate(window)
