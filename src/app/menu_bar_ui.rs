@@ -259,6 +259,11 @@ impl App {
         taken
     }
 
+    /// A menu of this window's in-window bar is open (or about to draw): a hosted page steps aside.
+    pub(super) fn bar_menu_open(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.bar.busy())
+    }
+
     /// Sends a chosen item's id the way a native menu does.
     pub(super) fn bar_choice(&self, id: String) {
         let _ = self.proxy.lock().map(|p| p.send_event(UserEvent::Menu(id)));

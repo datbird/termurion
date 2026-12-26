@@ -1177,6 +1177,8 @@ pub struct App {
     menu_refused: Option<bool>,
     /// The menu bar is brought back in full screen (Alt tapped, or the pointer at the top edge).
     menu_peek: crate::menu_peek::MenuPeek,
+    /// Alt taps for the in-window bar on Windows (`bar_menu_key`), app-wide like the keyboard.
+    bar_alt: crate::menu_peek::MenuPeek,
     /// The last press was the click that activated its window, so its release, drags and hover
     /// are not reported either (`PTYMouseHandler.m:1511`); the next press clears it (13r and 13s read it).
     pub(super) first_mouse_down: bool,
@@ -3117,6 +3119,7 @@ pub fn run() {
         theme_applied: None,
         menu_refused: None,
         menu_peek: Default::default(),
+        bar_alt: Default::default(),
         first_mouse_down: false,
         caption_hover: None,
         caption_pressed: None,
@@ -10397,7 +10400,10 @@ impl ApplicationHandler<UserEvent> for App {
                 let elsewhere = self.focused_keys_elsewhere();
                 let focused = self.focused_id();
                 self.menu_peek_key(&event);
-                self.key(&event, event_loop);
+                // F10 that popped the bar's menu is the menu's, not the session's.
+                if !self.bar_menu_key(&event) {
+                    self.key(&event, event_loop);
+                }
                 self.composer_take_back(elsewhere);
                 // Any key ends a drag-then-Copy episode; Copy itself has already looked at it
                 // (modifiers alone are no key press, as in iTerm2's keyDown:).

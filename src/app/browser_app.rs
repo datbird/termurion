@@ -330,6 +330,7 @@ impl App {
         };
         let mine: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.all_panes()).collect();
         let focused = self.focused_pane_id();
+        let bar_menu_open = self.bar_menu_open();
         // Keyboard focus moves into a page only in the window that is in front (foreground root).
         let in_front = crate::platform::browser::foreground_root() == Some(hwnd);
         let panes: Vec<PaneId> = self.browser_views.keys().copied().collect();
@@ -337,7 +338,7 @@ impl App {
             let rect = shown.iter().find(|(p, _)| *p == pane).map(|(_, r)| *r);
             match rect {
                 Some(rect) => {
-                    self.show_browser_view(pane, rect, hwnd, focused == Some(pane) && in_front && self.browser_page_may_focus(pane));
+                    self.show_browser_view(pane, rect, hwnd, focused == Some(pane) && in_front && self.browser_page_may_focus(pane), bar_menu_open);
                     self.basic_auth_visible(pane, true);
                 }
                 None => {
@@ -378,7 +379,8 @@ impl App {
     }
 
     /// Makes (when the environment is ready), places and shows pane `pane`'s view.
-    fn show_browser_view(&mut self, pane: PaneId, rect: Rect, hwnd: isize, focus_now: bool) {
+    /// `bar_menu_open`: the in-window bar has a menu open, which the page would cover.
+    fn show_browser_view(&mut self, pane: PaneId, rect: Rect, hwnd: isize, focus_now: bool, bar_menu_open: bool) {
         let Some(io) = self.panes.get(&pane).and_then(|p| p.browser_io()).cloned() else { return };
         let missing = self.browser_views.get(&pane).is_some_and(|b| b.view.is_none() && !b.stopped);
         if missing {
@@ -426,9 +428,10 @@ impl App {
                 bv.parent = hwnd;
             }
             v.set_bounds(webhost::physical_bounds(rect));
-            // A child window hides what the scene draws: while the suggestions list is open the
-            // page steps aside (Decision: a list over the page cannot be drawn by the scene).
-            v.set_visible(!(bv.bar.keys && !bv.bar.suggestions.is_empty()));
+            // A child window hides what the scene draws: while the suggestions list or a menu of the
+            // in-window bar is open the page steps aside (Decision: a list over the page cannot be
+            // drawn by the scene).
+            v.set_visible(!(bv.bar.keys && !bv.bar.suggestions.is_empty()) && !bar_menu_open);
         }
         bv.replay.shown = true;
     }

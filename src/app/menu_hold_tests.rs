@@ -105,3 +105,23 @@ fn a_see_through_windows_window_draws_its_own_bar() {
     let install = body(live(include_str!("menu.rs")), "pub(super) fn install_menus");
     assert!(install.contains("self.want_menu_hidden() || self.in_window_bar()"), "a bar built for such a window attaches hidden");
 }
+
+/// R1 I4: a page is a child window, which covers whatever the scene draws, so while the in-window
+/// bar has a menu open the pages step aside (as for the suggestions list), and on a Windows window
+/// with no native bar Alt tapped alone or F10 pops the whole menu natively (DefWindowProc has no
+/// menu to activate there).
+#[test]
+fn an_open_bar_menu_is_never_under_a_page() {
+    let app = live(include_str!("browser_app.rs"));
+    let show = app.split("fn show_browser_view(").nth(1).unwrap();
+    // Split: the show-or-hide scan reads this file and takes a whole call for a window's.
+    assert!(show.contains(concat!("v.set_", "visible(!(bv.bar.keys && !bv.bar.suggestions.is_empty()) && !bar_menu_open);")), "pages step aside while a bar menu is open");
+    assert!(body(app, "pub(super) fn place_browser_views").contains("self.bar_menu_open()"));
+    let ui = live(include_str!("menu_bar_ui.rs"));
+    assert!(body(ui, "pub(super) fn bar_menu_open").contains("g.bar.busy()"));
+    let chrome = live(include_str!("chrome_ui.rs"));
+    let key = body(chrome, "pub(super) fn bar_menu_key");
+    assert!(key.contains("NamedKey::F10") && key.contains("self.bar_alt.key(") && key.contains("crate::platform::chrome::popup("));
+    assert!(key.contains("crate::platform::IS_WINDOWS && self.in_window_bar()"), "only where the native bar is gone");
+    assert!(include_str!("mod.rs").contains("if !self.bar_menu_key(&event) {"), "a popped F10 is not sent to the session");
+}

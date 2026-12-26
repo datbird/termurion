@@ -83,6 +83,28 @@ impl App {
         self.want_menu_hidden() || self.in_window_bar()
     }
 
+    /// On a Windows window that draws its own bar (no native bar is attached, so DefWindowProc has
+    /// no menu to activate), Alt tapped alone or F10 pops the whole menu natively under the strip:
+    /// a native popup floats over hosted pages and keeps the system's keyboard handling.
+    /// True when the key popped the menu.
+    pub(super) fn bar_menu_key(&mut self, ev: &KeyEvent) -> bool {
+        use winit::keyboard::{Key, NamedKey};
+        if !(crate::platform::IS_WINDOWS && self.in_window_bar()) || self.bar_strip().is_none() {
+            return false;
+        }
+        let pressed = ev.state == ElementState::Pressed;
+        let f10 = pressed && !ev.repeat && matches!(ev.logical_key, Key::Named(NamedKey::F10)) && !self.mods.ctrl && !self.mods.alt && !self.mods.shift;
+        let is_alt = matches!(ev.logical_key, Key::Named(NamedKey::Alt));
+        let alt_tap = self.bar_alt.key(is_alt, pressed, ev.repeat);
+        if !(f10 || alt_tap) {
+            return false;
+        }
+        let (Some(hwnd), Some(bar), Some(strip)) = (self.view(), self.menu_bar.as_ref(), self.bar_strip()) else { return false };
+        let at = muda::dpi::Position::Physical(muda::dpi::PhysicalPosition::new(0, strip.round() as i32));
+        crate::platform::chrome::popup(&bar.menu, hwnd, Some(at));
+        true
+    }
+
     /// Whether the bar is hidden because of full screen, so Alt or the top edge can bring it back.
     fn full_screen_hides_menu(&self) -> bool {
         menu_should_hide(self.full_screen(), self.globals.bool("HideMenuBarInFullscreen")) && !self.compact_window()
