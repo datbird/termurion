@@ -1178,7 +1178,7 @@ pub struct App {
     /// The menu bar is brought back in full screen (Alt tapped, or the pointer at the top edge).
     menu_peek: crate::menu_peek::MenuPeek,
     /// Alt taps for the in-window bar on Windows (`bar_menu_key`), app-wide like the keyboard.
-    bar_alt: crate::menu_peek::MenuPeek,
+    bar_alt: chrome_ui::BarAltTap,
     /// The last press was the click that activated its window, so its release, drags and hover
     /// are not reported either (`PTYMouseHandler.m:1511`); the next press clears it (13r and 13s read it).
     pub(super) first_mouse_down: bool,
@@ -7502,6 +7502,7 @@ impl App {
         let pending_focus = self.unreported_focus_click.take();
         self.first_mouse_down = false;
         self.menu_peek.press();
+        self.bar_alt.pointer();
         // The error bar's close box first: a click on it takes every banner and a pane's own error
         // (a one-shot ended by `input` below would leave nothing for it to close).
         if button == MouseButton::Left {
@@ -9185,6 +9186,10 @@ impl App {
         let chosen = draw();
         if let Some(id) = chosen {
             self.bar_choice(id);
+            // The menu is done: the pages it hid come back now, and a frame is asked for, as a
+            // choice that changes nothing on screen (Copy) would ask for none.
+            self.place_browser_views();
+            self.redraw();
         }
     }
 
@@ -10396,17 +10401,15 @@ impl ApplicationHandler<UserEvent> for App {
                         self.mru.commit();
                     }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 self.sync_fn();
                 // A key that ends find typing, a tool's focus, Copy Mode, the completion list
                 // or the labels gives the terminal the keyboard back (`notifyActive`).
                 let elsewhere = self.focused_keys_elsewhere();
                 let focused = self.focused_id();
                 self.menu_peek_key(&event);
-                // F10 that popped the bar's menu is the menu's, not the session's.
-                if !self.bar_menu_key(&event) {
-                    self.key(&event, event_loop);
-                }
+                self.bar_menu_key(&event, is_synthetic);
+                self.key(&event, event_loop);
                 self.composer_take_back(elsewhere);
                 // Any key ends a drag-then-Copy episode; Copy itself has already looked at it
                 // (modifiers alone are no key press, as in iTerm2's keyDown:).
@@ -11025,6 +11028,9 @@ impl App {
     /// `web_focus_recheck`, because the real deactivation sends the parent nothing.
     fn window_focus(&mut self, id: WindowId, f: bool) {
         crate::platform::notify::set_active(f);
+        if !f {
+            self.bar_alt.focus_lost();
+        }
         // The Dock and menu bar follow the key window's non-native full screen.
         if let Some(g) = self.gpu.as_ref().filter(|g| g.window.id() == id) {
             crate::platform::window::set_hide_menu_bar_in_full_screen(self.globals.bool("HideMenuBarInFullscreen"));

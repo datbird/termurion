@@ -20,6 +20,41 @@ pub(super) fn bar_in_window(in_window_os: bool, windows: bool, see_through_surfa
     in_window_os || (windows && see_through_surface)
 }
 
+/// The in-window bar's Alt tap (Windows), by the caption's `KeyMenu` rules so the class is fixed
+/// once: Alt pressed and released alone opens the menu; a mouse press, Shift or Ctrl held, another
+/// key or a lost focus cancels it. A synthetic key (winit replays the held modifiers when the
+/// window gets the focus, as after Alt+Tab back) is never part of a tap. F10 is not the bar's here:
+/// it goes to the session.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BarAltTap(crate::caption::KeyMenu);
+
+impl BarAltTap {
+    /// A key went down or up; true when it completes a tap (`held`: Shift or Ctrl is held).
+    pub(super) fn key(&mut self, is_alt: bool, pressed: bool, repeat: bool, synthetic: bool, held: bool) -> bool {
+        use crate::caption::KeyMsg;
+        if synthetic {
+            // A replayed press arms nothing, and a replayed release opens nothing.
+            if !pressed {
+                self.focus_lost();
+            }
+            return false;
+        }
+        // Every other key is one KeyMenu does not open on (so F10 never opens the bar here).
+        let vk = if is_alt { crate::caption::VK_ALT } else { 0 };
+        let m = if pressed { KeyMsg::Down { vk, repeat, sys: is_alt } } else { KeyMsg::Up { vk, sys: is_alt } };
+        self.0.feed(m, held) && is_alt && !pressed
+    }
+
+    /// A mouse press (Alt+click, Ctrl+Alt+drag) is not a tap.
+    pub(super) fn pointer(&mut self) {
+        self.0.feed(crate::caption::KeyMsg::Pointer, false);
+    }
+
+    pub(super) fn focus_lost(&mut self) {
+        self.0.feed(crate::caption::KeyMsg::FocusLost, false);
+    }
+}
+
 /// Moves and sizes a window to an outer frame; the inner size leaves the borders out.
 pub(super) fn set_outer_frame(w: &winit::window::Window, r: Rect) {
     let (outer, inner) = (w.outer_size(), w.inner_size());
@@ -84,19 +119,17 @@ impl App {
     }
 
     /// On a Windows window that draws its own bar (no native bar is attached, so DefWindowProc has
-    /// no menu to activate), Alt tapped alone or F10 pops the whole menu natively under the strip:
-    /// a native popup floats over hosted pages and keeps the system's keyboard handling.
-    /// True when the key popped the menu.
-    pub(super) fn bar_menu_key(&mut self, ev: &KeyEvent) -> bool {
+    /// no menu to activate), Alt tapped alone pops the whole menu natively under the strip: a
+    /// native popup floats over hosted pages and keeps the system's keyboard handling. F10 goes to
+    /// the session, as in Windows Terminal (mc and htop need it). True when it popped.
+    pub(super) fn bar_menu_key(&mut self, ev: &KeyEvent, synthetic: bool) -> bool {
         use winit::keyboard::{Key, NamedKey};
         if !(crate::platform::IS_WINDOWS && self.in_window_bar()) || self.bar_strip().is_none() {
             return false;
         }
-        let pressed = ev.state == ElementState::Pressed;
-        let f10 = pressed && !ev.repeat && matches!(ev.logical_key, Key::Named(NamedKey::F10)) && !self.mods.ctrl && !self.mods.alt && !self.mods.shift;
         let is_alt = matches!(ev.logical_key, Key::Named(NamedKey::Alt));
-        let alt_tap = self.bar_alt.key(is_alt, pressed, ev.repeat);
-        if !(f10 || alt_tap) {
+        let held = self.mods.shift || self.mods.ctrl;
+        if !self.bar_alt.key(is_alt, ev.state == ElementState::Pressed, ev.repeat, synthetic, held) {
             return false;
         }
         let (Some(hwnd), Some(bar), Some(strip)) = (self.view(), self.menu_bar.as_ref(), self.bar_strip()) else { return false };

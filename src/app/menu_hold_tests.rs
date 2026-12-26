@@ -115,13 +115,57 @@ fn an_open_bar_menu_is_never_under_a_page() {
     let app = live(include_str!("browser_app.rs"));
     let show = app.split("fn show_browser_view(").nth(1).unwrap();
     // Split: the show-or-hide scan reads this file and takes a whole call for a window's.
-    assert!(show.contains(concat!("v.set_", "visible(!(bv.bar.keys && !bv.bar.suggestions.is_empty()) && !bar_menu_open);")), "pages step aside while a bar menu is open");
+    assert!(show.contains(concat!("v.set_", "visible(super::menu_bar_ui::page_shown(bv.bar.keys && !bv.bar.suggestions.is_empty(), bar_menu_open));")), "pages step aside while a bar menu is open");
     assert!(body(app, "pub(super) fn place_browser_views").contains("self.bar_menu_open()"));
     let ui = live(include_str!("menu_bar_ui.rs"));
     assert!(body(ui, "pub(super) fn bar_menu_open").contains("g.bar.busy()"));
     let chrome = live(include_str!("chrome_ui.rs"));
     let key = body(chrome, "pub(super) fn bar_menu_key");
-    assert!(key.contains("NamedKey::F10") && key.contains("self.bar_alt.key(") && key.contains("crate::platform::chrome::popup("));
+    assert!(!key.contains("NamedKey::F10") && key.contains("self.bar_alt.key(") && key.contains("crate::platform::chrome::popup("));
     assert!(key.contains("crate::platform::IS_WINDOWS && self.in_window_bar()"), "only where the native bar is gone");
-    assert!(include_str!("mod.rs").contains("if !self.bar_menu_key(&event) {"), "a popped F10 is not sent to the session");
+}
+
+/// R2 N1 and N6: the in-window bar's Alt tap follows the caption's `KeyMenu` rules (one class):
+/// a mouse press, Shift or Ctrl held, another key or a lost focus cancels it; a synthetic key (the
+/// held modifiers winit replays when the window gets the focus, as after Alt+Tab back) is never
+/// a tap; F10 never pops the menu, it goes to the session (mc and htop need it, as in Windows
+/// Terminal).
+#[test]
+fn the_bar_alt_tap_has_the_key_menu_rules() {
+    use super::BarAltTap;
+    let tap = |steps: &[(&str, bool)]| {
+        let mut t = BarAltTap::default();
+        let mut popped = false;
+        for (step, flag) in steps {
+            popped = match *step {
+                "alt_down" => t.key(true, true, false, *flag, false),
+                "alt_up" => t.key(true, false, false, *flag, false),
+                "alt_down_held_mod" => t.key(true, true, false, false, true),
+                "other_down" => t.key(false, true, false, false, false),
+                "f10" => t.key(false, true, false, false, false),
+                "press" => {
+                    t.pointer();
+                    false
+                }
+                "blur" => {
+                    t.focus_lost();
+                    false
+                }
+                _ => unreachable!(),
+            };
+        }
+        popped
+    };
+    assert!(tap(&[("alt_down", false), ("alt_up", false)]), "Alt alone pops");
+    assert!(!tap(&[("alt_down", false), ("press", false), ("alt_up", false)]), "Alt+click is not a tap");
+    assert!(!tap(&[("alt_down_held_mod", false), ("alt_up", false)]), "Shift or Ctrl held");
+    assert!(!tap(&[("alt_down", false), ("other_down", false), ("alt_up", false)]), "an Alt chord");
+    assert!(!tap(&[("alt_down", true), ("alt_up", false)]), "Alt+Tab back: the replayed press is synthetic");
+    assert!(!tap(&[("alt_down", false), ("blur", false), ("alt_up", false)]), "focus lost between");
+    assert!(!tap(&[("f10", false)]), "F10 goes to the session");
+    assert!(!tap(&[("alt_down", false), ("alt_up", true)]), "a synthetic release never pops");
+    // The app feeds it every press and the focus loss, and passes F10 on.
+    let m = live(include_str!("mod.rs"));
+    assert!(m.contains("self.bar_alt.pointer();") && m.contains("self.bar_alt.focus_lost();"));
+    assert!(m.contains("self.bar_menu_key(&event, is_synthetic);\n                self.key(&event, event_loop);"), "every key still reaches the session");
 }

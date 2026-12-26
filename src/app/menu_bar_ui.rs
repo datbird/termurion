@@ -232,6 +232,13 @@ impl crate::gpu_window::WindowOverlay for BarOverlay<'_> {
 #[cfg(target_os = "macos")]
 impl crate::gpu_window::WindowOverlay for BarOverlay<'_> {}
 
+/// Whether a hosted page shows: a child window covers whatever the scene draws, so it steps aside
+/// while the suggestions list or a menu of the in-window bar is open (Decision: a list over the
+/// page cannot be drawn by the scene).
+pub(super) fn page_shown(suggestions_open: bool, bar_busy: bool) -> bool {
+    !suggestions_open && !bar_busy
+}
+
 impl App {
     /// The strip the in-window bar takes at the top of this window, in pixels; None when no bar
     /// shows (another OS, no menus built, hidden, a Minimal or Compact window, full screen).
@@ -259,7 +266,8 @@ impl App {
         taken
     }
 
-    /// A menu of this window's in-window bar is open (or about to draw): a hosted page steps aside.
+    /// A menu of this window's in-window bar is open (or about to draw, or its choice is being
+    /// delivered): a hosted page steps aside.
     pub(super) fn bar_menu_open(&self) -> bool {
         self.gpu.as_ref().is_some_and(|g| g.bar.busy())
     }
@@ -280,6 +288,41 @@ mod tests {
     fn mouse(ui: &mut BarUi, e: WindowEvent) {
         let ctx = ui.ctx.clone();
         ui.overlay.event(&ctx, &e);
+    }
+
+    /// R2 N2: a page steps aside while a bar menu is open, and comes back once the choice is
+    /// delivered, also for a choice that changes nothing on screen (Copy): the delivery places the
+    /// pages again and asks for a frame itself.
+    #[test]
+    fn a_choice_that_changes_nothing_brings_the_pages_back() {
+        let menu = Menu::new();
+        menu.append(&MenuItem::with_id("copy", "Copy", true, None)).unwrap();
+        let mut ui = BarUi::default();
+        ui.overlay.set_screen(400.0, 300.0, 1.0);
+        assert!(super::page_shown(false, ui.busy()), "no menu: the page shows");
+        ui.queue(crate::platform::chrome::QueuedPopup { items: menu.items(), at: Some((10.0, 10.0)) });
+        assert!(!super::page_shown(false, ui.busy()), "a menu waits: the page steps aside");
+        let ctx = ui.ctx.clone();
+        let p = ui.pending.take().unwrap();
+        ui.overlay.open_popup(p.items, egui::pos2(10.0, 10.0));
+        assert_eq!(ui.overlay.paint(&ctx, None), None);
+        assert!(!super::page_shown(false, ui.busy()), "the menu is open: the page stays aside");
+        let at = ui.overlay.row_rect(0, "Copy").unwrap().center();
+        let id = DeviceId::dummy();
+        mouse(&mut ui, WindowEvent::CursorMoved { device_id: id, position: winit::dpi::PhysicalPosition::new(at.x as f64, at.y as f64) });
+        mouse(&mut ui, WindowEvent::MouseInput { device_id: id, state: ElementState::Pressed, button: MouseButton::Left });
+        mouse(&mut ui, WindowEvent::MouseInput { device_id: id, state: ElementState::Released, button: MouseButton::Left });
+        assert!(!super::page_shown(false, ui.busy()), "the frame that delivers the choice still hides it");
+        assert_eq!(ui.overlay.paint(&ctx, None).as_deref(), Some("copy"));
+        assert!(super::page_shown(false, ui.busy()), "after the delivery the page may show again");
+        assert!(!super::page_shown(true, ui.busy()), "the suggestions list still hides it");
+        // The delivery itself places the pages again and asks for a frame: nothing else will.
+        let m = include_str!("mod.rs");
+        let deliver = &m[m.find("if let Some(id) = chosen {").unwrap()..];
+        let deliver = &deliver[..deliver.find("\n        }\n").unwrap()];
+        assert!(deliver.contains("self.bar_choice(id);") && deliver.contains("self.place_browser_views();") && deliver.contains("self.redraw();"), "{deliver}");
+        let app = include_str!("browser_app.rs");
+        assert!(app.contains(concat!("v.set_", "visible(super::menu_bar_ui::page_shown(bv.bar.keys && !bv.bar.suggestions.is_empty(), bar_menu_open));")));
     }
 
     #[test]

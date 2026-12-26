@@ -428,10 +428,7 @@ impl App {
                 bv.parent = hwnd;
             }
             v.set_bounds(webhost::physical_bounds(rect));
-            // A child window hides what the scene draws: while the suggestions list or a menu of the
-            // in-window bar is open the page steps aside (Decision: a list over the page cannot be
-            // drawn by the scene).
-            v.set_visible(!(bv.bar.keys && !bv.bar.suggestions.is_empty()) && !bar_menu_open);
+            v.set_visible(super::menu_bar_ui::page_shown(bv.bar.keys && !bv.bar.suggestions.is_empty(), bar_menu_open));
         }
         bv.replay.shown = true;
     }
