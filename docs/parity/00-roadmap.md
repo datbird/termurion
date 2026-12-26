@@ -849,6 +849,14 @@ Milestone 13 closed (2026-10-11, with 13y2: the gaps sweep). What the sub-parts 
 - Natural-width complex scripts, the rest of `3d08ff7c9`: Termurion has no find indicator and no
   inline image drag, so those parts have nothing to follow (find tags, note boxes, Find Cursor
   and screenshot boxes follow the drawn columns since 1.1.21).
+- Linux web notifications (R-D7b): a dedicated worker in a frame of another origin can still call
+  `new Notification`. WebKitGTK 2.40 names no origin on a shown notification, and a worker's scope
+  cannot be scripted from the page. The banner shows under the top site's name and grants nothing;
+  it needs two of the person's own Allows: the top site's, and one for the frame's origin saved at
+  any time (since 1.1.21 the saved answers reach every new web process, R-D7a).
+- Linux web notifications (R-D7a): WebKitGTK hands saved answers only to web processes it starts
+  after them, so a revoke leaves `Notification.permission` reading `granted` in a page whose
+  process is already running until a new process takes it; Termurion still refuses its banners.
 
 ## Order
 

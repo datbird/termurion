@@ -520,18 +520,25 @@ thread_local! {
 }
 
 /// `SetPermissionState` for notifications: WebKitGTK keeps no permission store of its own, so
-/// the context is told every saved answer, which it hands its web processes.
+/// the web context gets every saved answer. WebKitGTK hands the lists only to web processes made
+/// after the call (`webkit_web_context_initialize_notification_permissions`), so they are also
+/// given at each process start (`initialize-notification-permissions`, `answer_initialize`).
+/// Pages wait for the store's sync before they load, so the first process starts with them.
 pub fn set_permission_state(webview: &WebView, kind: i32, origin: &str, state: i32) {
     if kind != PERMISSION_KIND_NOTIFICATIONS {
         return;
     }
     let Some(context) = webview.context() else { return };
-    let key = context.as_ptr() as usize;
-    let lists = NOTE_GRANTS.with_borrow_mut(|m| {
-        let grants = m.entry(key).or_default();
-        grants.set(origin, state).then(|| (grants.allowed.clone(), grants.denied.clone()))
-    });
-    let Some((allowed, denied)) = lists else { return };
+    let changed = NOTE_GRANTS.with_borrow_mut(|m| m.entry(context.as_ptr() as usize).or_default().set(origin, state));
+    if changed {
+        answer_initialize(&context);
+    }
+}
+
+/// Gives `context` the saved notification answers for the web processes it starts next.
+pub fn answer_initialize(context: &webkit2gtk::WebContext) {
+    let lists = NOTE_GRANTS.with_borrow(|m| m.get(&(context.as_ptr() as usize)).map(|g| (g.allowed.clone(), g.denied.clone())));
+    let (allowed, denied) = lists.unwrap_or_default();
     let origins = |set: &BTreeSet<String>| set.iter().map(|o| SecurityOrigin::for_uri(o)).collect::<Vec<_>>();
     let (allowed, denied) = (origins(&allowed), origins(&denied));
     let allowed: Vec<&SecurityOrigin> = allowed.iter().collect();
@@ -557,5 +564,12 @@ mod tests {
         assert!(g.set("https://b.test", 0));
         assert_eq!(g, NoteGrants::default());
         assert!(!g.set("https://c.test", 0));
+    }
+
+    /// Review I1: every new web process of a context is handed the saved answers at its start.
+    #[test]
+    fn new_web_processes_get_the_saved_answers() {
+        let env = include_str!("env.rs");
+        assert!(env.contains("context.connect_initialize_notification_permissions(|ctx| crate::perms::answer_initialize(ctx));"));
     }
 }

@@ -192,6 +192,9 @@ impl Env {
             context.set_cache_model(CacheModel::DocumentViewer);
         }
 
+        // Each new web process reads the saved notification answers (SetPermissionState).
+        context.connect_initialize_notification_permissions(|ctx| crate::perms::answer_initialize(ctx));
+
         let ext_key = generate_ext_key();
         let key_for_cb = ext_key;
         context.connect_initialize_web_extensions(move |ctx| {
