@@ -83,6 +83,58 @@ pub(super) struct WorldState {
     pub(super) controller_up: bool,
     /// When a console line was last counted in the log.
     pub(super) console_logged: Option<Instant>,
+    /// The page's own facts that came while the setup ran (HC-W8).
+    pub(super) held: HeldPage,
+}
+
+/// A page's address, title and favicon that arrive while the world's setup runs: the event path
+/// drops them (the isolation check's about:blank is not the page), so the latest of each is kept
+/// and given back when the setup ends with no load after it. WebView2 says a title only when it
+/// changes, so a dropped one left the tab empty until a reload (HC-W8).
+#[derive(Default)]
+pub(super) struct HeldPage {
+    view: Option<crate::webhost::ViewId>,
+    source: Option<String>,
+    title: Option<String>,
+    favicon: Option<Vec<u8>>,
+    /// An about:blank address came last: what follows is the blank page's, not kept.
+    blank: bool,
+}
+
+impl HeldPage {
+    /// Keeps `e` when it is one of the three facts; true when it is one. An about:blank address
+    /// drops what was kept, and nothing more is kept until a page's address comes.
+    pub(super) fn hold(&mut self, e: &crate::webhost::Event) -> bool {
+        use crate::webhost::Event;
+        match e {
+            Event::Source(v, url) if url == "about:blank" => *self = HeldPage { blank: true, view: Some(*v), ..Default::default() },
+            Event::Source(v, url) => *self = HeldPage { source: Some(url.clone()), view: Some(*v), ..Default::default() },
+            Event::Title(v, t) if !self.blank => {
+                self.title = Some(t.clone());
+                self.view = Some(*v);
+            }
+            Event::Favicon(v, f) if !self.blank => {
+                self.favicon = Some(f.clone());
+                self.view = Some(*v);
+            }
+            Event::Title(..) | Event::Favicon(..) => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// What to give back when the setup ends: nothing when a load follows (the new page brings its
+    /// own facts) or the blank page came last, else the kept facts in their order. Emptied always.
+    pub(super) fn take(&mut self, loads: bool) -> Vec<crate::webhost::Event> {
+        use crate::webhost::Event;
+        let held = std::mem::take(self);
+        let Some(v) = held.view.filter(|_| !loads && !held.blank) else { return Vec::new() };
+        let mut out = Vec::new();
+        out.extend(held.source.map(|u| Event::Source(v, u)));
+        out.extend(held.title.map(|t| Event::Title(v, t)));
+        out.extend(held.favicon.map(|f| Event::Favicon(v, f)));
+        out
+    }
 }
 
 impl WorldState {
@@ -320,6 +372,7 @@ impl App {
         let Some(view) = &bv.view else { return };
         let caps = view.caps();
         bv.world.setup = Some(Setup::new(caps, &client));
+        bv.world.held = Default::default();
         // The time starts when the controller exists: now for a restart, at `Created` for a new view.
         bv.world.setup_started = bv.world.controller_up.then(Instant::now);
         bv.world.load_after = load;
@@ -456,6 +509,11 @@ impl App {
             }
         }
         let loads = load.is_some() || restoring;
+        // The page's facts the setup held back, when no load brings new ones (HC-W8).
+        let replay = self.browser_views.get_mut(&pane).map(|bv| bv.world.held.take(loads)).unwrap_or_default();
+        for e in replay {
+            self.browser_page_fact(pane, &e);
+        }
         if let Some(url) = load {
             self.browser_load_own(pane, &url);
         }
@@ -1017,6 +1075,37 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    /// R1 I5 (HC-W8): a page's title, address and favicon that arrive while the world's setup runs
+    /// are kept and given back when the setup ends with no load after it, so the tab is not left
+    /// empty until a reload. The setup's own about:blank facts are never given back.
+    #[test]
+    fn page_facts_during_a_setup_are_replayed_when_no_load_follows() {
+        use crate::webhost::Event;
+        let mut held = super::HeldPage::default();
+        held.hold(&Event::Source(7, "https://a.test/".into()));
+        held.hold(&Event::Title(7, "Page A".into()));
+        held.hold(&Event::Favicon(7, vec![1, 2]));
+        let back = held.take(false);
+        assert!(matches!(&back[..], [Event::Source(7, u), Event::Title(7, t), Event::Favicon(7, f)] if u == "https://a.test/" && t == "Page A" && f == &[1, 2]), "{back:?}");
+        assert!(held.take(false).is_empty(), "given back once");
+        // A load follows: the new page brings its own facts, nothing is replayed.
+        held.hold(&Event::Title(7, "Old".into()));
+        assert!(held.take(true).is_empty());
+        // The isolation check's about:blank: what follows it is the blank page's, never replayed.
+        held.hold(&Event::Title(7, "Page A".into()));
+        held.hold(&Event::Source(7, "about:blank".into()));
+        held.hold(&Event::Title(7, "".into()));
+        assert!(held.take(false).is_empty(), "the blank page's facts are not the page's");
+        // Only these three kinds are held.
+        assert!(!held.hold(&Event::Loading(7, true)));
+        // The setup's finish replays them through the one event path.
+        let src = include_str!("browser_scripts_app.rs");
+        let fin = &src[src.find("fn browser_world_finish(").unwrap()..src.find("pub(super) fn browser_world_navigated").unwrap()];
+        assert!(fin.contains("bv.world.held.take(loads)") && fin.contains("self.browser_page_fact(pane, &e)"));
+        let app = include_str!("browser_app.rs");
+        assert!(app.contains("bv.world.held.hold(e);") && app.contains("Event::Source(..) | Event::Title(..) | Event::Favicon(..) => self.browser_page_fact(pane, e),"), "the dropped facts are held, the rest take the one path");
+    }
+
     use super::*;
 
     fn prod() -> &'static str {

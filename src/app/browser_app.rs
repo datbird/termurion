@@ -560,18 +560,10 @@ impl App {
         true
     }
 
-    /// One event of pane `pane`'s view. What a page says is bounded and cleaned before it is kept
-    /// (the host already capped its size); nothing here runs a page's text.
-    pub(super) fn browser_event(&mut self, pane: PaneId, e: &Event, event_loop: &ActiveEventLoop) {
-        // The page lost the keyboard: its link tip goes (and the page is told).
-        if matches!(e, Event::Focus(_, false)) {
-            self.browser_tip_clear(pane);
-        }
-        // HTTP authentication sees every navigation fact first (it cancels what a new one supersedes).
-        self.basic_auth_event(pane, e);
+    /// A page's address, title or favicon, as the pane keeps and shows it (the event path and the
+    /// replay after a world setup, `HeldPage`).
+    pub(super) fn browser_page_fact(&mut self, pane: PaneId, e: &Event) {
         match e {
-            // The world's own about:blank navigation (the isolation check) is not the page.
-            Event::Source(..) | Event::Title(..) | Event::Favicon(..) | Event::History { .. } if self.browser_views.get(&pane).is_some_and(|b| b.world.setup.is_some()) => {}
             Event::Source(_, url) => {
                 self.browser_page_committed(pane, url);
                 if let Some(io) = self.panes.get_mut(&pane).and_then(|p| p.browser_io_mut()) {
@@ -602,6 +594,29 @@ impl App {
                     io.favicon = Some(bytes.clone());
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// One event of pane `pane`'s view. What a page says is bounded and cleaned before it is kept
+    /// (the host already capped its size); nothing here runs a page's text.
+    pub(super) fn browser_event(&mut self, pane: PaneId, e: &Event, event_loop: &ActiveEventLoop) {
+        // The page lost the keyboard: its link tip goes (and the page is told).
+        if matches!(e, Event::Focus(_, false)) {
+            self.browser_tip_clear(pane);
+        }
+        // HTTP authentication sees every navigation fact first (it cancels what a new one supersedes).
+        self.basic_auth_event(pane, e);
+        match e {
+            // The world's own about:blank navigation (the isolation check) is not the page.
+            Event::Source(..) | Event::Title(..) | Event::Favicon(..) | Event::History { .. } if self.browser_views.get(&pane).is_some_and(|b| b.world.setup.is_some()) => {
+                // The page's own facts are kept and given back when the setup ends with no load
+                // after it (HC-W8: the tab title stayed empty until a reload).
+                if let Some(bv) = self.browser_views.get_mut(&pane) {
+                    bv.world.held.hold(e);
+                }
+            }
+            Event::Source(..) | Event::Title(..) | Event::Favicon(..) => self.browser_page_fact(pane, e),
             Event::Loading(_, on) => {
                 if let Some(io) = self.panes.get_mut(&pane).and_then(|p| p.browser_io_mut()) {
                     io.loading = *on;
