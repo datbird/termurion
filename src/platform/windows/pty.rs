@@ -1026,11 +1026,17 @@ pub(crate) mod tests {
             let pid = pty.pid();
             let start = Instant::now();
             // The shell sets its own input mode as it starts: before that the console is readable
-            // but not yet in the mode of a shell at its prompt.
-            while !console_mode(pid).is_ok_and(|m| m & 0x4 != 0) && start.elapsed() < secs(5) {
-                std::thread::sleep(Duration::from_millis(10));
+            // but not yet in the mode of a shell at its prompt. The answer seen is the one judged
+            // (a second read could land in a moment the shell changes its mode), and the wait is
+            // only a failure exit.
+            let mut echoing = false;
+            while !echoing && start.elapsed() < secs(60) {
+                echoing = console_mode(pid).is_ok_and(|m| m & 0x4 != 0);
+                if !echoing {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
-            assert!(console_mode(pid).is_ok_and(|m| m & 0x4 != 0), "a shell at its prompt echoes");
+            assert!(echoing, "a shell at its prompt echoes");
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let s2 = stop.clone();
             let reader = std::thread::spawn(move || {
@@ -1326,11 +1332,18 @@ pub(crate) mod tests {
         assert!(text(&all).contains("try-read"), "{:?}", text(&all));
     }
 
-    const FLOOD: &str = r#"cmd.exe /d /c "for /l %i in (0,0,1) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx""#;
+    /// cmd.exe echoing a long line forever. Long, so the budget fills in a few hundred echoes: under
+    /// the full parallel suite each echo can take milliseconds.
+    static FLOOD_LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(r#"cmd.exe /d /c "for /l %i in (0,0,1) do @echo {}""#, "x".repeat(4000)));
 
-    /// A full budget, `p` never read: waits until the reader stops at it.
+    fn flood() -> &'static str {
+        FLOOD_LINE.as_str()
+    }
+
+    /// A full budget, `p` never read: waits until the reader stops at it (the wait is only the
+    /// failure exit).
     fn wait_full(p: &Pty) {
-        let end = Instant::now() + secs(10);
+        let end = Instant::now() + secs(120);
         while p.queued() < crate::pty_budget::PTY_BUDGET {
             assert!(Instant::now() < end, "the budget never filled: {}", p.queued());
             std::thread::sleep(Duration::from_millis(10));
@@ -1349,7 +1362,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_flood_waits_at_the_budget() {
-        let p = spawn(&shipped(), FLOOD, 80, 24).unwrap();
+        let p = spawn(&shipped(), flood(), 80, 24).unwrap();
         wait_full(&p);
         // After PTY_BUDGET fills, cmd.exe can still fill the 1 MiB kernel OUT_PIPE before blocking.
         let end = Instant::now() + secs(5);
@@ -1380,7 +1393,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_dropped_pty_with_a_full_budget_hangs_up() {
-        let p = spawn(&shipped(), FLOOD, 80, 24).unwrap();
+        let p = spawn(&shipped(), flood(), 80, 24).unwrap();
         wait_full(&p);
         let start = Instant::now();
         drop(p);
@@ -1405,13 +1418,14 @@ pub(crate) mod tests {
             .spawn()
             .unwrap();
         let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        // The child's own waits are failure exits of up to two minutes; this one outlasts them.
         let reading = std::thread::spawn(move || {
             let mut s = String::new();
             let _ = std::io::Read::read_to_string(&mut out, &mut s);
             let _ = std::io::Read::read_to_string(&mut err, &mut s);
             s
         });
-        let end = Instant::now() + secs(60);
+        let end = Instant::now() + secs(300);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break Some(status);
@@ -1437,7 +1451,7 @@ pub(crate) mod tests {
             return neighbor_reads_leave_a_full_budget();
         }
         let api = if which.contains("inbox") { conpty::load(&Source::Inbox).unwrap() } else { shipped() };
-        let p = spawn(&api, FLOOD, 80, 24).unwrap();
+        let p = spawn(&api, flood(), 80, 24).unwrap();
         // ConPTY floods slowly: wait for the full budget, then 1 s more for the pipe to fill.
         wait_full(&p);
         std::thread::sleep(secs(1));
@@ -1457,7 +1471,7 @@ pub(crate) mod tests {
     /// budget while an idle neighbor is attached every 50 ms for 3 s, each attach reading its
     /// mode and staying 100 ms (as Send Signal stays for its own copy of the event).
     fn neighbor_reads_leave_a_full_budget() {
-        let (full, idle) = (spawn(&shipped(), FLOOD, 80, 24).unwrap(), spawn(&shipped(), "cmd.exe /d /k", 80, 24).unwrap());
+        let (full, idle) = (spawn(&shipped(), flood(), 80, 24).unwrap(), spawn(&shipped(), "cmd.exe /d /k", 80, 24).unwrap());
         wait_full(&full);
         std::thread::sleep(secs(1));
         let no = std::sync::atomic::AtomicBool::new(false);

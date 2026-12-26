@@ -5123,7 +5123,8 @@ mod tests {
     }
 
     fn pump_until(p: &mut Pane, done: impl Fn(&Pane) -> bool) -> bool {
-        let end = Instant::now() + Duration::from_secs(10);
+        // Only the failure exit: PowerShell can take many seconds to start on a loaded host.
+        let end = Instant::now() + Duration::from_secs(90);
         while Instant::now() < end {
             p.pump();
             if done(p) {

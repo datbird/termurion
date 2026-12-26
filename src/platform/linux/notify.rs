@@ -547,7 +547,8 @@ mod tests {
     }
 
     fn wait_for(what: &str, f: impl Fn() -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
+        // Only the failure exit: a private bus and its listener can take long to start under load.
+        let end = Instant::now() + Duration::from_secs(60);
         while !f() {
             assert!(Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(20));
@@ -588,10 +589,11 @@ mod tests {
         let failed = shown_count();
         wait_for("the failure", || lock(&FAILURE).is_some());
         // The service comes up; the next show still hears about the earlier failure, and retries.
-        let b = start_bus(Duration::ZERO);
-        let t = Instant::now();
+        // The service records a Notify only once it answers, 4 s on (under the 5 s call bound): a
+        // caller held for the retry would find it recorded on return. No wall-clock budget.
+        let b = start_bus(Duration::from_secs(4));
         let e = show_with("t", "b", false).unwrap_err();
-        assert!(t.elapsed() < Duration::from_millis(500), "took {:?}", t.elapsed());
+        assert!(b.calls.lock().unwrap().is_empty(), "the caller waited for the retry's answer");
         assert!(e.starts_with("The last notification was not shown.") && e.contains("notification service"), "{e}");
         assert!(super::super::super::notify::went_out(&Err(e.clone())), "this show was queued: m6");
         wait_for("the retry", || !b.calls.lock().unwrap().is_empty());

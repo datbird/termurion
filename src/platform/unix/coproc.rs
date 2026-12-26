@@ -339,7 +339,8 @@ mod tests {
     /// R-F9a: a killed grandchild is a zombie until whoever adopted it reaps it, and a zombie still
     /// answers `kill(-pgid, 0)`; under load that reaping lags. Waits for the group to empty.
     fn pg_gone(pgid: u32) -> bool {
-        let end = Instant::now() + Duration::from_secs(10);
+        // Only the failure exit: a loaded host reaps late.
+        let end = Instant::now() + Duration::from_secs(60);
         while pg_alive(pgid) {
             if Instant::now() >= end {
                 return false;
@@ -359,20 +360,21 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         let start = Instant::now();
         co.stop();
-        assert!(start.elapsed() < Duration::from_secs(2), "stop hung on grandchild: {:?}", start.elapsed());
+        // A stop that waited for the grandchild would take its 30 s.
+        assert!(start.elapsed() < Duration::from_secs(20), "stop hung on grandchild: {:?}", start.elapsed());
         assert!(pg_gone(pg), "grandchild in process group {pg} still alive");
 
         // Case 2: shell closes stdout so finished() becomes true while grandchild still holds stderr.
         let mut co = Coprocess::start("(sleep 30 >/dev/null &)", false, td.path(), Arc::new(|| {})).unwrap();
         let pg = co.pid();
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + Duration::from_secs(60);
         while Instant::now() < end && !co.finished() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(co.finished(), "stdout should finish once shell closes it");
         let start = Instant::now();
         drop(co);
-        assert!(start.elapsed() < Duration::from_secs(2), "drop hung on stderr-holding grandchild: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(20), "drop hung on stderr-holding grandchild: {:?}", start.elapsed());
         assert!(pg_gone(pg), "stderr-holding grandchild in process group {pg} still alive");
     }
 
@@ -407,10 +409,18 @@ mod tests {
         let desc_pids: Vec<u32> = crate::platform::proc::descendants_now(root_pid).unwrap_or_default().into_iter().map(|p| p.pid).collect();
         let start = Instant::now();
         co.stop();
-        assert!(start.elapsed() < Duration::from_secs(3), "stop should finish promptly");
-        assert!(!pid_alive(root_pid), "root process {root_pid} still alive");
+        // A stop that waited for the sleep would take its 60 s.
+        assert!(start.elapsed() < Duration::from_secs(30), "stop should finish promptly");
+        let gone = |pid: u32| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while pid_alive(pid) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            !pid_alive(pid)
+        };
+        assert!(gone(root_pid), "root process {root_pid} still alive");
         for p in desc_pids {
-            assert!(!pid_alive(p), "descendant {p} still alive");
+            assert!(gone(p), "descendant {p} still alive");
         }
     }
 

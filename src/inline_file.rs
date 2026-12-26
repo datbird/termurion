@@ -518,17 +518,25 @@ mod tests {
 
     #[test]
     fn a_large_file_streams_through_the_scanner() {
-        let mut sc = crate::osc::Scanner::default();
-        let t = std::time::Instant::now();
-        let mut events = sc.scan(b"\x1b]1337;File=inline=1:");
-        let chunk = vec![b'A'; 4096];
-        for _ in 0..(20 << 20) / 4096 {
-            events.extend(sc.scan(&chunk));
-        }
-        events.extend(sc.scan(b"\x07"));
-        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0].1, crate::osc::Osc::Kv(k, v) if k == "File" && v.len() > 20 << 20));
+        // Streams in linear time: ten times the bytes takes about ten times as long, where a scan
+        // that reread its buffer would take a hundred. A ratio, not a wall-clock budget, so a loaded
+        // machine slows both runs alike; each is the best of a few.
+        let run = |mib: usize| {
+            let mut sc = crate::osc::Scanner::default();
+            let t = std::time::Instant::now();
+            let mut events = sc.scan(b"\x1b]1337;File=inline=1:");
+            let chunk = vec![b'A'; 4096];
+            for _ in 0..(mib << 20) / 4096 {
+                events.extend(sc.scan(&chunk));
+            }
+            events.extend(sc.scan(b"\x07"));
+            assert_eq!(events.len(), 1);
+            assert!(matches!(&events[0].1, crate::osc::Osc::Kv(k, v) if k == "File" && v.len() > mib << 20));
+            t.elapsed()
+        };
+        let small = (0..3).map(|_| run(2)).min().unwrap().max(std::time::Duration::from_micros(200));
+        let big = (0..2).map(|_| run(20)).min().unwrap();
+        assert!(big < small * 40, "20 MiB took {big:?}, 2 MiB {small:?}");
     }
 
     #[test]

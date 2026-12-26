@@ -467,10 +467,18 @@ mod tests {
         assert!(m.supports_per_space_restore());
         assert!(m.uses_native_all_spaces());
 
+        fn wait_until(desc: &str, mut f: impl FnMut() -> bool) {
+            // Only the failure exit: openbox under load takes its time to set and to answer.
+            let t = Instant::now();
+            while !f() {
+                assert!(t.elapsed() < Duration::from_secs(120), "timed out waiting for {desc}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        wait_until("four desktops", || m.list().len() == 4 && m.desktop_names().len() == 4 && m.current().is_some());
         let list = m.list();
-        assert_eq!(list.len(), 4);
         assert_eq!(m.current(), Some(list[0]));
-        assert_eq!(m.desktop_names().len(), 4);
 
         let (conn, screen) = RustConnection::connect(Some(&px.display)).unwrap();
         let root = conn.setup().roots[screen].root;
@@ -479,14 +487,6 @@ mod tests {
         conn.map_window(wid).unwrap();
         conn.sync().unwrap();
         let handle = wid as isize;
-
-        fn wait_until(desc: &str, mut f: impl FnMut() -> bool) {
-            let t = Instant::now();
-            while !f() {
-                assert!(t.elapsed() < Duration::from_secs(30), "timed out waiting for {desc}");
-                std::thread::sleep(Duration::from_millis(25));
-            }
-        }
 
         wait_until("initial _NET_WM_DESKTOP", || m.window_desktop(handle).is_some());
         assert_eq!(m.window_desktop(handle), Some(list[0]));

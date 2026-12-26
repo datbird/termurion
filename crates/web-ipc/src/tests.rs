@@ -99,13 +99,21 @@ fn wrong_proto_is_refused() {
 fn two_fds_are_refused_and_closed() {
     use std::os::fd::{AsFd, AsRawFd, RawFd};
 
-    fn open_fd_count() -> usize {
-        std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd").count()
-    }
+    // The fds open on these two memfds only: other tests in the process open and close fds of
+    // their own meanwhile, so the whole table's count proves nothing.
+    let names = [format!("two-fds-a-{}", std::process::id()), format!("two-fds-b-{}", std::process::id())];
+    let open_fd_count = || {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .filter(|l| names.iter().any(|n| l.to_string_lossy().contains(n.as_str())))
+            .count()
+    };
 
     let (a, b) = sock::pair().expect("pair");
-    let m1 = sock::memfd("fd1", 64).expect("memfd1");
-    let m2 = sock::memfd("fd2", 64).expect("memfd2");
+    let m1 = sock::memfd(&names[0], 64).expect("memfd1");
+    let m2 = sock::memfd(&names[1], 64).expect("memfd2");
 
     assert_eq!(
         sock::send(a.as_fd(), b"{}", &[m1.as_fd(), m2.as_fd()]),
