@@ -14,7 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONI
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_NCDESTROY, WM_SIZING,
+    GetWindowRect, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_NCDESTROY, WM_SIZING, WM_SYSCOMMAND,
 };
 
 const SUBCLASS_ID: usize = 0x7473_697A;
@@ -22,6 +22,8 @@ const SUBCLASS_ID: usize = 0x7473_697A;
 thread_local! {
     /// Each terminal window's grid, from its last frame; None while it does not snap.
     static GRIDS: RefCell<HashMap<isize, Option<Grid>>> = RefCell::new(HashMap::new());
+    /// Each terminal window's F10 key menu guard (`caption::F10Guard`).
+    static F10S: RefCell<HashMap<isize, crate::caption::F10Guard>> = RefCell::new(HashMap::new());
 }
 
 /// Subclasses a new terminal window so edge drags snap.
@@ -63,6 +65,9 @@ fn work_size(hwnd: HWND, outer: (f32, f32)) -> Option<(f32, f32)> {
 }
 
 unsafe extern "system" fn sizing(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if let Some(m) = super::caption::key_msg(msg, wparam, lparam) {
+        F10S.with(|f| f.borrow_mut().entry(hwnd as isize).or_default().key(m));
+    }
     match msg {
         WM_SIZING => {
             let answer = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
@@ -91,8 +96,12 @@ unsafe extern "system" fn sizing(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             (rect.left, rect.top, rect.right, rect.bottom) = (l, t, r, b);
             1
         }
+        // F10 goes to the session in a window with a menu bar too: the key menu it starts is
+        // dropped (winit has already passed the key on).
+        WM_SYSCOMMAND if crate::caption::is_key_menu(wparam, lparam) && F10S.with(|f| f.borrow_mut().get_mut(&(hwnd as isize)).is_some_and(crate::caption::F10Guard::drops_key_menu)) => 0,
         WM_NCDESTROY => {
             GRIDS.with(|g| g.borrow_mut().remove(&(hwnd as isize)));
+            F10S.with(|f| f.borrow_mut().remove(&(hwnd as isize)));
             unsafe { RemoveWindowSubclass(hwnd, Some(sizing), SUBCLASS_ID) };
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }

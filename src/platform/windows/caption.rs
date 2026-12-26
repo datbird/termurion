@@ -234,7 +234,7 @@ fn hover_to(hwnd: HWND, now: Option<Button>) {
 
 /// The key menu's view of a window message: keys, mouse presses (a click between Alt's press and
 /// release, as in an Alt+drag, cancels it) and the focus leaving.
-fn key_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<KeyMsg> {
+pub(super) fn key_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<KeyMsg> {
     let vk = wparam as u16;
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => Some(KeyMsg::Down { vk, repeat: lparam & (1 << 30) != 0, sys: msg == WM_SYSKEYDOWN }),

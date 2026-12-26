@@ -284,7 +284,7 @@ pub fn with_menu_button(mut l: Layout, scale: f32) -> Layout {
     l
 }
 
-/// Whether a `WM_SYSCOMMAND` is the keyboard menu (Alt pressed and released alone, F10):
+/// Whether a `WM_SYSCOMMAND` is the keyboard menu (Alt pressed and released alone, or F10):
 /// `SC_KEYMENU` with `lparam` 0. Alt+Space and mnemonics carry a character and are not.
 pub fn is_key_menu(wparam: usize, lparam: isize) -> bool {
     wparam & 0xFFF0 == 0xF100 && lparam == 0
@@ -310,10 +310,10 @@ pub enum KeyMsg {
     FocusLost,
 }
 
-/// Alt pressed and released alone, and F10, in a window whose menu bar muda detached (a Minimal or
-/// Compact window): winit hands `WM_SYSKEYUP` to `DefWindowProc` only while a menu bar is attached
+/// Alt pressed and released alone in a window whose menu bar muda detached (a Minimal or Compact
+/// window): winit hands `WM_SYSKEYUP` to `DefWindowProc` only while a menu bar is attached
 /// (`event_loop.rs:1773-1779`), so Windows never sends `SC_KEYMENU`, and the caption subclass
-/// tracks the keys itself.
+/// tracks the key itself.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyMenu {
     /// Alt is down and nothing else happened since its press.
@@ -322,8 +322,9 @@ pub struct KeyMenu {
 
 impl KeyMenu {
     /// Takes one message (`shift_or_ctrl`: Shift or Ctrl is held); true when it opens the menu:
-    /// the release of an Alt pressed alone, or an F10 press without Alt, Shift or Ctrl. Any
-    /// other key, a click (Alt+drag) or a lost focus between cancels the Alt.
+    /// the release of an Alt pressed alone. F10 is the session's (mc and htop use it; Windows
+    /// Terminal does the same). Any other key, a click (Alt+drag) or a lost focus between cancels
+    /// the Alt.
     pub fn feed(&mut self, m: KeyMsg, shift_or_ctrl: bool) -> bool {
         match m {
             KeyMsg::Down { vk, repeat, sys } if is_alt(vk) => {
@@ -332,10 +333,9 @@ impl KeyMenu {
                 }
                 false
             }
-            KeyMsg::Down { vk, repeat, sys } => {
-                // F10 comes as a system key; with Alt held it is Alt+F10, a chord.
-                let alt_held = std::mem::replace(&mut self.alt_alone, false);
-                vk == VK_F10 && sys && !repeat && !shift_or_ctrl && !alt_held
+            KeyMsg::Down { .. } => {
+                self.alt_alone = false;
+                false
             }
             KeyMsg::Up { vk, sys } if is_alt(vk) => std::mem::replace(&mut self.alt_alone, false) && sys,
             KeyMsg::Up { .. } => false,
@@ -344,6 +344,30 @@ impl KeyMenu {
                 false
             }
         }
+    }
+}
+
+/// Windows starts its keyboard menu (`SC_KEYMENU`, lparam 0) on F10 as on a lone Alt, in a window
+/// with a menu bar. F10 is the session's in every window type, so a key menu F10 started is
+/// dropped; a lone Alt's goes on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct F10Guard {
+    f10: bool,
+}
+
+impl F10Guard {
+    /// Takes the window's key and pointer messages.
+    pub fn key(&mut self, m: KeyMsg) {
+        match m {
+            KeyMsg::Down { vk, .. } => self.f10 = vk == VK_F10,
+            KeyMsg::Pointer | KeyMsg::FocusLost => self.f10 = false,
+            KeyMsg::Up { .. } => {}
+        }
+    }
+
+    /// A keyboard menu is starting: true when F10 started it, so it is dropped.
+    pub fn drops_key_menu(&mut self) -> bool {
+        std::mem::take(&mut self.f10)
     }
 }
 
@@ -740,9 +764,9 @@ mod tests {
         assert_eq!(dpi_inner((10, 10), 96, 96, 40), (10, 1), "never below 1");
     }
 
-    /// Alt pressed and released with nothing between, and F10, open the menu (what Windows'
-    /// `DefWindowProc` does for a window with a menu bar); a chord, a click or a lost focus
-    /// between the Alt press and release does not.
+    /// Alt pressed and released with nothing between opens the menu (what Windows' `DefWindowProc`
+    /// does for a window with a menu bar); a chord, a click or a lost focus between the Alt press
+    /// and release does not.
     #[test]
     fn caption_key_menu_tracks_alt_alone() {
         use KeyMsg::{Down, FocusLost, Pointer, Up};
@@ -775,8 +799,8 @@ mod tests {
         // The left and right Alt keys are Alt too.
         k.feed(Down { vk: 0xA5, repeat: false, sys: true }, false);
         assert!(k.feed(Up { vk: 0xA5, sys: true }, false));
-        // F10 opens it on its press, once; Shift+F10 and Ctrl+F10 do not.
-        assert!(k.feed(Down { vk: VK_F10, repeat: false, sys: true }, false));
+        // F10 is the session's: it never opens the menu (R-B2a-F10), alone or with Shift or Ctrl.
+        assert!(!k.feed(Down { vk: VK_F10, repeat: false, sys: true }, false));
         assert!(!k.feed(Down { vk: VK_F10, repeat: true, sys: true }, false));
         assert!(!k.feed(Up { vk: VK_F10, sys: true }, false));
         assert!(!k.feed(Down { vk: VK_F10, repeat: false, sys: true }, true));
@@ -784,6 +808,28 @@ mod tests {
         k.feed(alt_down(false), false);
         assert!(!k.feed(Down { vk: VK_F10, repeat: false, sys: true }, false));
         assert!(!k.feed(alt_up, false));
+    }
+
+    /// A window with a menu bar: Windows' own keyboard menu goes on for a lone Alt and is dropped
+    /// when F10 started it.
+    #[test]
+    fn a_key_menu_f10_started_is_dropped() {
+        use KeyMsg::{Down, Pointer, Up};
+        let mut g = F10Guard::default();
+        g.key(Down { vk: VK_ALT, repeat: false, sys: true });
+        g.key(Up { vk: VK_ALT, sys: true });
+        assert!(!g.drops_key_menu(), "a lone Alt opens the bar");
+        g.key(Down { vk: VK_F10, repeat: false, sys: true });
+        g.key(Up { vk: VK_F10, sys: true });
+        assert!(g.drops_key_menu(), "F10 is the session's");
+        assert!(!g.drops_key_menu(), "once");
+        g.key(Down { vk: VK_F10, repeat: false, sys: true });
+        g.key(Down { vk: VK_ALT, repeat: false, sys: true });
+        g.key(Up { vk: VK_ALT, sys: true });
+        assert!(!g.drops_key_menu(), "a lone Alt after F10");
+        g.key(Down { vk: VK_F10, repeat: false, sys: true });
+        g.key(Pointer);
+        assert!(!g.drops_key_menu());
     }
 
     /// A right click in the strip that Windows answers as caption (the edge strip over a tab or

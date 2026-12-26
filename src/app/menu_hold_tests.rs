@@ -108,8 +108,8 @@ fn a_see_through_windows_window_draws_its_own_bar() {
 
 /// R1 I4: a page is a child window, which covers whatever the scene draws, so while the in-window
 /// bar has a menu open the pages step aside (as for the suggestions list), and on a Windows window
-/// with no native bar Alt tapped alone or F10 pops the whole menu natively (DefWindowProc has no
-/// menu to activate there).
+/// with no native bar Alt tapped alone pops the whole menu natively (DefWindowProc has no menu to
+/// activate there). F10 goes to the session, in every window type.
 #[test]
 fn an_open_bar_menu_is_never_under_a_page() {
     let app = live(include_str!("browser_app.rs"));
@@ -164,8 +164,11 @@ fn the_bar_alt_tap_has_the_key_menu_rules() {
     assert!(!tap(&[("alt_down", false), ("blur", false), ("alt_up", false)]), "focus lost between");
     assert!(!tap(&[("f10", false)]), "F10 goes to the session");
     assert!(!tap(&[("alt_down", false), ("alt_up", true)]), "a synthetic release never pops");
-    // The app feeds it every press and the focus loss, and passes F10 on.
+    // The app feeds it every press, before the bar or anything else can take it, and the focus
+    // loss, and passes F10 on.
     let m = live(include_str!("mod.rs"));
-    assert!(m.contains("self.bar_alt.pointer();") && m.contains("self.bar_alt.focus_lost();"));
+    let press = m.find("WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {\n            self.bar_alt.pointer();").expect("every press cancels the tap");
+    assert!(press < m.find("if self.bar_event(&event) {").unwrap(), "before the bar takes its own presses");
+    assert!(m.contains("self.bar_alt.focus_lost();"));
     assert!(m.contains("self.bar_menu_key(&event, is_synthetic);\n                self.key(&event, event_loop);"), "every key still reaches the session");
 }

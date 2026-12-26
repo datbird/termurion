@@ -7515,7 +7515,6 @@ impl App {
         let pending_focus = self.unreported_focus_click.take();
         self.first_mouse_down = false;
         self.menu_peek.press();
-        self.bar_alt.pointer();
         // The error bar's close box first: a click on it takes every banner and a pane's own error
         // (a one-shot ended by `input` below would leave nothing for it to close).
         if button == MouseButton::Left {
@@ -10282,6 +10281,11 @@ impl ApplicationHandler<UserEvent> for App {
         // Every other window is a terminal window: make it current first.
         if !self.enter(id) {
             return;
+        }
+        // Any press ends an Alt tap, as the caption's key menu counts it, a press the bar or a
+        // three-finger click takes too.
+        if matches!(event, WindowEvent::MouseInput { state: ElementState::Pressed, .. }) {
+            self.bar_alt.pointer();
         }
         // The in-window menu bar takes the events that are its own first (Linux).
         if self.bar_event(&event) {
