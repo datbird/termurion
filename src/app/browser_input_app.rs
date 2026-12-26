@@ -958,7 +958,7 @@ mod tests {
         assert!(arm[..200].contains("self.browser_accel_key(pane, *vk, *mods, *taken, text.as_deref(), bare.as_deref(), event_loop)"));
         let web = include_str!("../webhost_win.rs");
         let h = &web[web.find("AcceleratorKeyPressedEventHandler::create").unwrap()..web.find("fn modifier_bits").unwrap()];
-        assert!(h.contains("gate.takes(vk, mods)") && h.contains("SetHandled(true)") && h.contains("taken, text: None });"), "the gate runs inside the handler");
+        assert!(h.contains("gate.takes(vk, mods)") && h.contains("SetHandled(true)") && h.contains("taken, text: None, bare: None });"), "the gate runs inside the handler");
         let refresh = include_str!("mod.rs");
         let r = &refresh[refresh.find("fn refresh_route").unwrap()..refresh.find("fn save_pending_settings").unwrap()];
         assert!(r.contains("self.browser_gates_refresh()"), "the gate follows the maps");
