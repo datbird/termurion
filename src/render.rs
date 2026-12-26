@@ -5301,9 +5301,69 @@ pub(crate) mod tests {
     /// right of it. The shaders find both themselves.
     pub(crate) const AGENT_SCREENS: [&str; 15] = ["agy", "codex", "codex-after", "hermes", "hermes-after", "opencode", "opencode-after", "tmux-other-has-box", "tmux-split-band", "tmux-split-left", "tmux-split-right", "tmux-stacked", "tmux-three", "tmux-title-row", "shell-rules"];
 
+    /// Region checks running at once in the whole test process. Each holds a renderer, two chains
+    /// and every frame it compares (about 180 MB on llvmpipe), and four tests fan out over all the
+    /// region effects: unbounded, a loaded full run grew past 12 GB (R-INFRA-a).
+    #[cfg(not(target_os = "macos"))]
+    const REGION_WORKERS: usize = 4;
+    #[cfg(not(target_os = "macos"))]
+    static REGION_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+    /// One of the `REGION_WORKERS` slots, held while a check runs.
+    #[cfg(not(target_os = "macos"))]
+    struct RegionSlot;
+
+    #[cfg(not(target_os = "macos"))]
+    impl RegionSlot {
+        fn take() -> RegionSlot {
+            let (lock, freed) = &REGION_SLOTS;
+            let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while *busy >= REGION_WORKERS {
+                busy = freed.wait(busy).unwrap_or_else(|e| e.into_inner());
+            }
+            *busy += 1;
+            RegionSlot
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl Drop for RegionSlot {
+        fn drop(&mut self) {
+            let (lock, freed) = &REGION_SLOTS;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+            freed.notify_one();
+        }
+    }
+
+    /// R-INFRA-a: however many tests fan out over the region effects at once, at most
+    /// `REGION_WORKERS` checks run, and every effect is still checked once per test.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn region_checks_run_a_few_at_a_time() {
+        let n = region_plugins().len();
+        assert!(n > REGION_WORKERS, "{n} region effects");
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let check = |_: &crate::render_fx::Plugin| {
+            peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            active.fetch_sub(1, SeqCst);
+            (1, Vec::new())
+        };
+        let runs: Vec<usize> = std::thread::scope(|s| {
+            let a = s.spawn(|| per_region_plugin(&check).0);
+            let b = s.spawn(|| per_region_plugin(&check).0);
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(runs, vec![n, n]);
+        let peak = peak.load(SeqCst);
+        assert!(peak <= REGION_WORKERS, "{peak} region checks ran at once");
+    }
+
     #[cfg(not(target_os = "macos"))]
     /// Runs `check` for every shipped effect with a region (or only TERMURION_REGION_ONLY), one
-    /// thread each: lavapipe runs one submission on few cores. Returns the shots and the misses.
+    /// thread each (lavapipe runs one submission on few cores), `REGION_WORKERS` at a time in the
+    /// process. Returns the shots and the misses.
     fn per_region_plugin(check: &(dyn Fn(&crate::render_fx::Plugin) -> (usize, Vec<String>) + Sync)) -> (usize, Vec<String>) {
         let only = std::env::var("TERMURION_REGION_ONLY").ok();
         let plugins: Vec<_> = region_plugins().into_iter().filter(|p| only.as_deref().is_none_or(|o| o == p.id)).collect();
@@ -5316,7 +5376,11 @@ pub(crate) mod tests {
             });
         }
         std::thread::scope(|scope| {
-            let runs: Vec<_> = plugins.iter().map(|p| scope.spawn(move || check(p))).collect();
+            // A thread each, but only `REGION_WORKERS` checks hold their frames at once.
+            let runs: Vec<_> = plugins.iter().map(|p| scope.spawn(move || {
+                let _slot = RegionSlot::take();
+                check(p)
+            })).collect();
             runs.into_iter().map(|h| h.join().unwrap()).fold((0, Vec::new()), |(n, mut bad), (m, b)| {
                 bad.extend(b);
                 (n + m, bad)

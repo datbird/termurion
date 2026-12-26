@@ -12,12 +12,19 @@
 # here); under CHECK_UNIX_MIN_FREE_GIB (default 15) the stale termurion test binaries and incremental
 # caches in target/debug are pruned first and one line says how much that freed. ENOSPC in the output
 # is reported as "<os>: disk full on <free> after prune" and fails the run; it is never an error count.
-# Usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]   (flags in any order; FILTER words follow --test)
+# Linux memory rule: every Linux step runs inside the Linux lock (/tmp/termurion-linux.lock, taken here
+# unless the caller already holds it). Builds run in a user scope capped at CHECK_UNIX_BUILD_MEM (default
+# 14G) with no swap; with --test the lib tests are compiled first (--no-run) under that cap, then run under
+# CHECK_UNIX_TEST_MEM (default 8G, no swap) with LP_NUM_THREADS=2 (llvmpipe threads per device).
+# Arguments after `--` go to the test binary as they are (--test-threads=4, --ignored, --nocapture).
+# Usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME] [-- TEST_ARGS]   (flags in any order; FILTER words follow --test)
 set -uo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
 [ -f "$repo/scripts/mac.local" ] && . "$repo/scripts/mac.local"  # gitignored: TERMURION_MAC_HOST
-do_linux=1; do_mac=1; do_test=0; probe=""; filter=""
+usage="usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME] [-- TEST_ARGS]"
+orig_args=("$@")
+do_linux=1; do_mac=1; do_test=0; probe=""; filter=""; extra=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --linux-only) do_mac=0 ;;
@@ -25,18 +32,57 @@ while [ $# -gt 0 ]; do
         --test) do_test=1 ;;
         --probe)
             shift
-            [ $# -gt 0 ] || { echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2; }
+            [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
             probe="$1"
             case "$probe" in
                 webkit|webkitgtk) ;;
                 *) echo "unknown probe: $probe" >&2; exit 2 ;;
             esac
             ;;
-        -*) echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2 ;;
-        *) [ "$do_test" = 1 ] || { echo "usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME]" >&2; exit 2; }; filter="$filter${filter:+ }$1" ;;
+        --)
+            [ "$do_test" = 1 ] || { echo "$usage (TEST_ARGS need --test)" >&2; exit 2; }
+            shift; extra=("$@"); break
+            ;;
+        -*) echo "$usage" >&2; exit 2 ;;
+        *) [ "$do_test" = 1 ] || { echo "$usage" >&2; exit 2; }; filter="$filter${filter:+ }$1" ;;
     esac
     shift
 done
+build_mem="${CHECK_UNIX_BUILD_MEM:-14G}"
+test_mem="${CHECK_UNIX_TEST_MEM:-8G}"
+linux_lock="${CHECK_UNIX_LOCK:-/tmp/termurion-linux.lock}"
+# Whether an ancestor of this shell holds the Linux lock (a caller's own `flock $linux_lock scripts/check-unix`).
+# flock(1) is the locker in /proc/locks; a waiter's line starts with "->" and is skipped.
+lock_held_above() {
+    local ino p holders
+    ino=$(stat -c %i "$linux_lock" 2>/dev/null) || return 1
+    holders=" $(awk -v ino="$ino" '$2 == "FLOCK" { n = split($6, a, ":"); if (a[n] == ino) print $5 }' /proc/locks 2>/dev/null | tr '\n' ' ')"
+    p=$$
+    while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+        case "$holders" in *" $p "*) return 0 ;; esac
+        p=$(awk '/^PPid:/ { print $2 }' "/proc/$p/status" 2>/dev/null)
+    done
+    return 1
+}
+if [ "$do_linux" = 1 ] && [ -z "${CHECK_UNIX_DRY_RUN:-}" ] && [ "${CHECK_UNIX_IN_LOCK:-}" != 1 ] && ! lock_held_above; then
+    # Never under a timeout: a wait here is another checkout's build.
+    CHECK_UNIX_IN_LOCK=1 exec flock "$linux_lock" "$0" "${orig_args[@]}"
+fi
+# The user scope for the memory caps; without a user systemd the steps run uncapped and say so once.
+scope_ok=1
+if [ "$do_linux" = 1 ] && ! systemd-run --user --scope -q -p MemoryMax=1G true >/dev/null 2>&1; then
+    scope_ok=0
+    [ -z "${CHECK_UNIX_DRY_RUN:-}" ] && echo "linux: no systemd user scope here, the memory caps are off"
+fi
+# Runs "$@" capped at $1 of memory with no swap. CHECK_UNIX_DRY_RUN=1 prints the command instead.
+capped() {
+    local max="$1"; shift
+    local cmd=("$@")
+    [ "$scope_ok" = 1 ] && cmd=(systemd-run --user --scope -q -p "MemoryMax=$max" -p MemorySwapMax=0 "${cmd[@]}")
+    if [ -n "${CHECK_UNIX_DRY_RUN:-}" ]; then echo "RUN ${cmd[*]}" >&2; return 0; fi
+    "${cmd[@]}"
+}
+export LP_NUM_THREADS="${LP_NUM_THREADS:-2}"
 bad=0
 min_free="${CHECK_UNIX_MIN_FREE_GIB:-15}"
 # Runs a shell command here, or on ssh host $1 when it is not empty.
@@ -122,6 +168,7 @@ run_watched() {
 test_report() {
     local os="$1"; shift
     local out p=0 f=0 line log
+    if [ -n "${CHECK_UNIX_DRY_RUN:-}" ]; then "$@"; return 0; fi
     log=$(mktemp)
     run_watched "$log" "$os" "$@"
     if [ $? -eq 3 ]; then
@@ -138,6 +185,11 @@ test_report() {
         p=$((p + $(sed -n 's/.* \([0-9]*\) passed.*/\1/p' <<<"$line")))
         f=$((f + $(sed -n 's/.* \([0-9]*\) failed.*/\1/p' <<<"$line")))
     done < <(grep '^test result:' <<<"$out")
+    if ! grep -q '^test result:' <<<"$out" && [ "$os" = linux ] && grep -qE 'SIGKILL|signal: 9' <<<"$out"; then
+        echo "$os: tests ran out of memory (MemoryMax=$test_mem); the test binary was killed"
+        grep -E 'has been running for over|^test .* \.\.\. ' <<<"$out" | tail -10 | sed 's/^/  /'
+        exit 2
+    fi
     if ! grep -q '^test result:' <<<"$out"; then
         echo "$os: tests did not run"
         printf '%s\n' "$out" | tail -8 >&2
@@ -187,7 +239,9 @@ if [ "$do_linux" = 1 ]; then
     # shellcheck disable=SC1090
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
     # linux_build_has_no_gtk: Termurion talks to GTK/WebKitGTK only through the helper binary, so no GTK crate may be in its build.
+    if [ -n "${CHECK_UNIX_DRY_RUN:-}" ]; then tree="termurion v0"; else
     tree=$(cargo tree -e normal -p termurion --target x86_64-unknown-linux-gnu --prefix none) || { echo "linux: linux_build_has_no_gtk did not run"; exit 2; }
+    fi
     [ -n "$tree" ] || { echo "linux: linux_build_has_no_gtk did not run (empty tree)"; exit 2; }
     gtk_paths=$(printf '%s\n' "$tree" | grep -E '^(gtk|gdk|gdk-pixbuf|glib|gio|webkit2gtk|javascriptcore|soup|cairo|pango|atk)[a-z0-9-]* v' | sort -u || true)
     if [ -n "$gtk_paths" ]; then
@@ -196,14 +250,33 @@ if [ "$do_linux" = 1 ]; then
         bad=1
     fi
     if [ "$probe" = webkitgtk ]; then
-        cargo build -p termurion-web-gtk-ext || { echo "linux: termurion-web-gtk-ext build failed"; bad=1; }
-        probe_report linux xvfb-run -a cargo test -p termurion-web-gtk --test live
+        capped "$build_mem" cargo build -p termurion-web-gtk-ext || { echo "linux: termurion-web-gtk-ext build failed"; bad=1; }
+        probe_report linux capped "$test_mem" xvfb-run -a cargo test -p termurion-web-gtk --test live
     elif [ "$do_test" = 1 ]; then
-        cargo fetch --locked --target x86_64-unknown-linux-gnu >/dev/null 2>&1 || true
+        [ -n "${CHECK_UNIX_DRY_RUN:-}" ] || cargo fetch --locked --target x86_64-unknown-linux-gnu >/dev/null 2>&1 || true
+        # Two steps: the lib test build alone needs about 12.5 GB, the run far less. The run starts
+        # the built binary itself, so a source changed in between is never rebuilt under the run's cap.
+        art=$(mktemp)
+        build_out=$(capped "$build_mem" cargo test --lib --no-run --message-format json-render-diagnostics 2>&1 >"$art"); rc=$?
+        exe=$(grep '"reason":"compiler-artifact"' "$art" | grep '"test":true' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
+        rm -f "$art"
+        if [ -n "${CHECK_UNIX_DRY_RUN:-}" ]; then printf '%s\n' "$build_out"; exe="${exe:-target/debug/deps/termurion-HASH}"; fi
+        [ "$rc" -eq 0 ] && [ -z "$exe" ] && { echo "linux: the test build named no test binary"; exit 2; }
+        if [ "$rc" -ne 0 ]; then
+            disk_full linux "" "$build_out" "$repo/target"
+            if grep -qE 'SIGKILL|signal: 9' <<<"$build_out"; then
+                echo "linux: the test build ran out of memory (MemoryMax=$build_mem); stopped"
+            else
+                echo "linux: tests did not build ($(printf '%s\n' "$build_out" | count) errors)"
+            fi
+            printf '%s\n' "$build_out" | grep -E '^([^ ]+:[0-9]+:[0-9]+: )?error' | head -20 >&2
+            printf '%s\n' "$build_out" | tail -5 >&2
+            exit 2
+        fi
         # shellcheck disable=SC2086
-        test_report linux cargo test --lib -- $filter
+        test_report linux capped "$test_mem" "$exe" $filter ${extra[@]+"${extra[@]}"}
     else
-        report linux cargo check --all-targets --message-format short
+        report linux capped "$build_mem" cargo check --all-targets --message-format short
     fi
 fi
 if [ "$do_mac" = 1 ]; then
@@ -231,7 +304,7 @@ if [ "$do_mac" = 1 ]; then
         record=""; [ "${TERMURION_RECORD_METAL:-}" = 1 ] && record="TERMURION_RECORD_METAL=1 "
         heal_disk macos "$host" "$rdir/target"
         ssh "$host" "rm -rf '$rdir/target/metal-mismatch'"
-        test_report macos ssh "$host" "cd '$rdir' && $record~/.cargo/bin/cargo test --lib -- $(for w in $filter; do printf "%q " "$w"; done)"
+        test_report macos ssh "$host" "cd '$rdir' && $record~/.cargo/bin/cargo test --lib -- $(for w in $filter ${extra[@]+"${extra[@]}"}; do printf "%q " "$w"; done)"
         if [ -n "$record" ]; then
             mkdir -p tests/fixtures/metal
             rsync -rt --include '*.txt' --exclude '*' "$host:$rdir/tests/fixtures/metal/" tests/fixtures/metal/ || { echo "macos: the recorded hashes did not come back"; bad=1; }
