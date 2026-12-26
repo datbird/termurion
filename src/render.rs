@@ -5303,9 +5303,10 @@ pub(crate) mod tests {
 
     /// Region checks running at once in the whole test process. Each holds a renderer, two chains
     /// and every frame it compares (about 180 MB on llvmpipe), and four tests fan out over all the
-    /// region effects: unbounded, a loaded full run grew past 12 GB (R-INFRA-a). Eight peaked near
-    /// 3.7 GB, well under the 8G test cap. More slots do not shorten the run: the work is llvmpipe's
-    /// on the one shared device (its threads were busy while the checks waited on them).
+    /// region effects: unbounded, a loaded full run grew past 12 GB (R-INFRA-a). At eight the whole
+    /// render group peaked at 5.2 GB (the four region tests alone near 3.7 GB), under the 8G cap.
+    /// More slots do not shorten the run: the work is llvmpipe's on the one shared device (its
+    /// threads were busy while the checks waited on them).
     #[cfg(not(target_os = "macos"))]
     const REGION_WORKERS: usize = 8;
 
