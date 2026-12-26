@@ -112,6 +112,9 @@ fn retext(items: Vec<muda::MenuItemKind>) {
     }
 }
 
+/// How long a burst of moves and resizes settles before Cascade Windows' item is checked.
+const CASCADE_SYNC_WAIT: Duration = Duration::from_millis(250);
+
 impl App {
     /// The Shortcut key changed: every menu item shows its chord with the new keys.
     pub(super) fn refresh_chord_text(&mut self) {
@@ -1048,9 +1051,26 @@ impl App {
     }
 
     /// Cascade Windows is disabled with fewer than two windows to cascade (`canCascadeWindows`).
+    /// Under Wayland it stays enabled, so a click says why it cannot work there.
     pub(super) fn sync_cascade_item(&self) {
         let Some(item) = self.menu_bar.as_ref().and_then(|b| b.cascade_item.as_ref()) else { return };
-        item.set_enabled(self.cascadable_windows() > 1);
+        item.set_enabled(windows_ui::cascade_item_enabled(crate::platform::window_place::session(), || self.cascadable_windows()));
+    }
+
+    /// A window moved or resized: the item is checked once the burst settles.
+    pub(super) fn cascade_sync_soon(&mut self) {
+        self.cascade_sync_due.get_or_insert_with(|| Instant::now() + CASCADE_SYNC_WAIT);
+    }
+
+    /// Checks the item when it is due; the next deadline otherwise.
+    pub(super) fn cascade_sync_tick(&mut self) -> Option<Instant> {
+        let due = self.cascade_sync_due?;
+        if Instant::now() < due {
+            return Some(due);
+        }
+        self.cascade_sync_due = None;
+        self.sync_cascade_item();
+        None
     }
 
     /// Move Tab Left and Right are disabled when no tab can trade places with the current one

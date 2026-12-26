@@ -1553,6 +1553,9 @@ pub struct App {
     trigger_children: Vec<(PaneId, String, std::process::Child)>,
     /// Commands held until the login shell's PATH is read or given up on (iTerm2 waits for it).
     path_waiting: Vec<triggers_ui::PathWaiting>,
+    /// When Cascade Windows' menu item is next checked: moves and resizes come at event rate, and
+    /// the check asks the window system about every window (M2).
+    cascade_sync_due: Option<Instant>,
     /// URL handler commands that finished (`url_handler_ui`), drained with the triggers' tick.
     handler_inbox: url_handler_ui::HandlerInbox,
     /// Each pane's bell state, and the panes whose tab shows a bell icon.
@@ -3305,6 +3308,7 @@ pub fn run() {
         trigger_pool: crate::triggers::CommandPool::new(trigger_pool_width),
         trigger_children: Vec::new(),
         path_waiting: Vec::new(),
+        cascade_sync_due: None,
         handler_inbox: Default::default(),
         bells: HashMap::new(),
         bell_icons: std::collections::HashSet::new(),
@@ -9963,6 +9967,7 @@ impl ApplicationHandler<UserEvent> for App {
         let jump_due = self.jump_list_tick();
         let command_due = self.command_click_tick();
         let path_wait_due = self.tick_path_waiting();
+        let cascade_due = self.cascade_sync_tick();
         let ql_hover_due = self.ql_hover_tick(event_loop);
         // Update and Tip of the Day deadlines wake no resident Termurion (the 13v1 merge).
         let (update_wake, tip_of_day_wake) = (update_app::idle_due(self.update_due, self.resident), update_app::idle_due(self.tip_due, self.resident));
@@ -10333,7 +10338,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.location_frame_changed();
                 self.refresh_display_hz();
                 // Another monitor may change what Cascade Windows would move.
-                self.sync_cascade_item();
+                self.cascade_sync_soon();
                 self.hdr_screen_moved();
                 self.tmux_save_all_windows();
                 // A move may start a drag's modal loop, where `about_to_wait` stops. Count this
@@ -10350,7 +10355,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.location_frame_changed();
                 self.refresh_display_hz();
                 // Minimized, maximized and full screen windows are not cascaded.
-                self.sync_cascade_item();
+                self.cascade_sync_soon();
                 // Off Windows a size request applies at once (`adopt_requested_size`), so a Resized
                 // queued from before it is stale: the window's size now is the one to lay out for,
                 // or the panes bounce back to the old size and their shells redraw.

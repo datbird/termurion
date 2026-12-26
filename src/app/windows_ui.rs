@@ -2748,6 +2748,12 @@ fn clip_to_work(monitor: Rect, work: Option<Rect>) -> Rect {
 
 pub const CASCADE_WAYLAND_REFUSAL: &str = "Cascade Windows is not available on Linux under Wayland yet: Wayland does not let a program place its windows.";
 
+/// Whether Cascade Windows is enabled: with two windows to cascade, and always where it is refused
+/// (`session`), so the click shows why. `cascadable` is asked only when it can matter.
+pub(super) fn cascade_item_enabled(session: crate::lock_location::Session, cascadable: impl FnOnce() -> usize) -> bool {
+    cascade_refusal(session).is_some() || cascadable() > 1
+}
+
 /// Why Cascade Windows cannot work here, or None when it can.
 fn cascade_refusal(session: crate::lock_location::Session) -> Option<&'static str> {
     matches!(session, crate::lock_location::Session::Wayland).then_some(CASCADE_WAYLAND_REFUSAL)
@@ -2786,7 +2792,12 @@ mod tests {
     fn cascade_says_why_under_wayland_and_keeps_to_the_x11_work_area() {
         use crate::lock_location::Session;
         assert_eq!(cascade_refusal(Session::Wayland), Some(CASCADE_WAYLAND_REFUSAL));
-        assert!(CASCADE_WAYLAND_REFUSAL.contains(" is not available on "));
+        // M9: the same form as Lock Location's Wayland refusal (`lock_location::WAYLAND_REFUSAL`).
+        assert_eq!(CASCADE_WAYLAND_REFUSAL.replacen("Cascade Windows", "Lock Location", 1), crate::lock_location::WAYLAND_REFUSAL);
+        // M3: the item stays enabled under Wayland, so its click reaches the refusal.
+        assert!(cascade_item_enabled(Session::Wayland, || 0));
+        assert!(!cascade_item_enabled(Session::Places, || 1));
+        assert!(cascade_item_enabled(Session::Places, || 2));
         assert_eq!(cascade_refusal(Session::Places), None);
         let monitor = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
         // A top panel of 32 px across two monitors side by side.
