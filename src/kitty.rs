@@ -491,7 +491,9 @@ impl Kitty {
         }
         self.meta.remove(&id);
         self.idless_free.remove(&id);
-        self.indexed.remove(&id);
+        if let Some(idx) = self.indexed.remove(&id) {
+            self.held -= idx.indices.len();
+        }
         self.drop_held_where(|pl| pl.image_id == id);
     }
 
@@ -1409,8 +1411,12 @@ impl Kitty {
                 }
                 (rgba, None)
             };
+            let index_bytes = indexed.as_ref().map_or(0, |i| i.indices.len());
+            if k.held.saturating_add(rgba.len() + index_bytes) > k.budget {
+                continue;
+            }
             k.arrivals += 1;
-            k.held += rgba.len();
+            k.held += rgba.len() + index_bytes;
             k.images.insert(simg.id, (simg.width, simg.height, std::sync::Arc::new(rgba), k.arrivals));
             if let Some(idx) = indexed {
                 k.indexed.insert(simg.id, idx);
@@ -3000,9 +3006,6 @@ impl Screen {
             self.kitty_feature_query(&cmd);
             return;
         }
-        if action == 'q' && nonzero_id(&cmd).is_none() && self.active_kitty().pending.is_none() {
-            return;
-        }
         if matches!(action, 't' | 'T' | 'q' | 'p' | 'd' | 'a' | 'f' | 'c')
             && nonzero_id(&cmd).is_some()
             && nonzero_num(&cmd).is_some()
@@ -3012,6 +3015,11 @@ impl Screen {
         }
         let chunk_bytes = decoded_prefix(&cmd.payload);
         if self.active_kitty().refused_frame.is_some() && self.kitty_continue_refused_frame(&cmd, &chunk_bytes) {
+            return;
+        }
+        // A query that names no image id is ignored, even during an upload: it neither replies
+        // nor stores nor reads anything (iTerm2's `execute`, after a refused frame's chunk).
+        if action == 'q' && nonzero_id(&cmd).is_none() {
             return;
         }
         if matches!(action, 'p' | 'd' | 'a' | 'f' | 'c') {
@@ -3075,9 +3083,8 @@ impl Screen {
                     pend.raw_len = pend.raw_len.saturating_add(cmd.payload.len());
                     if pend.raw_len > self.limits.transfer || pend.decoded.len().saturating_add(chunk_bytes.len()) > cap {
                         if is_query {
-                            let mut q_reply = cmd;
-                            merge_chunk_q(&mut q_reply, &pend.first);
-                            self.kitty_reply(&q_reply, Err(CHUNK_DATA_TOO_LARGE.into()), None);
+                            // A query's reply names its own keys and q (`continueChunkedTransmission`).
+                            self.kitty_reply(&cmd, Err(CHUNK_DATA_TOO_LARGE.into()), None);
                         } else {
                             apply_final_chunk_keys(&mut pend.first, &cmd);
                             self.kitty_reply(&pend.first, Err(CHUNK_DATA_TOO_LARGE.into()), None);
@@ -3395,7 +3402,8 @@ impl Screen {
         let idless = nonzero_id(cmd).is_none() && num.is_none();
         k.free_image(id);
         k.arrivals += 1;
-        k.held += px.len();
+        // An indexed image holds its index bytes too (iTerm2 counts them in the image's size).
+        k.held += px.len() + indexed.as_ref().map_or(0, |i| i.indices.len());
         k.images.insert(id, (w, h, std::sync::Arc::new(px), k.arrivals));
         if let Some(idx) = indexed {
             k.indexed.insert(id, idx);
@@ -4736,7 +4744,7 @@ mod tests {
     }
 
     #[test]
-    fn kitty_delete_all_lowercase_clears_virtual_placements_and_numbers_sync_on_evict_and_delete() {
+    fn kitty_lowercase_deletes_spare_or_clear_virtual_placements_and_numbers_follow_evict_and_delete() {
         let mut s = Screen::new(20, 6);
         s.set_cell_px(10, 20);
         s.kitty.budget = 250;
@@ -5977,8 +5985,34 @@ mod tests {
         );
     }
 
+    /// A query that names no image id is ignored whatever is in progress (iTerm2's `execute`):
+    /// it is no chunk of an upload, reads no file, and still ends a refused animation frame.
     #[test]
-    fn d_i_without_id_is_einval() {
+    fn an_idless_query_is_ignored_even_during_an_upload() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let td = crate::test_tmp::TempDir::new("kitty-idless-q");
+        let file = td.path().join("px");
+        std::fs::write(&file, [1u8, 2, 3, 4]).unwrap();
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=5,m=1", &[1u8, 2]), "");
+        assert_eq!(send(&mut s, "a=q,f=32,s=1,v=1,t=f", file.to_string_lossy().as_bytes()), "");
+        assert_eq!(send(&mut s, "a=q,f=32,s=1,v=1", &[9u8; 2]), "");
+        assert!(s.kitty.pending.is_some(), "the upload is still in progress");
+        assert_eq!(send(&mut s, "m=0", &[3u8, 4]), "\x1b_Gi=5;OK\x1b\\");
+    }
+
+    /// A query that takes a chunked upload past its limit is answered with its own keys and q, as
+    /// iTerm2's `continueChunkedTransmission` keeps the first chunk's for other chunks only.
+    #[test]
+    fn a_query_chunk_past_the_limit_is_answered_with_its_own_q() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=5,m=1,q=2", &[1u8; 8]), "");
+        assert_eq!(send(&mut s, "a=q,i=5", &[1u8; 8]), "\x1b_Gi=5;EFBIG:Too much data\x1b\\");
+    }
+
+    #[test]
+    fn d_i_and_d_n_without_their_number_delete_nothing() {
         let mut s = Screen::new(20, 6);
         s.set_cell_px(10, 20);
         let px = [1u8, 2, 3, 4];
@@ -6540,6 +6574,19 @@ mod tests {
         assert!(!s.kitty.indexed.contains_key(&10));
     }
 
+    /// An indexed image holds its index bytes too, and they count against the budget, as in
+    /// iTerm2's store (`KittyImageController` image size: the bitmap plus the index bytes).
+    #[test]
+    fn an_indexed_image_counts_its_index_bytes() {
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,i=9,f=8,s=2,v=1,q=2", &[1, 2]), "");
+        assert_eq!(s.kitty.held, 2 * 4 + 2, "the bitmap and the index bytes");
+        assert_eq!(send(&mut s, "a=t,i=10,f=16,s=2,v=1,q=2", &[1, 255, 2, 255]), "");
+        assert_eq!(s.kitty.held, 10 + 2 * 4 + 4);
+        send(&mut s, "a=d,d=I,i=9,q=2", b"");
+        assert_eq!(s.kitty.held, 12, "freeing gives both back");
+    }
+
     #[test]
     fn indexed_errors_compression_and_animation_match_kitty() {
         let mut s = Screen::new(20, 6);
@@ -6590,6 +6637,8 @@ mod tests {
             "\x1b_GI=9;EINVAL:Animation is not supported for indexed color images\x1b\\"
         );
         assert!(s.kitty.refused_frame.is_none());
+        // The frame was refused at its first chunk and nothing is in progress, so this chunk
+        // starts a new transmission; it names no image, so it gets no reply.
         assert_eq!(send(&mut s, "m=0", &[2, 3]), "");
 
         // Invalid e= key is dropped silently.
@@ -6849,6 +6898,29 @@ mod tests {
         assert!(!hist_q.iter().any(|q| q.pixels[0] == 40), "hidden alt on-screen placement must not render");
     }
 
+    /// A scroll down earlier in the same batch moves the image's rows, and ED 2 still pushes
+    /// through the image's bottom row, no further. A scrollback clear is held apart from the rest
+    /// of its batch (`PreventEscapeSequenceFromClearingHistory`), so the bottom is read again.
+    #[test]
+    fn ed2_after_a_scroll_down_or_a_clear_in_the_same_batch_keeps_to_the_image() {
+        let px_two = [15u8, 25, 35, 255].repeat(10 * 40);
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.feed(b"\x1b[2;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,i=1,C=1,q=2", &px_two), "");
+        s.feed(b"\x1b[1;1H\x1b[2T\x1b[2J");
+        assert_eq!(s.term().grid().history_size(), 5, "the image moved to rows 3 and 4");
+        let mut s = Screen::new(20, 6);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        s.set_cell_px(10, 20);
+        // Three rows of history over a blank screen (ED 0 erases without pushing).
+        s.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\x1b[H\x1b[J\x1b[2;1H");
+        assert_eq!(s.term().grid().history_size(), 3);
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,i=1,C=1,q=2", &px_two), "");
+        s.feed(b"\x1b[3J\x1b[1;1H\x1b[2J");
+        assert_eq!(s.term().grid().history_size(), 3, "ED 2 pushes rows 0 to 2 only");
+    }
+
     #[test]
     fn ed2_clears_visible_kitty_images() {
         let mut s = Screen::new(20, 6);
@@ -6884,29 +6956,6 @@ mod tests {
         s.feed(b"\x1b[2J");
         assert!(draw_pane_rects(&s, 20, 6).is_empty());
         assert!(send(&mut s, "a=p,i=3,C=1", b"").contains("ENOENT"));
-    }
-
-    /// A scroll down earlier in the same batch moves the image's rows, and ED 2 still pushes
-    /// through the image's bottom row, no further. A scrollback clear is held apart from the rest
-    /// of its batch (`PreventEscapeSequenceFromClearingHistory`), so the bottom is read again.
-    #[test]
-    fn ed2_after_a_scroll_down_or_a_clear_in_the_same_batch_keeps_to_the_image() {
-        let px_two = [15u8, 25, 35, 255].repeat(10 * 40);
-        let mut s = Screen::new(20, 6);
-        s.set_cell_px(10, 20);
-        s.feed(b"\x1b[2;1H");
-        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,i=1,C=1,q=2", &px_two), "");
-        s.feed(b"\x1b[1;1H\x1b[2T\x1b[2J");
-        assert_eq!(s.term().grid().history_size(), 5, "the image moved to rows 3 and 4");
-        let mut s = Screen::new(20, 6);
-        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
-        s.set_cell_px(10, 20);
-        // Three rows of history over a blank screen (ED 0 erases without pushing).
-        s.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\x1b[H\x1b[J\x1b[2;1H");
-        assert_eq!(s.term().grid().history_size(), 3);
-        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,i=1,C=1,q=2", &px_two), "");
-        s.feed(b"\x1b[3J\x1b[1;1H\x1b[2J");
-        assert_eq!(s.term().grid().history_size(), 3, "ED 2 pushes rows 0 to 2 only");
     }
 
     #[test]

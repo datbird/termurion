@@ -187,7 +187,8 @@ pub struct CellGlyph {
     pub clip: Rect,
 }
 
-/// Draw order: `backgrounds`, `quads`, `images_below`, `images`, `rows`/`glyphs`, `images_over`, `underlines`/`strikes`, `overlay`.
+/// Draw order: `backgrounds`, `images_below`, `quads`, `images`, `popups`, `rows`/`glyphs`,
+/// `images_over`, `underlines`/`strikes`, `scrollbars`, `overlay`.
 #[derive(Clone, PartialEq)]
 pub struct Frame {
     pub clear: [f32; 4],
@@ -3458,9 +3459,14 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     let images_start = frame.at(images_mark);
     merge_vertical_image_quads(&mut frame.images, images_start);
     if !src.alt_screen {
+        // The alternate screen's placements in the shared history draw first in every layer, the
+        // main screen's over them (iTerm2's `kittyImageDraws`: the hidden store's history, then
+        // the shown store's).
+        let mut under_end = images_start;
         if let Some(alt_kitty) = src.alt_kitty {
             let (below, under, over) = alt_kitty.history_direct_quads(src.primary_abs_base, first_visible_abs_line, rect, cell);
             frame.images_below.extend(below);
+            under_end += under.len();
             if !under.is_empty() {
                 frame.images.splice(images_start..images_start, under);
             }
@@ -3470,7 +3476,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             let (below, under, over) = kitty.direct_quads(false, first_visible_abs_line, rect, cell, &anchors);
             frame.images_below.extend(below);
             if !under.is_empty() {
-                frame.images.splice(images_start..images_start, under);
+                frame.images.splice(under_end..under_end, under);
             }
             frame.images_over.extend(over);
         }

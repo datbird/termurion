@@ -437,7 +437,6 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
         menu.push(snooze_submenu(TAB_PREFIX, &c.tab.to_string(), s.snoozed, s.until.as_deref()));
     }
     separate(&mut menu);
-    let _ = multi;
     if multi_active {
         let selected_groups: Vec<Option<&str>> = selected_indexes.iter().map(|&pos| group_strs[pos]).collect();
         let mut entries = vec![item(multi_id("new-group-multi"), "New Group\u{2026}", true)];

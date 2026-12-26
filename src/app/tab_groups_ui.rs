@@ -346,6 +346,8 @@ impl App {
         let Some(targets) = targets.filter(|t| t.can_duplicate) else { return };
         let guid = self.focused_guid();
         if self.new_tab_opens_window(guid.as_deref()) {
+            // The copies open in windows of their own, and the selection stays, as in iTerm2
+            // (`duplicateTabs(with:)` returns before `clearTabMultiSelection`).
             for id in surviving {
                 if let Some(at) = self.tabs.iter().position(|t| t.id == id) {
                     self.duplicate_tab(at);
