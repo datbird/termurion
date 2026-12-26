@@ -136,3 +136,24 @@ fn a_frame_lists_a_bounded_number_of_resources() {
     assert!(std::hint::black_box(proto::MAX_RESOURCES_PER_FRAME) >= 100_000);
     assert!(!include_str!("lib.rs").contains("i < 1024"), "the page script has no cap of its own");
 }
+
+#[test]
+fn a_tree_over_the_apps_caps_says_it_is_too_large() {
+    let frame = |n: usize, url_len: usize| ExtResourceFrame {
+        frame: None,
+        url: "https://example.com/".to_string(),
+        resources: (0..n).map(|_| ("u".repeat(url_len), "text/css".to_string())).collect(),
+    };
+    let too_large = serde_json::to_string(&ExtReply::Err { why: proto::TREE_TOO_LARGE.to_string() }).unwrap();
+    let ok = proto::resources_reply(vec![frame(3, 10)]);
+    assert_eq!(
+        decode_ext_reply(ok.as_bytes(), proto::MAX_TREE_BLOB),
+        Ok(ExtReply::ResourcesOk { frames: vec![frame(3, 10)] })
+    );
+    // More entries than a whole tree may hold, spread over frames that each fit.
+    let many = vec![frame(proto::MAX_TREE_RESOURCES / 2 + 1, 1), frame(proto::MAX_TREE_RESOURCES / 2, 1)];
+    assert_eq!(proto::resources_reply(many), too_large);
+    // More url bytes than the tree's string cap.
+    let long = (0..4).map(|_| frame(proto::MAX_TREE_STRING_BYTES / 4 / MAX_URL + 1, MAX_URL)).collect();
+    assert_eq!(proto::resources_reply(long), too_large);
+}

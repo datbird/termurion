@@ -1159,7 +1159,11 @@ fn send_to_ext(
 }
 
 /// The JSON of an extension reply that carries no blob, once its name and key are checked.
-fn ext_reply_json(reply: &UserMessage, ext_key: &[u8; 32]) -> Result<String, &'static str> {
+fn ext_reply_json(
+    reply: &UserMessage,
+    ext_key: &[u8; 32],
+    max: usize,
+) -> Result<String, &'static str> {
     if reply.name().as_deref() != Some(ext_proto::USER_MSG_NAME) {
         return Err("unexpected extension reply name");
     }
@@ -1180,6 +1184,10 @@ fn ext_reply_json(reply: &UserMessage, ext_key: &[u8; 32]) -> Result<String, &'s
     let Some(json_str) = json_var.str() else {
         return Err("invalid extension reply json");
     };
+    // Measured on the borrowed string, so an oversized reply is never copied.
+    if json_str.len() > max {
+        return Err("the resource tree is too large");
+    }
     Ok(json_str.to_owned())
 }
 
@@ -1766,7 +1774,7 @@ fn resource_tree_op(
             );
         };
         let tree = match res {
-            Ok(msg) => ext_reply_json(&msg, &ext_key)
+            Ok(msg) => ext_reply_json(&msg, &ext_key, MAX_TREE_BLOB)
                 .map_err(str::to_string)
                 .and_then(|json| read_ext_tree(&json)),
             Err(e) => Err(e.to_string()),
@@ -1941,6 +1949,33 @@ mod tests {
         cleanup_print_dir_in(&base, std::process::id());
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_extension_stops_at_the_apps_tree_caps() {
+        use termurion_web_ipc::msg as app;
+        assert_eq!(ext_proto::MAX_TREE_RESOURCES, app::MAX_TREE_RESOURCES);
+        assert_eq!(ext_proto::MAX_TREE_STRING_BYTES, app::MAX_TREE_STRING_BYTES);
+        assert_eq!(ext_proto::MAX_TREE_BLOB, app::MAX_TREE_BLOB);
+    }
+
+    #[test]
+    fn an_oversized_extension_reply_is_refused_before_it_is_copied() {
+        let key = [7u8; 32];
+        let reply = |json: &str| {
+            let params = (key.to_vec(), json.to_string()).to_variant();
+            UserMessage::new(ext_proto::USER_MSG_NAME, Some(&params))
+        };
+        let json = "[]".repeat(8);
+        assert_eq!(ext_reply_json(&reply(&json), &key, json.len()).as_deref(), Ok(json.as_str()));
+        assert_eq!(
+            ext_reply_json(&reply(&json), &key, json.len() - 1),
+            Err("the resource tree is too large")
+        );
+        assert_eq!(
+            ext_reply_json(&reply(&json), &[0u8; 32], json.len()),
+            Err("extension key mismatch")
+        );
     }
 
     #[test]

@@ -276,7 +276,11 @@ mod linux {
     unsafe fn reply_json(orig: *mut ffi::WebKitUserMessage, key: &[u8; 32], reply: &ExtReply) {
         let text = serde_json::to_string(reply)
             .unwrap_or_else(|_| r#"{"op":"err","why":"reply serialize failed"}"#.to_string());
-        let Some(params) = (unsafe { make_tuple_key_str(key, &text) }) else {
+        unsafe { reply_text(orig, key, &text) };
+    }
+
+    unsafe fn reply_text(orig: *mut ffi::WebKitUserMessage, key: &[u8; 32], text: &str) {
+        let Some(params) = (unsafe { make_tuple_key_str(key, text) }) else {
             return;
         };
         unsafe {
@@ -1709,7 +1713,8 @@ mod linux {
                             );
                         }
                     } else {
-                        unsafe { reply_json(msg, &key, &ExtReply::ResourcesOk { frames }) };
+                        let text = crate::proto::resources_reply(frames);
+                        unsafe { reply_text(msg, &key, &text) };
                     }
                     ffi::TRUE
                 }

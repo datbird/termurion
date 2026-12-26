@@ -15,6 +15,12 @@ pub const MAX_MIME_LEN: usize = 256;
 pub const MAX_EVAL_SCRIPT: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_NODES: usize = 65_536;
 pub const MAX_JSON_DEPTH: usize = 128;
+/// The app's caps on a whole resource tree (`termurion_web_ipc::msg::MAX_TREE_*`): past them the
+/// extension says so instead of sending a tree the app would refuse.
+pub const MAX_TREE_RESOURCES: usize = 150_000;
+pub const MAX_TREE_STRING_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_TREE_BLOB: usize = 32 * 1024 * 1024;
+pub const TREE_TOO_LARGE: &str = "the resource tree is too large";
 
 pub fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     if a.len() != 32 {
@@ -128,6 +134,27 @@ pub enum ExtReply {
     Err { why: String },
     ResourcesOk { frames: Vec<ExtResourceFrame> },
     FetchOk,
+}
+
+/// The reply text for a collected resource tree: the tree, or why not when it is over the app's
+/// caps (entries, url and mime bytes, then the JSON itself).
+pub fn resources_reply(frames: Vec<ExtResourceFrame>) -> String {
+    let too_large = || {
+        serde_json::to_string(&ExtReply::Err { why: TREE_TOO_LARGE.to_string() })
+            .unwrap_or_default()
+    };
+    let entries: usize = frames.iter().map(|f| f.resources.len()).sum();
+    let strings: usize = frames
+        .iter()
+        .map(|f| f.url.len() + f.resources.iter().map(|(u, m)| u.len() + m.len()).sum::<usize>())
+        .sum();
+    if entries > MAX_TREE_RESOURCES || strings > MAX_TREE_STRING_BYTES {
+        return too_large();
+    }
+    match serde_json::to_string(&ExtReply::ResourcesOk { frames }) {
+        Ok(text) if text.len() <= MAX_TREE_BLOB => text,
+        _ => too_large(),
+    }
 }
 
 pub fn decode_ext_reply(bytes: &[u8], max_bytes: usize) -> Result<ExtReply, &'static str> {
