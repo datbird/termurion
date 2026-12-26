@@ -395,10 +395,16 @@ fn queue() -> Result<&'static SyncSender<Cmd>, String> {
 pub fn show_with(title: &str, body: &str, silent: bool) -> Result<(), String> {
     let q = queue()?;
     let shown = SHOWN.fetch_add(1, Ordering::SeqCst) + 1;
+    // The earlier show's failure, read before this one is queued: the sender can fail or show
+    // this one before the caller looks again, and that answer is not the earlier show's.
+    let earlier = lock(&FAILURE).take();
     if !send(q, Cmd::Show { shown, title: title.to_string(), body: body.to_string(), silent }) {
+        if let Some(e) = earlier {
+            lock(&FAILURE).get_or_insert(e);
+        }
         return Err("The notification service is not answering".to_string());
     }
-    lock(&FAILURE).take().map_or(Ok(()), |e| Err(format!("{} {e}", super::super::notify::EARLIER_NOT_SHOWN)))
+    earlier.map_or(Ok(()), |e| Err(format!("{} {e}", super::super::notify::EARLIER_NOT_SHOWN)))
 }
 
 /// Closes the notification if it is still the one on screen (nothing was shown since `at`).
