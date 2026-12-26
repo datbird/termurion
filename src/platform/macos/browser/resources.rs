@@ -20,7 +20,7 @@ use super::{Inner, Poster};
 use crate::devtools;
 use crate::webhost::{Event, FrameId, FrameResources};
 
-const MAX_RESOURCES_PER_FRAME: usize = 8192;
+pub(crate) const MAX_RESOURCES_PER_FRAME: usize = 100_000;
 
 const FETCH_RESOURCE_JS: &str = r#"
 const target = new URL(url, location.href);
@@ -193,6 +193,16 @@ fn ignored_resource_url(url: &str) -> bool {
         || url.starts_with("about:")
 }
 
+/// Whether a frame's list takes no more; said once when one fills.
+fn frame_is_full(resources: &[(String, String)]) -> bool {
+    let full = resources.len() >= MAX_RESOURCES_PER_FRAME;
+    if full {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| crate::dlog!("resource tree: a frame lists more resources than are kept"));
+    }
+    full
+}
+
 fn parse_frame_resources(frame: Option<FrameId>, obj: &AnyObject) -> Result<FrameResources, String> {
     let Some(dict) = obj.downcast_ref::<NSDictionary>() else {
         return Err("resource tree reply is not a dictionary".to_string());
@@ -219,7 +229,7 @@ fn parse_frame_resources(frame: Option<FrameId>, obj: &AnyObject) -> Result<Fram
         && let Some(perf_arr) = perf_obj.downcast_ref::<NSArray>()
     {
         for idx in 0..perf_arr.count() {
-            if resources.len() >= MAX_RESOURCES_PER_FRAME {
+            if frame_is_full(&resources) {
                 break;
             }
             let item = perf_arr.objectAtIndex(idx);
@@ -255,7 +265,7 @@ fn parse_frame_resources(frame: Option<FrameId>, obj: &AnyObject) -> Result<Fram
         && let Some(ext_arr) = ext_obj.downcast_ref::<NSArray>()
     {
         for idx in 0..ext_arr.count() {
-            if resources.len() >= MAX_RESOURCES_PER_FRAME {
+            if frame_is_full(&resources) {
                 break;
             }
             let item = ext_arr.objectAtIndex(idx);

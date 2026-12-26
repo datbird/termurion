@@ -6,12 +6,19 @@ pub const MAX_FDS: usize = 1;
 pub const MAX_VIEWS: usize = 64;
 pub const MAX_BLOB: usize = 64 * 1024 * 1024;
 
+/// The rows of a frame this wide that fit one blob. The helper cuts a taller view to this, and the app
+/// draws such a frame at its own height.
+pub const fn max_rows(width: u32) -> u32 {
+    let row = if width == 0 { 4 } else { width as u64 * 4 };
+    (MAX_BLOB as u64 / row) as u32
+}
+
 pub mod msg;
 #[cfg(target_os = "linux")]
 pub mod sock;
 
 pub use msg::{
-    AnswerWire, BytesWire, DecodeError, EncodeError, EventWire, FrameResourcesWire, FromHelper, InputWire,
+    AnswerWire, BytesWire, DecodeError, EncodeError, EventWire, FrameResourcesWire, check_resource_frames, FromHelper, InputWire,
     KeyEventWire, KeyKindWire, MenuEntryWire, MenuTargetWire, MouseButtonWire, MouseEventWire, MouseKindWire,
     NavInfoWire, NoteReportWire, Op, PayloadWire, PolicyActWire, ProtoError, StoreWire, ToHelper,
     ViewSetupWire, WorldWire, check_hello, decode_from_helper, decode_to_helper, encode_from_helper,

@@ -1906,6 +1906,11 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_lists_as_many_resources_as_the_other_engines() {
+        assert!(std::hint::black_box(resources::MAX_RESOURCES_PER_FRAME) >= 100_000);
+    }
+
+    #[test]
     fn frame_table_is_bounded() {
         let mut table = world::FrameTable::<u32>::new();
         assert_eq!(

@@ -403,6 +403,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/macos/a11y.rs", 1),
     ("platform/macos/blur.rs", 1),
     ("platform/macos/browser/adblock.rs", 1),
+    // The resource list cap: a fixed sentence.
+    ("platform/macos/browser/resources.rs", 1),
     ("platform/macos/browser/store.rs", 2),
     ("platform/macos/color_panel.rs", 1),
     // The event tap call that failed (a fixed name).

@@ -19,7 +19,7 @@ pub const MAX_MENU_ENTRIES: usize = 64;
 pub const MAX_MENU_LABEL: usize = 256;
 pub const MAX_MENU_LINK_TEXT: usize = 1024;
 pub const MAX_RESOURCE_FRAMES: usize = 256;
-pub const MAX_RESOURCES_PER_FRAME: usize = 1024;
+pub const MAX_RESOURCES_PER_FRAME: usize = 100_000;
 pub const MAX_SCRIPTS: usize = 32;
 pub const MAX_FILTERS: usize = 32;
 pub const MAX_HEADERS: usize = 64;
@@ -396,6 +396,24 @@ pub struct FrameResourcesWire {
     pub frame: Option<u64>,
     pub url: String,
     pub resources: Vec<(String, String)>,
+}
+
+/// The bounds of a resource tree, whether it came in a packet or in a blob.
+pub fn check_resource_frames(frames: &[FrameResourcesWire]) -> Result<(), DecodeError> {
+    if frames.len() > MAX_RESOURCE_FRAMES {
+        return Err(DecodeError::Bound("resource_frames"));
+    }
+    for f in frames {
+        check_len(&f.url, MAX_URL, "frame_url")?;
+        if f.resources.len() > MAX_RESOURCES_PER_FRAME {
+            return Err(DecodeError::Bound("frame_resources"));
+        }
+        for (u, mime) in &f.resources {
+            check_len(u, MAX_URL, "resource_url")?;
+            check_len(mime, 256, "resource_mime")?;
+        }
+    }
+    Ok(())
 }
 
 /// Events a helper process may post for a view.
@@ -895,19 +913,7 @@ fn validate_event(ev: &EventWire) -> Result<(), DecodeError> {
             check_len(payload, MAX_MESSAGE, "payload")
         }
         EventWire::ResourceTree { frames, err, .. } => {
-            if frames.len() > MAX_RESOURCE_FRAMES {
-                return Err(DecodeError::Bound("resource_frames"));
-            }
-            for f in frames {
-                check_len(&f.url, MAX_URL, "frame_url")?;
-                if f.resources.len() > MAX_RESOURCES_PER_FRAME {
-                    return Err(DecodeError::Bound("frame_resources"));
-                }
-                for (u, mime) in &f.resources {
-                    check_len(u, MAX_URL, "resource_url")?;
-                    check_len(mime, 256, "resource_mime")?;
-                }
-            }
+            check_resource_frames(frames)?;
             if let Some(e) = err {
                 check_len(e, MAX_WHY, "err")?;
             }

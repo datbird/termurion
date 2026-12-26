@@ -161,7 +161,7 @@ impl ViewFrames {
         }
         let id_bits = view & !crate::platform::browser::STREAM_IMAGE_TAG;
         Some(ImageQuad {
-            rect,
+            rect: Rect { h: drawn_height(rect.w, rect.h, (latest.w, latest.h)), ..rect },
             uv: [0.0, 0.0, 1.0, 1.0],
             key: (crate::platform::browser::STREAM_IMAGE_TAG | id_bits, latest.seq as usize),
             pixels: Arc::clone(&latest.pixels),
@@ -169,4 +169,13 @@ impl ViewFrames {
             repeat: false,
         })
     }
+}
+
+/// How tall a frame is drawn in a box. A frame at the row cap was cut from a taller view: it keeps its
+/// shape, so a pointer lands where the page draws. Any other fills the box.
+pub(crate) fn drawn_height(box_w: f32, box_h: f32, (w, h): (u32, u32)) -> f32 {
+    if w == 0 || h < termurion_web_ipc::max_rows(w) {
+        return box_h;
+    }
+    box_h.min(box_w * h as f32 / w as f32)
 }

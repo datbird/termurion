@@ -371,9 +371,10 @@ impl WebPopover {
                             &frame_tex.as_ref().unwrap().1
                         }
                     };
+                    let tall = super::frames::drawn_height(area.width(), area.height(), q.size);
                     ui.painter().image(
                         handle.id(),
-                        area,
+                        egui::Rect::from_min_size(area.min, egui::vec2(area.width(), tall)),
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );

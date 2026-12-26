@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use termurion_web_ipc::msg::MAX_INLINE_BYTES;
 use termurion_web_ipc::{
-    AnswerWire, BytesWire, EncodeError, EventWire, FromHelper, InputWire, MAX_BLOB, MAX_PACKET,
+    AnswerWire, BytesWire, EncodeError, EventWire, FrameResourcesWire, FromHelper, InputWire, MAX_BLOB, MAX_PACKET,
     NavInfoWire, NoteReportWire, Op, PROTO, PayloadWire, PolicyActWire, SendError, StoreWire,
     ToHelper, ViewSetupWire, check_hello, decode_from_helper, encode_to_helper,
 };
@@ -1586,6 +1586,34 @@ fn allow_non_droppable_view(helper: &Helper, view: u64) -> Result<bool, ()> {
     Ok(false)
 }
 
+/// Takes the tree request a reply answers; false when none was asked.
+fn take_pending_tree(helper: &Helper, view: u64, token: u64) -> bool {
+    let Ok(mut st) = helper.state.lock() else {
+        return false;
+    };
+    let asked = st.views.contains_key(&view) && st.pending_trees.remove(&(view, token));
+    if asked {
+        remove_pending_locked(&mut st, PendingKey::Call(view, token));
+    }
+    asked
+}
+
+fn tree_from_wire(frames: Vec<FrameResourcesWire>) -> Vec<FrameResources> {
+    frames
+        .into_iter()
+        .map(|f| FrameResources { frame: f.frame.map(webhost::FrameId), url: f.url, resources: f.resources })
+        .collect()
+}
+
+fn read_tree_blob(len: usize, fd: Option<&OwnedFd>) -> Result<Vec<FrameResources>, String> {
+    let bad = || "bad resource tree".to_string();
+    let fd = fd.filter(|_| len <= MAX_BLOB).ok_or_else(bad)?;
+    let mapping = termurion_web_ipc::map_ro(fd.as_fd(), len).map_err(|_| bad())?;
+    let frames: Vec<FrameResourcesWire> = serde_json::from_slice(&mapping.as_slice()[..len]).map_err(|_| bad())?;
+    termurion_web_ipc::check_resource_frames(&frames).map_err(|_| bad())?;
+    Ok(tree_from_wire(frames))
+}
+
 fn record_view_abuse(helper: &Helper, view: u64) -> Result<(), ()> {
     let Ok(mut st) = helper.state.lock() else {
         return Ok(());
@@ -2135,30 +2163,13 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
             Ok(emit.then_some(Event::WorldReset { view }))
         }
         EventWire::ResourceTree { token, ok, frames, err } => {
-            let expected = if let Ok(mut st) = helper.state.lock() {
-                if st.views.contains_key(&view) && st.pending_trees.remove(&(view, token)) {
-                    remove_pending_locked(&mut st, PendingKey::Call(view, token));
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !expected {
+            if !take_pending_tree(helper, view, token) {
                 crate::dlog!("webhost: dropped unsolicited tree");
                 record_view_abuse(helper, view)?;
                 return Ok(None);
             }
             let result = if ok {
-                Ok(frames
-                    .into_iter()
-                    .map(|f| FrameResources {
-                        frame: f.frame.map(webhost::FrameId),
-                        url: f.url,
-                        resources: f.resources,
-                    })
-                    .collect())
+                Ok(tree_from_wire(frames))
             } else {
                 Err(err.unwrap_or_else(|| "resource tree failed".to_string()))
             };
@@ -2280,6 +2291,12 @@ pub(crate) fn process_helper_packet(
             } else {
                 None
             };
+            // A tree too large for one packet comes as a blob.
+            if kind.is_none() && take_pending_tree(helper, view, token) {
+                let result = read_tree_blob(len, fds.first());
+                helper.post_event(view, Event::ResourceTree { view, token, result });
+                return true;
+            }
             let Some(kind) = kind else {
                 crate::dlog!("web blob dropped: view {} unexpected", view);
                 return true;

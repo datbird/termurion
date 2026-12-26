@@ -202,7 +202,7 @@ pub fn frame_size(w: u32, h: u32) -> (u32, u32) {
     if fits_frame(w, h) {
         return (w, h);
     }
-    let cut = (MAX_BLOB as u64 / (w.max(1) as u64 * 4)) as u32;
+    let cut = termurion_web_ipc::max_rows(w);
     eprintln!("termurion-web-gtk: view {w}x{h} is over the frame cap, using {w}x{cut}");
     (w, cut)
 }
@@ -840,6 +840,14 @@ fn send_blob_err(
     );
 }
 
+/// A read-only memfd holding `bytes`.
+fn sealed_blob(name: &str, bytes: &[u8]) -> Result<OwnedFd, &'static str> {
+    let mfd = termurion_web_ipc::memfd_unsealed(name, bytes.len()).map_err(|_| "memfd allocation failed")?;
+    write_all_fd(mfd.as_fd(), bytes).map_err(|_| "memfd write failed")?;
+    termurion_web_ipc::seal_ro(mfd.as_fd()).map_err(|_| "memfd seal failed")?;
+    Ok(mfd)
+}
+
 fn send_blob(
     view: u64,
     token: u64,
@@ -853,18 +861,13 @@ fn send_blob(
         send_blob_err(view, token, "blob exceeds size limit", conn, main_loop);
         return;
     }
-    let Ok(mfd) = termurion_web_ipc::memfd_unsealed(name, bytes.len()) else {
-        send_blob_err(view, token, "memfd allocation failed", conn, main_loop);
-        return;
+    let mfd = match sealed_blob(name, bytes) {
+        Ok(mfd) => mfd,
+        Err(why) => {
+            send_blob_err(view, token, why, conn, main_loop);
+            return;
+        }
     };
-    if write_all_fd(mfd.as_fd(), bytes).is_err() {
-        send_blob_err(view, token, "memfd write failed", conn, main_loop);
-        return;
-    }
-    if termurion_web_ipc::seal_ro(mfd.as_fd()).is_err() {
-        send_blob_err(view, token, "memfd seal failed", conn, main_loop);
-        return;
-    }
     crate::send_packet(
         conn,
         main_loop,
@@ -1586,72 +1589,29 @@ fn eval_op(
     });
 }
 
-fn json_str_budget(s: &str) -> usize {
-    let mut cost = 2usize;
-    for b in s.bytes() {
-        cost += match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 2,
-            0..=0x1f => 6,
-            _ => 1,
-        };
-    }
-    cost
+/// How a resource tree goes to the app: in a packet, or whole in a blob.
+enum TreeSend {
+    Inline(FromHelper),
+    Blob(Vec<u8>),
+    TooLarge,
 }
 
-fn fit_resource_tree_packet(
-    view: u64,
-    token: u64,
-    frames: Vec<FrameResourcesWire>,
-) -> Vec<FrameResourcesWire> {
-    let budget = MAX_PACKET.saturating_sub(512);
-    let mut used = 0usize;
-    let mut trimmed = Vec::with_capacity(frames.len());
-    for f in frames {
-        let frame_base = 48usize.saturating_add(json_str_budget(&f.url));
-        if used.saturating_add(frame_base) > budget {
-            break;
-        }
-        used += frame_base;
-        let mut kept_res = Vec::with_capacity(f.resources.len());
-        for (u, m) in f.resources {
-            let entry_cost = 6usize
-                .saturating_add(json_str_budget(&u))
-                .saturating_add(json_str_budget(&m));
-            if used.saturating_add(entry_cost) > budget {
-                break;
-            }
-            used += entry_cost;
-            kept_res.push((u, m));
-        }
-        trimmed.push(FrameResourcesWire {
-            frame: f.frame,
-            url: f.url,
-            resources: kept_res,
-        });
-    }
-
-    let fits = |fs: &[FrameResourcesWire]| -> bool {
+fn resource_tree_packet(view: u64, token: u64, frames: Vec<FrameResourcesWire>) -> TreeSend {
+    // Past this the entries alone are over a packet, so the tree is not encoded twice.
+    let entries: usize = frames.iter().map(|f| f.resources.len()).sum();
+    if entries <= MAX_PACKET / 8 {
         let pkt = FromHelper::Event {
             view,
-            ev: EventWire::ResourceTree {
-                token,
-                ok: true,
-                frames: fs.to_vec(),
-                err: None,
-            },
+            ev: EventWire::ResourceTree { token, ok: true, frames: frames.clone(), err: None },
         };
-        serde_json::to_vec(&pkt).is_ok_and(|b| b.len() <= MAX_PACKET)
-    };
-    while !fits(&trimmed) {
-        if let Some(last) = trimmed.iter_mut().rev().find(|f| !f.resources.is_empty()) {
-            let cut = (last.resources.len() / 2).max(1);
-            let new_len = last.resources.len().saturating_sub(cut);
-            last.resources.truncate(new_len);
-        } else if trimmed.pop().is_none() {
-            break;
+        if serde_json::to_vec(&pkt).is_ok_and(|b| b.len() <= MAX_PACKET) {
+            return TreeSend::Inline(pkt);
         }
     }
-    trimmed
+    match serde_json::to_vec(&frames) {
+        Ok(bytes) if bytes.len() <= MAX_BLOB => TreeSend::Blob(bytes),
+        _ => TreeSend::TooLarge,
+    }
 }
 
 fn resource_tree_op(
@@ -1699,7 +1659,7 @@ fn resource_tree_op(
             );
         };
         match res {
-            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, 2 * 1024 * 1024, 0) {
+            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_BLOB, 0) {
                 Ok((ExtReply::ResourcesOk { frames }, None)) => {
                     let wire: Vec<FrameResourcesWire> = frames
                         .into_iter()
@@ -1718,21 +1678,19 @@ fn resource_tree_op(
                                 .collect(),
                         })
                         .collect();
-                    let bounded = fit_resource_tree_packet(view, token, wire);
-                    crate::send_packet(
-                        &conn_cb,
-                        &loop_cb,
-                        &FromHelper::Event {
-                            view,
-                            ev: EventWire::ResourceTree {
-                                token,
-                                ok: true,
-                                frames: bounded,
-                                err: None,
-                            },
+                    match resource_tree_packet(view, token, wire) {
+                        TreeSend::Inline(pkt) => {
+                            crate::send_packet(&conn_cb, &loop_cb, &pkt, None);
+                        }
+                        TreeSend::Blob(bytes) => match sealed_blob("web-tree", &bytes) {
+                            Ok(mfd) => {
+                                let blob = FromHelper::Blob { view, token, len: bytes.len() };
+                                crate::send_packet(&conn_cb, &loop_cb, &blob, Some(mfd.as_fd()));
+                            }
+                            Err(why) => send_err(why),
                         },
-                        None,
-                    );
+                        TreeSend::TooLarge => send_err("the resource tree is too large"),
+                    }
                 }
                 Ok((ExtReply::Err { why }, _)) => send_err(&why),
                 Ok(_) => send_err("unexpected extension reply"),
@@ -1918,35 +1876,20 @@ mod tests {
     }
 
     #[test]
-    fn fit_resource_tree_packet_caps_large_trees() {
-        let mut big = Vec::new();
-        for f_idx in 0..8u64 {
-            let mut res = Vec::new();
-            for r_idx in 0..500 {
-                res.push((
-                    format!("https://example.com/assets/{f_idx}/{r_idx}/item.js"),
-                    "text/javascript".to_string(),
-                ));
-            }
-            big.push(FrameResourcesWire {
-                frame: (f_idx > 0).then_some(f_idx),
-                url: format!("https://example.com/frame/{f_idx}"),
-                resources: res,
-            });
-        }
-        let fitted = fit_resource_tree_packet(1, 99, big);
-        assert!(!fitted.is_empty());
-        let pkt = FromHelper::Event {
-            view: 1,
-            ev: EventWire::ResourceTree {
-                token: 99,
-                ok: true,
-                frames: fitted,
-                err: None,
-            },
+    fn a_resource_tree_over_one_packet_travels_whole_as_a_blob() {
+        let tree = |count: usize| {
+            vec![FrameResourcesWire {
+                frame: None,
+                url: "https://example.com/".to_string(),
+                resources: (0..count).map(|i| (format!("https://example.com/assets/{i}/item.js"), "text/javascript".to_string())).collect(),
+            }]
         };
-        let encoded = serde_json::to_vec(&pkt).unwrap();
-        assert!(encoded.len() <= MAX_PACKET);
+        assert!(matches!(resource_tree_packet(1, 99, tree(3)), TreeSend::Inline(_)));
+        let TreeSend::Blob(bytes) = resource_tree_packet(1, 99, tree(100_000)) else {
+            panic!("a large tree goes as a blob");
+        };
+        let back: Vec<FrameResourcesWire> = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(back, tree(100_000));
     }
 
     #[test]

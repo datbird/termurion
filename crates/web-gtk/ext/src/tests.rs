@@ -129,3 +129,10 @@ fn same_origin_and_classify_js_edges() {
     assert!(proto::classify_js("  // only a comment") == proto::JsKind::Empty);
     assert!(proto::classify_js("'return; await'") == proto::JsKind::SingleExpr { has_await: false });
 }
+
+/// The page script, the list it fills and the wire all take as many as the other engines.
+#[test]
+fn a_frame_lists_a_bounded_number_of_resources() {
+    assert!(std::hint::black_box(proto::MAX_RESOURCES_PER_FRAME) >= 100_000);
+    assert!(!include_str!("lib.rs").contains("i < 1024"), "the page script has no cap of its own");
+}

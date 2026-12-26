@@ -2403,6 +2403,76 @@ mod tests {
         assert!(helper.state.lock().expect("state").views[&1].active_downloads.is_empty());
     }
 
+    /// A view over the frame cap gets a frame with fewer rows: it is drawn at its own height, so a
+    /// pointer lands where the page draws.
+    #[test]
+    fn a_view_cut_to_fit_is_drawn_unstretched_and_pointers_land() {
+        let (parent_fd, peer) = termurion_web_ipc::pair().expect("pair");
+        let (tx, _rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let mut view = WebView::for_test(helper.clone(), 1, tx);
+        view.scale = 2.0;
+        let pane = Rect { x: 10.0, y: 20.0, w: 12032.0, h: 6768.0 };
+        let (w, asked) = (6016u32, 3384u32);
+        let mut hello_ok = true;
+        let mut frame = |h: u32| {
+            let fd = termurion_web_ipc::memfd("cut-view", (w * 4 * h) as usize).expect("memfd");
+            assert!(helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                termurion_web_ipc::FromHelper::Frame { view: 1, buf: 0, w, h, stride: w * 4, damage: [0, 0, w, h] },
+                vec![fd],
+            ));
+            helper.frame_quad(1, pane).expect("quad")
+        };
+
+        // A frame left from before a resize still fills the pane.
+        assert_eq!(frame(100).rect, pane);
+
+        let rows = (termurion_web_ipc::MAX_BLOB / (w as usize * 4)) as u32;
+        assert!(rows < asked);
+        let quad = frame(rows);
+        assert_eq!((quad.rect.x, quad.rect.y, quad.rect.w), (pane.x, pane.y, pane.w));
+        assert_eq!(quad.rect.h, (rows * 2) as f32);
+
+        let _ = drain(&peer);
+        let (css_x, css_y) = (100.0f32, 2000.0f32);
+        let drawn_x = css_x * quad.rect.w / w as f32;
+        let drawn_y = css_y * quad.rect.h / rows as f32;
+        view.forward_winit_mouse_move(f64::from(drawn_x), f64::from(drawn_y), crate::mouse::Mods::default());
+        let sent = drain(&peer);
+        let got = sent.iter().find_map(|m| match m {
+            termurion_web_ipc::ToHelper::Input { ev: termurion_web_ipc::InputWire::Mouse { x, y, .. }, .. } => Some((*x, *y)),
+            _ => None,
+        });
+        assert_eq!(got, Some((100.0, 2000.0)), "{sent:?}");
+    }
+
+    #[test]
+    fn a_large_resource_tree_arrives_whole_as_a_blob() {
+        let (helper, view, rx, peer) = helper_with_one_view();
+        view.resource_tree(5);
+        let _ = drain(&peer);
+        let resources = (0..5000).map(|i| (format!("https://a.invalid/{i}"), "a/b".to_string())).collect();
+        let tree = vec![termurion_web_ipc::FrameResourcesWire { frame: None, url: "https://a.invalid/".into(), resources }];
+        let bytes = serde_json::to_vec(&tree).expect("json");
+        let fd = termurion_web_ipc::memfd_unsealed("tree", bytes.len()).expect("memfd");
+        assert_eq!(unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&fd), bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
+        termurion_web_ipc::seal_ro(fd.as_fd()).expect("seal");
+        let mut hello_ok = true;
+        assert!(helper::process_helper_packet(
+            &helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Blob { view: 1, token: 5, len: bytes.len() },
+            vec![fd],
+        ));
+        let got = rx.try_iter().find_map(|p| match p.event {
+            Some(Event::ResourceTree { token: 5, result, .. }) => Some(result),
+            _ => None,
+        });
+        assert_eq!(got.expect("tree").expect("ok")[0].resources.len(), 5000);
+    }
+
     #[test]
     fn clear_data_and_extensions_round_trip() {
         let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");

@@ -26,6 +26,8 @@ mod linux {
     };
 
     const PROMISE_TIMEOUT_SECS: u32 = 8;
+    /// The most JSON one frame's resource list may make.
+    const MAX_BLOB_JSON: usize = 32 * 1024 * 1024;
     const CROSS_ORIGIN_GUARD: &str = include_str!("../../../../resources/browser/cross-origin-guard.js");
 
     #[derive(Clone, Copy)]
@@ -507,7 +509,15 @@ mod linux {
         val: *mut ffi::JSCValue,
         max_bytes: usize,
     ) -> Result<String, String> {
-        let mut budget = JsBudget::new(max_bytes);
+        unsafe { serialize_jsc_within(ctx, val, JsBudget::new(max_bytes)) }
+    }
+
+    unsafe fn serialize_jsc_within(
+        ctx: *mut ffi::JSCContext,
+        val: *mut ffi::JSCValue,
+        mut budget: JsBudget,
+    ) -> Result<String, String> {
+        let max_bytes = budget.bytes;
         let jv = unsafe { jsc_to_json_value(ctx, val, 0, &mut budget) }?;
         let text = serde_json::to_string(&jv).map_err(|_| "json serialize failed".to_string())?;
         if text.len() > max_bytes {
@@ -1356,7 +1366,7 @@ mod linux {
             const perf = [];
             try {
                 const entries = performance.getEntriesByType('resource');
-                for (let i = 0; i < entries.length && i < 1024; i++) {
+                for (let i = 0; i < entries.length && i < __MAX__; i++) {
                     const e = entries[i];
                     if (e && typeof e.name === 'string') {
                         perf.push([e.name, typeof e.initiatorType === 'string' ? e.initiatorType : '']);
@@ -1364,7 +1374,8 @@ mod linux {
                 }
             } catch (_e) {}
             return { url: docUrl, mime: docMime, perf: perf };
-        })()"#;
+        })()"#
+            .replace("__MAX__", &MAX_RESOURCES_PER_FRAME.to_string());
         let val = unsafe { ffi::jsc_context_evaluate(ctx, script.as_ptr().cast(), script.len() as isize) };
         if let Some(err_text) = unsafe { take_exception_text(ctx) } {
             if !val.is_null() {
@@ -1372,7 +1383,9 @@ mod linux {
             }
             return Err(err_text);
         }
-        let json_res = unsafe { serialize_jsc_bounded(ctx, val, 512 * 1024) };
+        // Three values an entry, and room for the object around them.
+        let budget = JsBudget { nodes: 4 * MAX_RESOURCES_PER_FRAME, bytes: MAX_BLOB_JSON };
+        let json_res = unsafe { serialize_jsc_within(ctx, val, budget) };
         if !val.is_null() {
             unsafe { ffi::g_object_unref(val.cast()) };
         }
@@ -1409,6 +1422,8 @@ mod linux {
         if let Some(arr) = parsed.get("perf").and_then(|v| v.as_array()) {
             for item in arr {
                 if resources.len() >= MAX_RESOURCES_PER_FRAME {
+                    static TOLD: std::sync::Once = std::sync::Once::new();
+                    TOLD.call_once(|| eprintln!("termurion-web-gtk-ext: a frame lists more resources than are kept"));
                     break;
                 }
                 let Some(pair) = item.as_array() else {
