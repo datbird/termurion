@@ -19,5 +19,9 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
    `platform_impl/macos/event.rs` (`create_key_event`) let Termurion rewrite a key event's code and
    character before winit reads it, as iTerm2 does to undo fn's arrow translation when fn is
    remapped (`iTermModifierRemapper.m`).
+5. A shown X11 window is visible before its map is acknowledged. Stock `is_visible` is false
+   until the X server's VisibilityNotify arrives (`Visibility::YesWait`), so a window remade for
+   transparency at startup, before the event loop has read anything, carried "hidden" and was
+   never mapped. `platform_impl/linux/x11/window.rs` (`is_visible`) counts `YesWait` as visible.
 
 To update winit, copy the new version here and apply these changes again.

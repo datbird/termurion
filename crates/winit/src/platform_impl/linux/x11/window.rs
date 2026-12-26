@@ -1156,7 +1156,9 @@ impl UnownedWindow {
 
     #[inline]
     pub fn is_visible(&self) -> Option<bool> {
-        Some(self.shared_state_lock().visibility == Visibility::Yes)
+        // Termurion patch: a window asked to show whose map is still in flight is visible, so a
+        // window remade right after it is made (before any event is read) is shown too.
+        Some(matches!(self.shared_state_lock().visibility, Visibility::Yes | Visibility::YesWait))
     }
 
     fn update_cached_frame_extents(&self) {
