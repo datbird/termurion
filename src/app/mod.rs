@@ -11923,15 +11923,17 @@ mod tests {
         assert!(fn_body(w, "fn report_focus_to(", "    ").contains("self.focus_reported.report("));
     }
 
-    /// 13w seam S12: the browser views are placed before the first draw timer starts, and only
-    /// there (once per frame).
+    /// 13w seam S12: the browser views are placed before the first draw timer starts. The only
+    /// other place is right after an in-window bar choice, which puts back the pages the menu hid.
     #[test]
     fn browser_views_are_placed_before_the_draw_timers() {
         let src = include_str!("mod.rs");
         let render = fn_body(src, "fn render(&mut self)", "    ");
         assert!(render.find("self.place_browser_views();").unwrap() < render.find("let started = timing.then(Instant::now);").unwrap());
         let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert_eq!(live.matches("self.place_browser_views();").count(), 1);
+        assert_eq!(live.matches("self.place_browser_views();").count(), 2);
+        let after_choice = live.split("self.bar_choice(id);").nth(1).expect("the bar choice");
+        assert!(after_choice.trim_start().split("self.place_browser_views();").next().unwrap().lines().all(|l| l.trim().starts_with("//") || l.trim().is_empty()));
     }
 
     #[test]
