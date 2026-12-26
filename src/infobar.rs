@@ -110,9 +110,10 @@ pub struct Layout {
 /// The most lines a bar's text takes (iTerm2's announcement view grows to three, "x\nx\nx").
 pub const MAX_TEXT_LINES: usize = 3;
 
-/// `text` wrapped at spaces to lines of at most `width` characters, a longer word cut where a line
-/// ends. At most `max` lines: the last one keeps the rest, cut where it is drawn.
+/// `text` wrapped at spaces to lines of at most `width` cells (a wide character takes two), a
+/// longer word cut where a line ends. At most `max` lines: the last one keeps the rest, cut where it is drawn.
 pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let (width, max) = (width.max(1), max.max(1));
     let mut words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
     let (mut lines, mut line, mut i) = (Vec::new(), String::new(), 0);
@@ -124,9 +125,14 @@ pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
             line.push_str(&words[i..].join(" "));
             break;
         }
-        let (have, need) = (line.chars().count(), words[i].chars().count());
+        let (have, need) = (line.width(), words[i].width());
         if have == 0 && need > width {
-            let at = words[i].char_indices().nth(width).map_or(words[i].len(), |(b, _)| b);
+            // As many whole characters as fit in the line's cells (at least one).
+            let mut cells = 0;
+            let at = words[i].char_indices().find(|(_, c)| {
+                cells += c.width().unwrap_or(0);
+                cells > width
+            }).map_or(words[i].len(), |(b, _)| b.max(words[i].chars().next().map_or(1, char::len_utf8)));
             lines.push(words[i][..at].to_string());
             words[i] = &words[i][at..];
         } else if have == 0 {
@@ -367,6 +373,9 @@ mod tests {
         assert_eq!(wrap("abcdefghij kl", 4, 3), vec!["abcd", "efgh", "ij kl"]);
         assert_eq!(wrap("one two three four", 3, 2), vec!["one", "two three four"], "the last line keeps the rest (cut when drawn)");
         assert_eq!(wrap("", 10, 3), vec![""]);
+        // R1 M6: the room is cells, so a wide character takes two (as the grid draws it).
+        assert_eq!(wrap("\u{4e2d}\u{6587}\u{5b57} ab", 5, 3), vec!["\u{4e2d}\u{6587}", "\u{5b57} ab"]);
+        assert_eq!(wrap("\u{4e2d}\u{6587}\u{5b57}\u{4e2d}", 5, 3), vec!["\u{4e2d}\u{6587}", "\u{5b57}\u{4e2d}"], "a long word is cut by cells, never inside a character");
     }
 
     /// iTerm2 1314b06b3: a bar a key dismisses is spent by that one key; the keys typed next, while
