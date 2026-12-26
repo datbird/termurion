@@ -5103,6 +5103,7 @@ mod tests {
         assert!(r.ctl.supports_floating_panes);
         let sent = r.sent();
         assert!(sent.contains(":%*:"), "3.8 JSON layout subscribes to pane-border-lines: {sent}");
+        assert!(!sent.contains(":@*:"), "a JSON layout subscribes to no window option: {sent}");
     }
 
     #[test]

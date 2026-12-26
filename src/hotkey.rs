@@ -585,6 +585,15 @@ mod tests {
     }
 
     #[test]
+    fn an_inactive_hotkey_has_no_siblings() {
+        let a = Prefs { primary: Some(short(0x31, OPTION, " ")), double_tap: Some(0), ..prefs() };
+        let off = Prefs { has_hotkey: false, ..a.clone() };
+        let all = vec![("off".to_string(), off), ("a".into(), a.clone()), ("b".into(), a)];
+        assert!(siblings("off", &all).is_empty(), "the same chord and tap, but its hotkey is off");
+        assert_eq!(siblings("a", &all), vec!["b".to_string()], "an inactive profile is no one's sibling");
+    }
+
+    #[test]
     fn profiles_sharing_one_key_become_siblings() {
         let f1 = short(0x7A, 0, "\u{f704}");
         let f2 = short(0x78, 0, "\u{f705}");
