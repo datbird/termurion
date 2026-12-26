@@ -630,9 +630,20 @@ pub fn xdg_mime_query_argv(scheme: &str) -> Vec<String> {
 
 const NO_XDG_MIME: &str = "Termurion could not find xdg-mime, so it cannot be set as the handler for links. Install xdg-utils with your package manager, then try again.";
 
-/// A path as one quoted Exec argument (Desktop Entry spec): `"`, backquote, `$` and `\` take a
-/// backslash inside the quotes, then the value's own escapes double each backslash, and `%` is `%%`.
+/// The characters that make the Desktop Entry spec quote an Exec argument ("Reserved
+/// characters"), whitespace and control characters too.
+fn exec_needs_quotes(path: &str) -> bool {
+    path.is_empty() || path.chars().any(|c| c.is_whitespace() || c.is_control() || "\"'\\><~|&;$*?#`".contains(c))
+}
+
+/// A path as one Exec argument (Desktop Entry spec). A path with no reserved character goes in
+/// bare, as xdg-utils' generic mode runs `which` on Exec's first word as written. Otherwise it is
+/// quoted: `"`, backquote, `$` and `\` take a backslash inside the quotes, then the value's own
+/// escapes double each backslash. `%` is `%%` either way.
 pub fn exec_arg(path: &str) -> String {
+    if !exec_needs_quotes(path) {
+        return path.replace('%', "%%");
+    }
     let mut quoted = String::from("\"");
     for c in path.chars() {
         match c {
@@ -681,8 +692,8 @@ pub fn parse_entry(text: &str) -> (Option<String>, Option<String>) {
     (exec, name)
 }
 
-/// An Exec line as the command `is_default` compares: Termurion's own `"<exe>" --url %u` reads back as
-/// `termurion_command`, anything else is shown as written.
+/// An Exec line as the command `is_default` compares: Termurion's own `"<exe>" --url %u` (or the bare
+/// `<exe> --url %u`) reads back as `termurion_command`, anything else is shown as written.
 pub fn exec_to_command(exec: &str) -> String {
     let exec = exec.trim();
     // The value's own escapes first (`\\` is one backslash), then the quoting's.
@@ -694,7 +705,13 @@ pub fn exec_to_command(exec: &str) -> String {
         }
         value.push(c);
     }
-    let Some(rest) = value.strip_prefix('"') else { return exec.to_string() };
+    // A bare program (exec_arg leaves a path with nothing reserved unquoted).
+    let Some(rest) = value.strip_prefix('"') else {
+        return match value.strip_suffix(" --url %u") {
+            Some(program) if !program.is_empty() && !exec_needs_quotes(&program.replace("%%", "")) && !program.replace("%%", "").contains('%') => termurion_command(Path::new(&program.replace("%%", "%"))),
+            _ => exec.to_string(),
+        };
+    };
     let mut program = String::new();
     let mut chars = rest.chars();
     let mut closed = false;
@@ -1634,6 +1651,25 @@ mod unix_registry_tests {
         let want: Vec<String> = SCHEMES.iter().map(|s| format!("x-scheme-handler/{s}")).collect();
         assert_eq!(schemes, want);
         assert_eq!(text.matches("Exec=").count(), 1);
+    }
+
+    /// xdg-utils' generic mode (no known desktop) runs `which` on Exec's first word as written, so
+    /// a path with nothing reserved goes in bare; only one that needs quotes gets them (HC-L1).
+    #[test]
+    fn a_plain_exec_path_is_left_unquoted() {
+        assert_eq!(exec_arg("/usr/bin/termurion"), "/usr/bin/termurion");
+        assert_eq!(exec_arg("/home/me/Apps/Termurion-1.1.21_x86-64.AppImage"), "/home/me/Apps/Termurion-1.1.21_x86-64.AppImage");
+        assert_eq!(exec_arg("/opt/50%/termurion"), "/opt/50%%/termurion", "a field code mark is doubled bare too");
+        for reserved in [" ", "\t", "'", "\"", "\\", ">", "<", "~", "|", "&", ";", "$", "*", "?", "#", "`"] {
+            let got = exec_arg(&format!("/a{reserved}b/termurion"));
+            assert!(got.starts_with('"') && got.ends_with('"'), "{reserved:?} needs quotes: {got}");
+        }
+        assert_eq!(exec_arg(""), "\"\"");
+        // Both forms read back as Termurion's own command, so is_default still sees it.
+        for path in ["/usr/bin/termurion", "/opt/50%/termurion", "/a b/te\\rm"] {
+            assert_eq!(exec_to_command(&format!("{} --url %u", exec_arg(path))), termurion_command(Path::new(path)), "{path}");
+        }
+        assert_eq!(url_entry_text(&exec_arg("/usr/bin/termurion")).lines().find(|l| l.starts_with("Exec=")), Some("Exec=/usr/bin/termurion --url %u"));
     }
 
     #[test]

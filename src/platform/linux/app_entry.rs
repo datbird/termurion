@@ -204,7 +204,7 @@ mod tests {
         write_whole(&file, crate::url_schemes::url_entry_text(&exec_arg("/old/Termurion.AppImage")).as_bytes()).unwrap();
         assert!(refresh_url_entry(&home, first).unwrap());
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(text.lines().any(|l| l == "Exec=\"/home/me/Apps/Termurion.AppImage\" --url %u"), "{text}");
+        assert!(text.lines().any(|l| l == "Exec=/home/me/Apps/Termurion.AppImage --url %u"), "{text}");
         assert!(!refresh_url_entry(&home, first).unwrap(), "already current");
     }
 
@@ -244,7 +244,7 @@ mod tests {
         let first = Path::new("/home/me/Apps/Termurion.AppImage");
         assert_eq!(install_in(&home, std::slice::from_ref(&sys), first, Some(&icon)).unwrap(), Installed::Wrote);
         let text = entry(&home);
-        assert!(text.lines().any(|l| l == "Exec=\"/home/me/Apps/Termurion.AppImage\" %U"), "{text}");
+        assert!(text.lines().any(|l| l == "Exec=/home/me/Apps/Termurion.AppImage %U"), "{text}");
         // The icon by its absolute path: gnome-shell finds it without a restart.
         let png = home.join(format!("icons/hicolor/256x256/apps/{APP_ID}.png"));
         assert!(text.lines().any(|l| l == format!("Icon={}", png.display())) && text.lines().any(|l| l == format!("StartupWMClass={APP_ID}")), "{text}");
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(install_in(&home, std::slice::from_ref(&sys), first, Some(&icon)).unwrap(), Installed::Unchanged);
         let moved = Path::new("/home/me/Downloads/Termurion.AppImage");
         assert_eq!(install_in(&home, std::slice::from_ref(&sys), moved, Some(&icon)).unwrap(), Installed::Updated);
-        assert!(entry(&home).contains("Exec=\"/home/me/Downloads/Termurion.AppImage\" %U"));
+        assert!(entry(&home).contains("Exec=/home/me/Downloads/Termurion.AppImage %U"));
     }
 
     #[test]
