@@ -1424,14 +1424,17 @@ mod tests {
         // R-D7c, review I4: the origin is read in Termurion's content world, where a page cannot
         // replace window.origin, before the page's handler is called.
         let code = &perms[..perms.find("#[cfg(test)]").unwrap_or(perms.len())];
-        assert!(code.contains("const FRAME_ORIGIN_CHECK: &str = \"return window.origin===o;\";"));
-        assert!(code.contains("call_js_in_world(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK"), "the check runs in the client world");
+        assert!(code.contains("const FRAME_ORIGIN_CHECK: &str = \"return window.origin===o?(location.origin==='null'?2:1):0;\";"));
+        assert!(code.contains("call_js_in_world_n(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK"), "the check runs in the client world");
         assert_eq!(code.matches("call_note_handler(\n").count(), 2, "click and close");
         assert!(!code.contains("window.origin===o&&window.iTermNotificationHandler"), "no window.origin check in the page world");
         // Re-review N1: the check and the delivery are two calls, so the delivery keeps a
         // location.origin guard and the note is checked again when the answer comes back.
-        assert!(code.contains("const NOTE_PAGE_GUARD: &str = \"if((location.origin===o||location.origin==='null')&&window.iTermNotificationHandler)\";"));
-        assert!(code.contains("let body = format!(\"{NOTE_PAGE_GUARD}{call}\");") && code.contains("(same, still(), MainThreadMarker::new())"));
+        // Re-review r2 N3: an opaque document passes only for an opaque poster (`n`).
+        assert!(code.contains("const NOTE_PAGE_GUARD: &str = \"if((location.origin===o||(n&&location.origin==='null'))&&window.iTermNotificationHandler)\";"));
+        assert!(code.contains("m.insert(\"n\".into(), Value::Bool(answer == 2));"));
+        assert!(!code.contains("||location.origin==='null')&&"), "no bare opaque branch");
+        assert!(code.contains("let body = format!(\"{NOTE_PAGE_GUARD}{call}\");") && code.contains("(answer != 0, still(), MainThreadMarker::new())"));
         assert_eq!(code.matches("Box::new(move || ").count(), 2, "click and close re-check their note");
         assert!(!perms.contains("location.protocol==='about:'"));
     }

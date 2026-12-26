@@ -382,6 +382,19 @@ fn call_js_in_world(
     args: Value,
     on_result: Option<Box<dyn Fn(bool)>>,
 ) {
+    call_js_in_world_n(wv, mtm, in_client_world, frame, body, args, on_result.map(|f| Box::new(move |n: i64| f(n != 0)) as Box<dyn Fn(i64)>));
+}
+
+/// `call_js_in_world` whose script answers a number: `on_result` gets it (0 for no value).
+fn call_js_in_world_n(
+    wv: &objc2_web_kit::WKWebView,
+    mtm: MainThreadMarker,
+    in_client_world: bool,
+    frame: Option<&WKFrameInfo>,
+    body: &str,
+    args: Value,
+    on_result: Option<Box<dyn Fn(i64)>>,
+) {
     let ns_body = NSString::from_str(body);
     let ns_args = json_to_ns_dict(&args);
     let world = if in_client_world {
@@ -392,8 +405,8 @@ fn call_js_in_world(
     let block = RcBlock::new(move |val: *mut AnyObject, _err: *mut NSError| {
         if let Some(f) = &on_result {
             // A script error or a frame that is gone leaves no value: not taken.
-            let taken = unsafe { val.as_ref() }.and_then(|v| v.downcast_ref::<NSNumber>()).is_some_and(|n| n.boolValue());
-            f(taken);
+            let n = unsafe { val.as_ref() }.and_then(|v| v.downcast_ref::<NSNumber>()).map_or(0, |n| n.integerValue() as i64);
+            f(n);
         }
     });
     unsafe {
@@ -409,11 +422,15 @@ fn call_js_in_world(
 
 /// Checks the frame's origin in Termurion's own content world, where a page's script cannot
 /// replace `window.origin` (it is `[Replaceable]` only in the world that assigns it).
-const FRAME_ORIGIN_CHECK: &str = "return window.origin===o;";
+/// Its answer: 2 for the posting origin in an opaque document (about:blank, srcdoc), 1 for it in
+/// a document at its own URL, 0 for another origin.
+const FRAME_ORIGIN_CHECK: &str = "return window.origin===o?(location.origin==='null'?2:1):0;";
 
 /// Guards the page-world delivery too: the client-world check and the delivery are two calls, so
 /// a frame that moved to a document of another (not opaque) origin between them is refused here.
-const NOTE_PAGE_GUARD: &str = "if((location.origin===o||location.origin==='null')&&window.iTermNotificationHandler)";
+/// An opaque document passes only when the poster's own was opaque (`n`), so a frame moved in the
+/// gap to about:blank, srcdoc or a data: URL by its parent is refused for an http poster.
+const NOTE_PAGE_GUARD: &str = "if((location.origin===o||(n&&location.origin==='null'))&&window.iTermNotificationHandler)";
 
 /// Calls the page's notification handler in `frame` (`call`, after `NOTE_PAGE_GUARD`) with `args`
 /// only while the document there still has the posting origin `args.o`, as read from Termurion's
@@ -424,12 +441,16 @@ fn call_note_handler(wv: &objc2_web_kit::WKWebView, mtm: MainThreadMarker, frame
     let check = json!({ "o": args.get("o").cloned().unwrap_or(Value::Null) });
     let (view, held_frame) = (wv.retain(), frame.retain());
     let body = format!("{NOTE_PAGE_GUARD}{call}");
-    let then: Box<dyn Fn(bool)> = Box::new(move |same| {
-        if let (true, true, Some(mtm)) = (same, still(), MainThreadMarker::new()) {
-            call_page_js(&view, mtm, Some(&held_frame), &body, args.clone());
+    let then: Box<dyn Fn(i64)> = Box::new(move |answer| {
+        if let (true, true, Some(mtm)) = (answer != 0, still(), MainThreadMarker::new()) {
+            let mut args = args.clone();
+            if let Some(m) = args.as_object_mut() {
+                m.insert("n".into(), Value::Bool(answer == 2));
+            }
+            call_page_js(&view, mtm, Some(&held_frame), &body, args);
         }
     });
-    call_js_in_world(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK, check, Some(then));
+    call_js_in_world_n(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK, check, Some(then));
 }
 
 /// Whether the note's document (`commit_seq`, in the main frame or not) may still be called.
