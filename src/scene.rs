@@ -1396,13 +1396,8 @@ fn input_line(term: &alacritty_terminal::Term<crate::screen::Listener>, display_
 /// Whether row `r` is a multiplexer's border over the pane columns (left, right): lines and
 /// junctions only, or with a pane's title on it (tmux's `pane-border-status`, which leaves two
 /// line cells at each end). `rows` are the first and last content rows.
-fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, r: usize, (left, right): (usize, usize), (first, last): (usize, usize), mux_maybe: bool) -> bool {
+fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, r: usize, (left, right): (usize, usize), (first, last): (usize, usize)) -> bool {
     let cols = term.columns();
-    // Over the whole width a bare rule is a stacked tmux border only where tmux may be running:
-    // under a program known to be something else (vim, less) it is that program's own.
-    if (left, right) == (0, cols - 1) && !mux_maybe {
-        return false;
-    }
     let at = |r: usize, c: usize| glyph(term, display_offset, r, c);
     let line = |g: char| matches!(g, '\u{2500}' | '\u{2501}' | '\u{2550}') || is_junction_glyph(g);
     // tmux has no frame around the screen: a rule that joins one is a program's own.
@@ -1433,7 +1428,8 @@ fn mux_border(term: &alacritty_terminal::Term<crate::screen::Listener>, display_
 /// reads like a border stays lit.
 fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, display_offset: usize, rules: &FxRules, (row, col): (usize, usize), rect: Rect, (cw, ch): (f32, f32), mux_maybe: bool) -> Option<[f32; 4]> {
     let (lines, cols) = (term.screen_lines(), term.columns());
-    if !term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || row >= lines || col >= cols {
+    // Under a program known not to be a multiplexer (vim, less) its rules and dividers are its own.
+    if !mux_maybe || !term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || row >= lines || col >= cols {
         return None;
     }
     let (first, last) = content_rows(term, display_offset, row);
@@ -1441,7 +1437,7 @@ fn mux_pane_clip(term: &alacritty_terminal::Term<crate::screen::Listener>, displ
     let right = (col + 1..cols).find(|&c| mux_wall(term, display_offset, c, row, (first, last)));
     let span = (left.map_or(0, |c| c + 1), right.map_or(cols - 1, |c| c - 1));
     let cells = |r: usize| (span.0..=span.1).map(move |c| glyph(term, display_offset, r, c));
-    let border = |r: usize| mux_border(term, display_offset, r, span, (first, last), mux_maybe);
+    let border = |r: usize| mux_border(term, display_offset, r, span, (first, last));
     // A line whose ends join a divider is the multiplexer's, not an input box's.
     let joined = |r: usize| (span.0 > 0 && is_junction_glyph(glyph(term, display_offset, r, span.0 - 1))) || (span.1 + 1 < cols && is_junction_glyph(glyph(term, display_offset, r, span.1 + 1)));
     let box_row = |r: usize| !joined(r) && input_line(term, display_offset, r, span, &rules.boxes);
@@ -15069,6 +15065,22 @@ mod pane_clip_tests {
         };
         assert!(with(true).is_some(), "under tmux or ssh it still reads as a border");
         assert_eq!(with(false), None);
+        // Review M4: vim's vertical split, a column of lines from the top to the status line.
+        let mut v = crate::screen::Screen::new(80, 30);
+        let mut o = String::from("\x1b[?1049h\x1b[2J");
+        for r in 1..=30 {
+            o += &format!("\x1b[{r};41H\u{2502}");
+        }
+        o += "\x1b[5;3H";
+        v.feed(o.as_bytes());
+        let draw = |mux_maybe| {
+            let draw = DrawPrefs { fx_cursor: Some(crate::palette::rgb(255, 0, 0)), mux_maybe, ..Default::default() };
+            let mut frame = Frame::default();
+            pane_with(&mut frame, &v, RECT, (10.0, 20.0), true, &crate::cursor_look::CursorLook::shown(true), &draw, None, crate::render::DEFAULT_FACE, None);
+            frame.fx.expect("an fx pane").clip
+        };
+        assert!(draw(true).is_some(), "under tmux a divider is a pane wall");
+        assert_eq!(draw(false), None, "under vim it is vim's own split");
     }
 
     /// Hours into a run the clock's f32 steps are coarse: the wait after a jump is still past.
