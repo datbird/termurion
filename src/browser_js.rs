@@ -1428,6 +1428,13 @@ mod tests {
         // R-B1c: the posting document's mark is read when the note is shown, and the check
         // refuses a later document in the same frame (a sub-frame's same-origin load in the gap).
         assert!(code.contains("call_js_in_world_n(wk, mtm, true, Some(&frame_info), DOC_MARK"));
+        // M5: a document marked in the gap after the post still never acts on the poster's note:
+        // each document's bridge names its notes with its own 128-bit random token, and a click
+        // or close acts only on a note of its own document.
+        let bridge = resource("notification-bridge.js").unwrap();
+        assert!(bridge.contains("const notificationIdToken = Array.from(crypto.getRandomValues(new Uint8Array(16)),"));
+        assert!(bridge.contains("return 'iterm_notification_' + notificationIdToken + '_' + (++notificationCounter);"));
+        assert_eq!(bridge.matches("const notification = activeNotifications.get(notificationId);\n                if (notification) {").count(), 2, "click and close act only on their own notes");
         assert_eq!(code.matches("\"d\": held.doc").count() + code.matches("\"d\": doc").count(), 2, "click and close pass the mark");
         assert!(code.contains("call_js_in_world_n(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK"), "the check runs in the client world");
         assert_eq!(code.matches("call_note_handler(\n").count(), 2, "click and close");
