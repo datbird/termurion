@@ -1344,8 +1344,10 @@ fn queries_answer_in_unselected_tabs() {
     assert_eq!(replies, b"\x1b[?64;1;2;4;6;17;18;21;22;52c");
 
     // Also verify a direct Pane pump answers DA1 within one pump.
+    crate::pane::CHUNK_WRITES.with(|w| w.borrow_mut().clear());
     let mut pane = Pane::chunked_for_test(1, vec![b"\x1b[c".to_vec()]);
     let r = pane.pump_until(Instant::now() + PARSE_SLICE);
     assert!(r.changed && !r.more);
     assert_eq!(pane.waiting_chunks_for_test(), 0);
+    assert_eq!(crate::pane::CHUNK_WRITES.with(|w| std::mem::take(&mut *w.borrow_mut())), b"\x1b[?64;1;2;4;6;17;18;21;22;52c");
 }

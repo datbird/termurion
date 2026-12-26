@@ -262,7 +262,6 @@ pub fn wheel_scroll(
     offset: f32,
     dx_lines: f32,
     dy_lines: f32,
-    _shift: bool,
     optimum: f32,
     content: f32,
     viewport: f32,
@@ -2877,21 +2876,19 @@ mod tests {
         assert_eq!(scroll_into_view(100.0, 200.0, 120.0, 576.0, 1200.0), 100.0);
 
         // A plain vertical wheel scrolls the horizontal tab bar too.
-        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 1200.0, 576.0), Some(175.0));
-        // Shift turns it into one optimum width per line.
-        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, true, 175.0, 1200.0, 576.0), Some(175.0));
-        assert_eq!(wheel_scroll(0.0, -2.0, 0.0, false, 175.0, 1200.0, 576.0), Some(350.0));
+        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, 175.0, 1200.0, 576.0), Some(175.0));
+        assert_eq!(wheel_scroll(0.0, -2.0, 0.0, 175.0, 1200.0, 576.0), Some(350.0));
         // Clamped at the end.
-        assert_eq!(wheel_scroll(600.0, -2.0, 0.0, false, 175.0, 1200.0, 576.0), Some(624.0));
+        assert_eq!(wheel_scroll(600.0, -2.0, 0.0, 175.0, 1200.0, 576.0), Some(624.0));
         // Nothing scrolls.
-        assert_eq!(wheel_scroll(0.0, -2.0, 0.0, false, 175.0, 0.0, 576.0), None);
+        assert_eq!(wheel_scroll(0.0, -2.0, 0.0, 175.0, 0.0, 576.0), None);
     }
 
     #[test]
     fn vertical_wheel_scrolls_horizontal_tab_bar() {
-        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 1200.0, 576.0), Some(175.0));
-        assert_eq!(wheel_scroll(0.0, 0.0, 0.0, false, 175.0, 1200.0, 576.0), None);
-        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, false, 175.0, 576.0, 576.0), None);
+        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, 175.0, 1200.0, 576.0), Some(175.0));
+        assert_eq!(wheel_scroll(0.0, 0.0, 0.0, 175.0, 1200.0, 576.0), None);
+        assert_eq!(wheel_scroll(0.0, 0.0, -1.0, 175.0, 576.0, 576.0), None);
     }
 
     #[test]
@@ -2902,7 +2899,7 @@ mod tests {
         // infinity, and the bar does not jump to its end.
         let (dx, dy) = pixel_lines(-30.0, 10.0, 0.0, 1.0);
         assert!(dx.is_finite() && dy.is_finite());
-        assert_eq!(wheel_scroll(100.0, dx, dy, false, 0.0, 1200.0, 576.0), Some(100.0));
+        assert_eq!(wheel_scroll(100.0, dx, dy, 0.0, 1200.0, 576.0), Some(100.0));
         assert_eq!(pixel_lines(0.0, 0.0, 0.0, 1.0), (0.0, 0.0));
     }
 

@@ -4724,7 +4724,7 @@ impl App {
             MouseScrollDelta::LineDelta(x, y) => (x, y),
             MouseScrollDelta::PixelDelta(p) => tab_layout::pixel_lines(p.x, p.y, optimum, self.scale()),
         };
-        let Some(to) = tab_layout::wheel_scroll(self.tab_scroll, dx, dy, self.mods.shift, optimum, self.tab_bar.content, self.tab_viewport()) else {
+        let Some(to) = tab_layout::wheel_scroll(self.tab_scroll, dx, dy, optimum, self.tab_bar.content, self.tab_viewport()) else {
             return false;
         };
         if to != self.tab_scroll {
@@ -5504,7 +5504,8 @@ impl App {
         let (cols, rows) = self.restore_grid.take().unwrap_or_else(|| self.grid_size_in(rect, cell, self.pane_room_for(id, &p)));
         // A console handed over by Windows is the pane; no shell is started (m13v1 Task 5).
         if let Some(h) = self.start_handoff.take() {
-            return self.pane_from_handoff(id, p, h, cols, rows);
+            let px = (cell.0.round() as u16, cell.1.round() as u16);
+            return self.pane_from_handoff(id, p, h, cols, rows, px);
         }
         let (cmd, transport) = match self.start_command_override.clone() {
             // The API's create command never takes the SSH path.

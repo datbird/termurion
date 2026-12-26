@@ -700,11 +700,7 @@ impl App {
     /// `Some(true)` and `Some(false)`, every other key `None`.
     pub(super) fn alt_infer_key(&mut self, ev: &KeyEvent) {
         let Some(id) = self.focused_id() else { return };
-        let arrow = match ev.logical_key {
-            winit::keyboard::Key::Named(winit::keyboard::NamedKey::ArrowUp) => Some(true),
-            winit::keyboard::Key::Named(winit::keyboard::NamedKey::ArrowDown) => Some(false),
-            _ => None,
-        };
+        let arrow = arrow_key(&ev.logical_key);
         let Some(inf) = self.alt_infer.get_mut(&id) else { return };
         let change = inf.key(arrow);
         self.alt_infer_changed(id, change);
@@ -763,6 +759,15 @@ impl App {
 
 /// The find field takes the keyboard back where it was: the query stays as typed and the caret
 /// stays at its end, nothing is selected (iTerm2 restores the field editor's selection).
+/// Up is `Some(true)`, Down `Some(false)`, any other key `None` (what the scroll inferrer counts).
+fn arrow_key(key: &winit::keyboard::Key) -> Option<bool> {
+    match key {
+        winit::keyboard::Key::Named(winit::keyboard::NamedKey::ArrowUp) => Some(true),
+        winit::keyboard::Key::Named(winit::keyboard::NamedKey::ArrowDown) => Some(false),
+        _ => None,
+    }
+}
+
 fn find_takes_keys(f: &mut super::find_ui::FindState) {
     f.typing = true;
 }
@@ -1550,6 +1555,12 @@ mod ffm_focus {
             "Do you want the scroll wheel to move the cursor in interactive programs like this?"
         );
         assert_eq!(crate::alt_infer::ASK_ID, "AskAboutAlternateMouseScroll");
+        use winit::keyboard::{Key, NamedKey};
+        assert_eq!(super::arrow_key(&Key::Named(NamedKey::ArrowUp)), Some(true));
+        assert_eq!(super::arrow_key(&Key::Named(NamedKey::ArrowDown)), Some(false));
+        assert_eq!(super::arrow_key(&Key::Named(NamedKey::ArrowLeft)), None);
+        assert_eq!(super::arrow_key(&Key::Character("k".into())), None);
+        // App::key needs a live window, so the order stays pinned in its source.
         let key_fn = body(MOD, "key");
         let infer_at = key_fn.find("self.alt_infer_key(ev);").expect("App::key notifies alt_infer_key");
         let dispatch_at = key_fn.find("self.dispatch(").expect("App::key dispatches");

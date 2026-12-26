@@ -253,6 +253,12 @@ impl crate::screen_cell::OutputSource for crate::host_client::HostedReader {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: what this thread wrote to an `Io::Chunks` pane.
+    pub(crate) static CHUNK_WRITES: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Test only: the read half of `Io::Chunks`.
 #[cfg(test)]
 pub(crate) struct ChunkSource(std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>);
@@ -378,7 +384,10 @@ impl Io {
             // Typing has nowhere to go: the page has its own keyboard.
             Io::Browser(_) => Ok(()),
             #[cfg(test)]
-            Io::Chunks(_) => Ok(()),
+            Io::Chunks(_) => {
+                CHUNK_WRITES.with(|w| w.borrow_mut().extend_from_slice(bytes));
+                Ok(())
+            }
         }
     }
 
