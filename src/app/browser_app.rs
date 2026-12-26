@@ -1833,7 +1833,7 @@ impl App {
     /// Whether a link would open in Termurion or ask to (the menu's split items, Shift+Win-click).
     pub(super) fn link_locally_openable(&self, url: &str) -> bool {
         let (allowed, runtime) = self.browser_gate();
-        browser::conditionally_openable(url, allowed, runtime, self.saved_choice(browser::OPEN_LINKS_ID), self.saved_choice(browser::UPSELL_ID))
+        browser::conditionally_openable(url, allowed, runtime, self.saved_choice(browser::OPEN_LINKS_ID), self.saved_choice(browser::UPSELL_ID).map(|i| browser::upsell_button(i.max(0) as usize) as i64))
     }
 
     /// Opens a web link a person asked for (`it_openURL`): in a browser pane, after the ask, or with
@@ -1876,7 +1876,7 @@ impl App {
     /// The answer of the upsell: Download (0) opens Microsoft's WebView2 page through `guard_open`,
     /// Use System Browser (1) opens the link, Cancel nothing.
     pub(super) fn upsell_answered(&mut self, url: &str, index: usize) {
-        match index {
+        match browser::upsell_button(index) {
             0 => {
                 if let crate::semantic::Run::Open(t) = crate::semantic::guard_open(browser::PLUGIN_URL, false)
                     && let Err(e) = super::semantic_ui::shell_open(&t, false) {

@@ -1437,6 +1437,8 @@ pub const USE_DEFAULT_APP: &str = "Use Default App";
 pub const OPEN_IN_TERMURION: &str = "Open in Termurion";
 pub const UPSELL_HEADING: &str = "WebView2 Runtime Required";
 pub const UPSELL_TEXT: &str = "Termurion can display web pages! But first you must install the WebView2 Runtime.";
+/// iTerm2's upsell heading (`BrowserGateway.PluginRequiredHeading`), used where WebView2 is not the engine.
+pub const PLUGIN_REQUIRED: &str = "Plugin Required";
 pub const DOWNLOAD: &str = "Download";
 pub const USE_SYSTEM_BROWSER: &str = "Use System Browser";
 /// Microsoft's own WebView2 page (Decision); opened only through `guard_open`.
@@ -1590,17 +1592,35 @@ pub fn answer_link(host: &mut impl LinkHost, url: &str, style: Style, background
 
 /// The runtime upsell (`GW:136-160`): only Use System Browser is remembered (remembering Download
 /// would ask again for ever; Cancel is never remembered).
+/// Off Windows: the engine comes from the package manager, so there is no Download; the
+/// heading is iTerm2's and the text is this OS's hint (`missing_runtime_text`).
 pub fn upsell_spec() -> crate::warnings::Spec {
+    let download = upsell_has_download();
+    let mut labels = vec![USE_SYSTEM_BROWSER.to_string(), crate::api_auth::CANCEL.to_string()];
+    if download {
+        labels.insert(0, DOWNLOAD.to_string());
+    }
     crate::warnings::Spec {
         id: Some(UPSELL_ID.to_string()),
         kind: crate::warnings::Kind::Permanent,
-        heading: UPSELL_HEADING.to_string(),
-        text: UPSELL_TEXT.to_string(),
-        labels: vec![DOWNLOAD.to_string(), USE_SYSTEM_BROWSER.to_string(), crate::api_auth::CANCEL.to_string()],
-        cancel: Some(2),
-        never_remember: vec![0],
+        heading: if download { UPSELL_HEADING } else { PLUGIN_REQUIRED }.to_string(),
+        text: if download { UPSELL_TEXT } else { crate::platform::browser::missing_runtime_text() }.to_string(),
+        cancel: Some(labels.len() - 1),
+        never_remember: if download { vec![0] } else { vec![] },
+        labels,
         link: None,
     }
+}
+
+/// Only Windows' runtime has a page to download it from.
+fn upsell_has_download() -> bool {
+    crate::platform::IS_WINDOWS
+}
+
+/// The upsell's button `index` (or a remembered answer) in Windows' order: Download 0, Use System
+/// Browser 1, Cancel 2. Without Download the buttons sit one place lower.
+pub fn upsell_button(index: usize) -> usize {
+    if upsell_has_download() { index } else { index + 1 }
 }
 
 /// The longest search text (characters): the whole selection up to here goes to the search engine.
@@ -2658,11 +2678,25 @@ mod tests {
         assert_eq!(PLUGIN_URL, "https://developer.microsoft.com/microsoft-edge/webview2/");
         assert_eq!(crate::toolbelt::url_host(PLUGIN_URL), Some("developer.microsoft.com"));
         let u = upsell_spec();
-        assert_eq!((u.id.as_deref(), u.kind, u.heading.as_str(), u.text.as_str()), (Some("NoSyncBrowserUpsell"), crate::warnings::Kind::Permanent, UPSELL_HEADING, UPSELL_TEXT));
-        assert_eq!(u.labels, vec!["Download", "Use System Browser", "Cancel"]);
-        assert_eq!(u.cancel, Some(2));
-        let remembered: Vec<usize> = (0..3).filter(|i| u.rememberable(*i)).collect();
-        assert_eq!(remembered, vec![1], "only Use System Browser is remembered (`GW:136-160`)");
+        if crate::platform::IS_WINDOWS {
+            assert_eq!((u.id.as_deref(), u.kind, u.heading.as_str(), u.text.as_str()), (Some("NoSyncBrowserUpsell"), crate::warnings::Kind::Permanent, UPSELL_HEADING, UPSELL_TEXT));
+            assert_eq!(u.labels, vec!["Download", "Use System Browser", "Cancel"]);
+            assert_eq!(u.cancel, Some(2));
+            let remembered: Vec<usize> = (0..3).filter(|i| u.rememberable(*i)).collect();
+            assert_eq!(remembered, vec![1], "only Use System Browser is remembered (`GW:136-160`)");
+            assert_eq!((0..3).map(upsell_button).collect::<Vec<_>>(), vec![0, 1, 2]);
+        } else {
+            // HC-L5: no WebView2 words off Windows. The engine comes from the package manager, so
+            // there is nothing to download: iTerm2's heading, this OS's hint, and no Download.
+            assert_eq!((u.id.as_deref(), u.kind, u.heading.as_str(), u.text.as_str()), (Some("NoSyncBrowserUpsell"), crate::warnings::Kind::Permanent, PLUGIN_REQUIRED, crate::platform::browser::missing_runtime_text()));
+            assert!(!u.text.contains("WebView2") && !u.heading.contains("WebView2"), "{u:?}");
+            assert_eq!(u.labels, vec!["Use System Browser", "Cancel"]);
+            assert_eq!(u.cancel, Some(1));
+            let remembered: Vec<usize> = (0..2).filter(|i| u.rememberable(*i)).collect();
+            assert_eq!(remembered, vec![0], "only Use System Browser is remembered (`GW:136-160`)");
+            // Its buttons answer as the Windows order's: Use System Browser is 1, Cancel 2.
+            assert_eq!((0..2).map(upsell_button).collect::<Vec<_>>(), vec![1, 2]);
+        }
         let o = open_link_spec(false, "https://a.test/x");
         assert_eq!((o.id.as_deref(), o.kind, o.heading.as_str()), (Some("NoSyncOpenLinksInApp"), crate::warnings::Kind::Permanent, "Open in Termurion?"));
         assert_eq!((o.text.as_str(), o.link.as_deref()), (OPEN_WEB_TEXT, Some("https://a.test/x")));
