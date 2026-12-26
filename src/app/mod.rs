@@ -1754,8 +1754,9 @@ pub struct App {
     tab_scroll: f32,
     /// The tab under the pointer, and whether the pointer is on its close button.
     tab_hover: Option<(usize, bool)>,
-    /// The pointer is on the vertical bar's Group By or Sort By button (its tooltip shows).
-    tab_button_hover: bool,
+    /// The tooltip of the vertical bar's Group By or Sort By button under the pointer, and since
+    /// when it waits (it shows after `TIP_DELAY`, as a tab's does).
+    tab_button_tip: Option<(&'static str, Instant)>,
     /// Every layout brings the selected tab into view, until the bar is scrolled by hand.
     tab_keep_selected: bool,
     /// The selected tab's id and the tab count at the last layout: a change selects anew.
@@ -3421,7 +3422,7 @@ pub fn run() {
         rich_chip_lines: Vec::new(),
         tab_scroll: 0.0,
         tab_hover: None,
-        tab_button_hover: false,
+        tab_button_tip: None,
         tab_keep_selected: true,
         tab_seen: None,
         tab_press: None,
@@ -4463,7 +4464,8 @@ impl App {
     /// The tab under the pointer follows it; a change redraws (the close button shows on hover).
     fn update_tab_hover(&mut self) {
         let (x, y) = self.cursor;
-        let hover = match self.tab_bar_hit(x, y) {
+        let hit = self.tab_bar_hit(x, y);
+        let hover = match hit {
             Some(tab_layout::Hit::Tab(i)) => Some((i, false)),
             Some(tab_layout::Hit::Close(i)) => Some((i, true)),
             _ => None,
@@ -4472,10 +4474,17 @@ impl App {
             self.tab_hover = hover;
             self.redraw();
         }
-        // A button's tooltip follows the pointer and goes when it leaves.
-        let on_button = crate::tab_bar_order::button_tip(self.tab_bar_hit(x, y), self.tab_bar_order.mode).is_some();
-        if on_button || on_button != self.tab_button_hover {
-            self.tab_button_hover = on_button;
+        // A button's tooltip waits as a tab's does, then follows the pointer and goes when it
+        // leaves (M6): only a shown tip redraws on a move.
+        let now = Instant::now();
+        let was_shown = self.tab_button_tip_shown().is_some();
+        let on = crate::tab_bar_order::button_tip(hit, self.tab_bar_order.mode);
+        let tip = crate::tab_bar_order::rest_button_tip(self.tab_button_tip, on, now, requests_ui::TIP_DELAY);
+        if tip.is_some_and(|(_, since)| since == now) {
+            self.tab_tip_wake = Some(now + requests_ui::TIP_DELAY);
+        }
+        self.tab_button_tip = tip;
+        if was_shown {
             self.redraw();
         }
         self.update_tab_tip();
@@ -4503,6 +4512,11 @@ impl App {
         }
     }
 
+    /// The tab bar button tooltip that shows now.
+    fn tab_button_tip_shown(&self) -> Option<&'static str> {
+        self.tab_button_tip.filter(|(_, since)| Instant::now() >= *since + requests_ui::TIP_DELAY).map(|(t, _)| t)
+    }
+
     /// The tab whose tooltip shows now.
     fn tab_tip_shown(&self) -> Option<usize> {
         self.tab_tip.filter(|(_, since)| Instant::now() >= *since + requests_ui::TIP_DELAY).map(|(i, _)| i)
@@ -4510,10 +4524,11 @@ impl App {
 
     /// A press hides the tab tooltip until the pointer rests again.
     fn hide_tab_tip(&mut self) {
-        if self.tab_tip_shown().is_some() {
+        if self.tab_tip_shown().is_some() || self.tab_button_tip_shown().is_some() {
             self.redraw();
         }
         self.tab_tip = None;
+        self.tab_button_tip = None;
     }
 
     /// The windows draw a tab tooltip that came due; says when the next one is due.
@@ -8825,7 +8840,7 @@ impl App {
         // The vertical bar's Group By and Sort By buttons (`TabBarGroup.ButtonToolTip`).
         if tip_rect.is_none() {
             let (x, y) = self.cursor;
-            if let Some(text) = crate::tab_bar_order::button_tip(self.tab_bar_hit(x, y), self.tab_bar_order.mode) {
+            if let Some(text) = self.tab_button_tip_shown() {
                 tip_rect = Some(scene::tab_tooltip(&mut frame, text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
             }
         }
@@ -9989,7 +10004,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // After the output above: the offer that starts a drag arrives in it.
         let kdnd_due = self.kdnd_pump();
-        let other_dues = [path_wait_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();

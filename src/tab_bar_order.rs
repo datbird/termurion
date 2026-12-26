@@ -157,6 +157,17 @@ pub fn button_tip(hit: Option<crate::tab_layout::Hit>, group: TabGroupBy) -> Opt
     }
 }
 
+/// A button's tooltip after a pointer move, as the tab tips wait (NSButton's toolTip waits too):
+/// `hovered` is the tip of the button under the pointer. A shown tip stays while the pointer is on
+/// its button; until it shows, each move starts the wait again. It shows once `delay` has passed.
+pub fn rest_button_tip(cur: Option<(&'static str, std::time::Instant)>, hovered: Option<&'static str>, now: std::time::Instant, delay: std::time::Duration) -> Option<(&'static str, std::time::Instant)> {
+    let t = hovered?;
+    match cur {
+        Some((u, since)) if u == t && now >= since + delay => Some((u, since)),
+        _ => Some((t, now)),
+    }
+}
+
 /// Exact sort button tooltip (`TabBarSort.ButtonToolTip`).
 pub const SORT_BUTTON_TOOLTIP: &str = "Sort tabs within each group. Pick the sort that\u{2019}s shown again to reverse it.";
 
@@ -1706,6 +1717,26 @@ impl BarOrderState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M6: a button's tip waits as a tab's does, then stays while the pointer is on its button.
+    #[test]
+    fn a_button_tip_waits_before_it_shows() {
+        use std::time::{Duration, Instant};
+        let delay = Duration::from_millis(500);
+        let t0 = Instant::now();
+        let shown = |tip: Option<(&'static str, Instant)>, now: Instant| tip.is_some_and(|(_, since)| now >= since + delay);
+        let tip = rest_button_tip(None, Some(SORT_BUTTON_TOOLTIP), t0, delay);
+        assert!(!shown(tip, t0), "not at once");
+        let tip = rest_button_tip(tip, Some(SORT_BUTTON_TOOLTIP), t0 + Duration::from_millis(300), delay);
+        assert!(!shown(tip, t0 + Duration::from_millis(600)), "a move before it shows starts the wait again");
+        assert!(shown(tip, t0 + Duration::from_millis(800)));
+        let later = t0 + Duration::from_millis(900);
+        let kept = rest_button_tip(tip, Some(SORT_BUTTON_TOOLTIP), later, delay);
+        assert!(shown(kept, later), "a shown tip stays on its button");
+        let other = rest_button_tip(kept, Some("Group"), later, delay);
+        assert!(!shown(other, later), "another button waits again");
+        assert_eq!(rest_button_tip(kept, None, later, delay), None, "off the buttons it goes");
+    }
 
     #[test]
     fn the_bar_buttons_show_their_tooltips() {
