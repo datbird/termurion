@@ -3128,6 +3128,7 @@ pub(crate) mod tests {
             fx: None,
             hdr: Default::default(),
             pending: Default::default(),
+            layouts_out: None,
         };
         r.draw(&frame, &view, w, h).unwrap();
         let px = read(&device, &queue, &tex, w, h);
@@ -3180,6 +3181,7 @@ pub(crate) mod tests {
             fx: None,
             hdr: Default::default(),
             pending: Default::default(),
+            layouts_out: None,
         };
         r.draw(&frame, &view, 600, 32).unwrap();
         let _ = queue;
@@ -6117,6 +6119,7 @@ pub(crate) mod tests {
             fx: None,
             hdr: Default::default(),
             pending: Default::default(),
+            layouts_out: None,
         };
         r.draw(&frame, &view, w, h).unwrap();
         let px = read(&device, &queue, &tex, w, h);
@@ -6780,13 +6783,18 @@ pub(crate) mod natural_tests {
         let l = layout(&r, &s).unwrap();
         let x5 = l.geometry.x(5);
         assert!((x5 - 5.0 * r.cell.0).abs() > 0.01, "column 5 (inside \u{915}\u{93f}) is off the grid here");
-        let labels = [(Pos { row: 0, col: 5 }, "x".to_string())];
+        // A shown note's box starts two columns after its text, where the row draws that column.
         let notes = [(Match { start: Pos { row: 0, col: 0 }, end: Pos { row: 0, col: 3 } }, Some("note".to_string()))];
-        let mut hl = highlights(&labels, true);
+        let mut hl = highlights(&[], true);
         hl.notes = &notes;
         let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&hl));
-        assert!(f.rows.iter().any(|row| row.spans[0].text == "x" && (row.x - x5).abs() < 0.01), "the tag at {x5}: {:?}", f.rows);
-        assert!(f.rows.iter().any(|row| row.spans[0].text == "note" && (row.x - (x5 + r.cell.0 * 0.5)).abs() < 0.01), "the note box two columns after its text: {:?}", f.rows);
+        assert!(f.rows.iter().any(|row| row.spans[0].text == "note" && (row.x - (x5 + r.cell.0 * 0.5)).abs() < 0.01), "the note box at {x5}: {:?}", f.rows);
+        // A find tag hides the text under it, so the row is laid out again: the tag sits where
+        // that frame draws its column.
+        let labels = [(Pos { row: 0, col: 5 }, "x".to_string())];
+        let f = frame_with(&r, &s, &crate::cursor_look::CursorLook::shown(true), Some(&highlights(&labels, true)));
+        let tag = layout(&r, &s).map_or(5.0 * r.cell.0, |l| l.geometry.x(5));
+        assert!(f.rows.iter().any(|row| row.spans[0].text == "x" && (row.x - tag).abs() < 0.01), "the tag at {tag}: {:?}", f.rows);
     }
 
     /// A pointer half a cell past the right edge of a natural-width row takes the last column's

@@ -10,12 +10,18 @@ impl App {
     /// with the pane's background image laid out over the whole image's height. With `cursor`,
     /// `screen`'s cursor is drawn where it is shown, as a focused pane's, undimmed.
     pub(super) fn render_lines(&mut self, pane: PaneId, screen: &crate::screen::Screen, first: usize, last: usize, cursor: bool) -> Result<(u32, u32, Vec<u8>), String> {
+        self.render_lines_laid_out(pane, screen, first, last, cursor, None)
+    }
+
+    /// `render_lines`, also giving each drawn line's natural-width layout to `layouts` (in line
+    /// order from `first`) when asked, for boxes over the picture.
+    fn render_lines_laid_out(&mut self, pane: PaneId, screen: &crate::screen::Screen, first: usize, last: usize, cursor: bool, layouts: Option<&mut Vec<Option<Arc<crate::natural_width::RowLayout>>>>) -> Result<(u32, u32, Vec<u8>), String> {
         let face = self.pane_face(pane);
         let mut draw = self.draw_prefs_for(face);
         draw.fx_rules = self.panes.get(&pane).map(|p| p.fx_rules.clone());
         let look = LinesLook { cell: self.pane_cell(pane), face, pad: self.margins().0.round(), background: self.background_of(pane), draw };
         let gpu = self.gpu.as_mut().ok_or("no window")?;
-        draw_lines(&mut gpu.win, &look, screen, first, last, cursor)
+        draw_lines(&mut gpu.win, &look, screen, first, last, cursor, layouts)
     }
 }
 
@@ -31,7 +37,8 @@ pub(crate) struct LinesLook {
 
 /// `App::render_lines` on `win`: the lines in batches that each fit in one texture, read back and
 /// joined top to bottom.
-pub(crate) fn draw_lines(win: &mut crate::gpu_window::WindowGpu, look: &LinesLook, screen: &crate::screen::Screen, first: usize, last: usize, cursor: bool) -> Result<(u32, u32, Vec<u8>), String> {
+/// Each drawn line's layout goes in `layouts` when it is given.
+pub(crate) fn draw_lines(win: &mut crate::gpu_window::WindowGpu, look: &LinesLook, screen: &crate::screen::Screen, first: usize, last: usize, cursor: bool, mut layouts: Option<&mut Vec<Option<Arc<crate::natural_width::RowLayout>>>>) -> Result<(u32, u32, Vec<u8>), String> {
     use alacritty_terminal::grid::Dimensions;
     let LinesLook { cell, face, pad, background, draw } = look;
     let (cell, face, pad) = (*cell, *face, *pad);
@@ -51,7 +58,7 @@ pub(crate) fn draw_lines(win: &mut crate::gpu_window::WindowGpu, look: &LinesLoo
             screenshot::carry_cursor(screen, &mut batch, b0 as i32 - history);
         }
         let h = count as f32 * cell.1;
-        let mut frame = Frame { clear: rgba(bg, 1.0), gap_underlines: !draw.solid_underlines, ..Default::default() };
+        let mut frame = Frame { clear: rgba(bg, 1.0), gap_underlines: !draw.solid_underlines, layouts_out: layouts.is_some().then(Vec::new), ..Default::default() };
         let area = Rect { x: 0.0, y: 0.0, w: width, h };
         if let Some((image, mode, blend)) = background {
             // The image is laid out over the whole screenshot, and this batch shows its slice.
@@ -60,6 +67,11 @@ pub(crate) fn draw_lines(win: &mut crate::gpu_window::WindowGpu, look: &LinesLoo
             scene::background(&mut frame, area, &pieces, image, bg, *blend);
         }
         picture_pane(&mut frame, &batch, Rect { x: pad, y: 0.0, w: cols as f32 * cell.0, h }, cell, cursor, draw, face);
+        if let Some(out) = layouts.as_deref_mut() {
+            let mut batch_layouts = frame.layouts_out.take().unwrap_or_default();
+            batch_layouts.resize(count, None);
+            out.extend(batch_layouts);
+        }
         out.extend(win.capture(&frame, None, width as u32, h as u32)?);
     }
     Ok((width as u32, total_h as u32, out))
@@ -208,12 +220,14 @@ impl App {
         let scale = self.scale();
         let pad = self.margins().0.round();
         self.with_snapshot(|app, pane, snap| {
-            let (w, h, mut px) = app.render_lines(pane, snap, first, last, false)?;
+            // Each line's layout as drawn: a box covers natural-width text as wide as it is drawn.
+            let mut layouts = Vec::new();
+            let (w, h, mut px) = app.render_lines_laid_out(pane, snap, first, last, false, Some(&mut layouts))?;
             let bg = snap.palette.bg;
             let dark = (0.299 * bg.r as f32 + 0.587 * bg.g as f32 + 0.114 * bg.b as f32) < 128.0;
             let (wu, hu) = (w as usize, h as usize);
             for a in panel.annotations.iter().filter(|a| a.kind == screenshot::Kind::Redact) {
-                let rects = screenshot::rects(&a.spans, a.is_box, (first, last), cell, pad);
+                let rects = screenshot::rects(&a.spans, a.is_box, (first, last), cell, pad, &layouts);
                 match panel.method {
                     // The radius is in points, as iTerm2's.
                     screenshot::Method::Blur(r) => crate::shotimage::blur_rects(&mut px, wu, hu, &rects, r * scale),
@@ -221,7 +235,7 @@ impl App {
                 }
             }
             for a in panel.annotations.iter().filter(|a| a.kind == screenshot::Kind::Highlight) {
-                let rects = screenshot::rects(&a.spans, a.is_box, (first, last), cell, pad);
+                let rects = screenshot::rects(&a.spans, a.is_box, (first, last), cell, pad, &layouts);
                 crate::shotimage::highlight(&mut px, wu, hu, &rects, dark);
             }
             Ok((w, h, px))

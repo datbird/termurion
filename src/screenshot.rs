@@ -59,19 +59,35 @@ pub fn label(kind: Kind, lines: &[String]) -> String {
 }
 
 /// The rectangles an annotation covers in the image: one per selected line (`(buffer
-/// line, first column, last column)`), or one for a box selection; lines outside `range`
-/// are left out. Positions are relative to the image's top-left.
-pub fn rects(spans: &[(usize, usize, usize)], is_box: bool, range: (usize, usize), cell: (f32, f32), margin: f32) -> Vec<Rect> {
+/// line, first column, last column)`), or for a box selection one per run of rows laid out
+/// alike; lines outside `range` are left out. Positions are relative to the image's top-left.
+/// `layouts` holds the drawn layout of each line from `range.0` (None, or past its end: drawn on
+/// the grid), so a box covers a natural-width word as wide as it is drawn (iTerm2 3d08ff7c9
+/// `rectsCovering`).
+pub fn rects(spans: &[(usize, usize, usize)], is_box: bool, range: (usize, usize), cell: (f32, f32), margin: f32, layouts: &[Option<std::sync::Arc<crate::natural_width::RowLayout>>]) -> Vec<Rect> {
     let inside: Vec<&(usize, usize, usize)> = spans.iter().filter(|(l, _, _)| *l >= range.0 && *l <= range.1).collect();
-    let rect = |line: usize, from: usize, to: usize, rows: usize| Rect {
-        x: margin + from as f32 * cell.0,
-        y: (line - range.0) as f32 * cell.1,
-        w: (to + 1 - from) as f32 * cell.0,
-        h: rows as f32 * cell.1,
+    // Where line `line` draws columns `from..=to`: its left edge and width.
+    let extent = |line: usize, from: usize, to: usize| match layouts.get(line - range.0).and_then(|l| l.as_deref()) {
+        Some(l) => (margin + l.geometry.x(from), l.geometry.span(from, to + 1 - from)),
+        None => (margin + from as f32 * cell.0, (to + 1 - from) as f32 * cell.0),
     };
+    let rect = |line: usize, rows: usize, (x, w): (f32, f32)| Rect { x, y: (line - range.0) as f32 * cell.1, w, h: rows as f32 * cell.1 };
     match (is_box, inside.first(), inside.last()) {
-        (true, Some(first), Some(last)) => vec![rect(first.0, first.1, first.2, last.0 - first.0 + 1)],
-        _ => inside.iter().filter(|(_, f, t)| t >= f).map(|(l, f, t)| rect(*l, *f, *t, 1)).collect(),
+        (true, Some(first), Some(last)) => {
+            let (from, to) = (first.1, first.2);
+            let mut out = Vec::new();
+            let (mut start, mut run) = (first.0, extent(first.0, from, to));
+            for line in first.0 + 1..=last.0 {
+                let e = extent(line, from, to);
+                if e != run {
+                    out.push(rect(start, line - start, run));
+                    (start, run) = (line, e);
+                }
+            }
+            out.push(rect(start, last.0 + 1 - start, run));
+            out
+        }
+        _ => inside.iter().filter(|(_, f, t)| t >= f).map(|(l, f, t)| rect(*l, 1, extent(*l, *f, *t))).collect(),
     }
 }
 
@@ -333,13 +349,32 @@ mod tests {
     fn redaction_rects_per_line() {
         let cell = (10.0, 20.0);
         let spans = [(10, 4, 9), (11, 0, 79), (12, 0, 2)];
-        let r = rects(&spans, false, (10, 20), cell, 5.0);
+        let r = rects(&spans, false, (10, 20), cell, 5.0, &[]);
         assert_eq!(r[0], Rect { x: 45.0, y: 0.0, w: 60.0, h: 20.0 });
         assert_eq!(r[1], Rect { x: 5.0, y: 20.0, w: 800.0, h: 20.0 });
         assert_eq!(r[2], Rect { x: 5.0, y: 40.0, w: 30.0, h: 20.0 });
-        assert_eq!(rects(&spans, false, (11, 11), cell, 5.0).len(), 1, "clipped to the range");
-        let b = rects(&[(10, 2, 4), (11, 2, 4), (12, 2, 4)], true, (10, 20), cell, 0.0);
+        assert_eq!(rects(&spans, false, (11, 11), cell, 5.0, &[]).len(), 1, "clipped to the range");
+        let b = rects(&[(10, 2, 4), (11, 2, 4), (12, 2, 4)], true, (10, 20), cell, 0.0, &[]);
         assert_eq!(b, vec![Rect { x: 20.0, y: 0.0, w: 30.0, h: 60.0 }], "a box is one rectangle");
+    }
+
+    /// R-F3c (3d08ff7c9): a box covers each row's columns as drawn. A natural-width word wider
+    /// than its cells is covered whole, and a box over rows laid out differently is one rect per
+    /// run of rows laid out alike.
+    #[test]
+    fn redaction_rects_follow_the_drawn_columns() {
+        use crate::natural_width::{ColumnGeometry, RowLayout};
+        use std::sync::Arc;
+        let cell = (10.0, 20.0);
+        // Columns 1 and 2 hold a word drawn 35 px wide instead of 20; the row ends on the grid.
+        let geometry = ColumnGeometry::new(vec![0.0, 10.0, 27.5, 45.0, 45.0, 50.0], 10.0).unwrap();
+        let wide = Some(Arc::new(RowLayout { geometry, words: Vec::new(), blank: vec![false; 5] }));
+        let layouts = [None, wide.clone(), wide];
+        let line = rects(&[(11, 1, 2)], false, (10, 20), cell, 5.0, &layouts);
+        assert_eq!(line, vec![Rect { x: 15.0, y: 20.0, w: 35.0, h: 20.0 }], "the whole drawn word");
+        let b = rects(&[(10, 1, 2), (11, 1, 2), (12, 1, 2)], true, (10, 20), cell, 0.0, &layouts);
+        assert_eq!(b, vec![Rect { x: 10.0, y: 0.0, w: 20.0, h: 20.0 }, Rect { x: 10.0, y: 20.0, w: 35.0, h: 40.0 }]);
+        assert_eq!(rects(&[(10, 2, 4)], false, (10, 20), cell, 0.0, &[]), vec![Rect { x: 20.0, y: 0.0, w: 30.0, h: 20.0 }], "no layouts: the grid");
     }
 
     #[test]

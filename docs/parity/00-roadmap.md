@@ -846,11 +846,9 @@ Milestone 13 closed (2026-10-11, with 13y2: the gaps sweep). What the sub-parts 
 - Natural-width complex scripts (`NaturalWidthComplexScripts`): upstream `689f9ab4b` and `d3d3ee714`
   are not ported yet; they change how rows draw with the setting off, so they get a task of their
   own (R-F3a).
-- Natural-width complex scripts, the rest of `3d08ff7c9`: find tags, shown note boxes and the Find
-  Cursor spotlight follow a row's drawn columns since 1.1.21; screenshot redaction boxes and the
-  screenshot's highlight boxes still place columns on the grid, because a screenshot is drawn
-  off screen and keeps no row layouts (R-F3c). Termurion has no find indicator and no inline
-  image drag, so those parts have nothing to follow.
+- Natural-width complex scripts, the rest of `3d08ff7c9`: Termurion has no find indicator and no
+  inline image drag, so those parts have nothing to follow (find tags, note boxes, Find Cursor
+  and screenshot boxes follow the drawn columns since 1.1.21).
 
 ## Order
 

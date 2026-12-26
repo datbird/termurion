@@ -1236,7 +1236,7 @@ fn screenshot_matches_wgpu() {
     assert!(last + 1 > max_rows, "one batch only: {} lines, {max_rows} a batch", last + 1);
     let mut check = Check::new("screenshot_matches_wgpu");
     for (first, cursor) in [(0, true), (last - 30, false)] {
-        let (w, h, b) = crate::app::draw_lines(&mut metal, &look, &s, first, last, cursor).unwrap();
+        let (w, h, b) = crate::app::draw_lines(&mut metal, &look, &s, first, last, cursor, None).unwrap();
         assert_eq!(b.len(), (w * h * 4) as usize);
         check.pixels(&format!("screenshot from line {first}"), &b, w);
     }

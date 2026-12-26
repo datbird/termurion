@@ -230,12 +230,15 @@ pub struct Frame {
     pub hdr: crate::hdr::FrameHdr,
     /// Panes whose rows are built after the parse thread is let go (`Frame::defer`).
     pub(crate) pending: frame_copy::Pending,
+    /// Asked for by an off-screen picture (Some): each built pane row's natural-width layout
+    /// (None: drawn on the grid), in row order, so boxes over the picture follow the drawn text.
+    pub(crate) layouts_out: Option<Vec<Option<std::sync::Arc<crate::natural_width::RowLayout>>>>,
 }
 
 /// Every field but `pending`, as `derive(Debug)` prints them (the baselines are this text).
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Frame { clear, backgrounds, quads, images_below, images, rows, glyphs, images_over, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, hdr, pending: _ } = self;
+        let Frame { clear, backgrounds, quads, images_below, images, rows, glyphs, images_over, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, hdr, pending: _, layouts_out: _ } = self;
         let mut d = f.debug_struct("Frame");
         d.field("clear", clear)
             .field("backgrounds", backgrounds)
@@ -353,6 +356,7 @@ impl Default for Frame {
             fx: None,
             hdr: Default::default(),
             pending: Default::default(),
+            layouts_out: None,
         }
     }
 }
@@ -3244,6 +3248,9 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     // The mouse reads these, so it finds exactly the columns this frame drew.
     if let Some(n) = draw.natural.as_ref().filter(|_| draw.live) {
         n.0.record_drawn((rect.x, rect.y), cw, layouts.clone());
+    }
+    if let Some(out) = frame.layouts_out.as_mut() {
+        out.extend((0..lines).map(|row| layouts.get(row).cloned().flatten()));
     }
     let layout_of = |row: usize| layouts.get(row).and_then(|l| l.as_deref());
     let cursor_layout = cursor.and_then(|(row, _)| layout_of(row));
