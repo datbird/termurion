@@ -225,6 +225,9 @@ pub struct HeldNote<F = Retained<WKFrameInfo>> {
     pub frame_key: NoteFrameKey,
     pub commit_seq: u64,
     pub closed_posted: bool,
+    /// The posting document's own number in Termurion's content world (`DOC_MARK`), once it
+    /// answered; 0 while not known.
+    pub doc: i64,
 }
 
 fn close_note_match<F>(
@@ -423,8 +426,14 @@ fn call_js_in_world_n(
 /// Checks the frame's origin in Termurion's own content world, where a page's script cannot
 /// replace `window.origin` (it is `[Replaceable]` only in the world that assigns it).
 /// Its answer: 2 for the posting origin in an opaque document (about:blank, srcdoc), 1 for it in
-/// a document at its own URL, 0 for another origin.
-const FRAME_ORIGIN_CHECK: &str = "return window.origin===o?(location.origin==='null'?2:1):0;";
+/// a document at its own URL, 0 for another origin, or for another document than the poster
+/// (`d`, its `DOC_MARK`; 0 when it was never read).
+const FRAME_ORIGIN_CHECK: &str = "return (d===0||window.__termurionDoc===d)&&window.origin===o?(location.origin==='null'?2:1):0;";
+
+/// Marks the frame's document in Termurion's content world and answers its number. Each document
+/// has its own globals there, out of a page's reach, so a frame that loaded another document of
+/// the same origin (a sub-frame the app's commit count does not follow) answers another number.
+const DOC_MARK: &str = "if(!window.__termurionDoc){window.__termurionDoc=Math.floor(Math.random()*4503599627370495)+1;}return window.__termurionDoc;";
 
 /// Guards the page-world delivery too: the client-world check and the delivery are two calls, so
 /// a frame that moved to a document of another (not opaque) origin between them is refused here.
@@ -438,7 +447,7 @@ const NOTE_PAGE_GUARD: &str = "if((location.origin===o||(n&&location.origin==='n
 /// holds when that answer comes back (the note's document is still the one in the frame).
 fn call_note_handler(wv: &objc2_web_kit::WKWebView, mtm: MainThreadMarker, frame: &WKFrameInfo, call: &'static str, args: Value, still: Box<dyn Fn() -> bool>) {
     use objc2::Message;
-    let check = json!({ "o": args.get("o").cloned().unwrap_or(Value::Null) });
+    let check = json!({ "o": args.get("o").cloned().unwrap_or(Value::Null), "d": args.get("d").cloned().unwrap_or(json!(0)) });
     let (view, held_frame) = (wv.retain(), frame.retain());
     let body = format!("{NOTE_PAGE_GUARD}{call}");
     let then: Box<dyn Fn(i64)> = Box::new(move |answer| {
@@ -868,9 +877,22 @@ fn handle_notification_message(
                             frame_key,
                             commit_seq,
                             closed_posted: false,
+                            doc: 0,
                         },
                         |_| {},
                     );
+                    // The posting document's number, so a click or close reaches no later one.
+                    if let (Some(wv), Some(mtm)) = (i.web_view.clone(), MainThreadMarker::new()) {
+                        let weak = Rc::downgrade(inner);
+                        let wk: &objc2_web_kit::WKWebView = &wv;
+                        call_js_in_world_n(wk, mtm, true, Some(&frame_info), DOC_MARK, json!({}), Some(Box::new(move |n| {
+                            if let Some(i) = weak.upgrade()
+                                && let Some(h) = i.borrow_mut().perms.held_notes.get_mut(tok)
+                            {
+                                h.doc = n;
+                            }
+                        })));
+                    }
                     let view = i.id;
                     ShowAction::Post(
                         i.poster.clone(),
@@ -1215,7 +1237,7 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
             mtm,
             &held.frame,
             "window.iTermNotificationHandler.handleNotificationClose(s,id);",
-            json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin }),
+            json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin, "d": held.doc }),
             Box::new(move || note_still_callable(&weak, seq, is_main)),
         );
     }
@@ -1236,9 +1258,9 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
             .held_notes
             .get(token)
             .filter(|h| !h.closed_posted && may_call_note(&i.perms, h))
-            .and_then(|h| Some((i.web_view.clone()?, i.perms.note_secret.clone(), h.frame.clone(), h.js_id.clone(), h.frame_key.origin.clone())))
+            .and_then(|h| Some((i.web_view.clone()?, i.perms.note_secret.clone(), h.frame.clone(), h.js_id.clone(), h.frame_key.origin.clone(), h.doc)))
     };
-    let (Some((wv, secret, frame, js_id, origin)), Some(mtm)) = (call, MainThreadMarker::new()) else {
+    let (Some((wv, secret, frame, js_id, origin, doc)), Some(mtm)) = (call, MainThreadMarker::new()) else {
         return;
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
@@ -1248,7 +1270,7 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
         mtm,
         &frame,
         "window.iTermNotificationHandler.handleNotificationClick(s,id);",
-        json!({ "s": secret, "id": js_id, "o": origin }),
+        json!({ "s": secret, "id": js_id, "o": origin, "d": doc }),
         Box::new(move || weak.upgrade().is_some_and(|i| {
             let i = i.borrow();
             i.perms.held_notes.get(token).is_some_and(|h| !h.closed_posted && may_call_note(&i.perms, h))
@@ -2135,6 +2157,7 @@ mod tests {
                 frame_key: main_a.clone(),
                 commit_seq: 1,
                 closed_posted: false,
+                doc: 0,
             },
             |_| {},
         );
@@ -2145,6 +2168,7 @@ mod tests {
                 frame_key: sub_b.clone(),
                 commit_seq: 1,
                 closed_posted: false,
+                doc: 0,
             },
             |_| {},
         );

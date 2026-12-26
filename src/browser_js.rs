@@ -1424,7 +1424,11 @@ mod tests {
         // R-D7c, review I4: the origin is read in Termurion's content world, where a page cannot
         // replace window.origin, before the page's handler is called.
         let code = &perms[..perms.find("#[cfg(test)]").unwrap_or(perms.len())];
-        assert!(code.contains("const FRAME_ORIGIN_CHECK: &str = \"return window.origin===o?(location.origin==='null'?2:1):0;\";"));
+        assert!(code.contains("const FRAME_ORIGIN_CHECK: &str = \"return (d===0||window.__termurionDoc===d)&&window.origin===o?(location.origin==='null'?2:1):0;\";"));
+        // R-B1c: the posting document's mark is read when the note is shown, and the check
+        // refuses a later document in the same frame (a sub-frame's same-origin load in the gap).
+        assert!(code.contains("call_js_in_world_n(wk, mtm, true, Some(&frame_info), DOC_MARK"));
+        assert_eq!(code.matches("\"d\": held.doc").count() + code.matches("\"d\": doc").count(), 2, "click and close pass the mark");
         assert!(code.contains("call_js_in_world_n(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK"), "the check runs in the client world");
         assert_eq!(code.matches("call_note_handler(\n").count(), 2, "click and close");
         assert!(!code.contains("window.origin===o&&window.iTermNotificationHandler"), "no window.origin check in the page world");

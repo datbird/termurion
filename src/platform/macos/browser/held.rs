@@ -72,6 +72,10 @@ impl<T> Held<T> {
         self.entries.get(&token).map(|e| &e.value)
     }
 
+    pub fn get_mut(&mut self, token: u64) -> Option<&mut T> {
+        self.entries.get_mut(&token).map(|e| &mut e.value)
+    }
+
     pub fn contains(&self, token: u64) -> bool {
         self.entries.contains_key(&token)
     }
