@@ -34,6 +34,11 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static LIVE: Mutex<VecDeque<Live>> = Mutex::new(VecDeque::new());
 /// Why the last send failed, told once to the next caller.
 static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Test only: commands queued and not yet done by the sender, so a test starts once an earlier
+/// test's slow send is over (its failure would land in this one's state).
+#[cfg(test)]
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 type OnClick = Arc<dyn Fn(Click) + Send + Sync>;
 static CLICK: Mutex<Option<OnClick>> = Mutex::new(None);
 /// The shared connection, and which one it is (the listener clears only its own).
@@ -359,7 +364,21 @@ fn work(rx: Receiver<Cmd>) {
                 close(shown);
             }
         }
+        #[cfg(test)]
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Queues `cmd` for the sender without waiting; false when its queue is full.
+fn send(q: &SyncSender<Cmd>, cmd: Cmd) -> bool {
+    #[cfg(test)]
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let queued = q.try_send(cmd).is_ok();
+    #[cfg(test)]
+    if !queued {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+    queued
 }
 
 fn queue() -> Result<&'static SyncSender<Cmd>, String> {
@@ -376,7 +395,9 @@ fn queue() -> Result<&'static SyncSender<Cmd>, String> {
 pub fn show_with(title: &str, body: &str, silent: bool) -> Result<(), String> {
     let q = queue()?;
     let shown = SHOWN.fetch_add(1, Ordering::SeqCst) + 1;
-    q.try_send(Cmd::Show { shown, title: title.to_string(), body: body.to_string(), silent }).map_err(|_| "The notification service is not answering".to_string())?;
+    if !send(q, Cmd::Show { shown, title: title.to_string(), body: body.to_string(), silent }) {
+        return Err("The notification service is not answering".to_string());
+    }
     lock(&FAILURE).take().map_or(Ok(()), |e| Err(format!("{} {e}", super::super::notify::EARLIER_NOT_SHOWN)))
 }
 
@@ -385,13 +406,13 @@ pub fn clear_if_shown(at: u64) -> bool {
     if shown_count() != at {
         return false;
     }
-    queue().is_ok_and(|q| q.try_send(Cmd::Close { shown: at }).is_ok())
+    queue().is_ok_and(|q| send(q, Cmd::Close { shown: at }))
 }
 
 /// Closes show `at`, older ones too.
 pub fn clear_shown(at: u64) {
     if let Ok(q) = queue() {
-        let _ = q.try_send(Cmd::Close { shown: at });
+        send(q, Cmd::Close { shown: at });
     }
 }
 
@@ -499,6 +520,8 @@ mod tests {
 
     /// A clean slate: the shared connection and the last send's state belong to the last bus.
     fn reset() {
+        // An earlier test's send still under way would set the failure after this.
+        wait_for("the sender to be idle", || IN_FLIGHT.load(Ordering::SeqCst) == 0);
         *lock(&LINK) = None;
         *lock(&FAILURE) = None;
         lock(&LIVE).clear();

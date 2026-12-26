@@ -350,8 +350,10 @@ mod tests {
         use std::time::Instant;
         let mut child = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "Start-Sleep -Milliseconds 300"]).spawn().expect("spawn");
         let t = Instant::now();
-        wait_any(&[child.id()], Duration::from_secs(5));
-        assert!(t.elapsed() < Duration::from_secs(2), "woke on exit, not on the gap: {:?}", t.elapsed());
+        // A 60 s gap: PowerShell can take seconds to start under the full suite, and a wake on the
+        // gap would take the whole minute.
+        wait_any(&[child.id()], Duration::from_secs(60));
+        assert!(t.elapsed() < Duration::from_secs(40), "woke on exit, not on the gap: {:?}", t.elapsed());
         let _ = child.wait();
         let t = Instant::now();
         wait_any(&[4_000_000_000], Duration::from_millis(100));

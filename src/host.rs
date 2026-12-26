@@ -1638,7 +1638,8 @@ pub(crate) mod tests {
         c.send(&Msg::Pause { id, paused: true });
         assert_eq!(exited(&until_exit(id, Duration::from_secs(10))).as_deref(), Some("4"), "a paused session's end was not told");
         // Written after the pause: held until the unpause.
-        let id = c.launch(crate::platform::by_os("cmd.exe /d /c echo ready & ping -n 2 127.0.0.1 >nul & echo held-text & exit 3", "/bin/sh -c 'echo ready; sleep 1; echo held-text; exit 3'"));
+        // Five seconds for the pause to land on Windows, where a loaded host can take over one.
+        let id = c.launch(crate::platform::by_os("cmd.exe /d /c echo ready & ping -n 6 127.0.0.1 >nul & echo held-text & exit 3", "/bin/sh -c 'echo ready; sleep 1; echo held-text; exit 3'"));
         c.output_until(id, "ready");
         c.send(&Msg::Pause { id, paused: true });
         let paused = until_exit(id, Duration::from_secs(if cfg!(target_os = "macos") { 3 } else { 10 }));

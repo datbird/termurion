@@ -488,7 +488,19 @@ mod tests {
         conn.sync().unwrap();
         let handle = wid as isize;
 
-        wait_until("initial _NET_WM_DESKTOP", || m.window_desktop(handle).is_some());
+        // A window mapped while openbox was still taking the root can stay unmanaged for good
+        // (seen under load): map it again every few seconds until openbox manages it.
+        let (t, mut mapped) = (Instant::now(), Instant::now());
+        while m.window_desktop(handle).is_none() {
+            assert!(t.elapsed() < Duration::from_secs(120), "timed out waiting for initial _NET_WM_DESKTOP");
+            if mapped.elapsed() > Duration::from_secs(5) {
+                conn.unmap_window(wid).unwrap();
+                conn.map_window(wid).unwrap();
+                conn.sync().unwrap();
+                mapped = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
         assert_eq!(m.window_desktop(handle), Some(list[0]));
         assert_eq!(m.on_current(handle), Some(true));
 
