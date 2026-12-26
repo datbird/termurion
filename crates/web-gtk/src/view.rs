@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use glib::prelude::*;
 use gtk::prelude::*;
 use termurion_web_ipc::msg::{
-    MAX_TREE_BLOB, decode_ext_resource_tree,
-    MAX_MESSAGE, MAX_SCRIPTS, MAX_TITLE, MAX_URL, MAX_WHY, WorldWire,
+    MAX_MESSAGE, MAX_SCRIPTS, MAX_TITLE, MAX_TREE_BLOB, MAX_URL, MAX_WHY, WorldWire,
+    decode_ext_resource_tree,
 };
 use termurion_web_ipc::{
     EventWire, FrameResourcesWire, FromHelper, MAX_BLOB, MAX_PACKET, Op, PayloadWire,
@@ -271,7 +271,10 @@ impl View {
         let downloads = env.downloads.clone();
         let adblock = env.adblock.clone();
         let prints = Rc::new(RefCell::new(HashMap::new()));
-        let world = Rc::new(RefCell::new(WorldState::new(setup.web_message, env.ext_key)));
+        let world = Rc::new(RefCell::new(WorldState::new(
+            setup.web_message,
+            env.ext_key,
+        )));
 
         if let Some(ucm) = webview.user_content_manager() {
             if setup.web_message {
@@ -446,8 +449,10 @@ impl View {
             let conn_cb = conn.clone();
             let loop_cb = main_loop.clone();
             webview.connect_title_notify(move |wv| {
-                let title =
-                    truncate_chars(&wv.title().map(|s| s.to_string()).unwrap_or_default(), MAX_TITLE);
+                let title = truncate_chars(
+                    &wv.title().map(|s| s.to_string()).unwrap_or_default(),
+                    MAX_TITLE,
+                );
                 crate::send_packet(
                     &conn_cb,
                     &loop_cb,
@@ -464,8 +469,10 @@ impl View {
             let conn_cb = conn.clone();
             let loop_cb = main_loop.clone();
             webview.connect_uri_notify(move |wv| {
-                let url =
-                    truncate_bytes(&wv.uri().map(|s| s.to_string()).unwrap_or_default(), MAX_URL);
+                let url = truncate_bytes(
+                    &wv.uri().map(|s| s.to_string()).unwrap_or_default(),
+                    MAX_URL,
+                );
                 crate::send_packet(
                     &conn_cb,
                     &loop_cb,
@@ -524,9 +531,7 @@ impl View {
         main_loop: &glib::MainLoop,
     ) {
         match op {
-            Op::Navigate { url }
-            | Op::NavigateModel { url }
-            | Op::NavigateTermurion { url } => {
+            Op::Navigate { url } | Op::NavigateModel { url } | Op::NavigateTermurion { url } => {
                 if url.contains('\0') {
                     crate::send_packet(
                         conn,
@@ -587,7 +592,8 @@ impl View {
                 );
             }
             Op::ClearBrowsingData => {
-                let guard = glib::thread_guard::ThreadGuard::new((id, conn.clone(), main_loop.clone()));
+                let guard =
+                    glib::thread_guard::ThreadGuard::new((id, conn.clone(), main_loop.clone()));
                 data_manager.clear(
                     WebsiteDataTypes::ALL,
                     glib::TimeSpan::from_seconds(0),
@@ -643,10 +649,18 @@ impl View {
             Op::SetMuted { on } => {
                 webview.set_is_muted(on);
             }
-            Op::SetPermissionState { kind, origin, state, .. } => {
+            Op::SetPermissionState {
+                kind,
+                origin,
+                state,
+                ..
+            } => {
                 perms::set_permission_state(webview, kind, &origin, state);
             }
-            Op::NotificationReport { report_token, report } => {
+            Op::NotificationReport {
+                report_token,
+                report,
+            } => {
                 perms::notification_report(perms, report_token, report);
             }
             Op::CancelDownload { id: dl_id } => {
@@ -759,17 +773,17 @@ impl View {
         match host {
             HostWindow::Offscreen(offscreen) => {
                 let surface = offscreen.surface();
-                frames.borrow_mut().on_ack(buf, surface.as_ref(), |msg, fd| {
-                    crate::send_packet(conn, main_loop, msg, fd)
-                });
+                frames
+                    .borrow_mut()
+                    .on_ack(buf, surface.as_ref(), |msg, fd| {
+                        crate::send_packet(conn, main_loop, msg, fd)
+                    });
             }
             HostWindow::X11 { surface, .. } => {
                 let img = surface.borrow().clone();
-                frames.borrow_mut().on_ack(
-                    buf,
-                    img.as_deref(),
-                    |msg, fd| crate::send_packet(conn, main_loop, msg, fd),
-                );
+                frames.borrow_mut().on_ack(buf, img.as_deref(), |msg, fd| {
+                    crate::send_packet(conn, main_loop, msg, fd)
+                });
             }
         }
     }
@@ -843,7 +857,8 @@ fn send_blob_err(
 
 /// A read-only memfd holding `bytes`.
 fn sealed_blob(name: &str, bytes: &[u8]) -> Result<OwnedFd, &'static str> {
-    let mfd = termurion_web_ipc::memfd_unsealed(name, bytes.len()).map_err(|_| "memfd allocation failed")?;
+    let mfd = termurion_web_ipc::memfd_unsealed(name, bytes.len())
+        .map_err(|_| "memfd allocation failed")?;
     write_all_fd(mfd.as_fd(), bytes).map_err(|_| "memfd write failed")?;
     termurion_web_ipc::seal_ro(mfd.as_fd()).map_err(|_| "memfd seal failed")?;
     Ok(mfd)
@@ -1177,10 +1192,12 @@ fn read_ext_tree(json: &str) -> Result<Vec<FrameResourcesWire>, String> {
     }
     match decode_ext_resource_tree(json.as_bytes()) {
         Ok(frames) => Ok(frames),
-        Err(_) if json.len() <= MAX_MESSAGE => match ext_proto::decode_ext_reply(json.as_bytes(), 0) {
-            Ok(ExtReply::Err { why }) => Err(why),
-            _ => Err(bad()),
-        },
+        Err(_) if json.len() <= MAX_MESSAGE => {
+            match ext_proto::decode_ext_reply(json.as_bytes(), 0) {
+                Ok(ExtReply::Err { why }) => Err(why),
+                _ => Err(bad()),
+            }
+        }
         Err(_) => Err(bad()),
     }
 }
@@ -1386,7 +1403,14 @@ fn open_world_op(
 ) {
     let Some(ext_key) = world.borrow().ext_key else {
         if token != 0 {
-            send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+            send_script_done(
+                conn,
+                main_loop,
+                view,
+                token,
+                false,
+                "web extension unavailable",
+            );
         }
         return;
     };
@@ -1405,7 +1429,14 @@ fn open_world_op(
                     send_script_done(&conn_cb, &loop_cb, view, token, false, &why);
                 }
                 Ok(_) => {
-                    send_script_done(&conn_cb, &loop_cb, view, token, false, "unexpected extension reply");
+                    send_script_done(
+                        &conn_cb,
+                        &loop_cb,
+                        view,
+                        token,
+                        false,
+                        "unexpected extension reply",
+                    );
                 }
                 Err(why) => {
                     send_script_done(&conn_cb, &loop_cb, view, token, false, why);
@@ -1463,14 +1494,28 @@ fn install_world_script_op(
         if ws.installed_scripts.len() >= MAX_SCRIPTS {
             if token != 0 {
                 drop(ws);
-                send_script_done(conn, main_loop, view, token, false, "too many installed scripts");
+                send_script_done(
+                    conn,
+                    main_loop,
+                    view,
+                    token,
+                    false,
+                    "too many installed scripts",
+                );
             }
             return;
         }
         if ws.ext_key.is_none() && (ws.world_open || src == CANARY_JS) {
             if token != 0 {
                 drop(ws);
-                send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+                send_script_done(
+                    conn,
+                    main_loop,
+                    view,
+                    token,
+                    false,
+                    "web extension unavailable",
+                );
             }
             return;
         }
@@ -1593,7 +1638,14 @@ fn eval_op(
     };
     let Some(ext_key) = ext_key_opt else {
         if token != 0 {
-            send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+            send_script_done(
+                conn,
+                main_loop,
+                view,
+                token,
+                false,
+                "web extension unavailable",
+            );
         }
         return;
     };
@@ -1619,7 +1671,14 @@ fn eval_op(
                     send_script_done(&conn_cb, &loop_cb, view, token, false, &why);
                 }
                 Ok(_) => {
-                    send_script_done(&conn_cb, &loop_cb, view, token, false, "unexpected extension reply");
+                    send_script_done(
+                        &conn_cb,
+                        &loop_cb,
+                        view,
+                        token,
+                        false,
+                        "unexpected extension reply",
+                    );
                 }
                 Err(why) => {
                     send_script_done(&conn_cb, &loop_cb, view, token, false, why);
@@ -1645,7 +1704,12 @@ fn resource_tree_packet(view: u64, token: u64, frames: Vec<FrameResourcesWire>) 
     if entries <= MAX_PACKET / 8 {
         let pkt = FromHelper::Event {
             view,
-            ev: EventWire::ResourceTree { token, ok: true, frames: frames.clone(), err: None },
+            ev: EventWire::ResourceTree {
+                token,
+                ok: true,
+                frames: frames.clone(),
+                err: None,
+            },
         };
         if serde_json::to_vec(&pkt).is_ok_and(|b| b.len() <= MAX_PACKET) {
             return TreeSend::Inline(pkt);
@@ -1717,7 +1781,11 @@ fn resource_tree_op(
             }
             TreeSend::Blob(bytes) => match sealed_blob("web-tree", &bytes) {
                 Ok(mfd) => {
-                    let blob = FromHelper::Blob { view, token, len: bytes.len() };
+                    let blob = FromHelper::Blob {
+                        view,
+                        token,
+                        len: bytes.len(),
+                    };
                     crate::send_packet(&conn_cb, &loop_cb, &blob, Some(mfd.as_fd()));
                 }
                 Err(why) => send_err(why),
@@ -1832,7 +1900,8 @@ mod tests {
 
     #[test]
     fn print_cleanup_removes_inflight_pdfs_and_owned_dir() {
-        let base = std::env::temp_dir().join(format!("termurion-print-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("termurion-print-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir = print_dir_in(&base, std::process::id());
         assert!(adblock::ensure_private_dir(&dir));
@@ -1880,7 +1949,10 @@ mod tests {
         let (w, h) = frame_size(6016, 3384);
         assert_eq!(w, 6016);
         assert!(fits_frame(w, h) && !fits_frame(w, h + 1));
-        assert_eq!(frame_size(16384, 16384), (16384, (MAX_BLOB / (16384 * 4)) as u32));
+        assert_eq!(
+            frame_size(16384, 16384),
+            (16384, (MAX_BLOB / (16384 * 4)) as u32)
+        );
     }
 
     #[test]
@@ -1896,8 +1968,14 @@ mod tests {
         // The open itself refuses the link, so a swap after any earlier check gets nothing.
         assert!(open_print_output(&link).is_err());
         assert!(open_print_output(&target).is_ok());
-        assert_eq!(read_regular_bounded(&link, 1024), Err("print output missing"));
-        assert_eq!(read_regular_bounded(&target, 1024).unwrap(), b"%PDF-1.4 secret\n");
+        assert_eq!(
+            read_regular_bounded(&link, 1024),
+            Err("print output missing")
+        );
+        assert_eq!(
+            read_regular_bounded(&target, 1024).unwrap(),
+            b"%PDF-1.4 secret\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1907,10 +1985,20 @@ mod tests {
             vec![FrameResourcesWire {
                 frame: None,
                 url: "https://example.com/".to_string(),
-                resources: (0..count).map(|i| (format!("https://example.com/assets/{i}/item.js"), "text/javascript".to_string())).collect(),
+                resources: (0..count)
+                    .map(|i| {
+                        (
+                            format!("https://example.com/assets/{i}/item.js"),
+                            "text/javascript".to_string(),
+                        )
+                    })
+                    .collect(),
             }]
         };
-        assert!(matches!(resource_tree_packet(1, 99, tree(3)), TreeSend::Inline(_)));
+        assert!(matches!(
+            resource_tree_packet(1, 99, tree(3)),
+            TreeSend::Inline(_)
+        ));
         let TreeSend::Blob(bytes) = resource_tree_packet(1, 99, tree(100_000)) else {
             panic!("a large tree goes as a blob");
         };

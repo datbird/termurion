@@ -359,7 +359,15 @@ mod linux {
                     return true;
                 };
                 let (w, h) = view::frame_size(w, h);
-                let created = View::create(&env_ref, view, &setup, w, h, conn.clone(), main_loop.clone());
+                let created = View::create(
+                    &env_ref,
+                    view,
+                    &setup,
+                    w,
+                    h,
+                    conn.clone(),
+                    main_loop.clone(),
+                );
                 match created {
                     Ok(v) => {
                         state.borrow_mut().views.insert(view, v);
@@ -416,7 +424,11 @@ mod linux {
                 }
                 true
             }
-            ToHelper::Answer { view, token, answer } => {
+            ToHelper::Answer {
+                view,
+                token,
+                answer,
+            } => {
                 let target = {
                     let st = state.borrow();
                     st.views.get(&view).map(|v| {
@@ -486,7 +498,11 @@ mod linux {
     /// the app waits on. No wildcard: a new `Op` must choose here.
     fn unknown_view_reply(op: &Op, token: u64) -> Option<EventWire> {
         const WHY: &str = "no such view";
-        let done = || EventWire::ScriptDone { token, ok: false, text: WHY.to_string() };
+        let done = || EventWire::ScriptDone {
+            token,
+            ok: false,
+            text: WHY.to_string(),
+        };
         match op {
             Op::ResourceTree => Some(EventWire::ResourceTree {
                 token,
@@ -552,28 +568,103 @@ mod linux {
         /// every `Op`, so a new one cannot be added without a choice there.
         #[test]
         fn a_call_for_an_unknown_view_is_answered() {
-            use termurion_web_ipc::{EventWire, KeyEventWire, KeyKindWire, MouseButtonWire, MouseEventWire, MouseKindWire, Op, PayloadWire, WorldWire};
+            use termurion_web_ipc::{
+                EventWire, KeyEventWire, KeyKindWire, MouseButtonWire, MouseEventWire,
+                MouseKindWire, Op, PayloadWire, WorldWire,
+            };
             let why = "no such view".to_string();
             let script = || PayloadWire::Inline { text: "1".into() };
-            let done = EventWire::ScriptDone { token: 7, ok: false, text: why.clone() };
-            let unread = EventWire::ResourceReadFailed { token: 7, why: why.clone() };
+            let done = EventWire::ScriptDone {
+                token: 7,
+                ok: false,
+                text: why.clone(),
+            };
+            let unread = EventWire::ResourceReadFailed {
+                token: 7,
+                why: why.clone(),
+            };
             let listed = EventWire::Extensions { list: Vec::new() };
-            let key = KeyEventWire { kind: KeyKindWire::Down, key: "a".into(), code: "KeyA".into(), vk: 65, mods: 0, text: None };
-            let mouse = MouseEventWire { kind: MouseKindWire::Moved, x: 0.0, y: 0.0, button: MouseButtonWire::None, clicks: 0, mods: 0 };
+            let key = KeyEventWire {
+                kind: KeyKindWire::Down,
+                key: "a".into(),
+                code: "KeyA".into(),
+                vk: 65,
+                mods: 0,
+                text: None,
+            };
+            let mouse = MouseEventWire {
+                kind: MouseKindWire::Moved,
+                x: 0.0,
+                y: 0.0,
+                button: MouseButtonWire::None,
+                clicks: 0,
+                mods: 0,
+            };
             let watched = [
-                (Op::ResourceTree, EventWire::ResourceTree { token: 7, ok: false, frames: Vec::new(), err: Some(why.clone()) }),
-                (Op::ReadFrameResource { frame: None, url: "u".into(), cap: 1 }, unread.clone()),
+                (
+                    Op::ResourceTree,
+                    EventWire::ResourceTree {
+                        token: 7,
+                        ok: false,
+                        frames: Vec::new(),
+                        err: Some(why.clone()),
+                    },
+                ),
+                (
+                    Op::ReadFrameResource {
+                        frame: None,
+                        url: "u".into(),
+                        cap: 1,
+                    },
+                    unread.clone(),
+                ),
                 (Op::Capture { jpeg: false }, unread.clone()),
                 (Op::PrintPdf, unread.clone()),
                 (Op::ClearBrowsingData, EventWire::DataCleared { ok: false }),
                 (Op::ListExtensions, listed.clone()),
-                (Op::SetExtensionEnabled { id: "i".into(), on: true }, listed.clone()),
+                (
+                    Op::SetExtensionEnabled {
+                        id: "i".into(),
+                        on: true,
+                    },
+                    listed.clone(),
+                ),
                 (Op::RemoveExtension { id: "i".into() }, listed.clone()),
-                (Op::AddExtension { folder: "f".into() }, EventWire::ExtensionAdded { token: 7, ok: false, id: String::new(), name: String::new(), why: why.clone() }),
-                (Op::EvalInWorld { frame: None, script: script() }, done.clone()),
-                (Op::EvalInPage { frame: None, script: script(), await_promise: false, allow_unsafe_eval: false }, done.clone()),
+                (
+                    Op::AddExtension { folder: "f".into() },
+                    EventWire::ExtensionAdded {
+                        token: 7,
+                        ok: false,
+                        id: String::new(),
+                        name: String::new(),
+                        why: why.clone(),
+                    },
+                ),
+                (
+                    Op::EvalInWorld {
+                        frame: None,
+                        script: script(),
+                    },
+                    done.clone(),
+                ),
+                (
+                    Op::EvalInPage {
+                        frame: None,
+                        script: script(),
+                        await_promise: false,
+                        allow_unsafe_eval: false,
+                    },
+                    done.clone(),
+                ),
                 (Op::OpenWorld, done.clone()),
-                (Op::InstallWorldScript { world: WorldWire::Page, source: script(), all_frames: false }, done.clone()),
+                (
+                    Op::InstallWorldScript {
+                        world: WorldWire::Page,
+                        source: script(),
+                        all_frames: false,
+                    },
+                    done.clone(),
+                ),
                 (Op::InsertText { text: "t".into() }, done.clone()),
                 (Op::DispatchKey { event: key }, done.clone()),
                 (Op::DispatchMouse { event: mouse }, done.clone()),
@@ -583,7 +674,10 @@ mod linux {
             }
             // Calls the app does not wait on are not answered: an unasked answer counts as abuse.
             assert_eq!(super::unknown_view_reply(&Op::Focus, 0), None);
-            assert_eq!(super::unknown_view_reply(&Op::InsertText { text: "t".into() }, 0), None);
+            assert_eq!(
+                super::unknown_view_reply(&Op::InsertText { text: "t".into() }, 0),
+                None
+            );
         }
 
         use std::os::fd::AsRawFd;
@@ -771,8 +865,12 @@ mod linux {
 
         #[test]
         fn display_backend_selects_offscreen_on_wayland() {
-            assert!(super::view::use_offscreen_window_for_display_type("GdkWaylandDisplay"));
-            assert!(!super::view::use_offscreen_window_for_display_type("GdkX11Display"));
+            assert!(super::view::use_offscreen_window_for_display_type(
+                "GdkWaylandDisplay"
+            ));
+            assert!(!super::view::use_offscreen_window_for_display_type(
+                "GdkX11Display"
+            ));
         }
     }
 }
