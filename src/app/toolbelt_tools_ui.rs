@@ -998,15 +998,11 @@ impl App {
     /// Snippets' context menu (`iTermToolSnippetsDisplayOptions.swift`): Show Tags and Show
     /// Snippet Content, each checked when its global default is on.
     fn snippets_context_menu(&mut self) {
-        let show_tags = tt::snippets_show_tags(&self.globals);
-        let show_content = tt::snippets_show_content(&self.globals);
         let menu = muda::Menu::new();
-        let items: [&dyn muda::IsMenuItem; 2] = [
-            &muda::CheckMenuItem::with_id(format!("{CTX_ID}snippets-show-tags"), tt::SNIPPETS_SHOW_TAGS_LABEL, true, show_tags, None),
-            &muda::CheckMenuItem::with_id(format!("{CTX_ID}snippets-show-content"), tt::SNIPPETS_SHOW_CONTENT_LABEL, true, show_content, None),
-        ];
-        if let Err(e) = menu.append_items(&items) {
-            self.banners.set("menu", format!("Toolbelt menu: {e}"));
+        for (id, label, checked) in tt::snippets_menu_rows(&self.globals) {
+            if let Err(e) = menu.append(&muda::CheckMenuItem::with_id(format!("{CTX_ID}{id}"), label, true, checked, None)) {
+                self.banners.set("menu", format!("Toolbelt menu: {e}"));
+            }
         }
         let (x, y) = self.cursor;
         self.show_menu_at(menu, MenuAt { x, y, above: false });
@@ -1124,9 +1120,7 @@ impl App {
                 }
             }
             "snippets-show-tags" | "snippets-show-content" => {
-                let key = if what == "snippets-show-tags" { tt::SNIPPETS_SHOW_TAGS_KEY } else { tt::SNIPPETS_SHOW_CONTENT_KEY };
-                let next = !self.globals.bool(key);
-                self.globals.set(key, toml::Value::Boolean(next));
+                tt::toggle_snippets_option(&mut self.globals, what);
                 self.save_globals();
                 self.tools_changed();
                 self.redraw_all();

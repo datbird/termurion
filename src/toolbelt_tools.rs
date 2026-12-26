@@ -240,13 +240,6 @@ fn move_items<T: Clone>(list: &[T], rows: &[usize], to: usize) -> Vec<T> {
 // Snippets (`TS` = `iTermToolSnippets.m`, min 87).
 // ---------------------------------------------------------------------------------------------
 
-/// A snippet's display text (`combinedStringForSnippet:`/`stringForSnippet:`,
-/// `TS:604-625,671-676`): the value alone, cut to 40, when the title is empty or equals the
-/// value up to 40 characters; otherwise the title (256) and the value, `" \u{2014} "` between
-/// them. While searching the value stays cut to 40 even in the combined form (`TS:696-703`,
-/// the attributed-string path always trims the value to 40 before deciding whether to show the
-/// title). Trimming (`snippets::ellipsize`) turns newlines into `\u{21A9}` and ends a cut string
-/// with `\u{2026}`.
 /// Global keys and context menu labels for the Snippets tool's display options
 /// (`iTermToolSnippetsDisplayOptions.swift`). Both default to `true`.
 pub const SNIPPETS_SHOW_TAGS_KEY: &str = "NoSyncSnippetsToolShowTags";
@@ -260,6 +253,23 @@ pub fn snippets_show_tags(g: &crate::globals::Globals) -> bool {
 
 pub fn snippets_show_content(g: &crate::globals::Globals) -> bool {
     g.bool(SNIPPETS_SHOW_CONTENT_KEY)
+}
+
+/// The Snippets context menu's rows: the item id (after the context prefix), label and check.
+pub fn snippets_menu_rows(g: &crate::globals::Globals) -> [(&'static str, &'static str, bool); 2] {
+    [("snippets-show-tags", SNIPPETS_SHOW_TAGS_LABEL, snippets_show_tags(g)), ("snippets-show-content", SNIPPETS_SHOW_CONTENT_LABEL, snippets_show_content(g))]
+}
+
+/// A Snippets context menu choice flips its global; false for any other id.
+pub fn toggle_snippets_option(g: &mut crate::globals::Globals, id: &str) -> bool {
+    let key = match id {
+        "snippets-show-tags" => SNIPPETS_SHOW_TAGS_KEY,
+        "snippets-show-content" => SNIPPETS_SHOW_CONTENT_KEY,
+        _ => return false,
+    };
+    let next = !g.bool(key);
+    g.set(key, toml::Value::Boolean(next));
+    true
 }
 
 /// A snippet row's text (`TS:692-720`, `-attributedStringForSnippet:`): with `show_content`
@@ -281,6 +291,13 @@ pub fn snippet_text_with(s: &Snippet, searching: bool, show_content: bool) -> St
     }
 }
 
+/// A snippet's display text (`combinedStringForSnippet:`/`stringForSnippet:`,
+/// `TS:604-625,671-676`): the value alone, cut to 40, when the title is empty or equals the
+/// value up to 40 characters; otherwise the title (256) and the value, `" \u{2014} "` between
+/// them. While searching the value stays cut to 40 even in the combined form (`TS:696-703`,
+/// the attributed-string path always trims the value to 40 before deciding whether to show the
+/// title). Trimming (`snippets::ellipsize`) turns newlines into `\u{21A9}` and ends a cut string
+/// with `\u{2026}`.
 pub fn snippet_text(s: &Snippet, searching: bool) -> String {
     snippet_text_with(s, searching, true)
 }
@@ -930,6 +947,20 @@ mod tests {
         assert!(matches!(hidden[0].kind, SnippetRowKind::Folder(ref n) if n == "work"));
         assert!(matches!(hidden[1].kind, SnippetRowKind::Snippet(0)));
         assert!(hidden[1].tags.is_empty(), "tagged snippet row drops tags when Show Tags is off");
+    }
+
+    #[test]
+    fn the_snippets_menu_toggles_each_option() {
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("snippets-menu-test.toml"));
+        assert_eq!(snippets_menu_rows(&g), [("snippets-show-tags", "Show Tags", true), ("snippets-show-content", "Show Snippet Content", true)]);
+        assert!(toggle_snippets_option(&mut g, "snippets-show-tags"));
+        assert_eq!(snippets_menu_rows(&g).map(|r| r.2), [false, true]);
+        assert!(toggle_snippets_option(&mut g, "snippets-show-content"));
+        assert_eq!(snippets_menu_rows(&g).map(|r| r.2), [false, false]);
+        assert!(toggle_snippets_option(&mut g, "snippets-show-tags"));
+        assert_eq!(snippets_menu_rows(&g).map(|r| r.2), [true, false]);
+        assert!(!toggle_snippets_option(&mut g, "star"));
+        assert_eq!(snippets_menu_rows(&g).map(|r| r.2), [true, false]);
     }
 
     #[test]
