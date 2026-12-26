@@ -316,12 +316,14 @@ impl MenuBar {
         self.id = next_bar_id();
     }
 
+    /// A bar for tests. Its id is 0, which `next_bar_id` never hands out: a fixed id the counter
+    /// could reach made "the id changed" checks depend on which tests ran first.
     #[cfg(all(test, not(target_os = "macos")))]
-    pub(super) fn empty_for_test(menu: Menu, id: u64, web_menu: Option<Submenu>, session_pos: usize) -> Self {
+    pub(super) fn empty_for_test(menu: Menu, web_menu: Option<Submenu>, session_pos: usize) -> Self {
         let guard = WebConflictGuard(menu.clone());
         MenuBar {
             menu,
-            id,
+            id: 0,
             checks: HashMap::new(),
             named: None,
             named_items: Vec::new(),
@@ -2809,7 +2811,7 @@ mod tests {
             menu.append(&Submenu::new(name, true)).unwrap();
         }
         let web = Submenu::new("Web", true);
-        let mut bar = super::MenuBar::empty_for_test(menu, 10, Some(web), session_pos);
+        let mut bar = super::MenuBar::empty_for_test(menu, Some(web), session_pos);
         let titles = |b: &super::MenuBar| -> Vec<String> {
             b.menu.items().into_iter().filter_map(|k| k.as_submenu().map(|s| s.text())).collect()
         };
@@ -2818,12 +2820,12 @@ mod tests {
 
         // No-op when already hidden does not bump id.
         bar.set_web_visible(false);
-        assert_eq!(bar.id, 10);
+        assert_eq!(bar.id, 0);
 
         // Focusing a browser pane inserts Web directly after Session and bumps id.
         bar.set_web_visible(true);
         assert!(bar.web_visible);
-        assert_ne!(bar.id, 10);
+        assert_ne!(bar.id, 0);
         let showed_id = bar.id;
         assert_eq!(titles(&bar), ["Termurion", "Shell", "Edit", "View", "Session", "Web", "Scripts", "Profiles", "Window", "Help"]);
 

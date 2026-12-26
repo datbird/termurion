@@ -331,7 +331,7 @@ mod tests {
         for name in ["Termurion", "Shell", "Edit", "View", "Session", "Help"] {
             menu.append(&muda::Submenu::new(name, true)).unwrap();
         }
-        let mut bar = super::super::menu::MenuBar::empty_for_test(menu, 1, Some(muda::Submenu::new("Web", true)), 5);
+        let mut bar = super::super::menu::MenuBar::empty_for_test(menu, Some(muda::Submenu::new("Web", true)), 5);
         let mut ui = BarUi::default();
         let size = (800, 600);
         ui.cached_key = Some(BarKey { size, scale_bits: 1.0f32.to_bits(), dark: true, hover: None, bar_id: bar.id });
