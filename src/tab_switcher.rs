@@ -70,6 +70,12 @@ pub fn settle_cycle(switcher: Option<&Switcher>, mru_mods: &mut Option<Mods>, mr
     CyclePoll { commit_switcher, watch }
 }
 
+/// The modifiers a cycle under way goes by when winit reports a change: the system's own when it
+/// can be read (`live`), since winit reports none held once a web view takes the keyboard.
+pub fn cycle_mods_held(winit: Mods, live: Option<Mods>) -> Mods {
+    live.unwrap_or(winit)
+}
+
 /// The modifiers read from the system: Win is Cmd only where it is the Cmd key, or the cycle chord
 /// holds it (elsewhere a held Win would stick on the next chord).
 pub fn cmd_read(held: Mods, cmd_is_key: bool, cycle_uses_cmd: bool) -> Mods {
@@ -151,6 +157,28 @@ pub fn page_switcher_act(cycles: bool, destination_binds: bool, vk: u32) -> Opti
         Some(PageAct::PassOn)
     } else {
         Some(switcher_key_of_vk(vk).map_or(PageAct::PassOn, PageAct::Key))
+    }
+}
+
+/// Where a key the open switcher passed on goes in the tab switched to (`switcherHandleKeyDown`
+/// hands the event to the new first responder).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassOn {
+    /// A global binding or a menu chord runs, as for any key.
+    Chord,
+    /// The page gets the key.
+    Page,
+    /// The session gets it through the terminal's key encoder.
+    Terminal,
+}
+
+/// `routed`: the key has a global binding or menu chord; `browser`: the tab switched to shows a
+/// web page.
+pub fn pass_on(routed: bool, browser: bool) -> PassOn {
+    match (routed, browser) {
+        (true, _) => PassOn::Chord,
+        (false, true) => PassOn::Page,
+        (false, false) => PassOn::Terminal,
     }
 }
 
@@ -688,6 +716,34 @@ mod tests {
         assert_eq!(page_switcher_act(false, true, 0x4A), Some(PageAct::PassOn), "any bound key");
         assert_eq!(page_switcher_act(true, true, 0x09), None, "Cycle Tabs steps as before");
         assert!(SwitcherGate::new(&sw).takes(0x28, crate::browser_keys::CTRL));
+    }
+
+    /// HC-W2: with the switcher off, a held Control-Tab cycle that lands on a browser tab goes on
+    /// until Control is really released (iTerm2 keeps one cycle); winit's empty report when the
+    /// page takes the keyboard does not end it.
+    #[test]
+    fn a_cycle_onto_a_web_page_lasts_until_control_is_released() {
+        let mut mru = Mru::default();
+        for id in [3, 2, 1] {
+            mru.touch(id);
+        }
+        assert_eq!(mru.step(true), Some(2));
+        let mut cycle = Some(ctrl());
+        let mut end = |winit: Mods, live: Option<Mods>, mru: &mut Mru| settle_cycle(None, &mut cycle, mru, cycle_mods_held(winit, live)).watch;
+        assert!(end(Mods::default(), Some(ctrl()), &mut mru), "the page took the keyboard: Control is still down");
+        assert_eq!(mru.step(true), Some(3), "the next Tab steps on in the same cycle");
+        end(Mods::default(), Some(Mods::default()), &mut mru);
+        assert_eq!(mru.step(true), Some(1), "released on tab 3: a new cycle starts from it");
+        assert_eq!(cycle_mods_held(ctrl(), None), ctrl(), "no system read: winit's word");
+    }
+
+    /// Review M2: an unbound key passed on reaches the page or the session switched to.
+    #[test]
+    fn a_passed_on_key_reaches_the_tab_switched_to() {
+        assert_eq!(pass_on(true, true), PassOn::Chord);
+        assert_eq!(pass_on(true, false), PassOn::Chord);
+        assert_eq!(pass_on(false, true), PassOn::Page);
+        assert_eq!(pass_on(false, false), PassOn::Terminal);
     }
 
     /// D7 note N2c: a copy of the switcher never keeps the page's keys once the switcher closes.

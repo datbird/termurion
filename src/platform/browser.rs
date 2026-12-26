@@ -180,6 +180,11 @@ pub fn available() -> Result<(), Unsupported> {
     imp::available()
 }
 
+/// Whether a key can be handed to a page as if typed there (the tab switcher passes keys on).
+pub fn page_key_dispatch() -> Result<(), Unsupported> {
+    imp::page_key_dispatch()
+}
+
 /// Whether a new web view starts InPrivate (a fresh view's default setup says it does not).
 pub fn default_view_in_private() -> bool {
     imp::default_view_in_private()

@@ -54,6 +54,11 @@ fn helper_bin_path() -> Option<PathBuf> {
     Some(dir.join("termurion-web-gtk"))
 }
 
+pub fn page_key_dispatch() -> Result<(), Unsupported> {
+    // The helper does not carry out DispatchKey yet.
+    Err(Unsupported { feature: "Passing a key to a web page", plural: false })
+}
+
 pub fn available() -> Result<(), Unsupported> {
     let Some(exe) = std::env::current_exe().ok() else {
         return Err(Unsupported { feature: "Browser", plural: false });

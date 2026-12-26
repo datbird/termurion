@@ -358,6 +358,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/session_end_ui.rs", 1),
     // The tab variable round limit: a constant number.
     ("app/tab.rs", 1),
+    // A feature the OS lacks (fixed words).
+    ("app/tab_switcher_ui.rs", 1),
     ("app/tmux_ui.rs", 3),
     ("app/tool_web_ui.rs", 2),
     ("app/transparency_ui.rs", 5),

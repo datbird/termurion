@@ -55,6 +55,10 @@ thread_local! {
     static LIVE: RefCell<Vec<Weak<RefCell<Inner>>>> = const { RefCell::new(Vec::new()) };
 }
 
+pub fn page_key_dispatch() -> Result<(), Unsupported> {
+    Ok(())
+}
+
 pub fn available() -> Result<(), Unsupported> {
     Ok(())
 }

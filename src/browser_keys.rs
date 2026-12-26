@@ -151,6 +151,58 @@ fn type_forward_extension(script: &str) -> Result<String, String> {
     }
 }
 
+/// The key a chord's key is to the terminal's key encoder (`keys::Key`): what the tab switcher
+/// passes a page's key on as to a terminal tab.
+pub fn terminal_key_of(key: &ChordKey) -> crate::keys::Key {
+    use crate::keys::Key;
+    match key {
+        ChordKey::Char(c) => Key::Text(c.to_string()),
+        ChordKey::Space => Key::Text(" ".to_string()),
+        ChordKey::Up => Key::Up,
+        ChordKey::Down => Key::Down,
+        ChordKey::Left => Key::Left,
+        ChordKey::Right => Key::Right,
+        ChordKey::Home => Key::Home,
+        ChordKey::End => Key::End,
+        ChordKey::PageUp => Key::PageUp,
+        ChordKey::PageDown => Key::PageDown,
+        ChordKey::Delete => Key::Delete,
+        ChordKey::F(n) => Key::F(*n),
+        ChordKey::Enter => Key::Enter,
+        ChordKey::Tab => Key::Tab,
+        ChordKey::Escape => Key::Escape,
+        ChordKey::Backspace => Key::Backspace,
+    }
+}
+
+/// A chord's key as a DOM `key` and `code` (US layout), for passing it on to a page.
+pub fn dom_key_of(key: &ChordKey, shift: bool) -> (String, String) {
+    let named = |n: &str| (n.to_string(), n.to_string());
+    match key {
+        ChordKey::Char(c) if c.is_ascii_alphabetic() => {
+            let k = if shift { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
+            (k.to_string(), format!("Key{}", c.to_ascii_uppercase()))
+        }
+        ChordKey::Char(c) if c.is_ascii_digit() => (c.to_string(), format!("Digit{c}")),
+        ChordKey::Char(c) => (c.to_string(), String::new()),
+        ChordKey::Up => named("ArrowUp"),
+        ChordKey::Down => named("ArrowDown"),
+        ChordKey::Left => named("ArrowLeft"),
+        ChordKey::Right => named("ArrowRight"),
+        ChordKey::Home => named("Home"),
+        ChordKey::End => named("End"),
+        ChordKey::PageUp => named("PageUp"),
+        ChordKey::PageDown => named("PageDown"),
+        ChordKey::Delete => named("Delete"),
+        ChordKey::F(n) => named(&format!("F{n}")),
+        ChordKey::Enter => named("Enter"),
+        ChordKey::Tab => named("Tab"),
+        ChordKey::Escape => named("Escape"),
+        ChordKey::Backspace => named("Backspace"),
+        ChordKey::Space => (" ".to_string(), "Space".to_string()),
+    }
+}
+
 /// The chord of a key the gate saw.
 pub fn chord_of(vk: u32, mods: u8) -> Option<Chord> {
     let vk = u16::try_from(vk).ok()?;
@@ -658,6 +710,20 @@ pub fn user_script(secret: &str) -> crate::browser_js::UserScript {
 
 #[cfg(test)]
 mod tests {
+    /// Review M2: a key the tab switcher passes on keeps its name, also a key that types nothing.
+    #[test]
+    fn passed_on_keys_keep_their_names() {
+        use crate::keys::Key;
+        assert_eq!(terminal_key_of(&ChordKey::Char('c')), Key::Text("c".into()));
+        assert_eq!(terminal_key_of(&ChordKey::F(5)), Key::F(5));
+        assert_eq!(terminal_key_of(&ChordKey::PageUp), Key::PageUp);
+        assert_eq!(dom_key_of(&ChordKey::Char('c'), false), ("c".to_string(), "KeyC".to_string()));
+        assert_eq!(dom_key_of(&ChordKey::Char('c'), true).0, "C");
+        assert_eq!(dom_key_of(&ChordKey::Char('7'), false).1, "Digit7");
+        assert_eq!(dom_key_of(&ChordKey::F(12), false), ("F12".to_string(), "F12".to_string()));
+        assert_eq!(dom_key_of(&ChordKey::Home, false).0, "Home");
+    }
+
     use super::*;
     use crate::keyaction::{Binding, Escaping, expand};
     use crate::menus::{Chord, ChordKey};

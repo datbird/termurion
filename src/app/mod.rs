@@ -10377,10 +10377,12 @@ impl ApplicationHandler<UserEvent> for App {
                     self.update_drag_hover();
                 }
                 self.ql_hover_modifiers_changed();
-                // Cycle Tabs ends when the chord's modifiers come up.
+                // Cycle Tabs ends when the chord's modifiers come up. winit reports none held once
+                // a web page takes the keyboard, so a cycle under way asks the system (HC-W2): one
+                // cycle lasts until Control is really released, as in iTerm2.
                 self.tab_switcher_modifiers_changed();
                 if let Some(c) = self.mru_mods
-                    && !crate::tab_switcher::modifiers_still_held(c, self.mods) {
+                    && !crate::tab_switcher::modifiers_still_held(c, self.cycle_held_now()) {
                         self.mru_mods = None;
                         self.mru.commit();
                     }

@@ -946,9 +946,24 @@ impl App {
     }
 
     pub(super) fn tab_switcher_modifiers_changed(&mut self) {
-        if self.tab_switcher.as_ref().is_some_and(|ui| ui.switcher.modifiers_released(self.mods)) {
+        let held = self.cycle_held_now();
+        if self.tab_switcher.as_ref().is_some_and(|ui| ui.switcher.modifiers_released(held)) {
             self.commit_tab_switcher();
         }
+    }
+
+    /// The modifiers a cycle under way goes by: the system's where they can be read (a web view
+    /// with the keyboard leaves winit reporting none), else winit's.
+    pub(super) fn cycle_held_now(&self) -> Mods {
+        let cycle = self.tab_switcher.as_ref().map(|u| u.switcher.cycle_mods()).or(self.mru_mods);
+        let live = cycle.and_then(|c| {
+            let s = crate::platform::keys::live_mods()?;
+            let held = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+            let held = tab_switcher::cmd_read(held, crate::platform::keys::CMD_IS_A_KEY, c.cmd);
+            // As every key reader sees them: remapped when Remap modifiers globally is off.
+            Some(if self.remap_in_app_on() { crate::remap::remap_in_app(&crate::remap::Tags::from_globals(&self.globals), held, self.phys_sides).0 } else { held })
+        });
+        tab_switcher::cycle_mods_held(self.mods, live)
     }
 
     /// Reads the modifiers from the system while a cycle is under way: a web view with the
@@ -1105,18 +1120,38 @@ impl App {
     }
 
     /// A key the switcher passed on that the tab switched to does not bind: a global binding or a
-    /// menu chord runs (a browser tab's Copy and Paste among them); in a terminal tab it is typed.
+    /// menu chord runs; otherwise a web page gets the key, and a session gets it through the
+    /// terminal's key encoder (F-keys, Home and other keys that type nothing too).
     fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, event_loop: &ActiveEventLoop) {
         let press = crate::keyroute::press_from_chord(chord);
         let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
         let routed = !matches!(self.with_route(|ctx| keyroute::route(ctx, &press)), keyroute::Route::Terminal)
             || !matches!(keyroute::terminal_chord(&shortcuts, chord), keyroute::ChordAction::Nothing);
-        if routed || self.focused_is_browser() {
-            return self.run_chord(chord, event_loop);
+        match tab_switcher::pass_on(routed, self.focused_is_browser()) {
+            tab_switcher::PassOn::Chord => self.run_chord(chord, event_loop),
+            tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods),
+            tab_switcher::PassOn::Terminal => {
+                let key = crate::browser_keys::terminal_key_of(&chord.key);
+                self.to_terminal(&key, Some(&key), None, event_loop);
+            }
         }
-        let typed = crate::browser_keys::layout_text(vk, mods);
-        if let Some(text) = crate::browser_keys::own_char(chord, typed.as_deref()) {
-            self.send_to_focused(text.as_bytes());
+    }
+
+    /// Hands a passed-on key to the focused page, down and up.
+    fn switcher_key_to_page(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8) {
+        if let Err(u) = crate::platform::browser::page_key_dispatch() {
+            crate::dlog!("{} {} not available on {} yet", u.feature, u.verb(), crate::platform::OS_NAME);
+            self.banners.set("window", u.to_string());
+            return;
+        }
+        let Some(pane) = self.focused_id() else { return };
+        let (key, code) = crate::browser_keys::dom_key_of(&chord.key, chord.shift);
+        let plain = mods & !crate::browser_keys::SHIFT == 0;
+        let text = crate::browser_keys::layout_text(vk, mods).filter(|t| plain && !t.chars().any(char::is_control));
+        let down = crate::webhost::KeyEvent { kind: if text.is_some() { crate::webhost::KeyKind::Down } else { crate::webhost::KeyKind::RawDown }, key: key.clone(), code: code.clone(), vk, text, mods };
+        let up = crate::webhost::KeyEvent { kind: crate::webhost::KeyKind::Up, key, code, vk, text: None, mods };
+        for e in [down, up] {
+            self.browser_engine_call(pane, &format!("dispatch_key {e:?}"), Box::new(|_, _, _| {}), move |v, t| crate::webhost::WebEngine::dispatch_key(v, &e, t));
         }
     }
 

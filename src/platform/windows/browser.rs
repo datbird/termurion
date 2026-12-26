@@ -6,6 +6,10 @@ pub use super::web_popover::{WebPopover, default_browser_name};
 pub use crate::svg_raster_win::Rasterizer;
 pub use crate::webhost_win::{Env, WebView, cleanup_files, close_all, fixed_runtime_check, focus_window, foreground_root, local_appdata, prepare_folder, runtime_version};
 
+pub fn page_key_dispatch() -> Result<(), Unsupported> {
+    Ok(())
+}
+
 pub fn available() -> Result<(), Unsupported> {
     Ok(())
 }
