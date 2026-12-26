@@ -136,6 +136,26 @@ pub fn refresh_url_entry(data_home: &Path, appimage: &Path) -> io::Result<bool> 
     Ok(true)
 }
 
+/// A plain build's link handler entry, written by an earlier version in an older form (1.1.20
+/// always quoted the path, which xdg-open's generic mode cannot run), is written again in the
+/// current form. Only when the file exists and its Exec names this very program; never created.
+pub fn refresh_plain_url_entry(data_home: &Path, exe: &Path) -> io::Result<bool> {
+    let Some(path) = exe.to_str().filter(|p| !p.chars().any(char::is_control) && !p.contains(['"', '%'])) else { return Ok(false) };
+    let file = data_home.join("applications").join(crate::url_schemes::URL_DESKTOP);
+    let have = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let ours = crate::url_schemes::parse_entry(&have).0.is_some_and(|e| crate::url_schemes::exec_to_command(&e) == crate::url_schemes::termurion_command(exe));
+    let want = crate::url_schemes::url_entry_text(&exec_arg(path));
+    if !ours || have == want {
+        return Ok(false);
+    }
+    write_whole(&file, want.as_bytes())?;
+    Ok(true)
+}
+
 /// The user's data folder and the system ones, as the XDG Base Directory spec reads them: a
 /// relative value is ignored (the default stands), and a system folder that is the user's own
 /// (some profiles list it) is left out, so the entry written there is never taken for a package's.
@@ -150,7 +170,16 @@ pub fn data_folders(home: Option<OsString>, data_home: Option<OsString>, data_di
 /// At startup, before any thread: takes the AppImage's path out of the environment and, when
 /// there is one, installs the entry for it.
 pub fn install_at_startup() {
-    let Some(appimage) = std::env::var_os(APPIMAGE_VAR) else { return };
+    let Some(appimage) = std::env::var_os(APPIMAGE_VAR) else {
+        // A plain build: its own link entry, if one was registered, is brought to the current form.
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        if let (Some((data_home, _)), Ok(exe)) = (data_folders(var("HOME"), var("XDG_DATA_HOME"), var("XDG_DATA_DIRS")), std::env::current_exe())
+            && let Ok(true) = refresh_plain_url_entry(&data_home, &exe)
+        {
+            crate::rlog!("the link handler entry was written again in the current form");
+        }
+        return;
+    };
     // SAFETY: called first thing in `run`, before any thread exists.
     unsafe { std::env::remove_var(APPIMAGE_VAR) };
     let running = std::env::current_exe().ok();
@@ -206,6 +235,37 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.lines().any(|l| l == "Exec=/home/me/Apps/Termurion.AppImage --url %u"), "{text}");
         assert!(!refresh_url_entry(&home, first).unwrap(), "already current");
+    }
+
+    /// R1 I2: a plain build's link entry written quoted by 1.1.20 (xdg-open's generic mode cannot
+    /// run it) is rewritten at startup in the current form, only when it names this very program.
+    #[test]
+    fn a_quoted_1_1_20_link_entry_for_this_program_is_rewritten() {
+        let s = Scratch::new("quoted");
+        let home = s.0.join("home");
+        let exe = Path::new("/usr/local/bin/termurion");
+        assert!(!refresh_plain_url_entry(&home, exe).unwrap(), "nothing registered, nothing written");
+        assert!(!home.join("applications").exists());
+        let file = home.join("applications").join(crate::url_schemes::URL_DESKTOP);
+        let old = crate::url_schemes::url_entry_text("\"/usr/local/bin/termurion\"");
+        write_whole(&file, old.as_bytes()).unwrap();
+        assert!(refresh_plain_url_entry(&home, exe).unwrap());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.lines().any(|l| l == "Exec=/usr/local/bin/termurion --url %u"), "{text}");
+        assert!(!refresh_plain_url_entry(&home, exe).unwrap(), "already current");
+        // Another program's entry (another build, an AppImage) is left alone.
+        let other = crate::url_schemes::url_entry_text("\"/opt/other/termurion\"");
+        write_whole(&file, other.as_bytes()).unwrap();
+        assert!(!refresh_plain_url_entry(&home, exe).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+        // A path that needs quotes keeps them (nothing to change).
+        let spaced = Path::new("/opt/T x/termurion");
+        write_whole(&file, crate::url_schemes::url_entry_text(&exec_arg("/opt/T x/termurion")).as_bytes()).unwrap();
+        assert!(!refresh_plain_url_entry(&home, spaced).unwrap());
+        // Startup runs it for a plain build.
+        let src = include_str!("app_entry.rs");
+        let start = &src[src.find("pub fn install_at_startup()").unwrap()..];
+        assert!(start[..900].contains("refresh_plain_url_entry(&data_home, &exe)"));
     }
 
     #[test]
