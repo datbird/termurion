@@ -47,6 +47,22 @@ pub fn live_mods() -> Option<winit::keyboard::ModifiersState> {
 }
 
 
+/// Which side of each modifier is held right now, read from the system (`live_mods`' sides):
+/// the key a page raised says nothing of its sides. None where it cannot be read (Linux).
+pub fn live_sides() -> Option<crate::keyproto::Sides> {
+    #[cfg(windows)]
+    return Some(imp::live_sides());
+    #[cfg(target_os = "macos")]
+    return Some(sides_from_flags(objc2_app_kit::NSEvent::modifierFlags_class().0));
+    #[cfg(target_os = "linux")]
+    None
+}
+
+/// The device-dependent side bits of an NSEvent's modifier flags (IOKit's NX_DEVICE*KEYMASK).
+pub fn sides_from_flags(bits: usize) -> crate::keyproto::Sides {
+    crate::keyproto::Sides { lctrl: bits & 0x1 != 0, rctrl: bits & 0x2000 != 0, lalt: bits & 0x20 != 0, ralt: bits & 0x40 != 0, lwin: bits & 0x8 != 0, rwin: bits & 0x10 != 0, func: false }
+}
+
 /// Windows' keyboard hook watches double taps and lists no result for them; macOS and X11
 /// answer each tap (`unix::global_keys`).
 pub const DOUBLE_TAPS_HOOKED: bool = cfg!(windows);

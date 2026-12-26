@@ -78,17 +78,31 @@ pub fn cycle_mods_held(winit: Mods, live: Option<Mods>) -> Mods {
 
 /// The key and modifiers a page's key passed on to a terminal tab is encoded with: the chord's
 /// own (`bits`, the page's), since winit reports none held while the page has the keyboard.
-pub fn passed_on_press(chord: &crate::menus::Chord, bits: u8, cmd_is_key: bool) -> (crate::keys::Key, Mods) {
-    (crate::browser_keys::terminal_key_of(&chord.key), page_chord_mods(bits, cmd_is_key))
+/// The text is the layout's, or off Windows the chord's own character (Shift-a is "A").
+pub fn passed_on_press(chord: &crate::menus::Chord, bits: u8, cmd_is_key: bool, layout: Option<String>) -> (crate::keys::Key, Mods, Option<String>) {
+    let text = layout.or_else(|| crate::browser_keys::own_char(chord, None));
+    (crate::browser_keys::terminal_key_of(&chord.key), page_chord_mods(bits, cmd_is_key), text)
 }
 
 /// The system's modifiers (`held`) as a cycle reads them: Win as `cmd_read` says, then remapped
 /// through `remap` (in-app remapping) as every key reader sees them.
-pub fn live_cycle_mods(held: Mods, cmd_is_key: bool, cycle_uses_cmd: bool, remap: Option<&crate::remap::Tags>) -> Mods {
+/// `sides` are the sides last known (winit's, or the system's where it says them); only the ones
+/// of modifiers `held` still has count.
+pub fn live_cycle_mods(held: Mods, cmd_is_key: bool, cycle_uses_cmd: bool, remap: Option<&crate::remap::Tags>, sides: crate::keyproto::Sides) -> Mods {
     let held = cmd_read(held, cmd_is_key, cycle_uses_cmd);
+    // A side counts only while its modifier is held; a held one with no side known counts as its
+    // left key (`remap_in_app`).
+    let sides = crate::keyproto::Sides {
+        lctrl: sides.lctrl && held.ctrl,
+        rctrl: sides.rctrl && held.ctrl,
+        lalt: sides.lalt && held.alt,
+        ralt: sides.ralt && held.alt,
+        lwin: sides.lwin && held.cmd,
+        rwin: sides.rwin && held.cmd,
+        func: false,
+    };
     match remap {
-        // The system says only which modifiers are down; each counts as its left key.
-        Some(tags) => crate::remap::remap_in_app(tags, held, crate::keyproto::Sides { lctrl: held.ctrl, lalt: held.alt, lwin: held.cmd, ..Default::default() }).0,
+        Some(tags) => crate::remap::remap_in_app(tags, held, sides).0,
         None => held,
     }
 }
@@ -760,12 +774,15 @@ mod tests {
     fn a_passed_on_key_is_encoded_with_its_own_modifiers() {
         use crate::browser_keys::{CTRL, chord_of};
         let bytes = |vk: u32, bits: u8| {
-            let (key, mods) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false);
-            crate::keys::press_bytes_with(&key, Some(&key), None, mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
+            // Off Windows the layout says nothing (`layout_text` is None).
+            let (key, mods, text) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false, None);
+            crate::keys::press_bytes_with(&key, Some(&key), text.as_deref(), mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
         };
         assert_eq!(bytes(0x43, CTRL), Some(vec![0x03]));
         assert_eq!(bytes(0x74, 0), Some(b"\x1b[15~".to_vec()));
         assert_eq!(bytes(0x74, CTRL), Some(b"\x1b[15;5~".to_vec()));
+        // Re-review r2 N4: Shift-a types "A" where the layout says nothing.
+        assert_eq!(bytes(0x41, crate::browser_keys::SHIFT), Some(b"A".to_vec()));
     }
 
     /// Re-review note: the release poll reads the system's modifiers remapped as the key readers
@@ -773,9 +790,24 @@ mod tests {
     #[test]
     fn the_live_modifiers_are_remapped_in_the_app() {
         let tags = crate::remap::Tags { left_control: 7, ..crate::remap::Tags::identity() };
-        let held = live_cycle_mods(ctrl(), false, false, Some(&tags));
+        let none = crate::keyproto::Sides::default();
+        let held = live_cycle_mods(ctrl(), false, false, Some(&tags), none);
         assert!(held.cmd && !held.ctrl, "left Control acts as Win: {held:?}");
-        assert_eq!(live_cycle_mods(ctrl(), false, false, None), ctrl());
+        assert_eq!(live_cycle_mods(ctrl(), false, false, None, none), ctrl());
+        // Re-review r2 N5: Right Control acting as Win starts a cycle (Cmd) that lasts while it
+        // is held, and ends when the system says it is up, whatever side winit last knew.
+        let tags = crate::remap::Tags { right_control: 7, ..crate::remap::Tags::identity() };
+        let right = crate::keyproto::Sides { rctrl: true, ..none };
+        let mut cycle = Some(live_cycle_mods(ctrl(), true, true, Some(&tags), right));
+        assert!(cycle.is_some_and(|c| c.cmd && !c.ctrl), "{cycle:?}");
+        let mut mru = Mru::default();
+        for id in [2, 1] {
+            mru.touch(id);
+        }
+        mru.step(true);
+        assert!(settle_cycle(None, &mut cycle, &mut mru, live_cycle_mods(ctrl(), true, true, Some(&tags), right)).watch && cycle.is_some(), "still held");
+        settle_cycle(None, &mut cycle, &mut mru, live_cycle_mods(Mods::default(), true, true, Some(&tags), right));
+        assert!(cycle.is_none(), "released");
         let src = include_str!("app/tab_switcher_ui.rs");
         assert_eq!(src.matches("tab_switcher::live_cycle_mods(").count(), 2, "the poll and cycle_held_now read alike");
     }

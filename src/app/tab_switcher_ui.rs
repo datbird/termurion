@@ -960,13 +960,18 @@ impl App {
         tab_switcher::cycle_mods_held(self.mods, live)
     }
 
+    /// The modifier sides held now: the system's where it says them, else winit's last.
+    fn live_sides(&self) -> crate::keyproto::Sides {
+        crate::platform::keys::live_sides().unwrap_or(self.phys_sides)
+    }
+
     /// The system's modifiers as the cycle chord `cycle` reads them, remapped when Remap modifiers
     /// globally is off, as every key reader sees them; None where the system cannot be read.
     fn live_held(&self, cycle: Mods) -> Option<Mods> {
         let s = crate::platform::keys::live_mods()?;
         let held = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
         let tags = self.remap_in_app_on().then(|| crate::remap::Tags::from_globals(&self.globals));
-        Some(tab_switcher::live_cycle_mods(held, crate::platform::keys::CMD_IS_A_KEY, cycle.cmd, tags.as_ref()))
+        Some(tab_switcher::live_cycle_mods(held, crate::platform::keys::CMD_IS_A_KEY, cycle.cmd, tags.as_ref(), self.live_sides()))
     }
 
     /// Reads the modifiers from the system while a cycle is under way: a web view with the
@@ -983,7 +988,7 @@ impl App {
         self.apply_remapped_mods();
         // The cycle goes by the same reading as `cycle_held_now`.
         let tags = self.remap_in_app_on().then(|| crate::remap::Tags::from_globals(&self.globals));
-        let held = tab_switcher::live_cycle_mods(raw, crate::platform::keys::CMD_IS_A_KEY, uses_cmd, tags.as_ref());
+        let held = tab_switcher::live_cycle_mods(raw, crate::platform::keys::CMD_IS_A_KEY, uses_cmd, tags.as_ref(), self.live_sides());
         let poll = tab_switcher::settle_cycle(self.tab_switcher.as_ref().map(|u| &u.switcher), &mut self.mru_mods, &mut self.mru, held);
         self.cycle_watch = poll.watch;
         if poll.commit_switcher {
@@ -1139,13 +1144,15 @@ impl App {
             tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods),
             tab_switcher::PassOn::Terminal => {
                 // The page's own modifiers: winit reports none held while the page has the keyboard.
-                let text = crate::browser_keys::layout_text(vk, mods);
-                let (key, held) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY);
-                let before = self.mods;
-                self.mods = held;
+                let layout = crate::browser_keys::layout_text(vk, mods);
+                let (key, held, text) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY, layout);
+                // The Alt side too: winit's last one can be stale while the page has the keyboard.
+                let side = if self.live_sides().ralt { AltSide::Right } else { AltSide::Left };
+                let before = (self.mods, self.alt_side);
+                (self.mods, self.alt_side) = (held, side);
                 let bytes = self.key_bytes(&key, Some(&key), text.as_deref(), false);
                 self.to_terminal(&key, Some(&key), bytes, event_loop);
-                self.mods = before;
+                (self.mods, self.alt_side) = before;
             }
         }
     }

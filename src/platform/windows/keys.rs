@@ -132,6 +132,11 @@ pub fn live_mods() -> winit::keyboard::ModifiersState {
     [(0x10, M::SHIFT), (0x11, M::CONTROL), (0x12, M::ALT), (0x5B, M::SUPER), (0x5C, M::SUPER)].into_iter().filter(|(vk, _)| held(*vk)).fold(M::empty(), |m, (_, k)| m | k)
 }
 
+/// Which side of Control, Alt and Win is held right now.
+pub fn live_sides() -> crate::keyproto::Sides {
+    crate::keyproto::Sides { lctrl: held(0xA2), rctrl: held(0xA3), lalt: held(0xA4), ralt: held(0xA5), lwin: held(0x5B), rwin: held(0x5C), func: false }
+}
+
 /// The physical mouse buttons right now: (buttons swapped by `SM_SWAPBUTTON`, left down, right
 /// down). `GetAsyncKeyState` reads physical buttons, so a caller that wants the primary one
 /// (a drag whose capture was lost sees it up) picks by the swap flag.
