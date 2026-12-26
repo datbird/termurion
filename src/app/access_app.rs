@@ -138,6 +138,32 @@ pub(super) fn cursor_line(rows: &access::Rows) -> Vec<(usize, String)> {
     rows.rows.get(rows.cursor.0).map(|(cells, _)| cells.iter().cloned().enumerate().collect()).unwrap_or_default()
 }
 
+/// What a pass does for the screen reader side: nothing at all (no client listens, or none asked
+/// any window for its tree: on Windows "listening" is true whenever any UI Automation client runs
+/// anywhere), or build for the current window only when a client asked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gate {
+    Idle,
+    Skip,
+    Build,
+}
+
+pub(super) fn access_gate(listening: bool, asked_any: bool, asked_current: bool) -> Gate {
+    if !listening || !asked_any {
+        Gate::Idle
+    } else if asked_current {
+        Gate::Build
+    } else {
+        Gate::Skip
+    }
+}
+
+/// The focus event to raise, as the target to record as sent: None when nothing is raised. A
+/// window no client asked for yet records nothing, so its first tree gets its focus event (R2 N3).
+pub(super) fn focus_event<T: PartialEq + Copy>(asked: bool, target: Option<T>, sent: Option<T>) -> Option<Option<T>> {
+    (asked && target != sent).then_some(target)
+}
+
 /// Whether UI Automation is told the focused element is the terminal pane (B7): not while a child
 /// web view holds the keyboard, and not for a browser pane (WebView2's own tree answers there). The
 /// browser pane flag is always false until browser panes exist (13x Task 5).
@@ -206,7 +232,8 @@ impl App {
     /// `about_to_wait`: while a client listens, publishes what changed and says what to announce;
     /// otherwise it forgets everything and arms nothing.
     pub(super) fn access_tick(&mut self) {
-        if !Host::listening() || !self.access_asked_any() {
+        let asked_current = self.windows.current().is_some_and(|k| self.access_asked_window(k));
+        if access_gate(Host::listening(), self.access_asked_any(), asked_current) == Gate::Idle {
             self.access_trackers.clear();
             self.access_window = None;
             self.access_focus_sent = None;
@@ -223,6 +250,11 @@ impl App {
         }
         self.access_raise_focus();
         self.access_settle(now);
+    }
+
+    /// A client asked the window `key` for its tree.
+    fn access_asked_window(&self, key: u64) -> bool {
+        self.access_asked.get(&key).is_some_and(|a| a.load(Ordering::SeqCst))
     }
 
     /// Some window's tree was asked for by a client (`access_asked`).
@@ -245,9 +277,7 @@ impl App {
         // The keyboard may be in a web view: WebView2 raises its own UI Automation focus then (B7).
         let web_held = self.web_focus_held.is_some() && self.web_focus_held == self.current_window();
         let target = access_target(self.focused, web_held, self.tabs.get(self.active).is_some_and(|t| self.is_browser_pane(t.focused())), ()).and_then(|()| self.tabs.get(self.active).map(|t| (key, t.focused())));
-        if target == self.access_focus_sent {
-            return;
-        }
+        let Some(target) = focus_event(self.access_asked_window(key), target, self.access_focus_sent) else { return };
         self.access_focus_sent = target;
         if let (Some((_, pane)), Some(h)) = (target, self.uia_hosts.get(&key)) {
             h.raise_focus(pane);
@@ -268,7 +298,7 @@ impl App {
         }
         // On Windows "listening" is true whenever any UI Automation client runs anywhere: a window
         // no client asked for its tree costs nothing.
-        if !self.access_asked.get(&key).is_some_and(|a| a.load(Ordering::SeqCst)) {
+        if access_gate(true, true, self.access_asked_window(key)) != Gate::Build {
             return;
         }
         let lines = self.globals.int("NumberOfLinesForAccessibility");
@@ -709,23 +739,32 @@ mod tests {
         assert!(body(&m, "fn teardown_process()", "\n}\n").contains("a11y::disconnect_all"));
     }
 
-    /// R1 I6: on Windows any UI Automation client running anywhere (a launcher, a mouse tool) makes
+    /// R1 I6 and R2 N4: on Windows any UI Automation client running anywhere makes
     /// UiaClientsAreListening true, and the launch window's host then built a snapshot every frame
-    /// (stream20 2% to 16% of a core, flood 176 to 95 MB/s on the bench). Nothing is built for a
-    /// window until a client asked it for its tree (WM_GETOBJECT, AccessKit's activation).
+    /// (stream20 2% to 16% of a core, flood 176 to 95 MB/s on the bench). Nothing is built until a
+    /// client asked some window, and then only for an asked window.
     #[test]
     fn nothing_is_built_for_a_window_no_client_asked() {
-        let me = include_str!("access_app.rs");
-        let me = &me[..me.find(concat!("#[cfg(", "test)]\nmod tests")).unwrap_or(me.len())];
-        let tick = &me[me.find("pub(super) fn access_tick(").unwrap()..];
-        assert!(tick[..300].contains("if !Host::listening() || !self.access_asked_any() {"), "idle unless some window was asked");
-        let update = &me[me.find("fn access_update(&mut self").unwrap()..];
-        assert!(update[..500].contains("if !self.access_asked.get(&key).is_some_and(|a| a.load(Ordering::SeqCst)) {"), "only the asked window builds");
-        let install = &me[me.find("pub(super) fn access_install_host(").unwrap()..];
-        let install = &install[..install.find("\n    }\n").unwrap()];
-        assert!(install.contains("asked.store(true, Ordering::SeqCst)") && install.contains("self.access_asked.insert(key, "), "an Attach marks its own window");
-        let forget = &me[me.find("pub(super) fn access_forget_window(").unwrap()..];
-        assert!(forget[..300].contains("self.access_asked.remove(&key);"));
+        assert_eq!(access_gate(false, true, true), Gate::Idle, "no client listens");
+        assert_eq!(access_gate(true, false, false), Gate::Idle, "a client runs, but asked no window");
+        assert_eq!(access_gate(true, true, false), Gate::Skip, "another window was asked: this one builds nothing");
+        assert_eq!(access_gate(true, true, true), Gate::Build, "after an Attach the next pass builds");
+    }
+
+    /// R2 N3: a window asked later gets its focus event once its first tree is built: nothing is
+    /// recorded as sent while no client asked it.
+    #[test]
+    fn a_window_asked_later_gets_its_focus_event() {
+        let pane = Some((7u64, 3u64));
+        let mut sent = None;
+        // Unasked: nothing raised, nothing recorded.
+        assert_eq!(focus_event(false, pane, sent), None);
+        // The same focus after the client asks: raised now.
+        let first = focus_event(true, pane, sent);
+        assert_eq!(first, Some(pane));
+        sent = first.unwrap();
+        assert_eq!(focus_event(true, pane, sent), None, "once");
+        assert_eq!(focus_event(true, Some((7, 4)), sent), Some(Some((7, 4))), "a new focus");
     }
 
     /// Every window that joins the window list gets its screen reader host in the same function,
