@@ -14,6 +14,9 @@ pub use imp::{caps_lock_is_locked, caps_lock_switches_input_source, install, mas
 /// Windows reports AltGr as Ctrl+Alt, so a typing key with both down is a typed character there.
 /// X11, Wayland and macOS keep AltGr (Option) apart, so Ctrl+Alt on them is a real chord.
 pub const CTRL_ALT_IS_ALTGR: bool = cfg!(windows);
+/// Option types a layer of its own characters (macOS): a key's text with Option down is that
+/// layer's, and its own character is the base key's.
+pub const OPTION_HAS_A_LAYER: bool = cfg!(target_os = "macos");
 
 /// On macOS winit's super modifier is Cmd and Termurion uses it as the shortcut key. Elsewhere the
 /// Win or Super key belongs to the system and no shortcut uses it.

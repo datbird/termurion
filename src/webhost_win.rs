@@ -3091,7 +3091,7 @@ fn register_controller_events(inner: &Rc<RefCell<Inner>>, ctrl: &ICoreWebView2Co
         if taken {
             let _ = unsafe { args.SetHandled(true) };
         }
-        poster.post(Event::Key { view: id, vk, mods, taken });
+        poster.post(Event::Key { view: id, vk, mods, taken, text: None });
         Ok(())
     })));
     unsafe { ctrl.add_AcceleratorKeyPressed(&keys, token) }

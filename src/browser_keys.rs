@@ -218,6 +218,18 @@ pub fn layout_text(vk: u32, mods: u8) -> Option<String> {
     crate::platform::keys::text_for(vk, 0, crate::mouse::Mods { shift: mods & SHIFT != 0, alt: mods & ALT != 0, ctrl: mods & CTRL != 0, cmd: false })
 }
 
+/// An engine's text for a key event as a page key's text: none for an empty one, or a function key's
+/// private-use character (macOS gives F1 and the arrows U+F700 to U+F8FF).
+pub fn event_text(text: Option<&str>) -> Option<String> {
+    text.filter(|t| !t.is_empty() && !t.chars().any(|c| ('\u{f700}'..='\u{f8ff}').contains(&c))).map(str::to_string)
+}
+
+/// What a page's key types: the engine's text for the event, else the layout's for `vk` (Windows,
+/// where `ToUnicodeEx` reads it; elsewhere the engine says).
+pub fn typed_text(event: Option<&str>, vk: u32, mods: u8) -> Option<String> {
+    event.filter(|t| !t.is_empty()).map(str::to_string).or_else(|| layout_text(vk, mods))
+}
+
 /// The character a key types, which Copy or Send and Paste or Send send when they do not copy or
 /// paste (`BAP:171`, the event's characters): the layout's text when the key types one
 /// (`layout_text`), else the chord's own character, a Ctrl letter (and `[`, `\`, `]`) as its
@@ -1026,6 +1038,13 @@ mod tests {
         // chord's own letter, upper case with Shift, and a Ctrl letter its control character
         // (deferred minor 207: Copy or Send on Ctrl+C sends U+0003, as iTerm2).
         let ch = |key, shift, ctrl| Chord { key, cmd: false, alt: false, shift, ctrl };
+        // An engine's text: kept, unless empty or a macOS function key's private-use character.
+        assert_eq!(event_text(Some("!")), Some("!".into()));
+        assert_eq!(event_text(Some("\u{e5}")), Some("\u{e5}".into()));
+        assert_eq!(event_text(Some("\u{f704}")), None, "F1");
+        assert_eq!(event_text(Some("\u{f700}")), None, "Up");
+        assert_eq!((event_text(Some("")), event_text(None)), (None, None));
+        assert_eq!(typed_text(Some("!"), 0x31, SHIFT), Some("!".into()), "the engine's text wins");
         assert_eq!(own_char(&ch(ChordKey::Char('c'), false, true), None), Some("\u{3}".into()));
         assert_eq!(own_char(&ch(ChordKey::Char('v'), false, true), None), Some("\u{16}".into()));
         assert_eq!(own_char(&ch(ChordKey::Char('['), false, true), None), Some("\u{1b}".into()));

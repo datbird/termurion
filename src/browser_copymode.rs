@@ -229,7 +229,8 @@ pub fn key_of(body: &Value) -> Option<(String, bool, bool)> {
 
 /// The same names from a virtual key and Termurion's modifier bits (the key gate, which sees keys before
 /// the page): named keys by code, Ctrl with a letter as "C-x", else the character the layout types.
-pub fn key_name_vk(vk: u32, mods: u8) -> Option<String> {
+/// `typed` is that character (`browser_keys::typed_text`).
+pub fn key_name_vk(vk: u32, mods: u8, typed: Option<&str>) -> Option<String> {
     use crate::browser_keys::{ALT, CTRL, WIN};
     if mods & WIN != 0 {
         return None;
@@ -250,7 +251,7 @@ pub fn key_name_vk(vk: u32, mods: u8) -> Option<String> {
         0x41..=0x5A if ctrl && !alt => return Some(format!("C-{}", (vk as u8 + 32) as char)),
         _ => {}
     }
-    let text = crate::browser_keys::layout_text(vk, mods)?;
+    let text = typed?;
     let mut chars = text.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return None };
     (!c.is_control()).then(|| c.to_string())
@@ -473,14 +474,14 @@ mod tests {
         assert_eq!(key_of(&json!("j")), None);
         // The gate's names: named keys by code, Ctrl letters, Win is never copy mode's.
         use crate::browser_keys::{CTRL, WIN};
-        assert_eq!(key_name_vk(0x1B, 0).as_deref(), Some("Esc"));
-        assert_eq!(key_name_vk(0x25, 0).as_deref(), Some("Left"));
-        assert_eq!(key_name_vk(0x22, 0).as_deref(), Some("PageDown"));
-        assert_eq!(key_name_vk(0x20, CTRL).as_deref(), Some("C-Space"));
-        assert_eq!(key_name_vk(0x20, 0).as_deref(), Some(" "));
-        assert_eq!(key_name_vk(0x42, CTRL).as_deref(), Some("C-b"));
-        assert_eq!(key_name_vk(0x42, WIN), None);
-        assert_eq!(key_name_vk(0x70, 0), None, "F1 types nothing");
+        assert_eq!(key_name_vk(0x1B, 0, crate::browser_keys::typed_text(None, 0x1B, 0).as_deref()).as_deref(), Some("Esc"));
+        assert_eq!(key_name_vk(0x25, 0, crate::browser_keys::typed_text(None, 0x25, 0).as_deref()).as_deref(), Some("Left"));
+        assert_eq!(key_name_vk(0x22, 0, crate::browser_keys::typed_text(None, 0x22, 0).as_deref()).as_deref(), Some("PageDown"));
+        assert_eq!(key_name_vk(0x20, CTRL, crate::browser_keys::typed_text(None, 0x20, CTRL).as_deref()).as_deref(), Some("C-Space"));
+        assert_eq!(key_name_vk(0x20, 0, crate::browser_keys::typed_text(None, 0x20, 0).as_deref()).as_deref(), Some(" "));
+        assert_eq!(key_name_vk(0x42, CTRL, crate::browser_keys::typed_text(None, 0x42, CTRL).as_deref()).as_deref(), Some("C-b"));
+        assert_eq!(key_name_vk(0x42, WIN, crate::browser_keys::typed_text(None, 0x42, WIN).as_deref()), None);
+        assert_eq!(key_name_vk(0x70, 0, crate::browser_keys::typed_text(None, 0x70, 0).as_deref()), None, "F1 types nothing");
     }
 
     /// The key listener and the switch exist only in the isolated world: both scripts are Client,

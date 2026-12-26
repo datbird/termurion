@@ -785,6 +785,26 @@ mod tests {
         assert_eq!(bytes(0x41, crate::browser_keys::SHIFT), Some(b"A".to_vec()));
     }
 
+    /// R-B1a, R-B1b: off Windows the engine's text for the key is what it types: Shift-1 is "!",
+    /// and an Option key set to Normal types its composed character.
+    #[test]
+    fn a_passed_on_key_types_the_engines_text() {
+        use crate::browser_keys::{ALT, SHIFT, chord_of, event_text};
+        let bytes = |vk: u32, bits: u8, engine: &str, option: i64| {
+            let typed = event_text(Some(engine));
+            let (key, mods, text) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false, typed);
+            crate::keys::press_bytes_with(&key, Some(&key), text.as_deref(), mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: option, right_option: option, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
+        };
+        assert_eq!(bytes(0x31, SHIFT, "!", 2), Some(b"!".to_vec()));
+        if crate::platform::keys::OPTION_HAS_A_LAYER {
+            // macOS gives Option's layer character as the text.
+            assert_eq!(bytes(0x41, ALT, "\u{e5}", 0), Some("\u{e5}".as_bytes().to_vec()), "Option=Normal composes");
+            assert_eq!(bytes(0x41, ALT, "\u{e5}", 2), Some(b"\x1ba".to_vec()), "Option=Esc+ sends Esc and the key's own a");
+        } else {
+            assert_eq!(bytes(0x41, ALT, "a", 0), Some(b"\x1ba".to_vec()), "Normal acts as Esc+ with no Option layer");
+        }
+    }
+
     /// Re-review note: the release poll reads the system's modifiers remapped as the key readers
     /// see them, as `cycle_held_now` does, so the two never disagree.
     #[test]

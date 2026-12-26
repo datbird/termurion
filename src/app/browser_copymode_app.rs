@@ -91,11 +91,11 @@ impl App {
 
     /// A key the gate took for copy mode (`Owner::CopyMode`): the virtual key and modifiers become
     /// the same key names.
-    pub(super) fn browser_copy_mode_vk(&mut self, pane: PaneId, vk: u32, mods: u8) {
+    pub(super) fn browser_copy_mode_vk(&mut self, pane: PaneId, vk: u32, mods: u8, typed: Option<&str>) {
         if !self.client_open(pane) || !self.is_browser_copy_mode(pane) {
             return;
         }
-        if let Some(name) = cm::key_name_vk(vk, mods) {
+        if let Some(name) = cm::key_name_vk(vk, mods, typed) {
             self.browser_copy_mode_apply(pane, &name);
         }
     }
@@ -228,7 +228,7 @@ mod tests {
         let input = prod(include_str!("browser_input_app.rs"));
         assert!(input.contains("copy_mode: bv.copy_mode.is_some() && crate::browser_world::client_gate(&bv.client_world)"), "no isolated world, no gate-held keys (nothing could turn it off)");
         let key = between(input, "pub(super) fn browser_accel_key(", "fn browser_bar_press");
-        assert!(key.contains("Owner::CopyMode => self.browser_copy_mode_vk(pane, vk, mods)"));
+        assert!(key.contains("Owner::CopyMode => self.browser_copy_mode_vk(pane, vk, mods, typed.as_deref())"));
         let sync = between(input, "pub(super) fn browser_gates_sync", "/// A key the page raised");
         assert!(sync.contains("bv.copy_mode.is_some()"), "turning copy mode on or off rebuilds the gate");
     }

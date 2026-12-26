@@ -146,11 +146,13 @@ pub fn handle_key_event(inner: &Weak<RefCell<Inner>>, event: &NSEvent) -> bool {
     // An untaken key equivalent comes again as `keyDown:`; the app hears of it once.
     let seen = (view, event.timestamp().to_bits(), event.keyCode());
     if LAST_KEY.replace(Some(seen)) != Some(seen) {
+        let text = event.characters().map(|s| s.to_string());
         poster.post(Event::Key {
             view,
             vk,
             mods,
             taken,
+            text: crate::browser_keys::event_text(text.as_deref()),
         });
     }
     taken

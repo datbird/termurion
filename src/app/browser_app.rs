@@ -732,7 +732,7 @@ impl App {
             Event::DownloadStarting { .. } | Event::DownloadProgress { .. } | Event::DownloadDone { .. } | Event::DownloadRefused { .. } => self.browser_download_event(pane, e),
             // A key the page did not take as its own: Termurion's Win chords and the address
             // field's accelerators (Review: the page keeps every other key).
-            Event::Key { vk, mods, taken, .. } => self.browser_accel_key(pane, *vk, *mods, *taken, event_loop),
+            Event::Key { vk, mods, taken, text, .. } => self.browser_accel_key(pane, *vk, *mods, *taken, text.as_deref(), event_loop),
             // A good start resets the remake budget (final review I5).
             Event::Created(_) => {
                 if let Some(bv) = self.browser_views.get_mut(&pane) {

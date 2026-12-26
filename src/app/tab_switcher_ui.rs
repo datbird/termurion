@@ -1110,7 +1110,7 @@ impl App {
 
     /// A key a web page raised while the switcher is open. True when it was the switcher's to
     /// handle; false for Cycle Tabs and for keys it leaves to the usual route.
-    pub(super) fn tab_switcher_page_key(&mut self, vk: u32, mods: u8, event_loop: &ActiveEventLoop) -> bool {
+    pub(super) fn tab_switcher_page_key(&mut self, vk: u32, mods: u8, typed: Option<&str>, event_loop: &ActiveEventLoop) -> bool {
         let Some(highlighted) = self.tab_switcher_highlight() else { return false };
         let chord = crate::browser_keys::chord_of(vk, mods);
         let press = chord.as_ref().map(crate::keyroute::press_from_chord);
@@ -1122,7 +1122,7 @@ impl App {
                 if binds {
                     self.run_chord(&chord, event_loop);
                 } else {
-                    self.switcher_pass_on(&chord, vk, mods, event_loop);
+                    self.switcher_pass_on(&chord, vk, mods, typed, event_loop);
                 }
             }
             (Some(tab_switcher::PageAct::Key(key)), _) => self.run_switcher_key(key, event_loop),
@@ -1134,18 +1134,17 @@ impl App {
     /// A key the switcher passed on that the tab switched to does not bind: a global binding or a
     /// menu chord runs; otherwise a web page gets the key, and a session gets it through the
     /// terminal's key encoder (F-keys, Home and other keys that type nothing too).
-    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, event_loop: &ActiveEventLoop) {
+    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>, event_loop: &ActiveEventLoop) {
         let press = crate::keyroute::press_from_chord(chord);
         let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
         let routed = !matches!(self.with_route(|ctx| keyroute::route(ctx, &press)), keyroute::Route::Terminal)
             || !matches!(keyroute::terminal_chord(&shortcuts, chord), keyroute::ChordAction::Nothing);
         match tab_switcher::pass_on(routed, self.focused_is_browser()) {
             tab_switcher::PassOn::Chord => self.run_chord(chord, event_loop),
-            tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods),
+            tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods, typed),
             tab_switcher::PassOn::Terminal => {
                 // The page's own modifiers: winit reports none held while the page has the keyboard.
-                let layout = crate::browser_keys::layout_text(vk, mods);
-                let (key, held, text) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY, layout);
+                let (key, held, text) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY, typed.map(str::to_string));
                 // The Alt side too: winit's last one can be stale while the page has the keyboard.
                 let side = if self.live_sides().ralt { AltSide::Right } else { AltSide::Left };
                 let before = (self.mods, self.alt_side);
@@ -1158,7 +1157,7 @@ impl App {
     }
 
     /// Hands a passed-on key to the focused page, down and up.
-    fn switcher_key_to_page(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8) {
+    fn switcher_key_to_page(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>) {
         if let Err(u) = crate::platform::browser::page_key_dispatch() {
             crate::dlog!("{} {} not available on {} yet", u.feature, u.verb(), crate::platform::OS_NAME);
             self.banners.set("window", u.to_string());
@@ -1167,7 +1166,7 @@ impl App {
         let Some(pane) = self.focused_id() else { return };
         let (key, code) = crate::browser_keys::dom_key_of(&chord.key, chord.shift);
         let plain = mods & !crate::browser_keys::SHIFT == 0;
-        let text = crate::browser_keys::layout_text(vk, mods).filter(|t| plain && !t.chars().any(char::is_control));
+        let text = typed.map(str::to_string).filter(|t| plain && !t.chars().any(char::is_control));
         let down = crate::webhost::KeyEvent { kind: if text.is_some() { crate::webhost::KeyKind::Down } else { crate::webhost::KeyKind::RawDown }, key: key.clone(), code: code.clone(), vk, text, mods };
         let up = crate::webhost::KeyEvent { kind: crate::webhost::KeyKind::Up, key, code, vk, text: None, mods };
         for e in [down, up] {

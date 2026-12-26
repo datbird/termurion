@@ -237,6 +237,9 @@ pub fn press_bytes_with(
             return Some(format!("\x1bO{m}{c}").into_bytes());
         }
     let typed = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+    if let Some(bytes) = option_layer_bytes(key, base, typed, mods, e) {
+        return Some(bytes);
+    }
     if let (Key::Text(_), Some(t)) = (key, typed) {
         let base_char = match base {
             Some(Key::Text(b)) => b.chars().next(),
@@ -251,6 +254,22 @@ pub fn press_bytes_with(
         }
     }
     encode_with(key, mods, app_cursor, e)
+}
+
+/// Option with a character layer (macOS, `iTermStandardKeyMapper` dataForOptionModifiedKeypress):
+/// Normal sends the layer's character (the text); Meta and Esc+ go by the key's own character,
+/// Shift kept (`charactersIgnoringModifiers`). None elsewhere, and for Ctrl, which has its own rules.
+fn option_layer_bytes(key: &Key, base: Option<&Key>, typed: Option<&str>, mods: Mods, e: Enc) -> Option<Vec<u8>> {
+    if !crate::platform::keys::OPTION_HAS_A_LAYER || !mods.alt || mods.ctrl {
+        return None;
+    }
+    let (Key::Text(_), Some(t)) = (key, typed) else { return None };
+    if e.alt_sends == 0 {
+        return Some(t.as_bytes().to_vec());
+    }
+    let Some(Key::Text(own)) = base else { return None };
+    let own = if mods.shift { own.to_uppercase() } else { own.clone() };
+    Some(with_alt(own.into_bytes(), mods, e))
 }
 
 /// Movement Keys Scroll Outside Interactive Apps: with no modifiers and no alternate
@@ -379,6 +398,25 @@ mod tests {
         let o = KeyOptions { left_option: 0, ..OPTS };
         assert_eq!(with(t("b"), Some("b"), ALT, AltSide::Left, false, false, &o), Some(b"\x1bb".to_vec()));
         assert_eq!(with(Key::Backspace, None, ALT, AltSide::Left, false, false, &o), Some(vec![0x1b, 0x7f]));
+    }
+
+    /// macOS: Option's layer character is the text; Normal sends it, Meta and Esc+ the key's own.
+    #[test]
+    fn option_follows_its_character_layer_where_there_is_one() {
+        let normal = KeyOptions { left_option: 0, ..OPTS };
+        let meta = KeyOptions { left_option: 1, ..OPTS };
+        // The key as winit reports it (the text), and its own character without modifiers.
+        let sent = |text: &str, mods: Mods, o: &KeyOptions| press_bytes_with(&t(text), Some(&t("a")), Some(text), mods, AltSide::Left, false, false, false, o);
+        if crate::platform::keys::OPTION_HAS_A_LAYER {
+            assert_eq!(sent("\u{e5}", ALT, &normal), Some("\u{e5}".as_bytes().to_vec()));
+            assert_eq!(sent("\u{e5}", ALT, &OPTS), Some(b"\x1ba".to_vec()));
+            assert_eq!(sent("\u{e5}", ALT, &meta), Some(vec![b'a' | 0x80]));
+            assert_eq!(sent("\u{c5}", Mods { shift: true, ..ALT }, &OPTS), Some(b"\x1bA".to_vec()), "Shift is kept");
+        } else {
+            // No layer: the text is the key's own, and Normal is Esc+.
+            assert_eq!(sent("a", ALT, &normal), Some(b"\x1ba".to_vec()));
+            assert_eq!(sent("a", ALT, &meta), Some(vec![b'a' | 0x80]));
+        }
     }
 
     #[test]
