@@ -33,6 +33,8 @@ pub struct PaneSnapshot {
     pub text: access::Text,
     /// The selection as text offsets (empty when `.0 == .1`).
     pub selection: (usize, usize),
+    /// The selection was dragged from its end toward its start: the anchor is `selection.1`.
+    pub selection_backward: bool,
     pub cursor: usize,
     /// (left, top, right, bottom).
     pub rect: (i32, i32, i32, i32),

@@ -24,7 +24,8 @@ pub const TEXT_LABEL: &str = "shell";
 pub struct PaneText {
     pub lines: Vec<String>,
     pub cursor: (usize, usize),
-    /// The user's selection as (start, end) in the same terms as `cursor`, None when it is empty.
+    /// The user's selection as (anchor, focus) in the same terms as `cursor` (the anchor is where
+    /// the drag began), None when it is empty.
     pub selection: Option<((usize, usize), (usize, usize))>,
     pub title: String,
     pub locked: bool,
@@ -63,7 +64,7 @@ pub fn pane_text(p: &PaneSnapshot) -> PaneText {
     };
     let cursor = place(p.cursor);
     let (a, b) = p.selection;
-    let selection = (a < b).then(|| (place(a), place(b))).filter(|(s, e)| s != e);
+    let selection = (a < b).then(|| (place(a), place(b))).filter(|(s, e)| s != e).map(|(s, e)| if p.selection_backward { (e, s) } else { (s, e) });
     PaneText { lines, cursor, selection, title: p.title.clone(), locked: p.locked }
 }
 
@@ -600,6 +601,14 @@ mod tests {
         let area = u.nodes.iter().find(|(i, _)| *i == text_node(1)).unwrap().1.clone();
         let sel = area.text_selection().unwrap();
         assert_eq!((sel.anchor.node, sel.anchor.character_index), (area.children()[0], 0));
+        // R1 M5: a selection dragged backward keeps its anchor where the drag began (its end).
+        p.selection = (start, end);
+        p.selection_backward = true;
+        let u = tree(&window(vec![p.clone()]), None);
+        let area = u.nodes.iter().find(|(i, _)| *i == text_node(1)).unwrap().1.clone();
+        let sel = area.text_selection().unwrap();
+        assert_eq!((sel.anchor.node, sel.anchor.character_index, sel.focus.node, sel.focus.character_index), (area.children()[1], 1, area.children()[0], 2));
+        p.selection_backward = false;
         // An empty selection is the caret.
         p.selection = (p.cursor, p.cursor);
         let u = tree(&window(vec![p]), None);

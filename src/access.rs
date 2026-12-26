@@ -499,6 +499,8 @@ pub fn output_unchanged(prev: Option<(&Text, usize, i64)>, rows: &Rows, text: &T
 pub struct Signal {
     pub tick: u64,
     pub sel: Option<((i32, usize), (i32, usize))>,
+    /// The selection's anchor is its end (a backward drag).
+    pub sel_back: bool,
     pub offset: usize,
     pub focused: bool,
     pub rect: (i32, i32, i32, i32),
@@ -780,7 +782,7 @@ mod tests {
     #[test]
     fn publish_follows_the_signal() {
         use std::collections::HashMap;
-        let base = Signal { tick: 5, sel: None, offset: 0, focused: true, rect: (0, 0, 100, 50), cell: (8, 16) };
+        let base = Signal { tick: 5, sel: None, sel_back: false, offset: 0, focused: true, rect: (0, 0, 100, 50), cell: (8, 16) };
         let mut last = HashMap::new();
         last.insert(1u64, base.clone());
         last.insert(2u64, base.clone());

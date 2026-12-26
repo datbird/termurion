@@ -265,9 +265,11 @@ impl App {
             let screen = access_screen(p);
             let term = screen.term();
             let sel = term.selection.as_ref().and_then(|s| s.to_range(term)).map(|r| ((r.start.line.0, r.start.column.0), (r.end.line.0, r.end.column.0)));
+            // Where the drag began: past the moving end, the selection was made backward.
+            let sel_back = term.selection.as_ref().is_some_and(|s| s.anchors()[1].0 < s.anchors()[0].0);
             let (cw, ch) = self.pane_cell(*id);
             let rect = (wx + r.x as i32, wy + r.y as i32, wx + (r.x + r.w) as i32, wy + (r.y + r.h) as i32);
-            signals.push((*id, Signal { tick: screen.tick_digest(), sel, offset: term.grid().display_offset(), focused: self.focused && tab_focus == Some(*id), rect, cell: (cw.round() as u32, ch.round() as u32) }));
+            signals.push((*id, Signal { tick: screen.tick_digest(), sel, sel_back, offset: term.grid().display_offset(), focused: self.focused && tab_focus == Some(*id), rect, cell: (cw.round() as u32, ch.round() as u32) }));
         }
         let last: HashMap<PaneId, Signal> = self.access_trackers.iter().filter_map(|(id, s)| s.signal.clone().map(|g| (*id, g))).collect();
         let mut changed = access::changed_panes(&last, &signals);
@@ -387,6 +389,7 @@ impl App {
             id,
             text,
             selection,
+            selection_backward: sig.sel_back && selection.0 < selection.1,
             cursor,
             rect: sig.rect,
             cell: (cw, ch),
