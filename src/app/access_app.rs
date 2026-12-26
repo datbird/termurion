@@ -689,6 +689,26 @@ mod tests {
         assert!(body(&m, "fn teardown_process()", "\n}\n").contains("a11y::disconnect_all"));
     }
 
+    /// Every window that joins the window list gets its screen reader host in the same function,
+    /// the launch window too (HC-L3: the startup window had none, so AT-SPI never saw it).
+    #[test]
+    fn every_listed_window_gets_a_host() {
+        let dir = format!("{}/src/app", env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0;
+        for e in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")) {
+            let text = std::fs::read_to_string(e.path()).unwrap();
+            let code = text.as_str();
+            let call = "self.registry.open(";
+            // A test that names the call in a string is not a call.
+            for (at, _) in code.match_indices(call).filter(|(at, _)| !code[..*at].ends_with('"')) {
+                let start = code[..at].rfind("    fn ").unwrap_or(0);
+                assert!(code[start..at].contains("self.access_install_host()"), "{}: a window is listed with no screen reader host before {}", e.path().display(), &code[start..(start + 80).min(at)]);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 3, "the launch, new and woken windows are all checked ({checked})");
+    }
+
     /// The 13v1 merge (S8 b): a hidden resident window has no screen reader provider (going resident
     /// forgets the window, and with it the host); the wake gives it back, and the next pass publishes.
     #[test]

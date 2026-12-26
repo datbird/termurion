@@ -24,6 +24,8 @@ pub const TEXT_LABEL: &str = "shell";
 pub struct PaneText {
     pub lines: Vec<String>,
     pub cursor: (usize, usize),
+    /// The user's selection as (start, end) in the same terms as `cursor`, None when it is empty.
+    pub selection: Option<((usize, usize), (usize, usize))>,
     pub title: String,
     pub locked: bool,
 }
@@ -45,18 +47,24 @@ pub fn pane_text(p: &PaneSnapshot) -> PaneText {
     let first = p.first_visible_row.min(rows);
     let end = first.saturating_add(p.visible_rows).min(rows);
     let lines: Vec<String> = (first..end).map(|r| row_string(t, r)).collect();
-    let at = p.cursor.min(t.text.len());
-    let row = access::line_of(t, at);
-    let (start, _) = access::line_range(t, row);
-    let col = String::from_utf16_lossy(&t.text[start.min(at)..at]).chars().filter(|c| *c != '\n').count();
-    let cursor = if lines.is_empty() || row < first {
-        (0, 0)
-    } else if row >= end {
-        (lines.len() - 1, lines[lines.len() - 1].chars().count())
-    } else {
-        (row - first, col)
+    // A text offset as (row in `lines`, character in that row).
+    let place = |offset: usize| {
+        let at = offset.min(t.text.len());
+        let row = access::line_of(t, at);
+        let (start, _) = access::line_range(t, row);
+        let col = String::from_utf16_lossy(&t.text[start.min(at)..at]).chars().filter(|c| *c != '\n').count();
+        if lines.is_empty() || row < first {
+            (0, 0)
+        } else if row >= end {
+            (lines.len() - 1, lines[lines.len() - 1].chars().count())
+        } else {
+            (row - first, col)
+        }
     };
-    PaneText { lines, cursor, title: p.title.clone(), locked: p.locked }
+    let cursor = place(p.cursor);
+    let (a, b) = p.selection;
+    let selection = (a < b).then(|| (place(a), place(b))).filter(|(s, e)| s != e);
+    PaneText { lines, cursor, selection, title: p.title.clone(), locked: p.locked }
 }
 
 /// What a locked pane's lock mark says (`SessionTitleView.LockAccessibility`).
@@ -201,7 +209,10 @@ fn pane_nodes(p: &PaneSnapshot, win: (i32, i32), nodes: &mut Vec<(NodeId, Node)>
     let layout = run_layout(&t);
     let rows = t.lines.len().max(1);
     let mut kids = Vec::new();
-    let mut caret = None;
+    // The caret, or the selection's two ends: a run holds a place from its first character to
+    // its end; past a row's text it is on the newline, which is the row's last run's last character.
+    let ends = t.selection.map_or([t.cursor, t.cursor], |(a, b)| [a, b]);
+    let mut at_ends: [Option<TextPosition>; 2] = [None, None];
     let (cw, ch) = (f64::from(p.cell.0), f64::from(p.cell.1));
     let (ox, oy) = (f64::from(p.origin.0 - win.0), f64::from(p.origin.1 - win.1));
     for (i, (r, start, text)) in layout.iter().enumerate() {
@@ -214,18 +225,17 @@ fn pane_nodes(p: &PaneSnapshot, win: (i32, i32), nodes: &mut Vec<(NodeId, Node)>
         let y = oy + *r as f64 * ch;
         let x = ox + *start as f64 * cw;
         run.set_bounds(Rect::new(x, y, x + count as f64 * cw, y + ch));
-        // The caret: a run holds it from its first character to its end; past a row's text it is
-        // on the newline, which is the row's last run's last character.
-        if *r == t.cursor.0 && caret.is_none() && (t.cursor.1 < start + count || last_run) {
-            let at = t.cursor.1.saturating_sub(*start).min(value.chars().count());
-            caret = Some(TextPosition { node: id, character_index: at });
+        for (end, pos) in ends.iter().zip(at_ends.iter_mut()) {
+            if *r == end.0 && pos.is_none() && (end.1 < start + count || last_run) {
+                *pos = Some(TextPosition { node: id, character_index: end.1.saturating_sub(*start).min(value.chars().count()) });
+            }
         }
         nodes.push((id, run));
         kids.push(id);
     }
     area.set_children(kids);
-    if let Some(c) = caret {
-        area.set_text_selection(TextSelection { anchor: c, focus: c });
+    if let [Some(anchor), Some(focus)] = at_ends {
+        area.set_text_selection(TextSelection { anchor, focus });
     }
     nodes.push((text_node(p.id), area));
     parts.push(text_node(p.id));
@@ -565,6 +575,38 @@ mod tests {
         let tab = |i| u.nodes.iter().find(|(id, _)| *id == tab_node(i)).unwrap().1.clone();
         assert_eq!((tab(0).label(), tab(0).is_selected(), tab(1).label(), tab(1).is_selected()), (Some("one"), Some(false), Some("two"), Some(true)));
         assert_eq!(u.focus, ROOT, "no pane has the keyboard");
+    }
+
+    /// A user's selection is the text area's selection, so a reader has selected text to read;
+    /// with none, the caret stands alone (anchor = focus) as before (HC-L3).
+    #[test]
+    fn a_user_selection_is_published() {
+        let mut p = snap(1, &["old", "$ echo hi", "hi", "$ "], 3, (3, 2));
+        // "echo hi\nh": from row 1 column 2 to row 2 column 1, as text offsets (end exclusive).
+        let start = access::offset_of(&p.text, 1, 2);
+        let end = access::offset_of(&p.text, 2, 1);
+        p.selection = (start, end);
+        let u = tree(&window(vec![p.clone()]), None);
+        let node = |id: NodeId| u.nodes.iter().find(|(i, _)| *i == id).map(|(_, n)| n).unwrap();
+        let area = node(text_node(1));
+        let sel = area.text_selection().unwrap();
+        let kids = area.children();
+        assert_eq!((sel.anchor.node, sel.anchor.character_index), (kids[0], 2), "the anchor is where the selection starts");
+        assert_eq!((sel.focus.node, sel.focus.character_index), (kids[1], 1), "the focus is where it ends");
+        // Rows scrolled off the top: the selection starts at the first shown row's start.
+        let from_history = (access::offset_of(&p.text, 0, 1), end);
+        p.selection = from_history;
+        let u = tree(&window(vec![p.clone()]), None);
+        let area = u.nodes.iter().find(|(i, _)| *i == text_node(1)).unwrap().1.clone();
+        let sel = area.text_selection().unwrap();
+        assert_eq!((sel.anchor.node, sel.anchor.character_index), (area.children()[0], 0));
+        // An empty selection is the caret.
+        p.selection = (p.cursor, p.cursor);
+        let u = tree(&window(vec![p]), None);
+        let area = u.nodes.iter().find(|(i, _)| *i == text_node(1)).unwrap().1.clone();
+        let sel = area.text_selection().unwrap();
+        assert_eq!(sel.anchor, sel.focus);
+        assert_eq!((sel.focus.node, sel.focus.character_index), (area.children()[2], 1));
     }
 
     #[test]

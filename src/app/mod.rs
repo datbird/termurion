@@ -9445,6 +9445,9 @@ impl ApplicationHandler<UserEvent> for App {
                     // The icon is the way back: add it now, not on some later event (TWEAKS 8).
                     self.tray_tick(false);
                 } else {
+                    // The launch window's screen reader host, as every later window gets one (a
+                    // resident window gets its host when it wakes, `leave_resident_for`).
+                    self.access_install_host();
                     self.registry.open(k);
                 }
                 // Edge drags snap to the cell grid, and follow AllowLiveResize.
