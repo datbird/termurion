@@ -15,7 +15,8 @@
 # Linux memory rule: every Linux step runs inside the Linux lock (/tmp/termurion-linux.lock, taken here
 # unless the caller already holds it). Builds run in a user scope capped at CHECK_UNIX_BUILD_MEM (default
 # 14G) with no swap; with --test the lib tests are compiled first (--no-run) under that cap, then run under
-# CHECK_UNIX_TEST_MEM (default 8G, no swap) with LP_NUM_THREADS=2 (llvmpipe threads per device).
+# CHECK_UNIX_TEST_MEM (default 8G, no swap) with LP_NUM_THREADS=2 (llvmpipe threads per device). With no
+# user systemd, --test is refused unless CHECK_UNIX_UNCAPPED=1.
 # Arguments after `--` go to the test binary as they are (--test-threads=4, --ignored, --nocapture).
 # Usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]] [--probe NAME] [-- TEST_ARGS]   (flags in any order; FILTER words follow --test)
 set -uo pipefail
@@ -66,12 +67,17 @@ lock_held_above() {
 }
 if [ "$do_linux" = 1 ] && [ -z "${CHECK_UNIX_DRY_RUN:-}" ] && [ "${CHECK_UNIX_IN_LOCK:-}" != 1 ] && ! lock_held_above; then
     # Never under a timeout: a wait here is another checkout's build.
-    CHECK_UNIX_IN_LOCK=1 exec flock "$linux_lock" "$0" "${orig_args[@]}"
+    CHECK_UNIX_IN_LOCK=1 exec flock "$linux_lock" "$repo/scripts/check-unix" "${orig_args[@]}"
 fi
-# The user scope for the memory caps; without a user systemd the steps run uncapped and say so once.
+# The user scope for the memory caps. Without a user systemd a test run is refused (an uncapped run
+# grew to 12 GB) unless CHECK_UNIX_UNCAPPED=1 says to go on uncapped.
 scope_ok=1
 if [ "$do_linux" = 1 ] && ! systemd-run --user --scope -q -p MemoryMax=1G true >/dev/null 2>&1; then
     scope_ok=0
+    if [ "$do_test" = 1 ] && [ "${CHECK_UNIX_UNCAPPED:-}" != 1 ]; then
+        echo "linux: no systemd user scope here, so the tests cannot run under the memory cap; set CHECK_UNIX_UNCAPPED=1 to run them uncapped" >&2
+        exit 2
+    fi
     [ -z "${CHECK_UNIX_DRY_RUN:-}" ] && echo "linux: no systemd user scope here, the memory caps are off"
 fi
 # Runs "$@" capped at $1 of memory with no swap. CHECK_UNIX_DRY_RUN=1 prints the command instead.
@@ -171,7 +177,8 @@ test_report() {
     if [ -n "${CHECK_UNIX_DRY_RUN:-}" ]; then "$@"; return 0; fi
     log=$(mktemp)
     run_watched "$log" "$os" "$@"
-    if [ $? -eq 3 ]; then
+    local rc=$?
+    if [ "$rc" -eq 3 ]; then
         echo "$os: tests stalled, no output for $stall minutes; stopped"
         grep -E 'has been running for over' "$log" | sed 's/^/  /' | tail -20
         tail -5 "$log" >&2
@@ -185,7 +192,8 @@ test_report() {
         p=$((p + $(sed -n 's/.* \([0-9]*\) passed.*/\1/p' <<<"$line")))
         f=$((f + $(sed -n 's/.* \([0-9]*\) failed.*/\1/p' <<<"$line")))
     done < <(grep '^test result:' <<<"$out")
-    if ! grep -q '^test result:' <<<"$out" && [ "$os" = linux ] && grep -qE 'SIGKILL|signal: 9' <<<"$out"; then
+    # The memory cap kills the test binary itself (exit 137, no message from it).
+    if ! grep -q '^test result:' <<<"$out" && [ "$os" = linux ] && { [ "$rc" -eq 137 ] || grep -qE 'SIGKILL|signal: 9' <<<"$out"; }; then
         echo "$os: tests ran out of memory (MemoryMax=$test_mem); the test binary was killed"
         grep -E 'has been running for over|^test .* \.\.\. ' <<<"$out" | tail -10 | sed 's/^/  /'
         exit 2
