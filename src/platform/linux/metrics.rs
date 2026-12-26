@@ -112,17 +112,21 @@ pub fn parse_power_supply(entries: &[Supply]) -> Option<PowerState> {
 /// Whether the machine is on outside power: a mains supply that is online; with no mains
 /// supply listed, a battery that is not discharging; with neither, a desktop, so yes.
 pub fn parse_on_ac(entries: &[Supply]) -> bool {
-    let mut mains = false;
-    for s in entries.iter().filter(|s| s.kind == "Mains") {
-        mains = true;
-        if s.online == Some(true) {
+    let battery = entries.iter().find(|s| s.is_battery());
+    on_ac_from(entries.iter().filter(|s| s.kind == "Mains").map(|s| s.online), battery.is_some_and(|b| b.status == "Discharging"))
+}
+
+/// On AC: a mains supply online; with mains supplies and none online, not; with none, unless
+/// the first battery is discharging.
+pub fn on_ac_from(mains: impl IntoIterator<Item = Option<bool>>, discharging: bool) -> bool {
+    let mut any = false;
+    for online in mains {
+        any = true;
+        if online == Some(true) {
             return true;
         }
     }
-    if mains {
-        return false;
-    }
-    entries.iter().find(|s| s.is_battery()).is_none_or(|b| b.status != "Discharging")
+    !any && !discharging
 }
 
 thread_local! {
@@ -131,10 +135,15 @@ thread_local! {
 
 /// Reads `path` into `buf`; a failure says so once through `logged` and answers false.
 fn read_into(path: Option<&LocalPath>, buf: &mut String, logged: &AtomicBool, what: &'static str) -> bool {
+    read_into_logging(path, buf, logged, what, |what| crate::dlog!("Machine meter source {} could not be read", what))
+}
+
+/// `read_into`, with the one log line (about `what`) going to `log`.
+fn read_into_logging(path: Option<&LocalPath>, buf: &mut String, logged: &AtomicBool, what: &'static str, log: impl FnOnce(&'static str)) -> bool {
     buf.clear();
     let ok = path.is_some_and(|p| localfs::open(p).and_then(|mut f| f.read_to_string(buf)).is_ok());
     if !ok && !logged.swap(true, Ordering::Relaxed) {
-        crate::dlog!("Machine meter source {} could not be read", what);
+        log(what);
     }
     ok
 }
@@ -175,17 +184,36 @@ fn number(dir: &LocalPath, names: &[&str]) -> Option<u64> {
     names.iter().find_map(|n| attr(dir, n, |t| t.parse::<u64>().ok()))
 }
 
-/// A system power supply's folder and type. The list is made once (supplies come and go only
-/// with hardware), so the one-second AC check reads two small files, not the whole folder.
+/// A system power supply's folder and type. The list is read again every `SUPPLIES_FOR` (a
+/// battery or charger plugged in later is seen), so the one-second AC check reads two small
+/// files, not the whole folder.
 struct Found {
     dir: LocalPath,
     kind: String,
 }
 
+const SUPPLIES_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a list made at `made` is read again at `now`.
+fn supplies_stale(made: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(made) >= SUPPLIES_FOR
+}
+
 /// Every system power supply (a peripheral's battery has scope `Device` and is left out).
-fn found() -> &'static [Found] {
-    static F: OnceLock<Vec<Found>> = OnceLock::new();
-    F.get_or_init(|| {
+fn found() -> std::sync::Arc<Vec<Found>> {
+    static F: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<Vec<Found>>)>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut f = F.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, list)) = f.as_ref().filter(|(made, _)| !supplies_stale(*made, now)) {
+        return list.clone();
+    }
+    let list = std::sync::Arc::new(read_supplies());
+    *f = Some((now, list.clone()));
+    list
+}
+
+fn read_supplies() -> Vec<Found> {
+    {
         let Some(root) = localfs::judge("/sys/class/power_supply") else { return Vec::new() };
         let Ok(names) = localfs::list_dir(&root, 32) else { return Vec::new() };
         names
@@ -199,7 +227,7 @@ fn found() -> &'static [Found] {
                 Some(Found { dir, kind })
             })
             .collect()
-    })
+    }
 }
 
 impl Found {
@@ -248,23 +276,17 @@ impl Samplers for SystemSamplers {
     }
 
     fn power(&mut self) -> Option<PowerState> {
-        let b = found().iter().find(|f| f.is_battery())?;
+        let all = found();
+        let b = all.iter().find(|f| f.is_battery())?;
         parse_power_supply(&[b.full()])
     }
 
     fn on_ac(&mut self) -> bool {
-        // Only what the answer needs: each mains supply's online flag and the first battery's status.
-        let mut entries = Vec::with_capacity(found().len());
-        let mut battery = false;
-        for f in found() {
-            if f.kind == "Mains" {
-                entries.push(Supply { kind: f.kind.clone(), online: attr(&f.dir, "online", |t| Some(t == "1")), ..Supply::default() });
-            } else if f.is_battery() && !battery {
-                battery = true;
-                entries.push(Supply { kind: f.kind.clone(), status: f.status(), ..Supply::default() });
-            }
-        }
-        parse_on_ac(&entries)
+        // Only what the answer needs, read in place: each mains supply's online flag and the
+        // first battery's status (no strings made per tick).
+        let all = found();
+        let discharging = all.iter().find(|f| f.is_battery()).is_some_and(|b| attr(&b.dir, "status", |t| Some(t == "Discharging")) == Some(true));
+        on_ac_from(all.iter().filter(|f| f.kind == "Mains").map(|f| attr(&f.dir, "online", |t| Some(t == "1"))), discharging)
     }
 }
 
@@ -323,6 +345,12 @@ mod tests {
         assert!(!parse_on_ac(&[battery("Discharging")]));
         assert!(parse_on_ac(&[battery("Full")]));
         assert!(parse_on_ac(&[]));
+        assert!(on_ac_from([None, Some(true)], true), "a mains online wins");
+        assert!(!on_ac_from([Some(false)], false), "mains, none online");
+        assert!(!on_ac_from([], true) && on_ac_from([], false), "no mains: the battery says");
+        // The supply list is read again, so a charger or battery plugged in later is seen.
+        let t = std::time::Instant::now();
+        assert!(!supplies_stale(t, t) && supplies_stale(t, t + SUPPLIES_FOR));
     }
 
     #[test]
@@ -330,10 +358,13 @@ mod tests {
         let logged = AtomicBool::new(false);
         let mut buf = String::from("stale");
         let gone = localfs::judge("/proc/termurion-no-such-file");
-        assert!(!read_into(gone.as_ref(), &mut buf, &logged, "/proc/none"));
+        let lines = std::cell::RefCell::new(Vec::new());
+        assert!(!read_into_logging(gone.as_ref(), &mut buf, &logged, "/proc/none", |w| lines.borrow_mut().push(w)));
         assert!(buf.is_empty());
-        assert!(logged.load(Ordering::Relaxed));
-        assert!(!read_into(None, &mut buf, &logged, "/proc/none"));
+        assert_eq!(*lines.borrow(), ["/proc/none"], "one line, naming the source");
+        // Said once: the next failure is quiet.
+        assert!(!read_into_logging(None, &mut buf, &logged, "/proc/none", |w| lines.borrow_mut().push(w)));
+        assert_eq!(lines.borrow().len(), 1);
     }
 
     #[test]
