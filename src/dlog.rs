@@ -376,6 +376,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("browser_onboarding.rs", 1),
     ("browser_pages.rs", 3),
     ("browser_settings_page.rs", 1),
+    // The resource list cap: a fixed sentence.
+    ("devtools.rs", 1),
     ("egui_host.rs", 1),
     ("file_serve.rs", 1),
     ("globals.rs", 1),

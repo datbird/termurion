@@ -308,7 +308,7 @@ pub fn set_rules(state: &Rc<RefCell<AdblockState>>, json: Option<&str>) {
         res: *mut gio::ffi::GAsyncResult,
         user_data: glib::ffi::gpointer,
     ) {
-        guard((), || {
+        guard(|| {
             let ctx = unsafe { Box::from_raw(user_data as *mut SaveCtx) };
             let mut err: *mut glib::ffi::GError = ptr::null_mut();
             let raw_filter = unsafe {
@@ -369,8 +369,8 @@ pub fn set_rules(state: &Rc<RefCell<AdblockState>>, json: Option<&str>) {
 }
 
 /// A panic must not unwind out of a C callback.
-fn guard(fallback: (), body: impl FnOnce()) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(fallback)
+fn guard(body: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
 }
 
 #[cfg(test)]

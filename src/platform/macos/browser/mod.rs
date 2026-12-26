@@ -1894,6 +1894,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_that_names_no_navigation_takes_the_current_one_and_its_url() {
+        let rec = |nav, url: &str| NavRecord { nav, url: url.into() };
+        let mut active = HashMap::from([(10, rec(1, "https://a.invalid/")), (20, rec(2, "https://b.invalid/"))]);
+        let taken = delegate::take_failed_nav(&mut active, Some(2), 0, "https://shown.invalid/").expect("current");
+        assert_eq!((taken.nav, taken.url.as_str(), active.len()), (2, "https://b.invalid/", 1));
+        let taken = delegate::take_failed_nav(&mut active, Some(3), 0, "https://shown.invalid/").expect("unrecorded");
+        assert_eq!((taken.nav, taken.url.as_str()), (3, "https://shown.invalid/"));
+        assert!(delegate::take_failed_nav(&mut active, Some(1), 99, "").is_none(), "a named one is that one only");
+        assert!(delegate::take_failed_nav(&mut active, None, 0, "").is_none());
+    }
+
+    #[test]
     fn frame_table_is_bounded() {
         let mut table = world::FrameTable::<u32>::new();
         assert_eq!(

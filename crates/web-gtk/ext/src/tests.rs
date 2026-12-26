@@ -93,23 +93,24 @@ fn ext_callbacks_catch_panics() {
     assert_eq!(linux::guard(7, || 1), 1);
     assert_eq!(linux::guard(7, || panic!("boom")), 7);
 
-    let src = include_str!("lib.rs");
-    let mut seen = 0;
-    let mut at = 0;
-    while let Some(i) = src[at..].find("extern \"C\" fn ") {
-        let start = at + i + "extern \"C\" fn ".len();
-        at = start;
-        // A function pointer type has no name.
-        if src[start..].starts_with('(') {
-            continue;
+    for (src, at_least) in [(include_str!("lib.rs"), 13), (include_str!("../../src/adblock.rs"), 1)] {
+        let mut seen = 0;
+        let mut at = 0;
+        while let Some(i) = src[at..].find("extern \"C\" fn ") {
+            let start = at + i + "extern \"C\" fn ".len();
+            at = start;
+            // A function pointer type has no name.
+            if src[start..].starts_with('(') {
+                continue;
+            }
+            let name = &src[start..start + src[start..].find('(').unwrap()];
+            let open = start + src[start..].find(" {\n").expect("body");
+            let first = src[open + 3..].trim_start();
+            assert!(first.starts_with("guard("), "{name} must run its body under guard(");
+            seen += 1;
         }
-        let name = &src[start..start + src[start..].find('(').unwrap()];
-        let open = start + src[start..].find(" {\n").expect("body");
-        let first = src[open + 3..].trim_start();
-        assert!(first.starts_with("guard("), "{name} must run its body under guard(");
-        seen += 1;
+        assert!(seen >= at_least, "only {seen} callbacks found");
     }
-    assert!(seen >= 13, "only {seen} callbacks found");
 }
 
 #[test]

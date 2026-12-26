@@ -592,21 +592,21 @@ define_class!(
         #[unsafe(method(webView:didFailNavigation:withError:))]
         unsafe fn did_fail_navigation(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            post_nav_failure(&self.ivars().inner, navigation, error);
+            post_nav_failure(&self.ivars().inner, web_view, navigation, error);
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         unsafe fn did_fail_provisional_navigation(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
-            post_nav_failure(&self.ivars().inner, navigation, error);
+            post_nav_failure(&self.ivars().inner, web_view, navigation, error);
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
@@ -788,8 +788,25 @@ fn subframe_download_policy(inner: &std::rc::Rc<RefCell<Inner>>) -> WKNavigation
     }
 }
 
+/// The record of the navigation that failed: the one WebKit names (`key`), or with no name (0) the
+/// current one, with `shown` as its url when none was recorded.
+pub(crate) fn take_failed_nav(
+    active: &mut std::collections::HashMap<usize, NavRecord>,
+    current: Option<u64>,
+    key: usize,
+    shown: &str,
+) -> Option<NavRecord> {
+    if key != 0 {
+        return active.remove(&key);
+    }
+    let nav = current?;
+    let found = active.iter().find(|(_, r)| r.nav == nav).map(|(k, _)| *k);
+    found.and_then(|k| active.remove(&k)).or_else(|| Some(NavRecord { nav, url: shown.to_string() }))
+}
+
 fn post_nav_failure(
     weak: &Weak<RefCell<Inner>>,
+    web_view: &WKWebView,
     navigation: Option<&WKNavigation>,
     error: &NSError,
 ) {
@@ -799,14 +816,14 @@ fn post_nav_failure(
     let code = error.code() as i32;
     let domain = error.domain().to_string();
     let key = navigation.map(|n| n as *const WKNavigation as usize).unwrap_or(0);
+    let shown = unsafe { web_view.URL() }
+        .and_then(|u| u.absoluteString())
+        .map(|s| webhost::cap_url(&s.to_string()).0)
+        .unwrap_or_default();
     let to_post = {
         let mut i = inner_rc.borrow_mut();
-        let rec = if key != 0 {
-            i.active_navs.remove(&key)
-        } else {
-            // WebKit names no navigation: it is the current one, as a finish takes it.
-            i.current_main_nav.map(|nav| NavRecord { nav, url: String::new() })
-        };
+        let current = i.current_main_nav;
+        let rec = take_failed_nav(&mut i.active_navs, current, key, &shown);
         let cert_failed = std::mem::take(&mut i.cert_failed);
         let auth_cancelled = std::mem::take(&mut i.auth_cancelled);
         let download_interrupted = std::mem::take(&mut i.download_interrupted);

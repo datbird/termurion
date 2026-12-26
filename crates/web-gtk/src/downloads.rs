@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use crate::view::truncate_bytes;
 
 const MAX_HELD_DOWNLOADS: usize = 32;
 const MAX_ACTIVE_DOWNLOADS: usize = 32;
+const MAX_FAILED_DOWNLOADS: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 struct ViewDownloadEntry {
@@ -41,6 +42,8 @@ pub struct DownloadRegistry {
     next_token: u64,
     held: HashMap<u64, HeldDownload>,
     active: HashMap<(u64, u64), ActiveDownload>,
+    /// (view, token) of downloads that failed before the app answered.
+    failed: VecDeque<(u64, u64)>,
 }
 
 impl DownloadRegistry {
@@ -51,6 +54,7 @@ impl DownloadRegistry {
             next_token: 1,
             held: HashMap::new(),
             active: HashMap::new(),
+            failed: VecDeque::new(),
         }
     }
 
@@ -58,6 +62,18 @@ impl DownloadRegistry {
         let tok = self.next_token;
         self.next_token = self.next_token.wrapping_add(1).max(1);
         tok
+    }
+
+    fn note_failed(&mut self, view_id: u64, token: u64) {
+        if self.failed.len() >= MAX_FAILED_DOWNLOADS {
+            self.failed.pop_front();
+        }
+        self.failed.push_back((view_id, token));
+    }
+
+    fn take_failed(&mut self, view_id: u64, token: u64) -> bool {
+        let at = self.failed.iter().position(|f| *f == (view_id, token));
+        at.and_then(|i| self.failed.remove(i)).is_some()
     }
 
     fn view_count(&self, view_id: u64) -> usize {
@@ -182,7 +198,14 @@ pub fn ensure_connected(
                     // One that fails before it is answered is no longer held.
                     let reg_fail = reg_dec.clone();
                     dl.connect_failed(move |_, _| {
-                        let gone = reg_fail.borrow_mut().held.remove(&token);
+                        let gone = {
+                            let mut reg = reg_fail.borrow_mut();
+                            let gone = reg.held.remove(&token);
+                            if gone.is_some() {
+                                reg.note_failed(view_id, token);
+                            }
+                            gone
+                        };
                         drop(gone);
                     });
                     Outcome::Hold(token)
@@ -246,6 +269,22 @@ pub fn answer_download(
         }
     };
     let Some(h) = held else {
+        // It failed while the person was choosing: say so, or the app shows it running.
+        if registry.borrow_mut().take_failed(view_id, token) && path.is_some() && id != 0 {
+            crate::send_packet(
+                conn,
+                main_loop,
+                &FromHelper::Event {
+                    view: view_id,
+                    ev: EventWire::DownloadDone {
+                        id,
+                        ok: false,
+                        why: Some("The download was interrupted".to_string()),
+                    },
+                },
+                None,
+            );
+        }
         return;
     };
 
@@ -388,6 +427,7 @@ pub fn close_view(registry: &Rc<RefCell<DownloadRegistry>>, wv_ptr: usize, view_
     let to_cancel: Vec<Download> = {
         let mut reg = registry.borrow_mut();
         reg.views.remove(&wv_ptr);
+        reg.failed.retain(|(v, _)| *v != view_id);
         let held_keys: Vec<u64> = reg
             .held
             .iter()
@@ -414,5 +454,23 @@ pub fn close_view(registry: &Rc<RefCell<DownloadRegistry>>, wv_ptr: usize, view_
     };
     for dl in to_cancel {
         dl.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_that_failed_while_held_is_reported_when_it_is_answered() {
+        let mut reg = DownloadRegistry::new();
+        reg.note_failed(1, 7);
+        assert!(!reg.take_failed(2, 7), "another view's answer");
+        assert!(reg.take_failed(1, 7));
+        assert!(!reg.take_failed(1, 7), "once");
+        for token in 0..1000 {
+            reg.note_failed(1, token);
+        }
+        assert!(reg.failed.len() <= MAX_FAILED_DOWNLOADS);
     }
 }

@@ -65,7 +65,6 @@ enum PendingKey {
     Hello,
     CreateView(u64),
     Call(u64, u64),
-    Clear(u64),
     Extensions(u64),
 }
 
@@ -581,10 +580,7 @@ impl Helper {
         if let Ok(mut st) = self.state.lock() {
             st.views.remove(&view);
             st.pending.retain(|r| match r.key {
-                PendingKey::CreateView(v)
-                | PendingKey::Call(v, _)
-                | PendingKey::Clear(v)
-                | PendingKey::Extensions(v) => v != view,
+                PendingKey::CreateView(v) | PendingKey::Call(v, _) | PendingKey::Extensions(v) => v != view,
                 PendingKey::Hello => true,
             });
             st.pending_blobs.retain(|(v, _), _| *v != view);
@@ -701,8 +697,8 @@ impl Helper {
                     && let Some(entry) = st.views.get_mut(&view)
                     && entry.pending_clears < MAX_PENDING_CALLS
                 {
+                    // No reply deadline: iTerm2 waits for `removeData` however long it takes.
                     entry.pending_clears += 1;
-                    st.pending.push_back(PendingReq { at: Instant::now(), key: PendingKey::Clear(view) });
                     true
                 } else {
                     false
@@ -718,7 +714,6 @@ impl Helper {
                     {
                         entry.pending_clears = entry.pending_clears.saturating_sub(1);
                     }
-                    self.remove_pending(PendingKey::Clear(view));
                     self.post_event_direct(view, direct, Event::DataCleared { view, ok: false });
                 }
                 return;
@@ -1119,6 +1114,14 @@ impl Helper {
             .map_or_else(|_| Vec::new(), |st| st.pending_acks.iter().copied().collect())
     }
 
+    /// A tick's sends: once the socket takes bytes again, what was held back goes out.
+    pub(crate) fn tick_send(&self) {
+        if self.congested.load(Ordering::Relaxed) && self.poll_writable() {
+            self.congested.store(false, Ordering::Relaxed);
+        }
+        self.flush_pending();
+    }
+
     fn flush_pending(&self) {
         loop {
             let ack = if let Ok(mut st) = self.state.lock() {
@@ -1463,10 +1466,7 @@ pub(crate) fn web_tick_helpers() {
         return;
     };
     for h in &live {
-        if h.congested.load(Ordering::Relaxed) && h.poll_writable() {
-            h.congested.store(false, Ordering::Relaxed);
-        }
-        h.flush_pending();
+        h.tick_send();
         if let Ok(mut guard) = h.child.lock() {
             if let Some(child) = guard.as_mut() {
                 if matches!(child.try_wait(), Ok(Some(_))) {
@@ -1741,7 +1741,6 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
                 && entry.pending_clears > 0
             {
                 entry.pending_clears -= 1;
-                remove_pending_locked(&mut st, PendingKey::Clear(view));
                 true
             } else {
                 false

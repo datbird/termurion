@@ -197,6 +197,16 @@ pub fn fits_frame(w: u32, h: u32) -> bool {
     (w as u64) * (h as u64) * 4 <= MAX_BLOB as u64
 }
 
+/// The size itself, or with its height cut to the most that one frame blob holds.
+pub fn frame_size(w: u32, h: u32) -> (u32, u32) {
+    if fits_frame(w, h) {
+        return (w, h);
+    }
+    let cut = (MAX_BLOB as u64 / (w.max(1) as u64 * 4)) as u32;
+    eprintln!("termurion-web-gtk: view {w}x{h} is over the frame cap, using {w}x{cut}");
+    (w, cut)
+}
+
 pub fn validate_setup(ephemeral_env: bool, setup: &ViewSetupWire) -> Result<(), &'static str> {
     if setup.in_private && !ephemeral_env {
         return Err("private view requires an ephemeral env");
@@ -537,12 +547,12 @@ impl View {
                     webview.load_uri(&url);
                 }
             }
-            Op::Resize { w, h } if fits_frame(w, h) => {
+            Op::Resize { w, h } => {
+                let (w, h) = frame_size(w, h);
                 frames.borrow_mut().resize(w, h);
                 webview.set_size_request(w as i32, h as i32);
                 host.resize(w, h);
             }
-            Op::Resize { .. } => {}
             Op::SetVisible { on } => {
                 webview.set_visible(on);
             }
@@ -1878,6 +1888,15 @@ mod tests {
         cleanup_print_dir_in(&base, std::process::id());
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_oversized_view_is_cut_to_the_largest_frame() {
+        assert_eq!(frame_size(1920, 1080), (1920, 1080));
+        let (w, h) = frame_size(6016, 3384);
+        assert_eq!(w, 6016);
+        assert!(fits_frame(w, h) && !fits_frame(w, h + 1));
+        assert_eq!(frame_size(16384, 16384), (16384, (MAX_BLOB / (16384 * 4)) as u32));
     }
 
     #[test]

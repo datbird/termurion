@@ -2318,6 +2318,91 @@ mod tests {
         }
     }
 
+    /// A helper with one view (id 1) that may download, and the peer end of its socket.
+    fn helper_with_one_view() -> (Arc<helper::Helper>, WebView, mpsc::Receiver<Posted>, std::os::fd::OwnedFd) {
+        let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let helper = helper::Helper::for_test(parent_fd, 999_999);
+        let setup = ViewSetup { downloads: true, ..Default::default() };
+        let view = WebView::for_test_with_setup(helper.clone(), 1, tx, KeyGate::default(), setup);
+        (helper, view, rx, peer_fd)
+    }
+
+    fn event(helper: &Arc<helper::Helper>, ev: termurion_web_ipc::EventWire) {
+        let mut hello_ok = true;
+        assert!(helper::process_helper_packet(
+            helper,
+            &mut hello_ok,
+            termurion_web_ipc::FromHelper::Event { view: 1, ev },
+            Vec::new(),
+        ));
+    }
+
+    fn drain(peer: &std::os::fd::OwnedFd) -> Vec<termurion_web_ipc::ToHelper> {
+        let mut buf = [0u8; termurion_web_ipc::MAX_PACKET];
+        let mut out = Vec::new();
+        while let Ok(Some((n, _))) = termurion_web_ipc::recv(peer.as_fd(), &mut buf) {
+            out.push(termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode"));
+        }
+        out
+    }
+
+    fn failed_views(rx: &mpsc::Receiver<Posted>) -> usize {
+        rx.try_iter().filter(|p| matches!(p.event, Some(Event::ProcessFailed { .. }))).count()
+    }
+
+    fn late() -> Instant {
+        Instant::now() + helper::HELPER_REPLY_BUDGET + Duration::from_secs(1)
+    }
+
+    /// iTerm2 waits for `removeData` however long it takes.
+    #[test]
+    fn a_slow_clear_of_browsing_data_does_not_fail_the_views() {
+        let (helper, view, rx, _peer) = helper_with_one_view();
+        view.clear_browsing_data();
+        helper::check_timeouts_at(&[helper.clone()], late());
+        assert_eq!(failed_views(&rx), 0);
+        event(&helper, termurion_web_ipc::EventWire::DataCleared { ok: true });
+        assert!(rx.try_iter().any(|p| p.event == Some(Event::DataCleared { view: 1, ok: true })));
+    }
+
+    #[test]
+    fn an_extension_call_is_watched_until_it_is_answered() {
+        let (helper, view, rx, _peer) = helper_with_one_view();
+        view.list_extensions();
+        event(&helper, termurion_web_ipc::EventWire::Extensions { list: Vec::new() });
+        helper::check_timeouts_at(&[helper.clone()], late());
+        assert_eq!(failed_views(&rx), 0, "an answered call leaves no deadline");
+        view.list_extensions();
+        helper::check_timeouts_at(&[helper.clone()], late());
+        assert_eq!(failed_views(&rx), 1);
+    }
+
+    #[test]
+    fn an_answer_that_meets_a_full_socket_goes_out_on_a_later_tick() {
+        let (helper, view, _rx, peer) = helper_with_one_view();
+        for token in 1..=10_000u64 {
+            view.eval_in_page(None, "1+1", webhost::PageEval::default(), token);
+        }
+        helper.answer_download(1, 5, 0, None);
+        let is_answer = |m: &termurion_web_ipc::ToHelper| matches!(m, termurion_web_ipc::ToHelper::Answer { token: 5, .. });
+        assert!(!drain(&peer).iter().any(is_answer), "the socket was full");
+        helper.tick_send();
+        assert!(drain(&peer).iter().any(is_answer));
+    }
+
+    #[test]
+    fn a_download_nobody_asked_about_starts_nothing() {
+        let (helper, _view, _rx, peer) = helper_with_one_view();
+        helper.answer_download(1, 99, 7, Some((PathBuf::from("/tmp/x"), "/tmp/x".into())));
+        let sent = drain(&peer);
+        assert!(
+            matches!(sent.as_slice(), [termurion_web_ipc::ToHelper::Answer { token: 99, answer: termurion_web_ipc::AnswerWire::Download { path: None, .. }, .. }]),
+            "{sent:?}"
+        );
+        assert!(helper.state.lock().expect("state").views[&1].active_downloads.is_empty());
+    }
+
     #[test]
     fn clear_data_and_extensions_round_trip() {
         let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");

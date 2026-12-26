@@ -549,6 +549,11 @@ fn fetch_in_frame(
     }
 }
 
+/// Counts the main frame's committed documents.
+fn commit_seq_of(inner: &std::rc::Weak<RefCell<Inner>>) -> Option<u64> {
+    inner.upgrade().map(|i| i.borrow().perms.commit_seq)
+}
+
 /// Reads `url` from the loaded WebArchive (main frame) or falls back to a same-origin client-world
 /// `fetch` in `frame`. Enforces `devtools::refusal`, `cap` (`devtools::TOO_LARGE`), and same-origin.
 pub(crate) fn read_frame_resource(
@@ -638,6 +643,8 @@ pub(crate) fn read_frame_resource(
         .unwrap_or_default();
     let url_owned = url.to_string();
     let wv_for_cb = wv.clone();
+    let weak = Rc::downgrade(inner);
+    let commit = commit_seq_of(&weak);
     let block = RcBlock::new(move |data: *mut NSData, err: *mut NSError| {
         if err.is_null() && !data.is_null() {
             match decode_web_archive(unsafe { &*data }, &url_owned, cap) {
@@ -660,9 +667,9 @@ pub(crate) fn read_frame_resource(
                 Ok(None) | Err(_) => {}
             }
         }
-        // The archive took a while: a page that moved on is not read for the old request.
-        let now = unsafe { wv_for_cb.URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string());
-        if now.unwrap_or_default() != main_origin {
+        // The archive took a while: a new document is not read for the old request. A fragment
+        // change or `pushState` commits none.
+        if commit_seq_of(&weak) != commit {
             poster.post(Event::ResourceRead {
                 view: view_id,
                 token,

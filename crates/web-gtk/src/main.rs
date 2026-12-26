@@ -61,7 +61,7 @@ mod linux {
 
     use termurion_web_ipc::msg::MAX_WHY;
     use termurion_web_ipc::{
-        AnswerWire, EventWire, FromHelper, MAX_VIEWS, PROTO, ToHelper, check_hello,
+        AnswerWire, EventWire, FromHelper, MAX_VIEWS, Op, PROTO, ToHelper, check_hello,
     };
 
     use conn::{Conn, RecvOutcome, SendOutcome};
@@ -336,8 +336,7 @@ mod linux {
                         Err("duplicate view id")
                     } else if !st.envs.contains_key(&env) {
                         Err("unknown env")
-                    } else if !view::fits_frame(w, h) {
-                        Err("view too large")
+
                     } else {
                         Ok(())
                     }
@@ -360,6 +359,7 @@ mod linux {
                 let Some(env_ref) = state.borrow().envs.get(&env).cloned() else {
                     return true;
                 };
+                let (w, h) = view::frame_size(w, h);
                 let created = View::create(&env_ref, view, &setup, w, h, conn.clone(), main_loop.clone());
                 match created {
                     Ok(v) => {
@@ -404,6 +404,9 @@ mod linux {
                         view, &host, &wv, &dm, &frames, &policy, &perms, &dl, &ab, &pr, &world,
                         token, op, fd, conn, main_loop,
                     );
+                } else if let Some(ev) = unknown_view_reply(&op) {
+                    // The app is waiting on this one.
+                    crate::send_packet(conn, main_loop, &FromHelper::Event { view, ev }, None);
                 }
                 true
             }
@@ -480,8 +483,27 @@ mod linux {
         }
     }
 
+    /// What a call for a view that does not exist (a refused create) is answered with.
+    fn unknown_view_reply(op: &Op) -> Option<EventWire> {
+        match op {
+            Op::ClearBrowsingData => Some(EventWire::DataCleared { ok: false }),
+            Op::ListExtensions | Op::SetExtensionEnabled { .. } | Op::RemoveExtension { .. } => {
+                Some(EventWire::Extensions { list: Vec::new() })
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn a_call_for_an_unknown_view_is_answered() {
+            use termurion_web_ipc::{EventWire, Op};
+            assert_eq!(super::unknown_view_reply(&Op::ClearBrowsingData), Some(EventWire::DataCleared { ok: false }));
+            assert_eq!(super::unknown_view_reply(&Op::ListExtensions), Some(EventWire::Extensions { list: Vec::new() }));
+            assert_eq!(super::unknown_view_reply(&Op::Focus), None);
+        }
+
         use std::os::fd::AsRawFd;
 
         use termurion_web_ipc::msg::{MAX_TITLE, MAX_URL};

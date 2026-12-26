@@ -37,7 +37,7 @@ const MAX_DEPTH: usize = 32;
 /// The longest `frameId` or `url` a content read carries.
 pub const MAX_ARG: usize = 8192;
 /// The most resources one frame of a resource tree lists.
-pub const MAX_RESOURCES: usize = 1024;
+pub const MAX_RESOURCES: usize = 100_000;
 
 pub fn allowed(method: &str) -> bool {
     ALLOWED.contains(&method)
@@ -189,6 +189,8 @@ pub fn parse_resource_tree(json: &str) -> Result<Vec<crate::webhost::FrameResour
         }
         for r in resources(n) {
             if res.len() >= MAX_RESOURCES {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| crate::dlog!("resource tree: a frame lists more resources than are kept"));
                 break;
             }
             if let Some(ru) = r.get("url").and_then(Value::as_str) {
@@ -409,6 +411,7 @@ mod tests {
 
     #[test]
     fn a_frame_lists_a_bounded_number_of_resources() {
+        assert!(std::hint::black_box(MAX_RESOURCES) >= 100_000, "far above any real page");
         let many: Vec<Value> = (0..MAX_RESOURCES + 5).map(|i| json!({"url": format!("https://x/{i}"), "mimeType": "a/b"})).collect();
         let tree = json!({"frameTree": {"frame": {"id": "M", "url": "https://x/"}, "resources": many}}).to_string();
         assert_eq!(parse_resource_tree(&tree).unwrap()[0].resources.len(), MAX_RESOURCES);
