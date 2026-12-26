@@ -61,9 +61,12 @@ fn build(parent: &dyn Parent, entries: &[MenuEntry], at: &mut usize, errors: &mu
     }
 }
 
+/// iTerm2's hint atop the snippets menu; `shown_label` names this OS's Option key.
+const SNIPPETS_OPTION_HINT: &str = "Press Option to Edit Before Sending";
+
 /// The snippets menu's items: the disabled Option hint, a separator, and the tag tree.
 fn fill_snippets(parent: &dyn Parent, entries: &[MenuEntry], errors: &mut Vec<String>) {
-    append(parent, &muda::MenuItem::new("Press Option to Edit Before Sending", false, None), errors);
+    append(parent, &muda::MenuItem::new(crate::menus::shown_label(SNIPPETS_OPTION_HINT), false, None), errors);
     append(parent, &muda::PredefinedMenuItem::separator(), errors);
     build(parent, entries, &mut 0, errors);
 }

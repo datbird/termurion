@@ -225,9 +225,25 @@ pub fn chord_of_key(key: &str, cmd: bool, alt: bool, shift: bool, ctrl: bool) ->
 }
 
 /// A menu title as Termurion shows it (the menu bar, Open Quickly): iTerm2's with "Finder" as
-/// this OS's file manager (Decision). The schema keeps iTerm2's titles, which menu ids are made of.
+/// this OS's file manager (Decision) and the Option key as this OS's (Alt off macOS, as the other
+/// Option texts are mapped). The schema keeps iTerm2's titles, which menu ids are made of.
 pub fn shown_label(label: &str) -> String {
-    label.replace("Finder", crate::platform::shell_open::FILE_MANAGER)
+    let label = label.replace("Finder", crate::platform::shell_open::FILE_MANAGER);
+    if cfg!(target_os = "macos") {
+        return label;
+    }
+    // The word itself only ("Options" stays).
+    let mut out = String::with_capacity(label.len());
+    let mut rest = label.as_str();
+    while let Some(at) = rest.find("Option") {
+        let after = &rest[at + "Option".len()..];
+        let whole = !rest[..at].ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric);
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { "Alt" } else { "Option" });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The native key equivalent of a chord, for a bar that draws its own shortcuts (macOS). None
@@ -626,6 +642,21 @@ mod tests {
         let manager = if cfg!(target_os = "macos") { "Finder" } else { "Explorer" };
         assert_eq!(shown_label("Reveal Scripts in Finder"), format!("Reveal Scripts in {manager}"));
         assert_eq!(shown_label("New Tab"), "New Tab");
+    }
+
+    /// HC-W5: the Option key is Alt off macOS, as the other Option texts are mapped (`ui_labels::mac_words`).
+    #[test]
+    fn the_option_key_is_this_os_one() {
+        let key = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
+        assert_eq!(shown_label("Press Option for New Window"), format!("Press {key} for New Window"));
+        assert_eq!(shown_label("Paste Options"), "Paste Options", "only the key's own word");
+        // The snippets menu's own hint, built outside the schema, goes through the same mapping.
+        let snippets = include_str!("app/snippets_ui.rs");
+        assert!(snippets.contains("shown_label(SNIPPETS_OPTION_HINT)") && snippets.contains("\"Press Option to Edit Before Sending\""));
+        for item in shown_items().filter(|i| !i.separator) {
+            let l = shown_label(item.label());
+            assert!(cfg!(target_os = "macos") || !l.split(|c: char| !c.is_alphanumeric()).any(|w| w == "Option"), "{l}");
+        }
     }
 
     #[test]
