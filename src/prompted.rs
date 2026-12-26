@@ -848,7 +848,8 @@ mod tests {
         let api = crate::platform::pty::test_api();
         let shell = if crate::platform::IS_WINDOWS { "cmd.exe" } else { "/bin/sh" };
         let live = crate::pane::Pane::start(4, &api, shell, None, &[], 80, 24, std::sync::Arc::new(|| {})).expect("a live shell");
-        let log_path = std::env::temp_dir().join("session.log");
+        let td = crate::test_tmp::TempDir::new("report-variable-log");
+        let log_path = td.file("session.log");
         live.state().log = Some(crate::session_log::Logger::new(crate::session_log::Style::PlainText, Box::new(FileSink(log_path.clone())), None, None, None));
         let live_vars = crate::app::prompted_ui::pane_own_variables(&live, crate::app::prompted_ui::PaneVarInputs { pane: 4, ..Default::default() });
         let pid = live.shell_pid().expect("the shell's pid").to_string();

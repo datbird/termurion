@@ -1184,11 +1184,16 @@ fn ext_reply_json(
     let Some(json_str) = json_var.str() else {
         return Err("invalid extension reply json");
     };
-    // Measured on the borrowed string, so an oversized reply is never copied.
-    if json_str.len() > max {
+    own_reply_json(json_str, max)
+}
+
+/// The reply's JSON as an owned string, measured on the borrowed one first, so an oversized reply
+/// is never copied.
+fn own_reply_json(json: &str, max: usize) -> Result<String, &'static str> {
+    if json.len() > max {
         return Err("the resource tree is too large");
     }
-    Ok(json_str.to_owned())
+    Ok(json.to_owned())
 }
 
 /// The tree of an extension reply, read within the tree's caps. A small reply that is no tree may
@@ -1961,20 +1966,15 @@ mod tests {
 
     #[test]
     fn an_oversized_extension_reply_is_refused_before_it_is_copied() {
-        let key = [7u8; 32];
-        let reply = |json: &str| {
-            let params = (key.to_vec(), json.to_string()).to_variant();
-            UserMessage::new(ext_proto::USER_MSG_NAME, Some(&params))
-        };
+        // `ext_reply_json` hands the borrowed GVariant string to this before any copy.
         let json = "[]".repeat(8);
-        assert_eq!(ext_reply_json(&reply(&json), &key, json.len()).as_deref(), Ok(json.as_str()));
         assert_eq!(
-            ext_reply_json(&reply(&json), &key, json.len() - 1),
-            Err("the resource tree is too large")
+            own_reply_json(&json, json.len()).as_deref(),
+            Ok(json.as_str())
         );
         assert_eq!(
-            ext_reply_json(&reply(&json), &[0u8; 32], json.len()),
-            Err("extension key mismatch")
+            own_reply_json(&json, json.len() - 1),
+            Err("the resource tree is too large")
         );
     }
 

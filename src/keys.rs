@@ -394,9 +394,11 @@ mod tests {
 
     #[test]
     fn option_normal_acts_as_esc_plus_on_windows() {
-        // Windows has no Option character layer (AltGr does that job), so Normal sends Esc+.
+        // Windows and Linux have no Option character layer (AltGr does that job), so Normal sends
+        // Esc+. On macOS Normal sends the text the Option layer typed.
         let o = KeyOptions { left_option: 0, ..OPTS };
-        assert_eq!(with(t("b"), Some("b"), ALT, AltSide::Left, false, false, &o), Some(b"\x1bb".to_vec()));
+        let want: &[u8] = if crate::platform::keys::OPTION_HAS_A_LAYER { b"b" } else { b"\x1bb" };
+        assert_eq!(with(t("b"), Some("b"), ALT, AltSide::Left, false, false, &o), Some(want.to_vec()));
         assert_eq!(with(Key::Backspace, None, ALT, AltSide::Left, false, false, &o), Some(vec![0x1b, 0x7f]));
     }
 
