@@ -1256,6 +1256,37 @@ impl<T> Term<T> {
     }
 
     pub fn swap_alt(&mut self) {
+        self.swap_alt_resetting(true);
+    }
+
+    /// Termurion patch: DEC 47 and 1047 as iTerm2 handles them (`VT100Terminal.m`): the alternate
+    /// screen keeps what it showed last time, and the cursor keeps its place across the switch.
+    /// 1047 (`clear_on_leave`) clears the alternate screen as it leaves.
+    fn swap_alt_keeping_cursor(&mut self, enter: bool, clear_on_leave: bool) {
+        if enter == self.mode.contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        if !enter && clear_on_leave {
+            // `terminalClearScreen` (`eraseScreenAndRemoveSelection`): nothing goes to history.
+            let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+            self.grid.reset_region(..);
+            self.alt_epoch += 1;
+            self.kitty_ops.push(KittyScreenOp::EraseDisplayAll {
+                alt_screen: true,
+                abs_base_before,
+                abs_base_after: abs_base_before,
+            });
+        }
+        let point = self.grid.cursor.point;
+        self.swap_alt_resetting(false);
+        self.grid.cursor.point = Point::new(
+            point.line.min(Line(self.screen_lines() as i32 - 1)),
+            point.column.min(Column(self.columns().saturating_sub(1))),
+        );
+        self.grid.cursor.input_needs_wrap = false;
+    }
+
+    fn swap_alt_resetting(&mut self, reset_alt: bool) {
         if !self.mode.contains(TermMode::ALT_SCREEN) {
             let alt_abs_base = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
             self.kitty_ops.push(KittyScreenOp::EnteredAlt { alt_abs_base });
@@ -1266,8 +1297,10 @@ impl<T> Term<T> {
             // Drop information about the primary screens saved cursor.
             self.grid.saved_cursor = self.grid.cursor.clone();
 
-            // Reset alternate screen contents.
-            self.inactive_grid.reset_region(..);
+            // Reset alternate screen contents (Termurion patch: not for DEC 47 and 1047).
+            if reset_alt {
+                self.inactive_grid.reset_region(..);
+            }
             // Termurion patch: and its history, from the last time.
             self.inactive_grid.clear_history();
         } else {
@@ -1365,10 +1398,18 @@ impl<T> Term<T> {
             let abs_base = self.grid.dropped() as i64 + self.grid.history_size() as i64;
             let screen_lines = self.grid.screen_lines() as i32;
             let has_row_region = region.start.0 > 0 || region.end.0 < screen_lines;
+            let (region_top, region_bottom) =
+                (abs_base + region.start.0 as i64, abs_base + region.end.0 as i64 - 1);
+            // Termurion patch: a later ED 2 in this batch reads the bottom before the app applies
+            // the op, so it moves down with the region (never past its bottom).
+            if !alt_screen && (region_top..=region_bottom).contains(&self.kitty_primary_bottom_abs) {
+                self.kitty_primary_bottom_abs =
+                    (self.kitty_primary_bottom_abs + lines as i64).min(region_bottom);
+            }
             self.kitty_ops.push(KittyScreenOp::ScrollRegion {
                 alt_screen,
-                region_top: abs_base + region.start.0 as i64,
-                region_bottom: abs_base + region.end.0 as i64 - 1,
+                region_top,
+                region_bottom,
                 by: lines as i64,
                 clips: has_row_region,
             });
@@ -1663,6 +1704,8 @@ impl<T> Term<T> {
             },
             // Termurion patch: DEC mode 2048 answers set or reset.
             PrivateMode::Unknown(2048) => self.resize_reports.into(),
+            // Termurion patch: DEC 47 and 1047 answer whether the alternate screen shows.
+            PrivateMode::Unknown(47 | 1047) => self.mode.contains(TermMode::ALT_SCREEN).into(),
             // Termurion patch: DECSET 1036 answers set or reset.
             PrivateMode::Unknown(1036) => self.mode.contains(TermMode::META_SENDS_ESCAPE).into(),
             PrivateMode::Unknown(69) => self.lr_mode.into(),
@@ -2066,18 +2109,37 @@ impl<T> Term<T> {
 
                 self.selection = None;
             },
-            ansi::ClearMode::Saved if !dec && self.history_size() > 0 => {
+            // Termurion patch: on the alternate screen the main screen's history is cleared too,
+            // as iTerm2 keeps one scrollback for both (`terminalClearScrollbackBuffer`).
+            ansi::ClearMode::Saved
+                if !dec
+                    && (self.history_size() > 0
+                        || (self.mode.contains(TermMode::ALT_SCREEN)
+                            && self.inactive_grid.history_size() > 0)) =>
+            {
                 self.erases += 1;
                 let alt_screen = self.mode.contains(TermMode::ALT_SCREEN);
                 let history_before = self.grid.history_size() as i64;
-                let abs_base_before = self.grid.dropped() as i64 + history_before;
-                self.grid.clear_history();
+                if history_before > 0 {
+                    let abs_base_before = self.grid.dropped() as i64 + history_before;
+                    self.grid.clear_history();
+                    self.kitty_ops.push(KittyScreenOp::ClearSaved {
+                        alt_screen,
+                        abs_base_before,
+                        history_before,
+                    });
+                }
+                let main_before = self.inactive_grid.history_size() as i64;
+                if alt_screen && main_before > 0 {
+                    let abs_base_before = self.inactive_grid.dropped() as i64 + main_before;
+                    self.inactive_grid.clear_history();
+                    self.kitty_ops.push(KittyScreenOp::ClearSaved {
+                        alt_screen: false,
+                        abs_base_before,
+                        history_before: main_before,
+                    });
+                }
                 self.history_clears += 1;
-                self.kitty_ops.push(KittyScreenOp::ClearSaved {
-                    alt_screen,
-                    abs_base_before,
-                    history_before,
-                });
 
                 self.vi_mode_cursor.point.line =
                     self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
@@ -3755,6 +3817,11 @@ impl<T: EventListener> Handler for Term<T> {
                 self.resize_reports = true;
                 return;
             },
+            PrivateMode::Unknown(47 | 1047) => {
+                // Termurion patch: the alternate screen as iTerm2 shows it for DEC 47 and 1047.
+                self.swap_alt_keeping_cursor(true, false);
+                return;
+            },
             PrivateMode::Unknown(1036) => {
                 // Termurion patch: DECSET 1036, metaSendsEscape.
                 self.mode.insert(TermMode::META_SENDS_ESCAPE);
@@ -3848,6 +3915,11 @@ impl<T: EventListener> Handler for Term<T> {
             PrivateMode::Unknown(2048) => {
                 // Termurion patch: DEC mode 2048, in-band resize reports.
                 self.resize_reports = false;
+                return;
+            },
+            PrivateMode::Unknown(mode @ (47 | 1047)) => {
+                // Termurion patch: back to the main screen; 1047 clears the alternate one first.
+                self.swap_alt_keeping_cursor(false, mode == 1047);
                 return;
             },
             PrivateMode::Unknown(1036) => {

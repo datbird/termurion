@@ -6886,6 +6886,29 @@ mod tests {
         assert!(send(&mut s, "a=p,i=3,C=1", b"").contains("ENOENT"));
     }
 
+    /// A scroll down earlier in the same batch moves the image's rows, and ED 2 still pushes
+    /// through the image's bottom row, no further. A scrollback clear is held apart from the rest
+    /// of its batch (`PreventEscapeSequenceFromClearingHistory`), so the bottom is read again.
+    #[test]
+    fn ed2_after_a_scroll_down_or_a_clear_in_the_same_batch_keeps_to_the_image() {
+        let px_two = [15u8, 25, 35, 255].repeat(10 * 40);
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.feed(b"\x1b[2;1H");
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,i=1,C=1,q=2", &px_two), "");
+        s.feed(b"\x1b[1;1H\x1b[2T\x1b[2J");
+        assert_eq!(s.term().grid().history_size(), 5, "the image moved to rows 3 and 4");
+        let mut s = Screen::new(20, 6);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        s.set_cell_px(10, 20);
+        // Three rows of history over a blank screen (ED 0 erases without pushing).
+        s.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\x1b[H\x1b[J\x1b[2;1H");
+        assert_eq!(s.term().grid().history_size(), 3);
+        assert_eq!(send(&mut s, "a=T,f=32,s=10,v=40,i=1,C=1,q=2", &px_two), "");
+        s.feed(b"\x1b[3J\x1b[1;1H\x1b[2J");
+        assert_eq!(s.term().grid().history_size(), 3, "ED 2 pushes rows 0 to 2 only");
+    }
+
     #[test]
     fn ed3_clips_scrollback_images() {
         let mut s = Screen::new(20, 6);

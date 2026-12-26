@@ -5293,6 +5293,52 @@ mod tests {
         assert!(t.contains("line5"));
     }
 
+    /// iTerm2 keeps one scrollback for both screens, so CSI 3 J on the alternate screen clears the
+    /// main screen's history too (`terminalClearScrollbackBuffer`).
+    #[test]
+    fn clear_scrollback_on_the_alternate_screen_clears_the_shared_history() {
+        let mut s = Screen::with_scrollback(10, 3, 100);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        s.feed(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        assert_eq!(s.term().primary_grid().history_size(), 2);
+        s.feed(b"\x1b[?1049h\x1b[3J");
+        assert_eq!(s.term().primary_grid().history_size(), 0, "the main screen's history is gone");
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(s.all_text().trim_end(), "three\nfour\nfive", "the main screen stays");
+    }
+
+    /// DEC 47 and 1047 as iTerm2 handles them (`VT100Terminal.m` `case 47`, `case 1047`): the
+    /// alternate screen keeps what it showed last time and the cursor keeps its place across the
+    /// switch, and 1047 clears the alternate screen as it leaves. DECRQM answers both.
+    #[test]
+    fn dec_47_and_1047_switch_screens_as_iterm2_does() {
+        use alacritty_terminal::index::{Column, Line};
+        let alt = |s: &Screen| s.term().mode().contains(TermMode::ALT_SCREEN);
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        let mut s = Screen::new(20, 4);
+        s.feed(b"main\x1b[2;5H");
+        assert_eq!(s.feed(b"\x1b[?47$p"), b"\x1b[?47;2$y");
+        s.feed(b"\x1b[?47h");
+        assert!(alt(&s), "47 shows the alternate screen");
+        assert_eq!(at(&s), (1, 4), "the cursor keeps its place");
+        assert_eq!(s.feed(b"\x1b[?47$p"), b"\x1b[?47;1$y");
+        assert_eq!(s.feed(b"\x1b[?1047$p"), b"\x1b[?1047;1$y");
+        s.feed(b"alt\x1b[3;2H\x1b[?47l");
+        assert!(!alt(&s));
+        assert_eq!(at(&s), (2, 1), "the main screen's cursor takes the alternate screen's place");
+        assert_eq!(s.all_text().trim_end(), "main", "the main screen is as it was");
+        s.feed(b"\x1b[?47h");
+        assert_eq!(s.all_text().trim_end(), "\n    alt", "47 shows what the alternate screen showed last time");
+        s.feed(b"\x1b[?1047l");
+        assert!(!alt(&s));
+        s.feed(b"\x1b[1;1H\x1b[?1047h");
+        assert!(alt(&s));
+        assert_eq!(s.all_text().trim_end(), "", "1047 cleared the alternate screen as it left");
+        assert_eq!(s.term().grid()[Line(0)][Column(0)].c, ' ');
+        s.feed(b"\x1b[?1047l");
+        assert_eq!(s.feed(b"\x1b[?1047$p"), b"\x1b[?1047;2$y");
+    }
+
     #[test]
     fn clear_scrollback_keeps_the_screen() {
         let mut s = Screen::new(20, 3);
