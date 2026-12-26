@@ -5221,9 +5221,14 @@ mod probe {
             assert!(!body.contains(forbidden), "semantic_ops_round_trip must not use {forbidden}");
             assert!(!harness.contains(forbidden), "SemanticProbe must not use {forbidden}");
         }
-        for op in ["open_world(", "install_world_script(", "set_world_open(", "eval_in_world(", "eval_in_page(", "insert_text(", "dispatch_key(", "dispatch_mouse(", "resource_tree(", "read_frame_resource(", "reset_navigation_history("] {
+        for op in ["open_world(", "install_world_script(", "set_world_open(", "eval_in_world(", "insert_text(", "dispatch_key(", "dispatch_mouse(", "resource_tree(", "read_frame_resource(", "reset_navigation_history("] {
             assert!(body.contains(op), "semantic_ops_round_trip must exercise {op}");
         }
+        // Page checks go through the harness's eval_page, which is the one eval_in_page caller.
+        let helper = &harness[harness.find("\n        fn eval_page(").expect("SemanticProbe::eval_page exists")..];
+        let helper = &helper[..helper.find("\n        }\n").expect("end of eval_page")];
+        assert!(helper.contains("eval_in_page("), "eval_page must call eval_in_page");
+        assert!(body.contains("eval_page("), "semantic_ops_round_trip must exercise eval_in_page through eval_page");
         let ps = include_str!("../scripts/probe-desktop.ps1");
         assert!(ps.contains("webhost_win::probe::semantic_ops_round_trip"));
     }
