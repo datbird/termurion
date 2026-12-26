@@ -516,10 +516,12 @@ pub fn login_wrapped(p: &Profile) -> bool {
     p.string("Custom Command") == "Yes" && p.bool("Run Command In Login Shell") && !p.string("Command").trim().is_empty()
 }
 
-/// `command` (`command_line`'s, answers already in) wrapped when `login_wrapped` says so. The wrap
+/// `command` (`command_line`'s, answers already in) wrapped when `login_wrapped` says so, and an
+/// SSH profile's `it2ssh` always (`AB:933-961`: dotfiles run first, so ssh sees the person's
+/// environment, an `SSH_AUTH_SOCK` for one). `it2ssh` is what `command_line` was given. The wrap
 /// comes last, as iTerm2's does, so nothing substituted lands inside the quoting.
-pub fn in_login_shell(p: &Profile, command: String, default_shell: &str) -> String {
-    if login_wrapped(p) { crate::platform::pty::in_login_shell(default_shell, &command) } else { command }
+pub fn in_login_shell(p: &Profile, command: String, default_shell: &str, it2ssh: Option<&std::path::Path>) -> String {
+    if login_wrapped(p) || ssh_integrated(p, it2ssh) { crate::platform::pty::in_login_shell(default_shell, &command) } else { command }
 }
 
 /// The directory a session starts in, and a warning when the profile's directory is
@@ -605,21 +607,41 @@ mod tests {
         p.set("Custom Command", toml::Value::String("Yes".into()));
         p.set("Command", toml::Value::String("echo 'a b'".into()));
         let shell = "/bin/zsh -l";
-        assert_eq!(in_login_shell(&p, "echo 'a b'".into(), shell), "echo 'a b'", "off by default");
+        assert_eq!(in_login_shell(&p, "echo 'a b'".into(), shell, None), "echo 'a b'", "off by default");
         p.set("Run Command In Login Shell", toml::Value::Boolean(true));
         assert!(login_wrapped(&p));
-        let got = in_login_shell(&p, "echo 'a b'".into(), shell);
+        let got = in_login_shell(&p, "echo 'a b'".into(), shell, None);
         if crate::platform::IS_WINDOWS {
             assert_eq!(got, "echo 'a b'");
         } else {
             assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/zsh", "-l", "-i", "-c", "echo 'a b'"]);
             // tcsh takes -l only on its own.
-            let got = in_login_shell(&p, "ls".into(), "/bin/tcsh -l");
+            let got = in_login_shell(&p, "ls".into(), "/bin/tcsh -l", None);
             assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/tcsh", "-i", "-c", "ls", "--termurion-login-argv0"]);
         }
         p.set("Custom Command", toml::Value::String("Custom Shell".into()));
         assert!(!login_wrapped(&p), "only a custom command");
-        assert_eq!(in_login_shell(&p, "x".into(), shell), "x");
+        assert_eq!(in_login_shell(&p, "x".into(), shell, None), "x");
+    }
+
+    #[test]
+    fn an_ssh_profiles_it2ssh_runs_in_the_login_shell() {
+        let mut p = Profile::default();
+        p.set("Custom Command", toml::Value::String("SSH".into()));
+        p.set("Command", toml::Value::String("user@host".into()));
+        let exe = std::path::Path::new("/opt/t/it2ssh");
+        let shell = "/bin/zsh -l";
+        let line = command_line(&p, shell, Some(exe));
+        assert!(line.starts_with("\"/opt/t/it2ssh\" ") && line.ends_with(" user@host"), "{line}");
+        let got = in_login_shell(&p, line.clone(), shell, Some(exe));
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(got, line);
+        } else {
+            assert_eq!(crate::posix_words::split(&got).unwrap(), ["/bin/zsh", "-l", "-i", "-c", line.as_str()]);
+        }
+        // Plain ssh (no it2ssh to run) is not wrapped, as iTerm2's `ssh <command>`.
+        let plain = command_line(&p, shell, None);
+        assert_eq!(in_login_shell(&p, plain.clone(), shell, None), plain);
     }
 
     #[test]

@@ -5653,7 +5653,7 @@ impl App {
             None => self.banners.clear("ssh"),
         }
         let transport = if profile::ssh_integrated(p, it2ssh) { crate::ssh_transport::CHOSEN } else { crate::ssh_transport::Transport::Conpty };
-        (profile::in_login_shell(p, profile::command_line(p, &self.shell, it2ssh), &self.shell), transport)
+        (profile::in_login_shell(p, profile::command_line(p, &self.shell, it2ssh), &self.shell, it2ssh), transport)
     }
 
     /// A started pane takes its profile's look, triggers, and input settings.
