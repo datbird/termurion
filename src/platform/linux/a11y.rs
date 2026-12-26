@@ -123,7 +123,9 @@ impl Host {
     }
 
     /// The focus is part of every published tree.
-    pub fn raise_focus(&self, _pane: u64) {}
+    pub fn raise_focus(&self, _pane: u64) -> bool {
+        true
+    }
 
     /// A screen reader reads some window.
     pub fn listening() -> bool {

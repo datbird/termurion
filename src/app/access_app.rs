@@ -164,6 +164,12 @@ pub(super) fn focus_event<T: PartialEq + Copy>(asked: bool, target: Option<T>, s
     (asked && target != sent).then_some(target)
 }
 
+/// What counts as told after a focus event for `target`: it, once the host had the pane in a
+/// published tree; else still what was told before, so the event goes again after the build.
+pub(super) fn focus_told<T>(target: Option<T>, delivered: bool, sent: Option<T>) -> Option<T> {
+    if delivered { target } else { sent }
+}
+
 /// Whether UI Automation is told the focused element is the terminal pane (B7): not while a child
 /// web view holds the keyboard, and not for a browser pane (WebView2's own tree answers there). The
 /// browser pane flag is always false until browser panes exist (13x Task 5).
@@ -278,10 +284,11 @@ impl App {
         let web_held = self.web_focus_held.is_some() && self.web_focus_held == self.current_window();
         let target = access_target(self.focused, web_held, self.tabs.get(self.active).is_some_and(|t| self.is_browser_pane(t.focused())), ()).and_then(|()| self.tabs.get(self.active).map(|t| (key, t.focused())));
         let Some(target) = focus_event(self.access_asked_window(key), target, self.access_focus_sent) else { return };
-        self.access_focus_sent = target;
-        if let (Some((_, pane)), Some(h)) = (target, self.uia_hosts.get(&key)) {
-            h.raise_focus(pane);
-        }
+        let delivered = match (target, self.uia_hosts.get(&key)) {
+            (Some((_, pane)), Some(h)) => h.raise_focus(pane),
+            _ => true,
+        };
+        self.access_focus_sent = focus_told(target, delivered, self.access_focus_sent);
     }
 
     /// The current window as the provider sees it, from what was built at the last publish.
@@ -765,6 +772,18 @@ mod tests {
         sent = first.unwrap();
         assert_eq!(focus_event(true, pane, sent), None, "once");
         assert_eq!(focus_event(true, Some((7, 4)), sent), Some(Some((7, 4))), "a new focus");
+    }
+
+    /// R-B2a-2: a focus event the host could not deliver (the window's first tree held back by the
+    /// frame gap) is not counted as told, so it goes once the tree is published.
+    #[test]
+    fn an_undelivered_focus_event_goes_again() {
+        let pane = Some((7u64, 3u64));
+        let sent = focus_told(pane, false, None);
+        assert_eq!(sent, None, "held back: not told");
+        assert_eq!(focus_event(true, pane, sent), Some(pane), "asked again on the next tick");
+        let sent = focus_told(pane, true, sent);
+        assert_eq!(focus_event(true, pane, sent), None, "told once it was delivered");
     }
 
     /// Every window that joins the window list gets its screen reader host in the same function,

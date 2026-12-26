@@ -321,7 +321,9 @@ impl Host {
     }
 
     /// The focus is part of every published tree.
-    pub fn raise_focus(&self, _pane: u64) {}
+    pub fn raise_focus(&self, _pane: u64) -> bool {
+        true
+    }
 
     /// VoiceOver (or another assistive app) has asked a window for its elements.
     pub fn listening() -> bool {

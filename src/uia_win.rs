@@ -987,15 +987,21 @@ impl Host {
     }
 
     /// Queues a keyboard focus change onto the MTA worker thread (non-blocking).
-    pub fn raise_focus(&self, pane: u64) {
+    /// False while the pane is not in a published tree yet, so the caller tries again after the
+    /// build (a secure pane is published and gets no event).
+    pub fn raise_focus(&self, pane: u64) -> bool {
         if !Self::listening() {
-            return;
+            return true;
+        }
+        if self.shared.pane(pane).is_err() {
+            return false;
         }
         if let Some(p) = self.deliverable(pane)
             && let Some(tx) = raiser()
         {
             let _ = tx.try_send(RaiseJob::Focus { closed: self.shared.closed.clone(), provider: SendProvider(p) });
         }
+        true
     }
 
     /// Whether the window's destruction closed this host and removed its subclass (the tests read it).
