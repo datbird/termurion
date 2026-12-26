@@ -2181,6 +2181,18 @@ mod tests {
     }
 
     #[test]
+    fn change_style_sets_and_clears_overline() {
+        let s = one("hot", "iTermSGRTrigger", "53", b"hot\r\n");
+        assert!(cell(&s, 0, 0).flags.contains(Flags::OVERLINE));
+        // 0 resets it with the other attributes, 55 removes it alone.
+        let s = one("hot", "iTermSGRTrigger", "53;1;0", b"hot\r\n");
+        assert!(!cell(&s, 0, 0).flags.contains(Flags::OVERLINE));
+        let s = one("hot", "iTermSGRTrigger", "53;1;55", b"hot\r\n");
+        assert!(!cell(&s, 0, 0).flags.contains(Flags::OVERLINE));
+        assert!(cell(&s, 0, 0).flags.contains(Flags::BOLD));
+    }
+
+    #[test]
     fn change_style_sets_and_clears_blink() {
         let s = one("hot", "iTermSGRTrigger", "5", b"hot\r\n");
         assert!(cell(&s, 0, 0).flags.contains(Flags::BLINK));

@@ -1028,6 +1028,8 @@ mod tests {
         cell.fg = Color::Spec(alacritty_terminal::vte::ansi::Rgb { r: 1, g: 2, b: 3 });
         cell.bg = Color::Indexed(240);
         assert_eq!(char_description(&cell).unwrap(), "fg=24bit(1,2,3) bg=gray8/22; Bold Italic Dir-Unk");
+        cell.flags.insert(Flags::OVERLINE);
+        assert_eq!(char_description(&cell).unwrap(), "fg=24bit(1,2,3) bg=gray8/22; Bold Italic Dir-Unk; overline");
     }
 
     #[test]

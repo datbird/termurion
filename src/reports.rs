@@ -178,8 +178,10 @@ fn xtreportsgr(screen: &Screen, params: &[u16]) -> String {
     if bottom1 < top1 || right1 < left1 {
         return "\x1b[m".to_string();
     }
+    // An omitted edge is the screen's, also in origin mode, where the corners then move by the
+    // margins and are clamped to them (iTerm2 rectangleInToken).
     let Some((r_top, r_left, r_bottom, r_right)) =
-        term.resolve_rect_bounds(Rect1 { top, left, bottom, right })
+        term.resolve_rect_bounds(Rect1 { top: top1, left: left1, bottom: bottom1, right: right1 })
     else {
         return "\x1b[0m".to_string();
     };
@@ -454,6 +456,18 @@ mod tests {
 
         assert_eq!(ask(&mut s, b"\x1b[100;1;100;1#|"), "\x1b[0m");
         assert_eq!(ask(&mut s, b"\x1b[3;1;1;1#|"), "\x1b[m");
+    }
+
+    /// iTerm2 rectangleInToken: an omitted bottom or right is the screen's edge even in origin
+    /// mode; the corners then move by the margins and are clamped to them.
+    #[test]
+    fn xtreportsgr_omitted_edges_are_the_screens_in_origin_mode() {
+        let mut s = Screen::new(10, 12);
+        s.feed(b"\x1b[10;1H\x1b[44m\x1b[K\x1b[0m\x1b[5;10r\x1b[?6h");
+        // Row 8 of a 6-row region is past it: clamped to the region's last row, which is blue.
+        assert_eq!(ask(&mut s, b"\x1b[8;1#|"), "\x1b[0;44m");
+        assert_eq!(ask(&mut s, b"\x1b[6;1#|"), "\x1b[0;44m");
+        assert_eq!(ask(&mut s, b"\x1b[1;1#|"), "\x1b[0m");
     }
 
     #[test]

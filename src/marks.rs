@@ -561,6 +561,22 @@ impl Screen {
         let clearing_inside = wrap_start < requested_line && cursor.line.0 >= requested_line;
         let line = if clearing_inside { wrap_start } else { requested_line };
 
+        // The cursor above the cleared rows: its line is not among them, so it and the rows above
+        // stay where they are (iTerm2 puts the line back only when the cursor was removed).
+        if cursor.line.0 < line {
+            self.clear_selection();
+            self.edit_grid().cut_from(Line(line));
+            let cut_abs = old_off + i64::from(line);
+            self.marks.right.retain(|r| r.start.0 < cut_abs);
+            if self.marks.right_open.is_some_and(|ro| ro.0 >= cut_abs) {
+                self.marks.right_open = None;
+            }
+            self.kitty_clear_from(old_abs_base + i64::from(line));
+            self.prune_marks();
+            self.composer_rows_moved();
+            return;
+        }
+
         // Rows go and move: no selection maps onto them.
         self.clear_selection();
 
@@ -1106,18 +1122,60 @@ impl Screen {
         (Some(out), cells)
     }
 
-    pub(crate) fn unanchored_prompt_cursor_y(&self) -> Option<i64> {
-        (self.marks.prompt_range != Default::default()
-            && self.marks.prompt_anchors == (None, None))
-            .then(|| self.abs_cursor().0)
+    /// A prompt range with no mark to anchor it, as each end's place in the text relative to the
+    /// cursor: (lines above the cursor's line, cells into its line). A reflow keeps these where it
+    /// moves rows, so `place_unanchored_prompt` puts each end back on its own text.
+    pub(crate) fn unanchored_prompt_flow(&self) -> Option<[(u32, usize); 2]> {
+        if self.marks.prompt_range == Default::default() || self.marks.prompt_anchors != (None, None) {
+            return None;
+        }
+        let g = self.term.primary_grid();
+        let (off, cols) = (g.scrolled_off() as i64, g.columns());
+        let cursor = g.cursor.point.line.0;
+        let cursor_start = self.logical_start(cursor);
+        let ((sl, sc), (el, ec)) = self.marks.prompt_range;
+        let flow = |abs: i64, col: usize| -> Option<(u32, usize)> {
+            let row = i32::try_from(abs - off).ok()?;
+            let start = self.logical_start(row);
+            if start > cursor_start {
+                return None;
+            }
+            let lines = (start..cursor_start).filter(|r| !self.wrapped(*r)).count() as u32;
+            Some((lines, (row - start) as usize * cols + col))
+        };
+        Some([flow(sl, sc)?, flow(el, ec)?])
     }
 
-    pub(crate) fn shift_unanchored_prompt_range(&mut self, before_y: Option<i64>) {
-        if let Some(before) = before_y {
-            let shift = self.abs_cursor().0 - before;
-            self.marks.prompt_range.0 .0 += shift;
-            self.marks.prompt_range.1 .0 += shift;
+    /// Puts an unanchored prompt range back from `unanchored_prompt_flow`'s places after a reflow.
+    pub(crate) fn place_unanchored_prompt(&mut self, flow: Option<[(u32, usize); 2]>) {
+        let Some(ends) = flow else { return };
+        let g = self.term.primary_grid();
+        let (off, cols, top) = (g.scrolled_off() as i64, g.columns(), -(g.history_size() as i32));
+        let cursor_start = self.logical_start(g.cursor.point.line.0);
+        let place = |(lines, cells): (u32, usize)| -> Option<(i64, usize)> {
+            let mut start = cursor_start;
+            for _ in 0..lines {
+                if start <= top {
+                    return None;
+                }
+                start = self.logical_start(start - 1);
+            }
+            Some((off + i64::from(start) + (cells / cols) as i64, cells % cols))
+        };
+        self.marks.prompt_range = match (place(ends[0]), place(ends[1])) {
+            (Some(a), Some(b)) => (a, b),
+            _ => Default::default(),
+        };
+    }
+
+    /// The first row of the wrapped line that holds row `r`.
+    fn logical_start(&self, r: i32) -> i32 {
+        let top = -(self.term.primary_grid().history_size() as i32);
+        let mut s = r;
+        while s > top && self.wrapped(s - 1) {
+            s -= 1;
         }
+        s
     }
 
     /// Rows moved without scrolling (a resize's reflow, a splice, a clear): absolute lines
@@ -1129,6 +1187,7 @@ impl Screen {
             self.composer_from = Some(self.abs_cursor());
         }
         let off = self.term.primary_grid().scrolled_off() as i64;
+        let history = self.term.primary_grid().history_size() as i64;
         let abs = |p: Point| (off + p.line.0 as i64, p.column.0);
         let (a, b) = self.marks.prompt_anchors;
         let start = a.and_then(|a| self.resolve(a)).map(abs);
@@ -1136,8 +1195,9 @@ impl Screen {
         self.marks.prompt_range = match (start, b, end) {
             (Some(s), None, _) => (s, s),
             (Some(s), Some(_), Some(e)) => crate::prompt_state::prompt_range(s, e),
+            // Only rows gone from the buffer cut it: one in history is still there.
             (None, None, None) if self.marks.prompt_range != Default::default() => {
-                crate::prompt_state::clamp_prompt_range(self.marks.prompt_range, off)
+                crate::prompt_state::clamp_prompt_range(self.marks.prompt_range, off - history)
             }
             _ => Default::default(),
         };
@@ -3194,6 +3254,41 @@ mod tests {
         assert_eq!(s.line_text(-1), "keep");
     }
 
+    /// A prompt range with no mark to anchor it follows the text when a narrower window wraps
+    /// its line: each end keeps its place in the line, not the cursor's row shift.
+    #[test]
+    fn an_unanchored_prompt_range_follows_a_narrowing_wrap() {
+        let mut s = Screen::new(20, 6);
+        s.feed(b"0123456789ABCDEF> ");
+        let (y, x) = s.abs_cursor();
+        assert_eq!(x, 18);
+        s.marks.prompt_range = ((y, 0), (y, 18));
+        s.marks.prompt_anchors = (None, None);
+        s.resize(10, 6);
+        let (y2, x2) = s.abs_cursor();
+        assert_eq!(x2, 8, "the cursor wrapped to the second row");
+        assert_eq!(s.marks.prompt_range, ((y2 - 1, 0), (y2, 8)));
+        // And back when the window widens again: one row holds the whole prompt.
+        s.resize(20, 6);
+        let off = s.term().primary_grid().scrolled_off() as i64;
+        let ((sl, sc), (el, ec)) = s.marks.prompt_range;
+        assert_eq!((sc, el, ec), (0, sl, 18), "{:?}", s.marks.prompt_range);
+        assert!(s.line_text((sl - off) as i32).starts_with("0123456789ABCDEF>"), "{:?}", s.line_text((sl - off) as i32));
+    }
+
+    /// iTerm2 keeps the cursor's line only when it is among the cleared rows: a clear that starts
+    /// below it leaves it, and every row above, where they are.
+    #[test]
+    fn clearing_below_the_cursor_leaves_its_line() {
+        let mut s = Screen::new(20, 6);
+        s.feed(b"keep\r\n$ typed\r\nbelow1\r\nbelow2\x1b[2;8H");
+        s.clear_from(2);
+        assert_eq!(s.all_text(), "keep\n$ typed\n");
+        let c = s.term().grid().cursor.point;
+        assert_eq!((c.line.0, c.column.0), (1, 7));
+        assert_eq!(s.term().grid().history_size(), 0, "nothing scrolled into history");
+    }
+
     #[test]
     fn clearing_into_history_truncates_it() {
         let mut s = Screen::new(20, 3);
@@ -4157,6 +4252,20 @@ mod tests {
         k.clear(true);
         k.feed(b"\x1b[4;1Hhi");
         assert_eq!(k.term().primary_grid().history_size(), 0, "CUP at output_start keeps the screen");
+    }
+
+    /// CSI 3 J from a full-screen app: the alternate screen has no history of its own, so the
+    /// main screen's prompt range, marks and history stay.
+    #[test]
+    fn erase_saved_lines_on_the_alternate_screen_keeps_the_marks() {
+        let mut s = Screen::with_scrollback(20, 3, 100);
+        s.feed(b"old1\r\nold2\r\nold3\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        let (range, marks, history) = (s.marks.prompt_range, s.marks_in_order().len(), s.term().primary_grid().history_size());
+        assert!(range != Default::default() && marks == 1 && history > 0, "precondition");
+        s.feed(b"\x1b[?1049h\x1b[3J\x1b[?1049l");
+        assert_eq!(s.marks.prompt_range, range);
+        assert_eq!(s.marks_in_order().len(), marks);
+        assert_eq!(s.term().primary_grid().history_size(), history);
     }
 
     #[test]

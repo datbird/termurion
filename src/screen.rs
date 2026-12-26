@@ -1371,7 +1371,7 @@ impl Screen {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.bump_ticks();
-        let unanchored_prompt_cursor_y = self.unanchored_prompt_cursor_y();
+        let unanchored_prompt = self.unanchored_prompt_flow();
         // ConPTY adds rows below its cursor and pulls no scrollback down; the grid must do the
         // same or its prompt sits on another row than the one ConPTY addresses.
         self.term.set_grow_keeps_rows(self.pty_backed);
@@ -1381,7 +1381,7 @@ impl Screen {
         self.term.resize(GridSize { cols, rows });
         let reflow_delta = self.term.last_reflow_delta;
         self.kitty_resize(alt_before, old_cols != cols, reflow_delta);
-        self.shift_unanchored_prompt_range(unanchored_prompt_cursor_y);
+        self.place_unanchored_prompt(unanchored_prompt);
         self.note_own_vars();
         self.restore_fit_after_resize(cols, rows);
         // The watched pane moved: any output counts again.
@@ -8900,6 +8900,15 @@ mod tests {
         // Unsupported modes are not saved and restoring them does nothing.
         s.feed(b"\x1b[?3;9999s\x1b[?3;9999r");
         assert_eq!(s.term().columns(), 10);
+        assert_eq!(s.term().saved_private_modes_len(), 0, "nothing was saved");
+
+        // RIS forgets what XTSAVE kept: a later XTRESTORE changes nothing.
+        s.feed(b"\x1b[?7s");
+        assert_eq!(s.term().saved_private_modes_len(), 1);
+        s.feed(b"\x1bc");
+        assert_eq!(s.term().saved_private_modes_len(), 0);
+        s.feed(b"\x1b[?7r");
+        assert!(s.term().mode().contains(TermMode::LINE_WRAP), "the off state saved before RIS is gone");
     }
 
     #[test]
@@ -9012,6 +9021,45 @@ mod tests {
     }
 
     #[test]
+    fn decsel_0_and_1_spare_decsca_cells() {
+        // DECSEL 0: from the cursor to the end of the row.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"ab\x1b[1\"qP\x1b[0\"qcd\x1b[1;2H\x1b[?0K");
+        assert_eq!(raw_row(&s, 0), "a P       ");
+        // DECSEL 1: from the start of the row to the cursor.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"ab\x1b[1\"qP\x1b[0\"qcd\x1b[1;4H\x1b[?1K");
+        assert_eq!(raw_row(&s, 0), "  P d     ");
+    }
+
+    #[test]
+    fn decrc_brings_back_the_saved_protection() {
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1\"q\x1b7\x1b[0\"q\x1b8P\x1b[0\"qQ\x1b[1;1H\x1b[?2J");
+        assert_eq!(raw_row(&s, 0), "P         ", "the cursor saved under DECSCA 1 protects again");
+        // Each screen keeps its own: a save under DECSCA 1 on the alternate screen does not reach
+        // the main screen's, which 1049 saved unprotected.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[?1049h\x1b[1\"q\x1b7\x1b[0\"q\x1b[?1049l\x1b8P\x1b[1;1H\x1b[?2J");
+        assert_eq!(raw_row(&s, 0), "          ");
+    }
+
+    #[test]
+    fn decsera_follows_dec_protection_only() {
+        // iTerm2 selectiveEraseRectangle honors only DEC mode: SPA's ISO cells are erased.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"ab\x1bVc\x1bWde\x1b[1;1;1;10${");
+        assert_eq!(raw_row(&s, 0), "          ");
+        // A cut through a wide character erases both halves, unless it is protected.
+        let mut s = Screen::new(10, 4);
+        s.feed("\u{4e2d}x\x1b[1;2;1;2${".as_bytes());
+        assert_eq!(raw_row(&s, 0), "  x       ");
+        let mut s = Screen::new(10, 4);
+        s.feed("\x1b[1\"q\u{4e2d}\x1b[0\"qx\x1b[1;2;1;2${".as_bytes());
+        assert_eq!(raw_row(&s, 0), "\u{4e2d} x       ");
+    }
+
+    #[test]
     fn decrqss_reports_decsca() {
         let mut s = Screen::new(10, 4);
         assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
@@ -9027,6 +9075,22 @@ mod tests {
         // Reset ends DECSCA.
         s.feed(b"\x1b[1\"q\x1b[!p");
         assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r0\"q\x1b\\");
+        // An unknown DECSCA value keeps SPA's protection but puts the screen in DEC mode, which
+        // reports 1 (iTerm2 VT100Terminal.m DECSCA and decrqssDECSCA, after xterm 369).
+        s.feed(b"\x1bV\x1b[3\"q");
+        assert_eq!(s.feed(b"\x1bP$q\"q\x1b\\"), b"\x1bP1$r1\"q\x1b\\");
+    }
+
+    #[test]
+    fn a_wide_characters_spacer_is_occupied() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 4);
+        s.feed("\u{4e2d}".as_bytes());
+        let spacer = &s.term().grid()[Line(0)][Column(1)];
+        assert!(spacer.flags.contains(Flags::WIDE_CHAR_SPACER | Flags::OCCUPIED), "{:?}", spacer.flags);
+        // So DECCARA reaches both halves, as it reaches any written cell.
+        s.feed(b"\x1b[1;1;1;2;1$r");
+        assert!(s.term().grid()[Line(0)][Column(1)].flags.contains(Flags::BOLD));
     }
 
     #[test]
