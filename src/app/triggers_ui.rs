@@ -82,7 +82,33 @@ fn start_command(cmd: &str) -> std::io::Result<std::process::Child> {
     c.spawn()
 }
 
+/// A command waiting for the login shell's PATH.
+pub(super) enum PathWaiting {
+    Trigger(PaneId, String),
+    Semantic(String, Option<crate::localfs::LocalPath>),
+}
+
+/// How often a held command looks again (the read takes a shell start, the give-up 5 s).
+const PATH_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl App {
+    /// Starts the held commands, in order, once the PATH is settled; else when to look again.
+    pub(super) fn tick_path_waiting(&mut self) -> Option<Instant> {
+        if self.path_waiting.is_empty() {
+            return None;
+        }
+        if !crate::platform::proc::command_path_settled() {
+            return Some(Instant::now() + PATH_WAIT_POLL);
+        }
+        for w in std::mem::take(&mut self.path_waiting) {
+            match w {
+                PathWaiting::Trigger(pane, cmd) => self.run_trigger_command(pane, cmd),
+                PathWaiting::Semantic(line, dir) => self.run_semantic_command(line, dir),
+            }
+        }
+        None
+    }
+
     pub(super) fn trigger_request(&mut self, pane: PaneId, r: TriggerRequest) {
         // The action class only, never the matched text or what the action carries.
         let class = match &r {
@@ -262,6 +288,10 @@ impl App {
     }
 
     fn run_trigger_command(&mut self, pane: PaneId, cmd: String) {
+        // Its pool slot stays taken while it waits.
+        if !crate::platform::proc::command_path_settled() {
+            return self.path_waiting.push(PathWaiting::Trigger(pane, cmd));
+        }
         match start_command(&cmd) {
             Ok(child) => self.trigger_children.push((pane, cmd, child)),
             Err(e) => {

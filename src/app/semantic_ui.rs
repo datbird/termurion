@@ -359,6 +359,23 @@ impl App {
         })
     }
 
+    /// A Smart Selection Run Command: hidden, in `dir` when it is a local folder.
+    pub(super) fn run_semantic_command(&mut self, line: String, dir: Option<crate::localfs::LocalPath>) {
+        let mut cmd = match crate::platform::proc::command_for_line(&line) {
+            Ok(c) => c,
+            Err(e) => return self.banners.set("action", e.to_string()),
+        };
+        // No console window of its own: the command's own windows still show.
+        crate::platform::proc::hide_console(&mut cmd);
+        if let Some(d) = dir {
+            crate::localfs::set_cwd(&mut cmd, &d);
+        }
+        match cmd.spawn() {
+            Ok(child) => crate::platform::proc::reap(child),
+            Err(e) => self.banners.set("action", format!("Could not run {line}: {e}")),
+        }
+    }
+
     /// Runs a Win-click's plan where no window can open and no file was clicked: a link opened by a
     /// program's request, a label, a menu pick. See `execute_with`.
     pub(super) fn execute(&mut self, id: PaneId, run: Run, cwd: Option<&std::path::Path>, background: bool) {
@@ -400,18 +417,11 @@ impl App {
                 }
             }
             Run::Command(line) => {
-                let mut cmd = match crate::platform::proc::command_for_line(&line) {
-                    Ok(c) => c,
-                    Err(e) => return self.banners.set("action", e.to_string()),
-                };
-                // No console window of its own: the command's own windows still show.
-                crate::platform::proc::hide_console(&mut cmd);
-                if let Some(d) = cwd.and_then(crate::localfs::LocalPath::judge).filter(crate::localfs::is_dir) {
-                    crate::localfs::set_cwd(&mut cmd, &d);
-                }
-                match cmd.spawn() {
-                    Ok(child) => crate::platform::proc::reap(child),
-                    Err(e) => self.banners.set("action", format!("Could not run {line}: {e}")),
+                let dir = cwd.and_then(crate::localfs::LocalPath::judge).filter(crate::localfs::is_dir);
+                if crate::platform::proc::command_path_settled() {
+                    self.run_semantic_command(line, dir);
+                } else {
+                    self.path_waiting.push(super::triggers_ui::PathWaiting::Semantic(line, dir));
                 }
             }
             Run::Send(text) => {
@@ -817,6 +827,7 @@ mod tests {
         ("app/triggers_ui.rs", "show_trigger_stats", "opens a text file Termurion just wrote itself in the temp folder, never pane text"),
         ("app/semantic_ui.rs", "execute", "the sink itself; its callers are checked"),
         ("app/semantic_ui.rs", "execute_with", "the sink itself; its callers are checked"),
+        ("app/semantic_ui.rs", "run_semantic_command", "execute_with's Run::Command, run now or once the login shell's PATH is read; its callers are checked"),
         ("app/url_handler_ui.rs", "url_handler", "starts the person's own handler program directly; reached only from execute_with, the URL is one argument (handler_plan)"),
         ("app/semantic_ui.rs", "smart_action_run", "builds the Run; its callers are checked"),
         ("app/pathnav_ui.rs", "pathnav_tick", "runs what open_local settled: a Run that came through guard_open or open_file_run, whose callers are checked"),

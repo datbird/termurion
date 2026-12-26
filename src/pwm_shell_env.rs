@@ -197,6 +197,14 @@ impl ShellEnvironment {
         self.changed.notify_all();
     }
 
+    /// Whether a command may start now: the PATH was read or given up on (no reply, or none
+    /// within the timeout). iTerm2 holds a command until then; before any fetch it is false.
+    pub fn settled(&self) -> bool {
+        let st = self.lock();
+        let given_up = st.last_start.is_some_and(|t| t.elapsed() >= self.timeout);
+        st.cached.is_some() || (st.last_start.is_some() && !st.fetching) || given_up
+    }
+
     /// The shell's PATH once read, without waiting; None before then, or when it could not be.
     pub fn cached(&self) -> Option<String> {
         let st = self.lock();
@@ -294,6 +302,35 @@ mod tests {
         let env = ShellEnvironment::new(fetcher, SECOND * 5, SECOND * 30, SECOND * 600);
         assert_eq!(env.path(), merged_path(None));
         assert_eq!((env.path(), runs.load(Ordering::SeqCst)), (merged_path(None), 1));
+    }
+
+    #[test]
+    fn a_command_waits_until_the_path_is_read_or_given_up_on() {
+        let wait_until = |env: &Arc<ShellEnvironment>| {
+            let deadline = Instant::now() + SECOND * 5;
+            while !env.settled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            env.settled()
+        };
+        // Read: settled once the reply is in.
+        let env = ShellEnvironment::new(counting(Some("/a"), Duration::from_millis(100)).0, SECOND * 5, SECOND * 30, SECOND * 600);
+        assert!(!env.settled(), "nothing fetched yet");
+        env.prefetch();
+        assert!(!env.settled(), "the shell has not answered");
+        assert!(wait_until(&env));
+        assert_eq!(env.cached(), Some(merged_path(Some("/a"))));
+        // A shell that cannot be run: settled on its failed reply, with the app's own PATH.
+        let env = ShellEnvironment::new(counting(None, Duration::ZERO).0, SECOND * 5, SECOND * 30, SECOND * 600);
+        env.prefetch();
+        assert!(wait_until(&env));
+        assert_eq!(env.cached(), None);
+        // A shell slower than the timeout: given up on, so commands go on with the app's PATH.
+        let env = ShellEnvironment::new(counting(Some("/slow"), SECOND * 2).0, Duration::from_millis(50), SECOND * 30, SECOND * 600);
+        env.prefetch();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(env.settled(), "past the timeout");
+        assert_eq!(env.cached(), None);
     }
 
     #[test]

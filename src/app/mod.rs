@@ -1551,6 +1551,8 @@ pub struct App {
     trigger_alerts: HashMap<PaneId, usize>,
     trigger_pool: crate::triggers::CommandPool,
     trigger_children: Vec<(PaneId, String, std::process::Child)>,
+    /// Commands held until the login shell's PATH is read or given up on (iTerm2 waits for it).
+    path_waiting: Vec<triggers_ui::PathWaiting>,
     /// URL handler commands that finished (`url_handler_ui`), drained with the triggers' tick.
     handler_inbox: url_handler_ui::HandlerInbox,
     /// Each pane's bell state, and the panes whose tab shows a bell icon.
@@ -3302,6 +3304,7 @@ pub fn run() {
         trigger_alerts: HashMap::new(),
         trigger_pool: crate::triggers::CommandPool::new(trigger_pool_width),
         trigger_children: Vec::new(),
+        path_waiting: Vec::new(),
         handler_inbox: Default::default(),
         bells: HashMap::new(),
         bell_icons: std::collections::HashSet::new(),
@@ -9958,6 +9961,7 @@ impl ApplicationHandler<UserEvent> for App {
         let open_due = self.open_tick(event_loop);
         let jump_due = self.jump_list_tick();
         let command_due = self.command_click_tick();
+        let path_wait_due = self.tick_path_waiting();
         let ql_hover_due = self.ql_hover_tick(event_loop);
         // Update and Tip of the Day deadlines wake no resident Termurion (the 13v1 merge).
         let (update_wake, tip_of_day_wake) = (update_app::idle_due(self.update_due, self.resident), update_app::idle_due(self.tip_due, self.resident));
@@ -9979,7 +9983,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // After the output above: the offer that starts a drag arrives in it.
         let kdnd_due = self.kdnd_pump();
-        let other_dues = [fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [path_wait_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();

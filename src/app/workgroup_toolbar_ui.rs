@@ -857,6 +857,8 @@ fn run_usage(command: &str, cancel: &AtomicBool) -> UsageReport {
     use std::process::Stdio;
     let custom = !command.is_empty();
     let mut cmd = if custom {
+        // This worker may wait for the login shell's PATH, as iTerm2 does.
+        crate::platform::proc::wait_for_command_path();
         match crate::platform::proc::command_for_line(command) {
             Ok(c) => c,
             Err(e) => return wt::failed(&e.to_string()),

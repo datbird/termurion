@@ -689,6 +689,19 @@ pub fn prefetch_command_path() {
     crate::pwm_shell_env::ShellEnvironment::shared().prefetch();
 }
 
+/// Whether a command started now gets the login shell's PATH: it was read, or given up on.
+/// iTerm2 holds a command until then. Never waits.
+pub fn command_path_settled() -> bool {
+    let env = crate::pwm_shell_env::ShellEnvironment::shared();
+    env.prefetch();
+    env.settled()
+}
+
+/// Waits (off the main thread) until `command_path_settled`, at most the shell timeout.
+pub fn wait_for_command_path() {
+    crate::pwm_shell_env::ShellEnvironment::shared().path();
+}
+
 /// The command line a new window runs `line` with.
 pub fn window_command_line(line: &str) -> String {
     format!("/bin/sh -c {}", crate::codecierge::sh_quote(line))

@@ -210,6 +210,13 @@ pub fn debug_line(text: &str) {
 /// cmd.exe finds programs on the app's own PATH.
 pub fn prefetch_command_path() {}
 
+/// cmd.exe finds programs on the app's own PATH: nothing to wait for.
+pub fn command_path_settled() -> bool {
+    true
+}
+
+pub fn wait_for_command_path() {}
+
 /// The command line a new window runs `line` with.
 pub fn window_command_line(line: &str) -> String {
     crate::semantic::cmd_command_line(line)
