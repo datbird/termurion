@@ -194,6 +194,28 @@ absolute numbers by several points from one session to the next, so the Windows 
 same-session comparisons of two Termurion builds, with the builds run in turn and the order
 reversed on the second pass. Do not compare them with the macOS or Linux tables.
 
+**1.1.21: memory and the screen reader's cost (HC-W7).** The 1.1.21 hand check saw this build's
+working set about 150 MB above 1.1.20 in every workload. Working set is what Windows leaves the
+process after trimming it, and it swings by a hundred MB between runs, so the bench now also
+reports private bytes (`priv_mb`, "Private MB"). Side by side on the test machine (2 passes,
+same session, the bench's own config):
+
+| workload | 1.1.20 WS / private MB | 1.1.21 WS / private MB |
+|---|---|---|
+| idle | 291 / 433 | 292 / 435 |
+| stream20 | 314 / 438 | 324 / 447 |
+| claude | 310 / 438 | 326 / 451 |
+| flood | 327 / 454 | 345 / 470 |
+
+Private bytes are within 2 to 16 MB, so there is no 150 MB gap. That run found something else:
+stream20 at 19% of a core (1.1.20: 6.6%), claude at 9.1% (2.2%), and the flood at 95 MB/s (170).
+The window open at launch had gained its UI Automation host in this release, and on Windows
+`UiaClientsAreListening` is true whenever any automation client runs anywhere (on the test
+machine, a launcher and a mouse tool did), so the host built its snapshot every frame. Nothing is
+built now until a client asks that window for its tree (WM_GETOBJECT, or AccessKit's activation
+on macOS and Linux). With that, stream20 7.9% against 5.4% for the 1.1.21 build before the change
+(2.0% in another run), flood 174 MB/s against 176, and private bytes 437 to 450 MB against 441 to 455.
+
 **Windows Terminal is measured on the flood only.** The bench runs its own elevated Windows
 Terminal process, so it does not join the one already open. Its other rows are not yet checked
 and are left out. The idle, stream20 and claude tables below are Termurion against Termurion.

@@ -20,7 +20,8 @@
 #   other% CPU of every other process during the run (noise; protected processes cannot be read). A run is
 #          repeated when it was higher than the same measure over the -BaseSecs (4) seconds before it by
 #          more than -NoisePct (100): a steady load does not count, a burst does
-#   RSS MB working set of the terminal's processes at the run's end
+#   RSS MB working set of the terminal's processes at the run's end (Windows trims it, so it swings)
+#   Private MB their private bytes at the run's end (what they really hold; compare builds by this)
 # Workloads (identical to draw-bench): idle, stream20, claude, flood. -Workloads picks some.
 # The workload program runs inside the terminal, as a shell script (writer in the shell it starts);
 # the driver times it from outside with process counters.
@@ -394,7 +395,7 @@ if ($KillExisting) { Start-Sleep 1 }
 if ($script:keep.Count) { [Console]::Error.WriteLine("draw-bench-win: leaving $($script:keep.Count) already running process(es) alone (pids $(($script:keep.Keys | Sort-Object) -join ' '))") }
 New-Item -ItemType Directory -Force -Path $work, $Out | Out-Null
 $results = Join-Path $Out 'results.tsv'
-"config`tworkload`tpass`twall_s`tcpu_pct`tws_pct`tfps`tmb_s`tother_pct`tfront`tnote`trss_mb`tdwm_net_pct`tcpu_cyc_pct" | Set-Content -Encoding ASCII $results
+"config`tworkload`tpass`twall_s`tcpu_pct`tws_pct`tfps`tmb_s`tother_pct`tfront`tnote`trss_mb`tdwm_net_pct`tcpu_cyc_pct`tpriv_mb" | Set-Content -Encoding ASCII $results
 $utf8 = New-Object Text.UTF8Encoding($false)
 
 # The shell the terminal runs: it waits for a go file, runs the workload from the driver's
@@ -750,7 +751,7 @@ function Run-Ceiling {
     $p = Start-Process -FilePath $exe -ArgumentList $cargs -PassThru -WindowStyle Hidden -RedirectStandardOutput $oc
     Track-Process $p
     $script:roots = @($p.Id)
-    $own = $null; $c0 = $null; $cLast = @{}; $rssLast = 0.0; $tBegin = $null; $tLast = $null; $a0 = $null
+    $own = $null; $c0 = $null; $cLast = @{}; $rssLast = 0.0; $privLast = 0.0; $tBegin = $null; $tLast = $null; $a0 = $null
     while (-not $p.HasExited) {
         if (-not $own) {
             if (Test-Path -LiteralPath $sf) {
@@ -761,8 +762,8 @@ function Run-Ceiling {
             }
         } else {
             $cLast = Snap-Ids $own; $tLast = [DateTime]::UtcNow
-            $r = 0.0; foreach ($i in $own) { $q = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($q) { $r += $q.WorkingSet64 } }
-            if ($r -gt 0) { $rssLast = $r }
+            $r = 0.0; $v = 0.0; foreach ($i in $own) { $q = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($q) { $r += $q.WorkingSet64; $v += $q.PrivateMemorySize64 } }
+            if ($r -gt 0) { $rssLast = $r; $privLast = $v }
         }
         Start-Sleep -Milliseconds 250
     }
@@ -783,7 +784,7 @@ function Run-Ceiling {
         $top = Top-Other $a0 $a1 $skip (([DateTime]::UtcNow - $tBegin).TotalSeconds)
     }
     if (Test-Path $oc) { Get-Content $oc | Add-Content -Encoding ASCII (Join-Path $Out 'ceiling.txt') }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rssLast / 1MB)), ('{0:N1}' -f $base), $top, '-', '-')
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rssLast / 1MB)), ('{0:N1}' -f $base), $top, '-', '-', ('{0:N0}' -f ($privLast / 1MB)))
 }
 
 # One measured run: returns the fields wall, cpu, ws, fps, mb, other, front, rss.
@@ -811,8 +812,8 @@ function Run-One($cfg, $wl) {
     [void](Wait-File (Join-Path $work "done.$key") ($Secs + 30))
     $own = Own-Ids
     $c1 = Snap-Ids $own; $y1 = Snap-Cycles $own; $w1 = Snap @('dwm'); $t1 = [DateTime]::UtcNow
-    $rss = 0.0
-    foreach ($i in $own) { $p = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($p) { $rss += $p.WorkingSet64 } }
+    $rss = 0.0; $priv = 0.0
+    foreach ($i in $own) { $p = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($p) { $rss += $p.WorkingSet64; $priv += $p.PrivateMemorySize64 } }
     # done.<key> is "<bytes> <seconds of the write loop>"; with no seconds, the wall time stands in.
     $dn = @((Get-Content (Join-Path $work "done.$key") -ErrorAction SilentlyContinue) -split '\s+' | Where-Object { $_ })
     $bytes = if ($dn.Count) { [double]$dn[0] } else { 0.0 }
@@ -837,7 +838,7 @@ function Run-One($cfg, $wl) {
     $top = Top-Other $a0 $a1 $skip (($tAll1 - $tAll0).TotalSeconds)
     $dwmNet = $ws - $script:dwmBase
     $front = if ($f0 -like 'own:*' -and $f1 -like 'own:*') { 'yes' } else { "no($f0/$f1)" }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)), ('{0:N1}' -f $base), $top, ('{0:N1}' -f $dwmNet), ('{0:N2}' -f $cyc))
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)), ('{0:N1}' -f $base), $top, ('{0:N1}' -f $dwmNet), ('{0:N2}' -f $cyc), ('{0:N0}' -f ($priv / 1MB)))
 }
 
 function Med($v) {
@@ -863,7 +864,7 @@ try {
                     [Console]::Error.WriteLine("draw-bench-win: $cfg $wl try ${try}: front $($f[6]), other processes $($f[5])% of a core against $($f[8])% before; again (top: $($f[9]))")
                     if ($try -eq 8) { $note = 'noisy' }
                 }
-                (@($cfg, $wl, $pass) + $f[0..6] + @($(if ($note) { $note } else { "bg $($f[8])%; top $($f[9])" }), $f[7], $f[10], $f[11])) -join "`t" | Add-Content -Encoding ASCII $results
+                (@($cfg, $wl, $pass) + $f[0..6] + @($(if ($note) { $note } else { "bg $($f[8])%; top $($f[9])" }), $f[7], $f[10], $f[11], $f[12])) -join "`t" | Add-Content -Encoding ASCII $results
                 [Console]::Error.WriteLine(('{0,-13} {1,-9} pass {2}: cpu {3}%  cyc {11}%  ws {4}%  dwm-net {10}%  fps {5}  {6} MB/s  other {7}% (before {9}%)  front {8}' -f $cfg, $wl, $pass, $f[1], $f[2], $f[3], $f[4], $f[5], $f[6], $f[8], $f[10], $f[11]))
             }
         }
@@ -871,8 +872,8 @@ try {
     # The table: the median over passes of each config and workload (same layout as draw-bench).
     $rows = @(Import-Csv -Delimiter "`t" $results)
     $tbl = New-Object Collections.Generic.List[string]
-    $tbl.Add('| config | workload | CPU % | CPU % by cycles | WindowServer % | dwm net % | frames/s | MB/s | RSS MB |')
-    $tbl.Add('|---|---|---|---|---|---|---|---|---|')
+    $tbl.Add('| config | workload | CPU % | CPU % by cycles | WindowServer % | dwm net % | frames/s | MB/s | RSS MB | Private MB |')
+    $tbl.Add('|---|---|---|---|---|---|---|---|---|---|')
     $seen = @{}
     foreach ($r in $rows) {
         $k = $r.config + "`t" + $r.workload
@@ -885,7 +886,9 @@ try {
         $dwmText = if ($dv.Count) { '{0:N1}' -f (Med $dv) } else { '-' }
         $cv = @($g | ForEach-Object { $_.cpu_cyc_pct } | Where-Object { $_ -and $_ -ne '-' })
         $cycText = if ($cv.Count) { '{0:N2}' -f (Med $cv) } else { '-' }
-        $tbl.Add(('| {0} | {1} | {2:N1} | {8} | {3:N1} | {7} | {4} | {5:N2} | {6:N0} |' -f $r.config, $r.workload, (Med ($g | ForEach-Object { $_.cpu_pct })), (Med ($g | ForEach-Object { $_.ws_pct })), $fpsText, (Med ($g | ForEach-Object { $_.mb_s })), (Med ($g | ForEach-Object { $_.rss_mb })), $dwmText, $cycText))
+        $pv = @($g | ForEach-Object { $_.priv_mb } | Where-Object { $_ })
+        $privText = if ($pv.Count) { '{0:N0}' -f (Med $pv) } else { '-' }
+        $tbl.Add(('| {0} | {1} | {2:N1} | {8} | {3:N1} | {7} | {4} | {5:N2} | {6:N0} | {9} |' -f $r.config, $r.workload, (Med ($g | ForEach-Object { $_.cpu_pct })), (Med ($g | ForEach-Object { $_.ws_pct })), $fpsText, (Med ($g | ForEach-Object { $_.mb_s })), (Med ($g | ForEach-Object { $_.rss_mb })), $dwmText, $cycText, $privText))
     }
     Write-Output ''
     $tbl | Tee-Object -FilePath (Join-Path $Out 'table.md')
