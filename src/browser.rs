@@ -1612,6 +1612,16 @@ pub fn upsell_spec() -> crate::warnings::Spec {
     }
 }
 
+/// R1 I1: off Windows, 1.1.20 kept Use System Browser as button 1 (Download, Use System Browser,
+/// Cancel). Now that button is 0, and 1 is Cancel, which is never remembered: a stored 1 can only
+/// be 1.1.20's, so it is moved to 0. Run on every settings load (it does nothing after the first).
+pub fn migrate_upsell_answer(store: &mut dyn crate::warnings::Store) {
+    let key = crate::warnings::selection_key(UPSELL_ID);
+    if !upsell_has_download() && crate::warnings::saved_selection(store, UPSELL_ID) == 1 {
+        store.set(&key, toml::Value::Integer(0));
+    }
+}
+
 /// Only Windows' runtime has a page to download it from.
 fn upsell_has_download() -> bool {
     crate::platform::IS_WINDOWS
@@ -2663,6 +2673,28 @@ mod tests {
         for ext in ["exe", "lnk", "ps1", "bat", "cmd", "hta", "js", "vbs", "msi", "scr", "com", "txt", "", "pdf:stream", "html:zone", "pdf ", "..pdf"] {
             assert!(!compatible_file(ext), "{ext:?}");
         }
+    }
+
+    /// R1 I1: off Windows, 1.1.20 kept "Use System Browser" as button 1 (its third button was
+    /// Cancel, never remembered). That answer stays Use System Browser after the buttons moved.
+    #[test]
+    fn a_remembered_1_1_20_system_browser_answer_is_kept() {
+        let td = crate::test_tmp::TempDir::new("upsell");
+        let mut g = crate::globals::Globals::empty(&td.file("g.toml"));
+        crate::warnings::Store::set(&mut g, UPSELL_ID, toml::Value::Boolean(true));
+        crate::warnings::Store::set(&mut g, &crate::warnings::selection_key(UPSELL_ID), toml::Value::Integer(1));
+        migrate_upsell_answer(&mut g);
+        let saved = crate::warnings::saved_selection(&g, UPSELL_ID);
+        assert_eq!(upsell_button(saved), 1, "Use System Browser in Windows' order");
+        assert_eq!(upsell_spec().labels[saved], USE_SYSTEM_BROWSER);
+        // A Windows store and a new answer are left as they are.
+        migrate_upsell_answer(&mut g);
+        assert_eq!(crate::warnings::saved_selection(&g, UPSELL_ID), saved, "once");
+        // The settings load runs it.
+        let mut h = crate::globals::Globals::empty(&td.file("h.toml"));
+        crate::warnings::Store::set(&mut h, &crate::warnings::selection_key(UPSELL_ID), toml::Value::Integer(1));
+        h.bound_values();
+        assert_eq!(upsell_spec().labels[crate::warnings::saved_selection(&h, UPSELL_ID)], USE_SYSTEM_BROWSER);
     }
 
     #[test]

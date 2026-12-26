@@ -193,6 +193,8 @@ impl Globals {
     pub fn bound_values(&mut self) {
         self.generation = next_generation();
         self.migrate_renamed();
+        // 1.1.20's remembered "Use System Browser" in the Linux upsell keeps its meaning.
+        crate::browser::migrate_upsell_answer(self);
         // The Win shortcut key is retired (FIXES 13): a saved Win (1) is the default, Ctrl+Shift.
         if self.values.get(crate::shortcut_key::KEY).and_then(|v| v.as_integer()) == Some(1) {
             self.values.remove(crate::shortcut_key::KEY);
