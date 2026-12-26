@@ -24,4 +24,14 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
    transparency at startup, before the event loop has read anything, carried "hidden" and was
    never mapped. `platform_impl/linux/x11/window.rs` (`is_visible`) counts `YesWait` as visible.
 
+6. The Shift-only character of a macOS key event. `platform_impl/macos/event.rs` keeps
+   `KeyEventExtra::key_with_shift_only` (`charactersIgnoringModifiers` through
+   `get_logical_key_char`), read through `platform::macos::KeyEventExtMacOS`, so Option set to Meta
+   or Esc+ sends the shifted character as iTerm2 does (Option-Shift-. is ESC >).
+
+7. Keys that skip the input context on macOS. `platform::macos::set_input_context_bypass` and
+   `platform_impl/macos/view.rs` (`key_down`) let Termurion keep a key out of
+   `interpretKeyEvents`, as iTerm2's `keyMapperShouldBypassPreCocoaForEvent` does for Option set to
+   Meta or Esc+, so Option-e there is ESC e and not a dead key.
+
 To update winit, copy the new version here and apply these changes again.

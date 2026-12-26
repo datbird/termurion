@@ -463,7 +463,8 @@ declare_class!(
             // we must send the `KeyboardInput` event during IME if it triggered
             // `doCommandBySelector`. (doCommandBySelector means that the keyboard input
             // is not handled by IME and should be handled by the application)
-            if self.ivars().ime_allowed.get() {
+            // Termurion patch: a key the app sends itself skips the input context.
+            if self.ivars().ime_allowed.get() && !super::event::bypasses_input_context(&event) {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
 
@@ -961,6 +962,7 @@ impl WinitView {
                     platform_specific: KeyEventExtra {
                         text_with_all_modifiers: None,
                         key_without_modifiers: logical_key.clone(),
+                        key_with_shift_only: logical_key.clone(),
                     },
                 };
 

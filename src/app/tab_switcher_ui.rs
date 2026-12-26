@@ -1110,7 +1110,7 @@ impl App {
 
     /// A key a web page raised while the switcher is open. True when it was the switcher's to
     /// handle; false for Cycle Tabs and for keys it leaves to the usual route.
-    pub(super) fn tab_switcher_page_key(&mut self, vk: u32, mods: u8, typed: Option<&str>, event_loop: &ActiveEventLoop) -> bool {
+    pub(super) fn tab_switcher_page_key(&mut self, vk: u32, mods: u8, typed: Option<&str>, bare: Option<&str>, event_loop: &ActiveEventLoop) -> bool {
         let Some(highlighted) = self.tab_switcher_highlight() else { return false };
         let chord = crate::browser_keys::chord_of(vk, mods);
         let press = chord.as_ref().map(crate::keyroute::press_from_chord);
@@ -1122,7 +1122,7 @@ impl App {
                 if binds {
                     self.run_chord(&chord, event_loop);
                 } else {
-                    self.switcher_pass_on(&chord, vk, mods, typed, event_loop);
+                    self.switcher_pass_on(&chord, vk, mods, typed, bare, event_loop);
                 }
             }
             (Some(tab_switcher::PageAct::Key(key)), _) => self.run_switcher_key(key, event_loop),
@@ -1134,7 +1134,7 @@ impl App {
     /// A key the switcher passed on that the tab switched to does not bind: a global binding or a
     /// menu chord runs; otherwise a web page gets the key, and a session gets it through the
     /// terminal's key encoder (F-keys, Home and other keys that type nothing too).
-    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>, event_loop: &ActiveEventLoop) {
+    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>, bare: Option<&str>, event_loop: &ActiveEventLoop) {
         let press = crate::keyroute::press_from_chord(chord);
         let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
         let routed = !matches!(self.with_route(|ctx| keyroute::route(ctx, &press)), keyroute::Route::Terminal)
@@ -1144,12 +1144,12 @@ impl App {
             tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods, typed),
             tab_switcher::PassOn::Terminal => {
                 // The page's own modifiers: winit reports none held while the page has the keyboard.
-                let (key, held, text) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY, typed.map(str::to_string));
+                let (key, shifted, held, text) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY, typed.map(str::to_string), bare.map(str::to_string));
                 // The Alt side too: winit's last one can be stale while the page has the keyboard.
                 let side = if self.live_sides().ralt { AltSide::Right } else { AltSide::Left };
                 let before = (self.mods, self.alt_side);
                 (self.mods, self.alt_side) = (held, side);
-                let bytes = self.key_bytes(&key, Some(&key), text.as_deref(), false);
+                let bytes = self.key_bytes(&key, Some(&key), shifted.as_ref(), text.as_deref(), false);
                 self.to_terminal(&key, Some(&key), bytes, event_loop);
                 (self.mods, self.alt_side) = before;
             }

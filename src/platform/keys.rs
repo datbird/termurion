@@ -18,6 +18,36 @@ pub const CTRL_ALT_IS_ALTGR: bool = cfg!(windows);
 /// layer's, and its own character is the base key's.
 pub const OPTION_HAS_A_LAYER: bool = cfg!(target_os = "macos");
 
+/// The key with Shift heeded and every other modifier ignored, what Option set to Meta or Esc+
+/// sends (`charactersIgnoringModifiers`, from winit's `get_logical_key_char`): Option-Shift-. is
+/// ">". Off macOS Alt has no layer, so the logical key already heeds just Shift.
+pub fn shift_only_key(ev: &winit::event::KeyEvent) -> winit::keyboard::Key {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::KeyEventExtMacOS;
+        ev.key_with_shift_only()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ev.logical_key.clone()
+    }
+}
+
+/// Whether the key about to come skips the input context (iTerm2's
+/// `keyMapperShouldBypassPreCocoaForEvent`): Option is held and set to Meta or Esc+ on its side.
+/// The app sets it as the modifiers change; macOS reads it on each key down.
+static OPTION_SENDS_ITSELF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_option_sends_itself(on: bool) {
+    OPTION_SENDS_ITSELF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// iTerm2's `it_shouldSendOptionModifiedKey`: a key with no characters goes through the input
+/// context as usual (`NSEvent+iTerm.swift`).
+pub fn option_skips_input_context(has_chars: bool) -> bool {
+    has_chars && OPTION_SENDS_ITSELF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// On macOS winit's super modifier is Cmd and Termurion uses it as the shortcut key. Elsewhere the
 /// Win or Super key belongs to the system and no shortcut uses it.
 pub const CMD_IS_A_KEY: bool = cfg!(target_os = "macos");

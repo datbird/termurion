@@ -147,12 +147,14 @@ pub fn handle_key_event(inner: &Weak<RefCell<Inner>>, event: &NSEvent) -> bool {
     let seen = (view, event.timestamp().to_bits(), event.keyCode());
     if LAST_KEY.replace(Some(seen)) != Some(seen) {
         let text = event.characters().map(|s| s.to_string());
+        let bare = event.charactersIgnoringModifiers().map(|s| s.to_string());
         poster.post(Event::Key {
             view,
             vk,
             mods,
             taken,
             text: crate::browser_keys::event_text(text.as_deref()),
+            bare: crate::browser_keys::event_text(bare.as_deref()),
         });
     }
     taken

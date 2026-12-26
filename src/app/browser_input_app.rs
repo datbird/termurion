@@ -233,9 +233,9 @@ impl App {
     /// A key the page raised. `taken` is the gate's answer when the handler ran (the page never saw
     /// the key); the route is repeated here with the state of now, and a key the gate took that no
     /// longer routes to anything does nothing (P16).
-    pub(super) fn browser_accel_key(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, text: Option<&str>, event_loop: &ActiveEventLoop) {
+    pub(super) fn browser_accel_key(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, text: Option<&str>, bare: Option<&str>, event_loop: &ActiveEventLoop) {
         if !taken || crate::platform::keys::live_mods().is_none() {
-            return self.browser_accel_run(pane, vk, mods, taken, text, event_loop);
+            return self.browser_accel_run(pane, vk, mods, taken, text, bare, event_loop);
         }
         self.in_pane_window(pane, |a| {
             // A release before this key is handled first, so the key starts a new cycle.
@@ -244,7 +244,7 @@ impl App {
             // Winit heard nothing of the keys held over a page; the chord says which are.
             a.phys_mods = crate::tab_switcher::page_chord_mods(mods, crate::platform::keys::CMD_IS_A_KEY);
             a.apply_remapped_mods();
-            a.browser_accel_run(pane, vk, mods, taken, text, event_loop);
+            a.browser_accel_run(pane, vk, mods, taken, text, bare, event_loop);
             if a.tab_switcher_active() || a.mru_mods.is_some() {
                 a.cycle_watch = true;
             } else {
@@ -254,13 +254,14 @@ impl App {
         });
     }
 
-    /// `text` is the event's own (`Event::Key`), else the layout's for `vk`.
-    fn browser_accel_run(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, text: Option<&str>, event_loop: &ActiveEventLoop) {
+    /// `text` is the event's own (`Event::Key`), else the layout's for `vk`; `bare` its Shift-only
+    /// character.
+    fn browser_accel_run(&mut self, pane: PaneId, vk: u32, mods: u8, taken: bool, text: Option<&str>, bare: Option<&str>, event_loop: &ActiveEventLoop) {
         let typed = browser_keys::typed_text(text, vk, mods);
         // The open switcher's keys, and the destination tab's bindings, are not the page's.
         if taken && self.tab_switcher.is_some() {
             let mut handled = false;
-            self.in_pane_window(pane, |a| handled = a.tab_switcher_page_key(vk, mods, typed.as_deref(), event_loop));
+            self.in_pane_window(pane, |a| handled = a.tab_switcher_page_key(vk, mods, typed.as_deref(), bare, event_loop));
             if handled {
                 return;
             }
@@ -953,8 +954,8 @@ mod tests {
             assert!(!live.contains("browser_send_text") && !live.contains("browser_accel_key("), "{name}: page messages never send text or keys");
         }
         let app = include_str!("browser_app.rs");
-        let arm = &app[app.find("Event::Key { vk, mods, taken, text, .. }").unwrap()..];
-        assert!(arm[..200].contains("self.browser_accel_key(pane, *vk, *mods, *taken, text.as_deref(), event_loop)"));
+        let arm = &app[app.find("Event::Key { vk, mods, taken, text, bare, .. }").unwrap()..];
+        assert!(arm[..200].contains("self.browser_accel_key(pane, *vk, *mods, *taken, text.as_deref(), bare.as_deref(), event_loop)"));
         let web = include_str!("../webhost_win.rs");
         let h = &web[web.find("AcceleratorKeyPressedEventHandler::create").unwrap()..web.find("fn modifier_bits").unwrap()];
         assert!(h.contains("gate.takes(vk, mods)") && h.contains("SetHandled(true)") && h.contains("taken, text: None });"), "the gate runs inside the handler");

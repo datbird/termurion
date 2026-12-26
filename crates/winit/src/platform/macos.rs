@@ -98,6 +98,13 @@ pub fn set_key_translator(translate: fn(u16) -> Option<(u16, char)>) {
     crate::platform_impl::set_key_translator(translate);
 }
 
+// Termurion patch: lets the app keep a key down out of the input context, as iTerm2 does for
+// Option set to Meta or Esc+ (`keyMapperShouldBypassPreCocoaForEvent`). `bypass` gets the event's
+// raw modifier flags and whether `charactersIgnoringModifiers` is non-empty. Set once.
+pub fn set_input_context_bypass(bypass: fn(usize, bool) -> bool) {
+    crate::platform_impl::set_input_context_bypass(bypass);
+}
+
 /// Additional methods on [`Window`] that are specific to MacOS.
 pub trait WindowExtMacOS {
     /// Returns whether or not the window is in simple fullscreen mode.
@@ -549,5 +556,17 @@ impl CustomCursorSourceExtMacOS for CustomCursorSource {
     fn with_scale(mut self, scale: f64) -> Self {
         self.inner.0.scale = scale;
         self
+    }
+}
+
+/// Termurion patch: what a macOS key event's key is with Shift heeded and every other modifier
+/// ignored (`NSEvent.charactersIgnoringModifiers`): Option-Shift-. is ">" on a US layout.
+pub trait KeyEventExtMacOS {
+    fn key_with_shift_only(&self) -> crate::keyboard::Key;
+}
+
+impl KeyEventExtMacOS for crate::event::KeyEvent {
+    fn key_with_shift_only(&self) -> crate::keyboard::Key {
+        self.platform_specific.key_with_shift_only.clone()
     }
 }

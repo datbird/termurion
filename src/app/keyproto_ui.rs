@@ -30,6 +30,10 @@ impl App {
         if mods.alt {
             self.alt_side = if sides.ralt { AltSide::Right } else { AltSide::Left };
         }
+        // M1: Option as Meta or Esc+ sends the key itself, so it skips the dead keys and input
+        // methods (`keyMapperShouldBypassPreCocoaForEvent`): Option-e is ESC e.
+        let sends_itself = keys::option_sends_itself(mods.alt, self.focused_id().and_then(|p| self.alt_sends_of(p)));
+        crate::platform::keys::set_option_sends_itself(sends_itself);
     }
 
     /// The Remap modifiers setting changed: the hook follows it, and the modifiers are read again.

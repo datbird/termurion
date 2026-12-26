@@ -445,8 +445,9 @@ pub enum Event {
     NewWindow { view: ViewId, url: String },
     /// A key the page raised; `taken` is the key gate's synchronous answer (Termurion took it and the
     /// page never saw it). `text` is what the key types in the person's layout, when the engine
-    /// says (macOS and Linux; Windows reads its layout from `vk`).
-    Key { view: ViewId, vk: u32, mods: u8, taken: bool, text: Option<String> },
+    /// says (macOS and Linux; Windows reads its layout from `vk`). `bare` is the key's character
+    /// with only Shift heeded, what Option set to Meta or Esc+ sends (macOS; None elsewhere).
+    Key { view: ViewId, vk: u32, mods: u8, taken: bool, text: Option<String>, bare: Option<String> },
     Focus(ViewId, bool),
     History { view: ViewId, back: bool, forward: bool },
     Loading(ViewId, bool),
@@ -2629,12 +2630,12 @@ mod tests {
         assert!(Event::Message { view: 1, json: String::new(), source: String::new() }.droppable());
         // Final review minor 6: a key Termurion took (`SetHandled(true)`: the page never sees it) is
         // never dropped, or the press would be lost to both; a key the page kept may be.
-        assert!(!Event::Key { view: 1, vk: 0x4a, mods: 3, taken: true, text: None }.droppable());
-        assert!(Event::Key { view: 1, vk: 0x4a, mods: 0, taken: false, text: None }.droppable());
+        assert!(!Event::Key { view: 1, vk: 0x4a, mods: 3, taken: true, text: None, bare: None }.droppable());
+        assert!(Event::Key { view: 1, vk: 0x4a, mods: 0, taken: false, text: None, bare: None }.droppable());
         let gate = ViewGate::new();
         let mut held = Vec::new();
         for _ in 0..(MAX_QUEUED_EVENTS + 10) {
-            held.push(gate.admit(&Event::Key { view: 1, vk: 0x4a, mods: 3, taken: true, text: None }).expect("a taken key is never refused"));
+            held.push(gate.admit(&Event::Key { view: 1, vk: 0x4a, mods: 3, taken: true, text: None, bare: None }).expect("a taken key is never refused"));
         }
         drop(held);
     }

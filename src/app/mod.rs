@@ -7195,11 +7195,12 @@ impl App {
         count
     }
 
-    /// What a key sends to the terminal, with the focused profile's Keys options.
-    fn key_bytes(&self, key: &Key, base: Option<&Key>, text: Option<&str>, keypad: bool) -> Option<Vec<u8>> {
+    /// What a key sends to the terminal, with the focused profile's Keys options. `shifted` is
+    /// the key with only Shift heeded (what Option as Meta or Esc+ sends).
+    fn key_bytes(&self, key: &Key, base: Option<&Key>, shifted: Option<&Key>, text: Option<&str>, keypad: bool) -> Option<Vec<u8>> {
         let t = self.tabs.get(self.active)?;
         let (opts, mode) = self.key_options_of(t.focused())?;
-        keys::press_bytes_with(key, base, text, self.mods, self.alt_side, mode.contains(TermMode::APP_CURSOR), mode.contains(TermMode::APP_KEYPAD), keypad, &opts)
+        keys::press_bytes_with(key, base, shifted, text, self.mods, self.alt_side, mode.contains(TermMode::APP_CURSOR), mode.contains(TermMode::APP_KEYPAD), keypad, &opts)
     }
 
     fn key(&mut self, ev: &KeyEvent, event_loop: &ActiveEventLoop) {
@@ -7319,6 +7320,7 @@ impl App {
             }
         }
         let base = keystroke::key_of(&ev.key_without_modifiers(), None);
+        let shifted = keystroke::key_of(&crate::platform::keys::shift_only_key(ev), None);
         let Some(key) = keystroke::key_of(&ev.logical_key, ev.text.as_deref()) else { return };
         let Some(stroke) = keystroke::from_key_event(ev, self.mods) else { return };
         let keypad = ev.location == KeyLocation::Numpad;
@@ -7334,7 +7336,7 @@ impl App {
                 _ => None,
             }
         };
-        let fallback = self.protocol_bytes(ev, &key, base.as_ref()).or_else(|| self.key_bytes(&key, base.as_ref(), ev.text.as_deref(), keypad));
+        let fallback = self.protocol_bytes(ev, &key, base.as_ref()).or_else(|| self.key_bytes(&key, base.as_ref(), shifted.as_ref(), ev.text.as_deref(), keypad));
         // The API's key down notification; a key a script filters goes no further.
         if self.api_key_down(&stroke) {
             return;

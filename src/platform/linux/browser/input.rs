@@ -203,7 +203,7 @@ pub(crate) fn forward_key(
     let gmods = gate_mods(mods);
     if pressed && vk != 0 {
         let taken = view.asks_gate(vk, gmods);
-        view.post_local_event(Event::Key { view: view.id(), vk, mods: gmods, taken, text: crate::browser_keys::event_text(text) });
+        view.post_local_event(Event::Key { view: view.id(), vk, mods: gmods, taken, text: crate::browser_keys::event_text(text), bare: None });
         if taken {
             view.note_taken_vk(vk, true);
             return true;

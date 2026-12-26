@@ -203,7 +203,7 @@ thread_local! {
     static FN_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
 }
 
-/// Services' types (iTermApplicationDelegate.m) and the key translator.
+/// Services' types (iTermApplicationDelegate.m), the key translator and the input context bypass.
 fn once(mtm: MainThreadMarker) {
     ONCE.call_once(|| {
         // SAFETY: constants the framework defines.
@@ -211,6 +211,8 @@ fn once(mtm: MainThreadMarker) {
         NSApplication::sharedApplication(mtm).registerServicesMenuSendTypes_returnTypes(&NSArray::from_slice(&[string]), &NSArray::from_slice(&[file, string]));
         // winit reads fn with an arrow as the arrow again when fn is remapped.
         winit::platform::macos::set_key_translator(macinput::fn_translation);
+        // Option as Meta or Esc+ keeps its keys out of the input context, as iTerm2 does.
+        winit::platform::macos::set_input_context_bypass(|_flags, has_chars| crate::platform::keys::option_skips_input_context(has_chars));
     });
 }
 

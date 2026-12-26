@@ -17,9 +17,11 @@ mod window_delegate;
 
 use std::fmt;
 
-// Termurion patch: `set_key_translator` is re-exported for `platform::macos`.
+// Termurion patch: `set_key_translator` and `set_input_context_bypass` are re-exported for
+// `platform::macos`.
 pub(crate) use self::event::{
-    physicalkey_to_scancode, scancode_to_physicalkey, set_key_translator, KeyEventExtra,
+    physicalkey_to_scancode, scancode_to_physicalkey, set_input_context_bypass, set_key_translator,
+    KeyEventExtra,
 };
 pub(crate) use self::event_loop::{
     ActiveEventLoop, EventLoop, EventLoopProxy, OwnedDisplayHandle,

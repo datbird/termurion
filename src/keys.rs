@@ -146,7 +146,7 @@ fn encode_with(key: &Key, mods: Mods, app_cursor: bool, e: Enc) -> Option<Vec<u8
 /// it is AltGr when the text differs from the base key.
 pub fn press_bytes(key: &Key, base: Option<&Key>, text: Option<&str>, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
     let xterm = KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false };
-    press_bytes_with(key, base, text, mods, AltSide::Left, app_cursor, false, false, &xterm)
+    press_bytes_with(key, base, None, text, mods, AltSide::Left, app_cursor, false, false, &xterm)
 }
 
 /// Which Alt key is down; each side has its own Option Key Sends setting.
@@ -215,9 +215,12 @@ fn keypad_code(key: &Key) -> Option<char> {
 /// `press_bytes` with the profile's Keys options. `keypad` is a key on the numeric keypad,
 /// and `app_keypad` is the terminal's application keypad mode (DECKPAM).
 #[allow(clippy::too_many_arguments)]
+/// `shifted` is the key with only Shift heeded (macOS `charactersIgnoringModifiers`), what Option
+/// set to Meta or Esc+ sends; None reads it as `base`.
 pub fn press_bytes_with(
     key: &Key,
     base: Option<&Key>,
+    shifted: Option<&Key>,
     text: Option<&str>,
     mods: Mods,
     side: AltSide,
@@ -237,7 +240,7 @@ pub fn press_bytes_with(
             return Some(format!("\x1bO{m}{c}").into_bytes());
         }
     let typed = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
-    if let Some(bytes) = option_layer_bytes(key, base, typed, mods, e) {
+    if let Some(bytes) = option_layer_bytes(key, shifted.or(base), typed, mods, e) {
         return Some(bytes);
     }
     if let (Key::Text(_), Some(t)) = (key, typed) {
@@ -259,17 +262,28 @@ pub fn press_bytes_with(
 /// Option with a character layer (macOS, `iTermStandardKeyMapper` dataForOptionModifiedKeypress):
 /// Normal sends the layer's character (the text); Meta and Esc+ go by the key's own character,
 /// Shift kept (`charactersIgnoringModifiers`). None elsewhere, and for Ctrl, which has its own rules.
-fn option_layer_bytes(key: &Key, base: Option<&Key>, typed: Option<&str>, mods: Mods, e: Enc) -> Option<Vec<u8>> {
-    if !crate::platform::keys::OPTION_HAS_A_LAYER || !mods.alt || mods.ctrl {
+fn option_layer_bytes(key: &Key, shifted: Option<&Key>, typed: Option<&str>, mods: Mods, e: Enc) -> Option<Vec<u8>> {
+    option_layer_bytes_on(crate::platform::keys::OPTION_HAS_A_LAYER, key, shifted, typed, mods, e)
+}
+
+/// Normal types the layer's character; Esc+ and Meta send the key's Shift-only character, as
+/// iTerm2's `dataWhenOptionPressed` sends `charactersIgnoringModifiers` (Option-Shift-. is M->).
+fn option_layer_bytes_on(layer: bool, key: &Key, shifted: Option<&Key>, typed: Option<&str>, mods: Mods, e: Enc) -> Option<Vec<u8>> {
+    if !layer || !mods.alt || mods.ctrl {
         return None;
     }
     let (Key::Text(_), Some(t)) = (key, typed) else { return None };
     if e.alt_sends == 0 {
         return Some(t.as_bytes().to_vec());
     }
-    let Some(Key::Text(own)) = base else { return None };
-    let own = if mods.shift { own.to_uppercase() } else { own.clone() };
-    Some(with_alt(own.into_bytes(), mods, e))
+    let Some(Key::Text(own)) = shifted else { return None };
+    Some(with_alt(own.clone().into_bytes(), mods, e))
+}
+
+/// iTerm2's `it_shouldSendOptionModifiedKey`: Option is held (`alt_held`) and set to Meta or Esc+
+/// (`alt_sends`, the held side's), so its keys skip the dead keys and input methods.
+pub fn option_sends_itself(alt_held: bool, alt_sends: Option<i64>) -> bool {
+    alt_held && alt_sends.is_some_and(|a| a != 0)
 }
 
 /// Movement Keys Scroll Outside Interactive Apps: with no modifiers and no alternate
@@ -360,7 +374,7 @@ mod tests {
             Key::Text(s) => Some(Key::Text(s.to_lowercase())),
             k => Some(k.clone()),
         };
-        press_bytes_with(&key, base.as_ref(), text, mods, side, false, app_keypad, keypad, o)
+        press_bytes_with(&key, base.as_ref(), None, text, mods, side, false, app_keypad, keypad, o)
     }
 
     /// 13u Task 2 (Review Focus 2): `PS:12940-12972`.
@@ -407,8 +421,11 @@ mod tests {
     fn option_follows_its_character_layer_where_there_is_one() {
         let normal = KeyOptions { left_option: 0, ..OPTS };
         let meta = KeyOptions { left_option: 1, ..OPTS };
-        // The key as winit reports it (the text), and its own character without modifiers.
-        let sent = |text: &str, mods: Mods, o: &KeyOptions| press_bytes_with(&t(text), Some(&t("a")), Some(text), mods, AltSide::Left, false, false, false, o);
+        // The key as winit reports it (the text), its own character, and its Shift-only one.
+        let sent = |text: &str, mods: Mods, o: &KeyOptions| {
+            let shifted = if mods.shift { "A" } else { "a" };
+            press_bytes_with(&t(text), Some(&t("a")), Some(&t(shifted)), Some(text), mods, AltSide::Left, false, false, false, o)
+        };
         if crate::platform::keys::OPTION_HAS_A_LAYER {
             assert_eq!(sent("\u{e5}", ALT, &normal), Some("\u{e5}".as_bytes().to_vec()));
             assert_eq!(sent("\u{e5}", ALT, &OPTS), Some(b"\x1ba".to_vec()));
@@ -419,6 +436,34 @@ mod tests {
             assert_eq!(sent("a", ALT, &normal), Some(b"\x1ba".to_vec()));
             assert_eq!(sent("a", ALT, &meta), Some(vec![b'a' | 0x80]));
         }
+    }
+
+    /// I1: Esc+ and Meta send `charactersIgnoringModifiers`, which heeds Shift
+    /// (`iTermStandardKeyMapper.m` `dataWhenOptionPressed`): Option-Shift-. is M->.
+    #[test]
+    fn option_esc_plus_sends_the_shifted_character() {
+        let esc = Enc { alt_sends: 2, alt_param: 8 };
+        let meta = Enc { alt_sends: 1, alt_param: 8 };
+        let shift_alt = Mods { shift: true, ..ALT };
+        // (unmodified key, Shift-only character, Option layer text)
+        for (own, shifted, layer) in [(".", ">", "\u{2265}"), (",", "<", "\u{2264}"), ("1", "!", "\u{2044}"), ("5", "%", "\u{fb01}"), ("[", "{", "\u{201d}")] {
+            let sent = |e: Enc| option_layer_bytes_on(true, &t(layer), Some(&t(shifted)), Some(layer), shift_alt, e);
+            assert_eq!(sent(esc), Some(format!("\x1b{shifted}").into_bytes()), "Esc+ Option-Shift-{own}");
+            assert_eq!(sent(meta), Some(vec![shifted.as_bytes()[0] | 0x80]), "Meta Option-Shift-{own}");
+        }
+        // No Shift: the key's own character.
+        assert_eq!(option_layer_bytes_on(true, &t("\u{2264}"), Some(&t(",")), Some("\u{2264}"), ALT, esc), Some(b"\x1b,".to_vec()));
+    }
+
+    /// M1: Option-e and Option-u under Meta or Esc+ are ESC e and ESC u in iTerm2, never a dead
+    /// key: those keys bypass the input context (`keyMapperShouldBypassPreCocoaForEvent`).
+    #[test]
+    fn option_as_meta_or_esc_plus_skips_the_input_context() {
+        assert!(option_sends_itself(true, Some(1)), "Meta");
+        assert!(option_sends_itself(true, Some(2)), "Esc+");
+        assert!(!option_sends_itself(true, Some(0)), "Normal keeps its dead keys");
+        assert!(!option_sends_itself(false, Some(2)), "Option is not held");
+        assert!(!option_sends_itself(true, None), "no terminal is focused");
     }
 
     #[test]

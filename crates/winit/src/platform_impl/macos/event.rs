@@ -18,6 +18,9 @@ use crate::platform_impl::platform::ffi;
 pub struct KeyEventExtra {
     pub text_with_all_modifiers: Option<SmolStr>,
     pub key_without_modifiers: Key,
+    // Termurion patch: the character heeding just Shift (`charactersIgnoringModifiers`), see
+    // `platform::macos::KeyEventExtMacOS`.
+    pub key_with_shift_only: Key,
 }
 
 /// Ignores ALL modifiers.
@@ -97,6 +100,22 @@ pub(crate) fn set_key_translator(translate: fn(u16) -> Option<(u16, char)>) {
     let _ = KEY_TRANSLATOR.set(translate);
 }
 
+// Termurion patch: see `platform::macos::set_input_context_bypass`.
+static INPUT_CONTEXT_BYPASS: std::sync::OnceLock<fn(usize, bool) -> bool> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn set_input_context_bypass(bypass: fn(usize, bool) -> bool) {
+    let _ = INPUT_CONTEXT_BYPASS.set(bypass);
+}
+
+/// True when the app says this key skips the input context (no dead key, no input method).
+pub(crate) fn bypasses_input_context(event: &NSEvent) -> bool {
+    let Some(bypass) = INPUT_CONTEXT_BYPASS.get() else { return false };
+    let flags = unsafe { event.modifierFlags() }.0 as usize;
+    let has_chars = unsafe { event.charactersIgnoringModifiers() }.is_some_and(|s| s.length() > 0);
+    bypass(flags, has_chars)
+}
+
 /// The event as the translator says it should read, None to keep it.
 fn translated(event: &NSEvent) -> Option<Retained<NSEvent>> {
     let (key_code, character) = KEY_TRANSLATOR.get()?(unsafe { event.keyCode() })?;
@@ -150,9 +169,15 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
     };
 
     let key_from_code = code_to_key(physical_key, scancode);
+    let mut key_with_shift_only = key_from_code.clone();
     let (logical_key, key_without_modifiers) = if matches!(key_from_code, Key::Unidentified(_)) {
         // `get_modifierless_char/key_without_modifiers` ignores ALL modifiers.
         let key_without_modifiers = get_modifierless_char(scancode);
+        // Termurion patch: kept for Option as Meta or Esc+, which iTerm2 sends as this character.
+        key_with_shift_only = match key_without_modifiers.as_ref() {
+            Key::Character(ch) => get_logical_key_char(ns_event, ch),
+            _ => key_without_modifiers.clone(),
+        };
 
         let modifiers = unsafe { ns_event.modifierFlags() };
         let has_ctrl = modifiers.contains(NSEventModifierFlags::NSEventModifierFlagControl);
@@ -194,7 +219,7 @@ pub(crate) fn create_key_event(ns_event: &NSEvent, is_press: bool, is_repeat: bo
         repeat: is_repeat,
         state,
         text,
-        platform_specific: KeyEventExtra { text_with_all_modifiers, key_without_modifiers },
+        platform_specific: KeyEventExtra { text_with_all_modifiers, key_without_modifiers, key_with_shift_only },
     }
 }
 

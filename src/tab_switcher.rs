@@ -78,10 +78,11 @@ pub fn cycle_mods_held(winit: Mods, live: Option<Mods>) -> Mods {
 
 /// The key and modifiers a page's key passed on to a terminal tab is encoded with: the chord's
 /// own (`bits`, the page's), since winit reports none held while the page has the keyboard.
-/// The text is the layout's, or off Windows the chord's own character (Shift-a is "A").
-pub fn passed_on_press(chord: &crate::menus::Chord, bits: u8, cmd_is_key: bool, layout: Option<String>) -> (crate::keys::Key, Mods, Option<String>) {
+/// The text is the layout's, or off Windows the chord's own character (Shift-a is "A"). The
+/// Shift-only character (`bare`, macOS) is what Option set to Meta or Esc+ sends.
+pub fn passed_on_press(chord: &crate::menus::Chord, bits: u8, cmd_is_key: bool, layout: Option<String>, bare: Option<String>) -> (crate::keys::Key, Option<crate::keys::Key>, Mods, Option<String>) {
     let text = layout.or_else(|| crate::browser_keys::own_char(chord, None));
-    (crate::browser_keys::terminal_key_of(&chord.key), page_chord_mods(bits, cmd_is_key), text)
+    (crate::browser_keys::terminal_key_of(&chord.key), bare.map(crate::keys::Key::Text), page_chord_mods(bits, cmd_is_key), text)
 }
 
 /// The system's modifiers (`held`) as a cycle reads them: Win as `cmd_read` says, then remapped
@@ -775,8 +776,8 @@ mod tests {
         use crate::browser_keys::{CTRL, chord_of};
         let bytes = |vk: u32, bits: u8| {
             // Off Windows the layout says nothing (`layout_text` is None).
-            let (key, mods, text) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false, None);
-            crate::keys::press_bytes_with(&key, Some(&key), text.as_deref(), mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
+            let (key, shifted, mods, text) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false, None, None);
+            crate::keys::press_bytes_with(&key, Some(&key), shifted.as_ref(), text.as_deref(), mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
         };
         assert_eq!(bytes(0x43, CTRL), Some(vec![0x03]));
         assert_eq!(bytes(0x74, 0), Some(b"\x1b[15~".to_vec()));
@@ -790,18 +791,20 @@ mod tests {
     #[test]
     fn a_passed_on_key_types_the_engines_text() {
         use crate::browser_keys::{ALT, SHIFT, chord_of, event_text};
-        let bytes = |vk: u32, bits: u8, engine: &str, option: i64| {
+        let sent = |vk: u32, bits: u8, engine: &str, bare: &str, option: i64| {
             let typed = event_text(Some(engine));
-            let (key, mods, text) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false, typed);
-            crate::keys::press_bytes_with(&key, Some(&key), text.as_deref(), mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: option, right_option: option, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
+            let (key, shifted, mods, text) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false, typed, event_text(Some(bare)));
+            crate::keys::press_bytes_with(&key, Some(&key), shifted.as_ref(), text.as_deref(), mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: option, right_option: option, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
         };
-        assert_eq!(bytes(0x31, SHIFT, "!", 2), Some(b"!".to_vec()));
+        assert_eq!(sent(0x31, SHIFT, "!", "!", 2), Some(b"!".to_vec()));
         if crate::platform::keys::OPTION_HAS_A_LAYER {
-            // macOS gives Option's layer character as the text.
-            assert_eq!(bytes(0x41, ALT, "\u{e5}", 0), Some("\u{e5}".as_bytes().to_vec()), "Option=Normal composes");
-            assert_eq!(bytes(0x41, ALT, "\u{e5}", 2), Some(b"\x1ba".to_vec()), "Option=Esc+ sends Esc and the key's own a");
+            // macOS gives Option's layer character as the text, and the Shift-only one as `bare`.
+            assert_eq!(sent(0x41, ALT, "\u{e5}", "a", 0), Some("\u{e5}".as_bytes().to_vec()), "Option=Normal composes");
+            assert_eq!(sent(0x41, ALT, "\u{e5}", "a", 2), Some(b"\x1ba".to_vec()), "Option=Esc+ sends Esc and the key's own a");
+            // I1: Option-Shift-. under Esc+ is M->.
+            assert_eq!(sent(0xBE, ALT | SHIFT, "\u{2d8}", ">", 2), Some(b"\x1b>".to_vec()), "Esc+ keeps Shift");
         } else {
-            assert_eq!(bytes(0x41, ALT, "a", 0), Some(b"\x1ba".to_vec()), "Normal acts as Esc+ with no Option layer");
+            assert_eq!(sent(0x41, ALT, "a", "a", 0), Some(b"\x1ba".to_vec()), "Normal acts as Esc+ with no Option layer");
         }
     }
 
