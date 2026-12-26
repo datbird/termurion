@@ -213,21 +213,19 @@ fn found() -> std::sync::Arc<Vec<Found>> {
 }
 
 fn read_supplies() -> Vec<Found> {
-    {
-        let Some(root) = localfs::judge("/sys/class/power_supply") else { return Vec::new() };
-        let Ok(names) = localfs::list_dir(&root, 32) else { return Vec::new() };
-        names
-            .into_iter()
-            .filter_map(|(name, _)| {
-                let dir = root.child(&name)?;
-                if attr(&dir, "scope", |t| Some(t == "Device")) == Some(true) {
-                    return None;
-                }
-                let kind = attr(&dir, "type", |t| Some(t.to_string()))?;
-                Some(Found { dir, kind })
-            })
-            .collect()
-    }
+    let Some(root) = localfs::judge("/sys/class/power_supply") else { return Vec::new() };
+    let Ok(names) = localfs::list_dir(&root, 32) else { return Vec::new() };
+    names
+        .into_iter()
+        .filter_map(|(name, _)| {
+            let dir = root.child(&name)?;
+            if attr(&dir, "scope", |t| Some(t == "Device")) == Some(true) {
+                return None;
+            }
+            let kind = attr(&dir, "type", |t| Some(t.to_string()))?;
+            Some(Found { dir, kind })
+        })
+        .collect()
 }
 
 impl Found {
