@@ -34,7 +34,8 @@ struct State {
     cells: Vec<Rect>,
     /// The button the pointer is over (the app is told when it changes).
     hover: HoverTrack,
-    /// Alt pressed alone, and F10 (the menu bar is detached, so Windows sends no `SC_KEYMENU`).
+    /// Alt pressed alone (the menu bar is detached, so Windows sends no `SC_KEYMENU`). F10 goes to
+    /// the session.
     keys: KeyMenu,
     /// The window's DPI, as of its last `WM_DPICHANGED`.
     dpi: u32,
@@ -266,9 +267,9 @@ fn strip_double_click(hwnd: HWND, lparam: LPARAM) -> caption::StripDoubleClick {
 }
 
 unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    // Alt alone and F10 open the caption's menu: seen here before winit, which never hands them to
-    // Windows' own menu handling while muda has the menu bar detached. The message goes on to
-    // winit either way (the terminal still sees F10, the app Alt's release).
+    // Alt alone opens the caption's menu: seen here before winit, which never hands it to Windows'
+    // own menu handling while muda has the menu bar detached. The message goes on to winit either
+    // way (the app sees Alt's release; F10 goes to the session and opens nothing).
     if let Some(m) = key_msg(msg, wparam, lparam) {
         // SAFETY: plain keyboard state queries on the window's thread.
         let shift_or_ctrl = unsafe { GetKeyState(VK_SHIFT as i32) < 0 || GetKeyState(VK_CONTROL as i32) < 0 };
@@ -354,8 +355,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             tell(hwnd as isize, caption::button_event(m, b));
             0
         }
-        // Windows' own keyboard menu (Alt or F10 alone; with no menu bar, the system menu's
-        // invisible mode that eats the next key) never starts: the key menu above opened ours.
+        // Windows' own keyboard menu (Alt alone, or F10; with no menu bar, the system menu's
+        // invisible mode that eats the next key) never starts: the key menu above opened ours for
+        // Alt, and F10 belongs to the session.
         // Alt+Space carries its character and stays the system menu.
         WM_SYSCOMMAND if caption::is_key_menu(wparam, lparam) && STATES.with(|s| s.borrow().get(&(hwnd as isize)).is_some_and(|st| st.layout.as_ref().is_some_and(|l| l.menu.is_some()))) => 0,
         // A right click where Windows answers caption, not its system menu: the app gives the menu
