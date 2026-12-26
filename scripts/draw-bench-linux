@@ -50,6 +50,7 @@
 # first (after stopping what it left running). A copy of the last clean config stays in $DRAW_BENCH_BACKUP-lastclean:
 # a config found in bench state is never backed up, and is repaired from that copy (none: it refuses to run).
 # Work files live in $DRAW_BENCH_DIR (default ~/.cache/draw-bench).
+# Each run first waits for no cargo or rustc to run, at most $DRAW_BENCH_QUIET_MAX seconds (default 600).
 #
 # Usage: scripts/draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH] [--baseline PATH]
 #                                 [--ceiling PATH] [--dry-run] [--kill-existing] [CONFIG...]
@@ -186,8 +187,10 @@ session_env() {
     # gnome-shell does not carry WAYLAND_DISPLAY in its own environment; use the socket it made.
     if ! printf '%s\n' "$e" | grep -q '^WAYLAND_DISPLAY='; then
         local rt; rt=$(printf '%s\n' "$e" | sed -n 's/^XDG_RUNTIME_DIR=//p')
-        [ -S "${rt:-/run/user/$(id -u)}/wayland-0" ] && echo "WAYLAND_DISPLAY=wayland-0"
+        # An X11 session has no socket: that is not a failure.
+        if [ -S "${rt:-/run/user/$(id -u)}/wayland-0" ]; then echo "WAYLAND_DISPLAY=wayland-0"; fi
     fi
+    return 0
 }
 session_summary() {
     local e; e=$(session_env) || { echo "no graphical session found for this user"; return; }
@@ -593,11 +596,17 @@ cpu_of() {
 }
 pids_of() { local n; for n in "$@"; do pgrep -u "$(id -u)" -x "$n"; done; }
 now() { date +%s.%N; }
+# Waits for no build to run, at most DRAW_BENCH_QUIET_MAX seconds (default 600): on a machine that
+# always builds, the run is measured anyway and its "other" column shows the load (noisy runs repeat).
 wait_quiet() {
-    local said=0 quiet=0
+    local said=0 quiet=0 start=$SECONDS max="${DRAW_BENCH_QUIET_MAX:-600}"
     while [ "$quiet" -lt 2 ]; do
         if pgrep -u "$(id -u)" -x cargo > /dev/null || pgrep -u "$(id -u)" -x rustc > /dev/null; then
-            [ "$said" = 1 ] || echo "draw-bench-linux: the machine is busy (a build); waiting" >&2
+            if [ $((SECONDS - start)) -ge "$max" ]; then
+                echo "draw-bench-linux: still busy (a build) after ${max}s; measuring anyway" >&2
+                return 0
+            fi
+            [ "$said" = 1 ] || echo "draw-bench-linux: the machine is busy (a build); waiting up to ${max}s" >&2
             said=1; quiet=0
         else quiet=$((quiet + 1)); fi
         sleep "${DRAW_BENCH_QUIET:-15}"
