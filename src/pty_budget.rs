@@ -139,6 +139,15 @@ impl Budget {
     }
 }
 
+/// A program that floods its pty forever, for the tests that fill the budget. On Windows cmd.exe
+/// echoes a long line: under the full parallel suite each echo can take milliseconds, so a long
+/// line fills the budget in a few hundred echoes.
+#[cfg(test)]
+pub(crate) fn test_flood() -> &'static str {
+    static WIN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(r#"cmd.exe /d /c "for /l %i in (0,0,1) do @echo {}""#, "x".repeat(4000)));
+    crate::platform::by_os(WIN.as_str(), "/bin/sh -c yes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

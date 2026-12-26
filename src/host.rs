@@ -1164,13 +1164,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A program that writes output as fast as it can, for good.
-    /// A program that floods its pty forever; on Windows a long echoed line, so the budget fills
-    /// in a few hundred echoes even under the full parallel suite.
-    fn flood() -> &'static str {
-        static WIN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(r#"cmd.exe /d /c "for /l %i in (0,0,1) do @echo {}""#, "x".repeat(4000)));
-        crate::platform::by_os(WIN.as_str(), "/bin/sh -c yes")
-    }
+    use crate::pty_budget::test_flood as flood;
 
     fn bare_session(attached: bool) -> Session {
         Session { pty: None, ring: Ring::new(RING), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false, handing: false }

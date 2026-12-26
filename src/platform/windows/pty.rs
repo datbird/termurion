@@ -1332,13 +1332,7 @@ pub(crate) mod tests {
         assert!(text(&all).contains("try-read"), "{:?}", text(&all));
     }
 
-    /// cmd.exe echoing a long line forever. Long, so the budget fills in a few hundred echoes: under
-    /// the full parallel suite each echo can take milliseconds.
-    static FLOOD_LINE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(r#"cmd.exe /d /c "for /l %i in (0,0,1) do @echo {}""#, "x".repeat(4000)));
-
-    fn flood() -> &'static str {
-        FLOOD_LINE.as_str()
-    }
+    use crate::pty_budget::test_flood as flood;
 
     /// A full budget, `p` never read: waits until the reader stops at it (the wait is only the
     /// failure exit).

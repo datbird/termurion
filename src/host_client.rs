@@ -1433,9 +1433,7 @@ pub(crate) mod tests {
         all
     }
 
-    fn flood() -> &'static str {
-        crate::platform::by_os(r#"cmd.exe /d /c "for /l %i in (0,0,1) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx""#, "/bin/sh -c yes")
-    }
+    use crate::pty_budget::test_flood as flood;
 
     /// Takes at least `n` bytes through `try_read`, within 300 s. It returns once they came; the
     /// 300 s is only the failure exit: a parallel test run floods many ConPTYs at once, and each
