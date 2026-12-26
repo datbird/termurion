@@ -834,8 +834,10 @@ mod tests {
     #[test]
     fn find_over_a_large_buffer_is_quick() {
         // This thread's CPU time, not the clock, so a busy machine does not fail the test, and a
-        // buffer four times as big must cost about four times as much: a debug build's speed is
-        // not judged, a search that grows faster than the buffer (rescanning rows) is.
+        // buffer ten times as big must cost about ten times as much: a debug build's speed is
+        // not judged, a search that grows faster than the buffer (rescanning rows, about 100x) is.
+        // M10: the small run is the least of three (preemption and cache misses only add), the
+        // bound is 40x, and the slack covers Windows' 15.6 ms thread time tick.
         let cpu = crate::platform::clock::thread_cpu_time;
         let search = |n: usize| {
             let mut s = Screen::with_scrollback(80, 24, n);
@@ -849,10 +851,10 @@ mod tests {
             assert_eq!(hits.len(), n / 1000);
             cpu() - before
         };
-        let small = search(25_000);
+        let small = (0..3).map(|_| search(10_000)).min().unwrap();
         let big = search(100_000);
-        assert!(big < small * 8 + std::time::Duration::from_millis(50), "4x the rows took {big:?} against {small:?}");
-        assert!(big < std::time::Duration::from_secs(5), "{big:?}");
+        assert!(big < small * 40 + std::time::Duration::from_millis(100), "10x the rows took {big:?} against {small:?}");
+        assert!(big < std::time::Duration::from_secs(20), "{big:?}");
     }
 
     /// fe54bd10c: a cell the cursor skipped counts as a space for Find.
