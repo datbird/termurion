@@ -5303,9 +5303,17 @@ pub(crate) mod tests {
 
     /// Region checks running at once in the whole test process. Each holds a renderer, two chains
     /// and every frame it compares (about 180 MB on llvmpipe), and four tests fan out over all the
-    /// region effects: unbounded, a loaded full run grew past 12 GB (R-INFRA-a).
+    /// region effects: unbounded, a loaded full run grew past 12 GB (R-INFRA-a). Eight peaked near
+    /// 3.7 GB, well under the 8G test cap. More slots do not shorten the run: the work is llvmpipe's
+    /// on the one shared device (its threads were busy while the checks waited on them).
     #[cfg(not(target_os = "macos"))]
-    const REGION_WORKERS: usize = 4;
+    const REGION_WORKERS: usize = 8;
+
+    /// `REGION_WORKERS`, or TERMURION_REGION_WORKERS (1 to 64) to measure another count.
+    #[cfg(not(target_os = "macos"))]
+    fn region_workers() -> usize {
+        std::env::var("TERMURION_REGION_WORKERS").ok().and_then(|v| v.parse().ok()).filter(|n| (1..=64).contains(n)).unwrap_or(REGION_WORKERS)
+    }
     #[cfg(not(target_os = "macos"))]
     static REGION_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
 
@@ -5318,7 +5326,7 @@ pub(crate) mod tests {
         fn take() -> RegionSlot {
             let (lock, freed) = &REGION_SLOTS;
             let mut busy = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while *busy >= REGION_WORKERS {
+            while *busy >= region_workers() {
                 busy = freed.wait(busy).unwrap_or_else(|e| e.into_inner());
             }
             *busy += 1;
@@ -5341,7 +5349,7 @@ pub(crate) mod tests {
     #[test]
     fn region_checks_run_a_few_at_a_time() {
         let n = region_plugins().len();
-        assert!(n > REGION_WORKERS, "{n} region effects");
+        assert!(n > region_workers(), "{n} region effects");
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let check = |_: &crate::render_fx::Plugin| {
@@ -5357,7 +5365,7 @@ pub(crate) mod tests {
         });
         assert_eq!(runs, vec![n, n]);
         let peak = peak.load(SeqCst);
-        assert!(peak <= REGION_WORKERS, "{peak} region checks ran at once");
+        assert!(peak <= region_workers(), "{peak} region checks ran at once");
     }
 
     #[cfg(not(target_os = "macos"))]
