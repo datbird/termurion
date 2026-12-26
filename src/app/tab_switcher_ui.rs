@@ -956,14 +956,17 @@ impl App {
     /// with the keyboard leaves winit reporting none), else winit's.
     pub(super) fn cycle_held_now(&self) -> Mods {
         let cycle = self.tab_switcher.as_ref().map(|u| u.switcher.cycle_mods()).or(self.mru_mods);
-        let live = cycle.and_then(|c| {
-            let s = crate::platform::keys::live_mods()?;
-            let held = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
-            let held = tab_switcher::cmd_read(held, crate::platform::keys::CMD_IS_A_KEY, c.cmd);
-            // As every key reader sees them: remapped when Remap modifiers globally is off.
-            Some(if self.remap_in_app_on() { crate::remap::remap_in_app(&crate::remap::Tags::from_globals(&self.globals), held, self.phys_sides).0 } else { held })
-        });
+        let live = cycle.and_then(|c| self.live_held(c));
         tab_switcher::cycle_mods_held(self.mods, live)
+    }
+
+    /// The system's modifiers as the cycle chord `cycle` reads them, remapped when Remap modifiers
+    /// globally is off, as every key reader sees them; None where the system cannot be read.
+    fn live_held(&self, cycle: Mods) -> Option<Mods> {
+        let s = crate::platform::keys::live_mods()?;
+        let held = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+        let tags = self.remap_in_app_on().then(|| crate::remap::Tags::from_globals(&self.globals));
+        Some(tab_switcher::live_cycle_mods(held, crate::platform::keys::CMD_IS_A_KEY, cycle.cmd, tags.as_ref()))
     }
 
     /// Reads the modifiers from the system while a cycle is under way: a web view with the
@@ -973,11 +976,15 @@ impl App {
             return;
         }
         let Some(s) = crate::platform::keys::live_mods() else { return };
-        let held = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
+        let raw = Mods { shift: s.shift_key(), alt: s.alt_key(), ctrl: s.control_key(), cmd: s.super_key() };
         let cycle = self.tab_switcher.as_ref().map(|u| u.switcher.cycle_mods()).or(self.mru_mods);
-        self.phys_mods = tab_switcher::cmd_read(held, crate::platform::keys::CMD_IS_A_KEY, cycle.is_some_and(|c| c.cmd));
+        let uses_cmd = cycle.is_some_and(|c| c.cmd);
+        self.phys_mods = tab_switcher::cmd_read(raw, crate::platform::keys::CMD_IS_A_KEY, uses_cmd);
         self.apply_remapped_mods();
-        let poll = tab_switcher::settle_cycle(self.tab_switcher.as_ref().map(|u| &u.switcher), &mut self.mru_mods, &mut self.mru, self.mods);
+        // The cycle goes by the same reading as `cycle_held_now`.
+        let tags = self.remap_in_app_on().then(|| crate::remap::Tags::from_globals(&self.globals));
+        let held = tab_switcher::live_cycle_mods(raw, crate::platform::keys::CMD_IS_A_KEY, uses_cmd, tags.as_ref());
+        let poll = tab_switcher::settle_cycle(self.tab_switcher.as_ref().map(|u| &u.switcher), &mut self.mru_mods, &mut self.mru, held);
         self.cycle_watch = poll.watch;
         if poll.commit_switcher {
             self.commit_tab_switcher();
@@ -1131,8 +1138,14 @@ impl App {
             tab_switcher::PassOn::Chord => self.run_chord(chord, event_loop),
             tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods),
             tab_switcher::PassOn::Terminal => {
-                let key = crate::browser_keys::terminal_key_of(&chord.key);
-                self.to_terminal(&key, Some(&key), None, event_loop);
+                // The page's own modifiers: winit reports none held while the page has the keyboard.
+                let text = crate::browser_keys::layout_text(vk, mods);
+                let (key, held) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY);
+                let before = self.mods;
+                self.mods = held;
+                let bytes = self.key_bytes(&key, Some(&key), text.as_deref(), false);
+                self.to_terminal(&key, Some(&key), bytes, event_loop);
+                self.mods = before;
             }
         }
     }

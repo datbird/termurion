@@ -76,6 +76,23 @@ pub fn cycle_mods_held(winit: Mods, live: Option<Mods>) -> Mods {
     live.unwrap_or(winit)
 }
 
+/// The key and modifiers a page's key passed on to a terminal tab is encoded with: the chord's
+/// own (`bits`, the page's), since winit reports none held while the page has the keyboard.
+pub fn passed_on_press(chord: &crate::menus::Chord, bits: u8, cmd_is_key: bool) -> (crate::keys::Key, Mods) {
+    (crate::browser_keys::terminal_key_of(&chord.key), page_chord_mods(bits, cmd_is_key))
+}
+
+/// The system's modifiers (`held`) as a cycle reads them: Win as `cmd_read` says, then remapped
+/// through `remap` (in-app remapping) as every key reader sees them.
+pub fn live_cycle_mods(held: Mods, cmd_is_key: bool, cycle_uses_cmd: bool, remap: Option<&crate::remap::Tags>) -> Mods {
+    let held = cmd_read(held, cmd_is_key, cycle_uses_cmd);
+    match remap {
+        // The system says only which modifiers are down; each counts as its left key.
+        Some(tags) => crate::remap::remap_in_app(tags, held, crate::keyproto::Sides { lctrl: held.ctrl, lalt: held.alt, lwin: held.cmd, ..Default::default() }).0,
+        None => held,
+    }
+}
+
 /// The modifiers read from the system: Win is Cmd only where it is the Cmd key, or the cycle chord
 /// holds it (elsewhere a held Win would stick on the next chord).
 pub fn cmd_read(held: Mods, cmd_is_key: bool, cycle_uses_cmd: bool) -> Mods {
@@ -735,6 +752,32 @@ mod tests {
         end(Mods::default(), Some(Mods::default()), &mut mru);
         assert_eq!(mru.step(true), Some(1), "released on tab 3: a new cycle starts from it");
         assert_eq!(cycle_mods_held(ctrl(), None), ctrl(), "no system read: winit's word");
+    }
+
+    /// Re-review N2: a key passed on to a terminal tab keeps the page's modifiers: Control-C is
+    /// 0x03, F5 its escape sequence, whatever winit says is held.
+    #[test]
+    fn a_passed_on_key_is_encoded_with_its_own_modifiers() {
+        use crate::browser_keys::{CTRL, chord_of};
+        let bytes = |vk: u32, bits: u8| {
+            let (key, mods) = passed_on_press(&chord_of(vk, bits).unwrap(), bits, false);
+            crate::keys::press_bytes_with(&key, Some(&key), None, mods, crate::keys::AltSide::Left, false, false, false, &crate::keys::KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false })
+        };
+        assert_eq!(bytes(0x43, CTRL), Some(vec![0x03]));
+        assert_eq!(bytes(0x74, 0), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(bytes(0x74, CTRL), Some(b"\x1b[15;5~".to_vec()));
+    }
+
+    /// Re-review note: the release poll reads the system's modifiers remapped as the key readers
+    /// see them, as `cycle_held_now` does, so the two never disagree.
+    #[test]
+    fn the_live_modifiers_are_remapped_in_the_app() {
+        let tags = crate::remap::Tags { left_control: 7, ..crate::remap::Tags::identity() };
+        let held = live_cycle_mods(ctrl(), false, false, Some(&tags));
+        assert!(held.cmd && !held.ctrl, "left Control acts as Win: {held:?}");
+        assert_eq!(live_cycle_mods(ctrl(), false, false, None), ctrl());
+        let src = include_str!("app/tab_switcher_ui.rs");
+        assert_eq!(src.matches("tab_switcher::live_cycle_mods(").count(), 2, "the poll and cycle_held_now read alike");
     }
 
     /// Review M2: an unbound key passed on reaches the page or the session switched to.
