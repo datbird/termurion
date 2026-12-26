@@ -5901,9 +5901,13 @@ pub fn info_bar(frame: &mut Frame, bar: &crate::infobar::Bar, l: &crate::infobar
     cut_glyphs(frame, r);
     frame.quads.push(Quad { rect: r, color: rgba(NOTE_BG, 1.0) });
     let span = |text: String| Span { text, color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
-    // The text runs to the first button, or the whole first row when the buttons sit below it.
-    let clip = l.text;
-    frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0, spans: vec![span(bar.shown_text())].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0 });
+    // The text runs to the first button, or the whole width when the buttons sit below it,
+    // wrapped as the layout says.
+    for (i, line) in l.lines.iter().enumerate() {
+        let y = r.y + 4.0 + i as f32 * cell.1;
+        let clip = Rect { y, h: cell.1, ..l.text };
+        frame.rows.push(TextRow { x: r.x + cell.0, y, spans: vec![span(line.clone())].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0 });
+    }
     for (i, b) in l.buttons.iter().enumerate() {
         frame.quads.push(Quad { rect: *b, color: rgba(BAR_BUTTON, 1.0) });
         frame.rows.push(TextRow { x: b.x + cell.0, y: b.y + 2.0, spans: vec![span(bar.label(i))].into(), clip: *b, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0 });

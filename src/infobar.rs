@@ -103,6 +103,45 @@ pub struct Layout {
     pub text: Rect,
     /// The buttons sit on a second row below the text.
     pub stacked: bool,
+    /// The text as drawn, one line per entry, wrapped to `text` (at most `MAX_TEXT_LINES`).
+    pub lines: Vec<String>,
+}
+
+/// The most lines a bar's text takes (iTerm2's announcement view grows to three, "x\nx\nx").
+pub const MAX_TEXT_LINES: usize = 3;
+
+/// `text` wrapped at spaces to lines of at most `width` characters, a longer word cut where a line
+/// ends. At most `max` lines: the last one keeps the rest, cut where it is drawn.
+pub fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    let (width, max) = (width.max(1), max.max(1));
+    let mut words: Vec<&str> = text.split(' ').filter(|w| !w.is_empty()).collect();
+    let (mut lines, mut line, mut i) = (Vec::new(), String::new(), 0);
+    while i < words.len() {
+        if lines.len() + 1 == max {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&words[i..].join(" "));
+            break;
+        }
+        let (have, need) = (line.chars().count(), words[i].chars().count());
+        if have == 0 && need > width {
+            let at = words[i].char_indices().nth(width).map_or(words[i].len(), |(b, _)| b);
+            lines.push(words[i][..at].to_string());
+            words[i] = &words[i][at..];
+        } else if have == 0 {
+            line.push_str(words[i]);
+            i += 1;
+        } else if have + 1 + need <= width {
+            line.push(' ');
+            line.push_str(words[i]);
+            i += 1;
+        } else {
+            lines.push(std::mem::take(&mut line));
+        }
+    }
+    lines.push(line);
+    lines
 }
 
 /// The least room, in cells, the text keeps beside the buttons; narrower, the buttons go on a
@@ -125,12 +164,21 @@ pub fn stacked(bar: &Bar, area_w: f32, cell_w: f32) -> bool {
 pub fn layout(bar: &Bar, area: Rect, cell: (f32, f32)) -> Layout {
     let stacked = stacked(bar, area.w, cell.0);
     let row = cell.1 + 8.0;
-    let h = if stacked { 2.0 * row } else { row };
-    let strip = Rect { x: area.x, y: area.y, w: area.w, h };
     let inner = Rect { x: 0.0, y: area.y + 2.0, w: 0.0, h: row - 4.0 };
     let close = Rect { x: area.x + area.w - 2.0 * cell.0, w: 2.0 * cell.0, ..inner };
-    // Stacked, the buttons run along the second row from the right edge.
-    let (inner, mut right) = if stacked { (Rect { y: area.y + row + 2.0, ..inner }, area.x + area.w - cell.0) } else { (inner, close.x - cell.0) };
+    // Where the text may run: to the first button, or to the close box when the buttons are below.
+    let n = bar.buttons.len() as f32;
+    let widths: f32 = (0..bar.buttons.len()).map(|i| (bar.label(i).chars().count() as f32 + 2.0) * cell.0).sum();
+    let text_end = if stacked || bar.buttons.is_empty() { close.x } else { close.x - cell.0 - widths - (n - 1.0) * cell.0 };
+    // The text starts a cell in.
+    let room = (((text_end - area.x) / cell.0).floor() as usize).saturating_sub(1);
+    let lines = wrap(&bar.shown_text(), room, MAX_TEXT_LINES);
+    let text_h = row + cell.1 * (lines.len() - 1) as f32;
+    let h = if stacked { text_h + row } else { text_h };
+    let strip = Rect { x: area.x, y: area.y, w: area.w, h };
+    // Stacked, the buttons run along the row below the text from the right edge; beside the text
+    // they sit in its middle, as iTerm2 centers them.
+    let (inner, mut right) = if stacked { (Rect { y: area.y + text_h + 2.0, ..inner }, area.x + area.w - cell.0) } else { (Rect { y: area.y + ((text_h - row) / 2.0).floor() + 2.0, ..inner }, close.x - cell.0) };
     let mut buttons: Vec<Rect> = bar
         .buttons
         .iter()
@@ -146,8 +194,8 @@ pub fn layout(bar: &Bar, area: Rect, cell: (f32, f32)) -> Layout {
         .collect();
     buttons.reverse();
     let text_end = if stacked { close.x } else { buttons.first().map_or(close.x, |b| b.x) };
-    let text = Rect { w: (text_end - area.x).max(0.0), ..Rect { x: area.x, y: area.y, w: 0.0, h: row } };
-    Layout { bar: strip, buttons, close, text, stacked }
+    let text = Rect { w: (text_end - area.x).max(0.0), ..Rect { x: area.x, y: area.y, w: 0.0, h: text_h } };
+    Layout { bar: strip, buttons, close, text, stacked, lines }
 }
 
 /// What a key press does to the pane's front bar: it goes to the pane (`Pass`), presses a button
@@ -266,8 +314,10 @@ mod tests {
         let narrow_area = Rect { w: 300.0, ..AREA };
         let l = layout(&b, narrow_area, CELL);
         assert!(l.stacked, "300 wide leaves the text under 20 cells");
-        assert_eq!(l.bar.h, 48.0, "two rows");
-        assert!(l.buttons.iter().all(|r| r.y >= narrow_area.y + 24.0 && r.y + r.h <= narrow_area.y + 48.0), "all on the second row");
+        // The text wraps to the row's width (HC-L6), and the buttons take a row beneath it.
+        let text_h = 24.0 + CELL.1 * (l.lines.len() - 1) as f32;
+        assert_eq!(l.bar.h, text_h + 24.0, "the text's rows and the buttons' row");
+        assert!(l.buttons.iter().all(|r| r.y >= narrow_area.y + text_h && r.y + r.h <= narrow_area.y + l.bar.h), "all on the row below the text");
         assert!(l.buttons.iter().all(|r| r.x >= narrow_area.x && r.x + r.w <= narrow_area.x + narrow_area.w), "inside the bar");
         assert!(l.buttons[0].x < l.buttons[1].x, "in order");
         assert!(l.close.y + l.close.h <= narrow_area.y + 24.0, "the close box stays on the first row");
@@ -282,6 +332,41 @@ mod tests {
         // OK is four cells wide: its cells, four of margins, and 20 cells of text.
         let room = 8.0 * 4.0 + 8.0 * 4.0 + 8.0 * 20.0;
         assert!(edge(room - 1.0) && !edge(room), "20 cells of text beside the buttons decide");
+    }
+
+    /// HC-L6: text that does not fit beside the buttons wraps onto more lines (up to three, as
+    /// iTerm2's announcement view grows to "x\nx\nx"), and the bar grows with it, so no button
+    /// covers the text.
+    #[test]
+    fn long_text_wraps_instead_of_running_under_the_buttons() {
+        let b = Bar { text: "A control sequence attempted to change the current profile. Allow this in the future?".into(), ..bar("profile", &["Always _Allow", "Always _Deny"]) };
+        let one = layout(&b, Rect { w: 1600.0, ..AREA }, CELL);
+        assert_eq!((one.lines.len(), one.bar.h), (1, 24.0), "room for it all: one line, as before");
+        let area = Rect { w: 600.0, ..AREA };
+        let l = layout(&b, area, CELL);
+        assert!(!l.stacked, "600 wide keeps 20 cells beside the buttons");
+        assert!(l.lines.len() > 1, "{:?}", l.lines);
+        let room = ((l.text.w - CELL.0) / CELL.0).floor() as usize;
+        for line in &l.lines {
+            assert!(line.chars().count() <= room, "{line:?} is wider than its {room} cells");
+        }
+        assert_eq!(l.lines.join(" "), b.shown_text(), "nothing is lost when it fits in three lines");
+        assert_eq!(l.bar.h, 24.0 + CELL.1 * (l.lines.len() - 1) as f32, "a cell of height per extra line");
+        assert!(l.text.h >= CELL.1 * l.lines.len() as f32);
+        assert!(l.buttons.iter().all(|r| r.y >= l.bar.y && r.y + r.h <= l.bar.y + l.bar.h), "the buttons stay inside the bar");
+        // Stacked, the buttons go below the wrapped text.
+        let narrow = Rect { w: 300.0, ..AREA };
+        let s = layout(&b, narrow, CELL);
+        assert!(s.stacked && s.lines.len() == 3, "{:?}", s.lines);
+        assert!(s.buttons.iter().all(|r| r.y >= s.text.y + s.text.h), "below the text");
+        assert_eq!(s.bar.h, 24.0 + 2.0 * CELL.1 + 24.0);
+        let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (x, y) = mid(s.buttons[1]);
+        assert_eq!(hit(&b, narrow, CELL, x, y), Some(Some(1)));
+        // A word longer than a line is cut where the line ends.
+        assert_eq!(wrap("abcdefghij kl", 4, 3), vec!["abcd", "efgh", "ij kl"]);
+        assert_eq!(wrap("one two three four", 3, 2), vec!["one", "two three four"], "the last line keeps the rest (cut when drawn)");
+        assert_eq!(wrap("", 10, 3), vec![""]);
     }
 
     /// iTerm2 1314b06b3: a bar a key dismisses is spent by that one key; the keys typed next, while
