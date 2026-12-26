@@ -1048,7 +1048,7 @@ impl App {
     }
 
     /// Cascade Windows is disabled with fewer than two windows to cascade (`canCascadeWindows`).
-    fn sync_cascade_item(&self) {
+    pub(super) fn sync_cascade_item(&self) {
         let Some(item) = self.menu_bar.as_ref().and_then(|b| b.cascade_item.as_ref()) else { return };
         item.set_enabled(self.cascadable_windows() > 1);
     }

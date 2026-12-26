@@ -2635,6 +2635,9 @@ impl App {
 
     /// How many windows on the current window's monitor Cascade Windows would move.
     pub(super) fn cascadable_windows(&self) -> usize {
+        if cascade_refusal(crate::platform::window_place::session()).is_some() {
+            return 0;
+        }
         let Some((work, _)) = self.arrange_monitor() else { return 0 };
         let current = self.gpu.iter().filter(|g| Self::cascade_ok(g, work, self.win_style, self.hotkey.is_some(), self.win_locks.size, self.loc_lock.is_some())).count();
         current + self.windows.parked().filter(|(_, s)| s.gpu.as_ref().is_some_and(|g| Self::cascade_ok(g, work, s.win_style, s.hotkey.is_some(), s.win_locks.size, s.loc_lock.is_some()))).count()
@@ -2644,6 +2647,11 @@ impl App {
     /// that may move take the front one's size and step down and right from the work area's top
     /// left, the current window last (in front). The current window stays current.
     pub(super) fn cascade_windows(&mut self) {
+        // Wayland moves no window a program places: the windows would only change size.
+        if let Some(why) = cascade_refusal(crate::platform::window_place::session()) {
+            crate::rlog!("{}", why);
+            return self.banners.set("window", why);
+        }
         let Some((work, _)) = self.arrange_monitor() else { return };
         let front = self.current_window();
         let mut ids: Vec<WindowId> = self.registry.order().into_iter().filter_map(|k| self.window_of_key(k)).collect();
@@ -2722,7 +2730,27 @@ pub(super) fn monitor_rects_for(window: &Window) -> Option<(Rect, Rect)> {
     let m = window.current_monitor()?;
     let (p, z) = (m.position(), m.size());
     let r = Rect { x: p.x as f32, y: p.y as f32, w: z.width as f32, h: z.height as f32 };
-    Some((r, r))
+    // X11 publishes the desktop's work area (panels and docks left out); it spans every monitor.
+    let work = crate::platform::display::desktop_work_area().map(|(x, y, w, h)| Rect { x: x as f32, y: y as f32, w: w as f32, h: h as f32 });
+    Some((clip_to_work(r, work), r))
+}
+
+/// A monitor's rectangle within the desktop's work area, when there is one that overlaps it.
+fn clip_to_work(monitor: Rect, work: Option<Rect>) -> Rect {
+    let Some(w) = work else { return monitor };
+    let (x0, y0) = (monitor.x.max(w.x), monitor.y.max(w.y));
+    let (x1, y1) = ((monitor.x + monitor.w).min(w.x + w.w), (monitor.y + monitor.h).min(w.y + w.h));
+    if x1 <= x0 || y1 <= y0 {
+        return monitor;
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub const CASCADE_WAYLAND_REFUSAL: &str = "Cascade Windows is not available on Linux under Wayland yet: Wayland does not let a program place its windows.";
+
+/// Why Cascade Windows cannot work here, or None when it can.
+fn cascade_refusal(session: crate::lock_location::Session) -> Option<&'static str> {
+    matches!(session, crate::lock_location::Session::Wayland).then_some(CASCADE_WAYLAND_REFUSAL)
 }
 
 /// Whether Cascade Windows may move a window. Full screen, hotkey, minimized, size and location locked
@@ -2753,6 +2781,21 @@ fn split_for_merge(tabs: Vec<Tab>, active: usize, stays: impl Fn(&Tab) -> bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascade_says_why_under_wayland_and_keeps_to_the_x11_work_area() {
+        use crate::lock_location::Session;
+        assert_eq!(cascade_refusal(Session::Wayland), Some(CASCADE_WAYLAND_REFUSAL));
+        assert!(CASCADE_WAYLAND_REFUSAL.contains(" is not available on "));
+        assert_eq!(cascade_refusal(Session::Places), None);
+        let monitor = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 };
+        // A top panel of 32 px across two monitors side by side.
+        let work = Rect { x: 0.0, y: 32.0, w: 3840.0, h: 1048.0 };
+        assert_eq!(clip_to_work(monitor, Some(work)), Rect { x: 0.0, y: 32.0, w: 1920.0, h: 1048.0 });
+        assert_eq!(clip_to_work(monitor, None), monitor);
+        let elsewhere = Rect { x: 5000.0, y: 0.0, w: 100.0, h: 100.0 };
+        assert_eq!(clip_to_work(monitor, Some(elsewhere)), monitor, "no overlap: the whole monitor");
+    }
 
     #[test]
     fn cascade_skips_fullscreen_locked_hotkey_and_edge_windows() {

@@ -10322,6 +10322,8 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Moved(_) => {
                 self.location_frame_changed();
                 self.refresh_display_hz();
+                // Another monitor may change what Cascade Windows would move.
+                self.sync_cascade_item();
                 self.hdr_screen_moved();
                 self.tmux_save_all_windows();
                 // A move may start a drag's modal loop, where `about_to_wait` stops. Count this
@@ -10337,6 +10339,8 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Resized(size) => {
                 self.location_frame_changed();
                 self.refresh_display_hz();
+                // Minimized, maximized and full screen windows are not cascaded.
+                self.sync_cascade_item();
                 // Off Windows a size request applies at once (`adopt_requested_size`), so a Resized
                 // queued from before it is stale: the window's size now is the one to lay out for,
                 // or the panes bounce back to the old size and their shells redraw.
