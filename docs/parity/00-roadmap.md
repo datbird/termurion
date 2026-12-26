@@ -854,6 +854,11 @@ Milestone 13 closed (2026-10-11, with 13y2: the gaps sweep). What the sub-parts 
   cannot be scripted from the page. The banner shows under the top site's name and grants nothing;
   it needs two of the person's own Allows: the top site's, and one for the frame's origin saved at
   any time (since 1.1.21 the saved answers reach every new web process, R-D7a).
+- macOS web notifications (R-D7c): a click or close is checked for the posting origin in
+  Termurion's content world, then delivered by a second call with a `location.origin` guard, and
+  the note is checked again in between. WebKit cannot read the origin and call the page's handler
+  in one script, so a frame that moves to an opaque document (about:blank, srcdoc) inheriting
+  another origin in exactly that gap still gets the call; a person cannot set that up on demand.
 - Linux web notifications (R-D7a): WebKitGTK hands saved answers only to web processes it starts
   after them, so a revoke leaves `Notification.permission` reading `granted` in a page whose
   process is already running until a new process takes it; Termurion still refuses its banners.

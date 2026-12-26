@@ -411,20 +411,34 @@ fn call_js_in_world(
 /// replace `window.origin` (it is `[Replaceable]` only in the world that assigns it).
 const FRAME_ORIGIN_CHECK: &str = "return window.origin===o;";
 
-/// Calls the page's notification handler in `frame` with `args` only while the document there
-/// still has the posting origin `args.o`, as read from Termurion's content world: a document of
-/// another origin the frame has since moved to (or one that set its own `window.origin`) gets no
-/// call and no secret.
-fn call_note_handler(wv: &objc2_web_kit::WKWebView, mtm: MainThreadMarker, frame: &WKFrameInfo, body: &'static str, args: Value) {
+/// Guards the page-world delivery too: the client-world check and the delivery are two calls, so
+/// a frame that moved to a document of another (not opaque) origin between them is refused here.
+const NOTE_PAGE_GUARD: &str = "if((location.origin===o||location.origin==='null')&&window.iTermNotificationHandler)";
+
+/// Calls the page's notification handler in `frame` (`call`, after `NOTE_PAGE_GUARD`) with `args`
+/// only while the document there still has the posting origin `args.o`, as read from Termurion's
+/// content world (a page's assignment to `window.origin` is not seen there), and while `still`
+/// holds when that answer comes back (the note's document is still the one in the frame).
+fn call_note_handler(wv: &objc2_web_kit::WKWebView, mtm: MainThreadMarker, frame: &WKFrameInfo, call: &'static str, args: Value, still: Box<dyn Fn() -> bool>) {
     use objc2::Message;
     let check = json!({ "o": args.get("o").cloned().unwrap_or(Value::Null) });
     let (view, held_frame) = (wv.retain(), frame.retain());
+    let body = format!("{NOTE_PAGE_GUARD}{call}");
     let then: Box<dyn Fn(bool)> = Box::new(move |same| {
-        if let (true, Some(mtm)) = (same, MainThreadMarker::new()) {
-            call_page_js(&view, mtm, Some(&held_frame), body, args.clone());
+        if let (true, true, Some(mtm)) = (same, still(), MainThreadMarker::new()) {
+            call_page_js(&view, mtm, Some(&held_frame), &body, args.clone());
         }
     });
     call_js_in_world(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK, check, Some(then));
+}
+
+/// Whether the note's document (`commit_seq`, in the main frame or not) may still be called.
+fn note_still_callable(inner: &Weak<RefCell<Inner>>, commit_seq: u64, is_main: bool) -> bool {
+    inner.upgrade().is_some_and(|i| {
+        let b = i.borrow();
+        let p = &b.perms;
+        commit_seq == p.commit_seq && (!is_main || p.bridges.may_call(Bridge::Notification))
+    })
 }
 
 fn call_page_js(
@@ -1174,12 +1188,14 @@ pub fn notification_report(inner: &Rc<RefCell<Inner>>, token: u64, r: NoteReport
         && let (Some(wv), Some(mtm)) = (wv_opt, MainThreadMarker::new())
     {
         let wk: &objc2_web_kit::WKWebView = &wv;
+        let (weak, seq, is_main) = (Rc::downgrade(inner), held.commit_seq, held.frame_key.is_main);
         call_note_handler(
             wk,
             mtm,
             &held.frame,
-            "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClose(s,id);",
+            "window.iTermNotificationHandler.handleNotificationClose(s,id);",
             json!({ "s": secret, "id": held.js_id, "o": held.frame_key.origin }),
+            Box::new(move || note_still_callable(&weak, seq, is_main)),
         );
     }
 }
@@ -1205,12 +1221,17 @@ fn notification_clicked(inner: &Rc<RefCell<Inner>>, token: u64) {
         return;
     };
     let wk: &objc2_web_kit::WKWebView = &wv;
+    let weak = Rc::downgrade(inner);
     call_note_handler(
         wk,
         mtm,
         &frame,
-        "if(window.iTermNotificationHandler)window.iTermNotificationHandler.handleNotificationClick(s,id);",
+        "window.iTermNotificationHandler.handleNotificationClick(s,id);",
         json!({ "s": secret, "id": js_id, "o": origin }),
+        Box::new(move || weak.upgrade().is_some_and(|i| {
+            let i = i.borrow();
+            i.perms.held_notes.get(token).is_some_and(|h| !h.closed_posted && may_call_note(&i.perms, h))
+        })),
     );
 }
 

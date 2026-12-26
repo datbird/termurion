@@ -1427,7 +1427,12 @@ mod tests {
         assert!(code.contains("const FRAME_ORIGIN_CHECK: &str = \"return window.origin===o;\";"));
         assert!(code.contains("call_js_in_world(wv, mtm, true, Some(frame), FRAME_ORIGIN_CHECK"), "the check runs in the client world");
         assert_eq!(code.matches("call_note_handler(\n").count(), 2, "click and close");
-        assert!(!code.contains("window.origin===o&&window.iTermNotificationHandler"), "no check in the page world");
+        assert!(!code.contains("window.origin===o&&window.iTermNotificationHandler"), "no window.origin check in the page world");
+        // Re-review N1: the check and the delivery are two calls, so the delivery keeps a
+        // location.origin guard and the note is checked again when the answer comes back.
+        assert!(code.contains("const NOTE_PAGE_GUARD: &str = \"if((location.origin===o||location.origin==='null')&&window.iTermNotificationHandler)\";"));
+        assert!(code.contains("let body = format!(\"{NOTE_PAGE_GUARD}{call}\");") && code.contains("(same, still(), MainThreadMarker::new())"));
+        assert_eq!(code.matches("Box::new(move || ").count(), 2, "click and close re-check their note");
         assert!(!perms.contains("location.protocol==='about:'"));
     }
 
