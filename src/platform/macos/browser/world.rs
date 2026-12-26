@@ -31,7 +31,7 @@ pub const WORLD_HELLO_JS: &str = include_str!("../../../../resources/browser/wor
 pub const CLIENT_HANDLER_NAME: &str = "termurionClient";
 pub const PAGE_HANDLER_NAME: &str = "termurionPage";
 
-pub const CLIENT_SHIM: &str = "if(typeof globalThis.__termurionClient!=='function'){var _b=new Uint8Array(16);if(globalThis.crypto&&globalThis.crypto.getRandomValues){globalThis.crypto.getRandomValues(_b);}else{for(var _i=0;_i<16;_i++)_b[_i]=(Math.random()*256)|0;}var _ft='';for(var _i=0;_i<16;_i++)_ft+=(_b[_i]<16?'0':'')+_b[_i].toString(16);var _post=window.webkit.messageHandlers.termurionClient.postMessage.bind(window.webkit.messageHandlers.termurionClient);globalThis.__termurionClient=function(p){return _post(typeof p==='string'?JSON.stringify({_f:_ft,_p:p}):p);};}\n";
+pub const CLIENT_SHIM: &str = "(function(){if(typeof globalThis.__termurionClient!=='function'){var _b=new Uint8Array(16);if(globalThis.crypto&&globalThis.crypto.getRandomValues){globalThis.crypto.getRandomValues(_b);}else{for(var _i=0;_i<16;_i++)_b[_i]=(Math.random()*256)|0;}var _ft='';for(var _i=0;_i<16;_i++)_ft+=(_b[_i]<16?'0':'')+_b[_i].toString(16);var _post=window.webkit.messageHandlers.termurionClient.postMessage.bind(window.webkit.messageHandlers.termurionClient);globalThis.__termurionClient=function(p){return _post(typeof p==='string'?JSON.stringify({_f:_ft,_p:p}):p);};}})();\n";
 pub const PAGE_WEB_MESSAGE_SHIM: &str = "(function(){if(!window.chrome)window.chrome={};if(!window.chrome.webview){var h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.termurionPage;var send=h&&h.postMessage&&h.postMessage.bind(h);window.chrome.webview={postMessage:function(m){if(send)return send(m===undefined?null:m);}};}})();\n";
 
 const MAX_EVAL_WORLD_RESULT: usize = 4 * 1024 * 1024;
@@ -357,6 +357,9 @@ pub fn is_json_safe(obj: &AnyObject, depth: usize, budget: &mut JsonBudget) -> b
             return false;
         }
         let count = arr.count();
+        if count > budget.nodes {
+            return false;
+        }
         for idx in 0..count {
             let item = arr.objectAtIndex(idx);
             if !is_json_safe(&item, depth + 1, budget) {
@@ -367,6 +370,10 @@ pub fn is_json_safe(obj: &AnyObject, depth: usize, budget: &mut JsonBudget) -> b
     }
     if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
         if !budget.take_node(2) {
+            return false;
+        }
+        // Checked before `allKeys` copies them.
+        if dict.count() > budget.nodes {
             return false;
         }
         let keys = dict.allKeys();
@@ -401,7 +408,7 @@ pub fn object_to_json(obj: &AnyObject, max_bytes: usize) -> Result<String, Strin
     let data = unsafe {
         NSJSONSerialization::dataWithJSONObject_options_error(
             obj,
-            NSJSONWritingOptions::FragmentsAllowed,
+            NSJSONWritingOptions::FragmentsAllowed | NSJSONWritingOptions::WithoutEscapingSlashes,
         )
     }
     .map_err(|e| e.localizedDescription().to_string())?;
@@ -683,6 +690,7 @@ pub fn eval_js(
             let msg = e.localizedDescription().to_string();
             if let Some(fid) = frame_id_for_invalidation
                 && e.code() == WKErrorCode::JavaScriptInvalidFrameTarget.0
+                && e.domain().to_string() == "WKErrorDomain"
                 && let Some(inner_rc) = weak.upgrade()
             {
                 let removed = {
@@ -735,6 +743,13 @@ pub fn eval_js(
     }
 }
 
+/// Extension pages get no isolated world.
+fn on_extension_page(wv: &WKWebView) -> bool {
+    unsafe { wv.URL() }
+        .and_then(|u| u.absoluteString())
+        .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()))
+}
+
 pub fn install_script_now(
     inner: &Rc<RefCell<Inner>>,
     wv: &WKWebView,
@@ -756,6 +771,9 @@ pub fn install_script_now(
                 let (wv_opt, setup_wm, setup_scripts, world_opened, world_scripts, perms_cfg) = {
                     let mut i = inner_rc.borrow_mut();
                     i.world_scripts.retain(|s| s.id != id);
+                    if i.world_scripts.is_empty() && !i.world_open {
+                        i.world_opened = false;
+                    }
                     (
                         i.web_view.clone(),
                         i.setup.web_message,
@@ -1101,11 +1119,7 @@ pub fn eval_in_world(
         });
         return;
     };
-    let on_ext_page = frame.is_none()
-        && unsafe { wv.URL() }
-            .and_then(|u| u.absoluteString())
-            .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()));
-    if on_ext_page {
+    if frame.is_none() && on_extension_page(&wv) {
         poster.post(Event::ScriptDone {
             view: view_id,
             token,
@@ -1174,11 +1188,7 @@ pub fn eval_in_world_secret(
         });
         return;
     };
-    let on_ext_page = frame.is_none()
-        && unsafe { wv.URL() }
-            .and_then(|u| u.absoluteString())
-            .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()));
-    if on_ext_page {
+    if frame.is_none() && on_extension_page(&wv) {
         poster.post(Event::ScriptDone {
             view: view_id,
             token,
@@ -1248,11 +1258,7 @@ pub fn eval_in_page(
         });
         return;
     };
-    let on_ext_page = frame.is_none()
-        && unsafe { wv.URL() }
-            .and_then(|u| u.absoluteString())
-            .is_some_and(|u| super::extensions::is_extension_scheme(&u.to_string()));
-    if on_ext_page {
+    if frame.is_none() && on_extension_page(&wv) {
         poster.post(Event::ScriptDone {
             view: view_id,
             token,

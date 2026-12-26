@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,6 +190,11 @@ pub struct View {
     pub prints: Rc<RefCell<PrintRegistry>>,
     pub world: Rc<RefCell<WorldState>>,
     closed: bool,
+}
+
+/// Whether a view of this size fits one frame blob.
+pub fn fits_frame(w: u32, h: u32) -> bool {
+    (w as u64) * (h as u64) * 4 <= MAX_BLOB as u64
 }
 
 pub fn validate_setup(ephemeral_env: bool, setup: &ViewSetupWire) -> Result<(), &'static str> {
@@ -532,11 +537,12 @@ impl View {
                     webview.load_uri(&url);
                 }
             }
-            Op::Resize { w, h } => {
+            Op::Resize { w, h } if fits_frame(w, h) => {
                 frames.borrow_mut().resize(w, h);
                 webview.set_size_request(w as i32, h as i32);
                 host.resize(w, h);
             }
+            Op::Resize { .. } => {}
             Op::SetVisible { on } => {
                 webview.set_visible(on);
             }
@@ -932,16 +938,25 @@ fn capture_view(
     );
 }
 
+/// Opens the print output without following a link: the name is predictable.
+fn open_print_output(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
 fn read_regular_bounded(path: &std::path::Path, max_len: usize) -> Result<Vec<u8>, &'static str> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "print output missing")?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let f = open_print_output(path).map_err(|_| "print output missing")?;
+    // Asked of the open file, so it is the one that is read.
+    let meta = f.metadata().map_err(|_| "print output missing")?;
+    if !meta.is_file() {
         return Err("invalid print output file");
     }
     let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
     if len == 0 || len > max_len {
         return Err("print output empty or too large");
     }
-    let f = std::fs::File::open(path).map_err(|_| "print output open failed")?;
     let mut buf = Vec::with_capacity(len);
     f.take((max_len as u64).saturating_add(1))
         .read_to_end(&mut buf)
@@ -1067,7 +1082,7 @@ fn send_script_done(
             ev: EventWire::ScriptDone {
                 token,
                 ok,
-                text: ext_proto::truncate_bytes(text, MAX_MESSAGE),
+                text: ext_proto::truncate_bytes(text, if ok { MAX_MESSAGE } else { MAX_WHY }),
             },
         },
         None,
@@ -1396,6 +1411,13 @@ fn install_world_script_op(
             }
             return;
         }
+        if ws.ext_key.is_none() && (ws.world_open || src == CANARY_JS) {
+            if token != 0 {
+                drop(ws);
+                send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
+            }
+            return;
+        }
         let seq = ws.next_script_seq;
         ws.next_script_seq = seq.saturating_add(1);
         let id = format!("ws-{seq}");
@@ -1415,15 +1437,6 @@ fn install_world_script_op(
     }
 
     let Some(ext_key) = ext_key_opt else {
-        let removed = world.borrow_mut().installed_scripts.remove(&id);
-        if let Some(rm_us) = removed
-            && let Some(ucm) = webview.user_content_manager()
-        {
-            ucm.remove_script(&rm_us);
-        }
-        if token != 0 {
-            send_script_done(conn, main_loop, view, token, false, "web extension unavailable");
-        }
         return;
     };
 
@@ -1865,6 +1878,24 @@ mod tests {
         cleanup_print_dir_in(&base, std::process::id());
         assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn print_temp_pdf_refuses_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("termurion-pdf-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret");
+        let link = dir.join("print-1-1-1.pdf");
+        std::fs::write(&target, b"%PDF-1.4 secret\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // The open itself refuses the link, so a swap after any earlier check gets nothing.
+        assert!(open_print_output(&link).is_err());
+        assert!(open_print_output(&target).is_ok());
+        assert_eq!(read_regular_bounded(&link, 1024), Err("print output missing"));
+        assert_eq!(read_regular_bounded(&target, 1024).unwrap(), b"%PDF-1.4 secret\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

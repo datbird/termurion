@@ -558,6 +558,7 @@ pub fn set_extension_enabled(inner: &Rc<RefCell<Inner>>, ext_id: &str, on: bool)
         return;
     };
     if !crate::browser_extensions::valid_id(ext_id) {
+        poster.post(Event::Extensions { view: view_id, list: extension_list_for(key) });
         return;
     }
 
@@ -614,6 +615,7 @@ pub fn remove_extension(inner: &Rc<RefCell<Inner>>, ext_id: &str) {
         return;
     };
     if !crate::browser_extensions::valid_id(ext_id) {
+        poster.post(Event::Extensions { view: view_id, list: extension_list_for(key) });
         return;
     }
 

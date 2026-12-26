@@ -65,6 +65,8 @@ enum PendingKey {
     Hello,
     CreateView(u64),
     Call(u64, u64),
+    Clear(u64),
+    Extensions(u64),
 }
 
 struct PendingReq {
@@ -137,6 +139,8 @@ pub(crate) struct HelperState {
     pending_ext_adds: HashMap<(u64, u64), PathBuf>,
     pending_acks: VecDeque<(u64, u8)>,
     pending_closes: VecDeque<u64>,
+    /// Answers to the helper that met a full socket.
+    pending_replies: VecDeque<ToHelper>,
 }
 
 pub(crate) struct Helper {
@@ -577,7 +581,10 @@ impl Helper {
         if let Ok(mut st) = self.state.lock() {
             st.views.remove(&view);
             st.pending.retain(|r| match r.key {
-                PendingKey::CreateView(v) | PendingKey::Call(v, _) => v != view,
+                PendingKey::CreateView(v)
+                | PendingKey::Call(v, _)
+                | PendingKey::Clear(v)
+                | PendingKey::Extensions(v) => v != view,
                 PendingKey::Hello => true,
             });
             st.pending_blobs.retain(|(v, _), _| *v != view);
@@ -628,6 +635,16 @@ impl Helper {
             Err(SendError::Closed) => Err("browser helper exited"),
             Err(SendError::TooBig) => Err("packet too big"),
             Err(SendError::Io(_)) => Err("browser helper io error"),
+        }
+    }
+
+    /// Sends an answer, or keeps it for the next tick while the socket is full.
+    fn send_reply(&self, msg: ToHelper) {
+        if let Err("browser helper is busy") = self.send_raw(&msg, None)
+            && let Ok(mut st) = self.state.lock()
+            && st.pending_replies.len() < MAX_PENDING_ACKS
+        {
+            st.pending_replies.push_back(msg);
         }
     }
 
@@ -685,6 +702,7 @@ impl Helper {
                     && entry.pending_clears < MAX_PENDING_CALLS
                 {
                     entry.pending_clears += 1;
+                    st.pending.push_back(PendingReq { at: Instant::now(), key: PendingKey::Clear(view) });
                     true
                 } else {
                     false
@@ -700,6 +718,7 @@ impl Helper {
                     {
                         entry.pending_clears = entry.pending_clears.saturating_sub(1);
                     }
+                    self.remove_pending(PendingKey::Clear(view));
                     self.post_event_direct(view, direct, Event::DataCleared { view, ok: false });
                 }
                 return;
@@ -710,6 +729,7 @@ impl Helper {
                     && entry.pending_ext_lists < MAX_PENDING_CALLS
                 {
                     entry.pending_ext_lists += 1;
+                    st.pending.push_back(PendingReq { at: Instant::now(), key: PendingKey::Extensions(view) });
                     true
                 } else {
                     false
@@ -725,6 +745,7 @@ impl Helper {
                     {
                         entry.pending_ext_lists = entry.pending_ext_lists.saturating_sub(1);
                     }
+                    self.remove_pending(PendingKey::Extensions(view));
                     self.post_event_direct(view, direct, Event::Extensions { view, list: Vec::new() });
                 }
                 return;
@@ -961,8 +982,9 @@ impl Helper {
     ) {
         let wire_path = if let Some((dest_path, path_str)) = valid_path {
             let recorded = if let Ok(mut st) = self.state.lock() {
-                if let Some(entry) = st.views.get_mut(&view) {
-                    let dl_url = entry.pending_downloads.remove(&token).unwrap_or_default();
+                if let Some(entry) = st.views.get_mut(&view)
+                    && let Some(dl_url) = entry.pending_downloads.remove(&token)
+                {
                     if entry.setup.downloads && id != 0 && !entry.active_downloads.contains_key(&id) {
                         entry.active_downloads.insert(id, (dest_path, dl_url));
                         true
@@ -984,14 +1006,7 @@ impl Helper {
             }
             None
         };
-        let _ = self.send_raw(
-            &ToHelper::Answer {
-                view,
-                token,
-                answer: AnswerWire::Download { id, path: wire_path },
-            },
-            None,
-        );
+        self.send_reply(ToHelper::Answer { view, token, answer: AnswerWire::Download { id, path: wire_path } });
     }
 
     pub(crate) fn post_event(&self, view: u64, ev: Event) {
@@ -1052,6 +1067,7 @@ impl Helper {
             st.pending_ext_adds.clear();
             st.pending_acks.clear();
             st.pending_closes.clear();
+            st.pending_replies.clear();
             st.views
                 .drain()
                 .map(|(id, e)| (id, e.sink, e.view_gate))
@@ -1130,6 +1146,16 @@ impl Helper {
             if let Err("browser helper is busy") = self.send_raw(&ToHelper::CloseView { view }, None) {
                 if let Ok(mut st) = self.state.lock() {
                     st.pending_closes.push_front(view);
+                }
+                break;
+            }
+        }
+        loop {
+            let msg = self.state.lock().ok().and_then(|mut st| st.pending_replies.pop_front());
+            let Some(msg) = msg else { break };
+            if let Err("browser helper is busy") = self.send_raw(&msg, None) {
+                if let Ok(mut st) = self.state.lock() {
+                    st.pending_replies.push_front(msg);
                 }
                 break;
             }
@@ -1692,14 +1718,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
                     top_url: webhost::cap_url(&top_url).0,
                 })),
                 Some(false) => {
-                    let _ = helper.send_raw(
-                        &ToHelper::Answer {
-                            view,
-                            token,
-                            answer: AnswerWire::RequestBlock,
-                        },
-                        None,
-                    );
+                    helper.send_reply(ToHelper::Answer {
+                        view,
+                        token,
+                        answer: AnswerWire::RequestBlock,
+                    });
                     Ok(None)
                 }
                 None => Ok(None),
@@ -1718,6 +1741,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
                 && entry.pending_clears > 0
             {
                 entry.pending_clears -= 1;
+                remove_pending_locked(&mut st, PendingKey::Clear(view));
                 true
             } else {
                 false
@@ -1757,14 +1781,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
                 decide_policy(entry, view, info)
             };
             let (act, mut events) = decision;
-            let _ = helper.send_raw(
-                &ToHelper::Answer {
-                    view,
-                    token,
-                    answer: AnswerWire::Policy { act },
-                },
-                None,
-            );
+            helper.send_reply(ToHelper::Answer {
+                view,
+                token,
+                answer: AnswerWire::Policy { act },
+            });
             let mut gated = Vec::with_capacity(events.len());
             for ev in events.drain(..) {
                 let keep = match &ev {
@@ -1826,14 +1847,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
                     Ok(Some(Event::ContextMenu { view, token, target }))
                 }
                 Some(false) => {
-                    let _ = helper.send_raw(
-                        &ToHelper::Answer {
-                            view,
-                            token,
-                            answer: AnswerWire::ContextMenu { entries: Vec::new() },
-                        },
-                        None,
-                    );
+                    helper.send_reply(ToHelper::Answer {
+                        view,
+                        token,
+                        answer: AnswerWire::ContextMenu { entries: Vec::new() },
+                    });
                     Ok(None)
                 }
                 None => Ok(None),
@@ -1863,10 +1881,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
             };
             if !allowed {
                 record_view_abuse(helper, view)?;
-                let _ = helper.send_raw(
-                    &ToHelper::Answer { view, token, answer: AnswerWire::Permission { allow: false } },
-                    None,
-                );
+                helper.send_reply(ToHelper::Answer { view, token, answer: AnswerWire::Permission { allow: false } });
                 return Ok(None);
             }
             Ok(Some(Event::Permission { view, token, kind, uri: webhost::cap_url(&uri).0 }))
@@ -1877,17 +1892,14 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
             };
             if !allowed {
                 record_view_abuse(helper, view)?;
-                let _ = helper.send_raw(
-                    &ToHelper::Call {
-                        view,
-                        token: 0,
-                        op: Op::NotificationReport {
-                            report_token: token,
-                            report: NoteReportWire::Release,
-                        },
+                helper.send_reply(ToHelper::Call {
+                    view,
+                    token: 0,
+                    op: Op::NotificationReport {
+                        report_token: token,
+                        report: NoteReportWire::Release,
                     },
-                    None,
-                );
+                });
                 return Ok(None);
             }
             Ok(Some(Event::NotificationShown {
@@ -1928,14 +1940,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
             };
             if !allowed {
                 record_view_abuse(helper, view)?;
-                let _ = helper.send_raw(
-                    &ToHelper::Answer {
-                        view,
-                        token,
-                        answer: AnswerWire::BasicAuth { credentials: None },
-                    },
-                    None,
-                );
+                helper.send_reply(ToHelper::Answer {
+                    view,
+                    token,
+                    answer: AnswerWire::BasicAuth { credentials: None },
+                });
                 return Ok(None);
             }
             Ok(Some(Event::BasicAuth {
@@ -1970,14 +1979,11 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
             match outcome {
                 Ok(()) => Ok(Some(Event::DownloadStarting { view, token, url: capped, total })),
                 Err(notify_refused) => {
-                    let _ = helper.send_raw(
-                        &ToHelper::Answer {
-                            view,
-                            token,
-                            answer: AnswerWire::Download { id: 0, path: None },
-                        },
-                        None,
-                    );
+                    helper.send_reply(ToHelper::Answer {
+                        view,
+                        token,
+                        answer: AnswerWire::Download { id: 0, path: None },
+                    });
                     if notify_refused && allow_non_droppable_view(helper, view)? {
                         Ok(Some(Event::DownloadRefused { view }))
                     } else {
@@ -2030,6 +2036,7 @@ fn map_event_wire(helper: &Helper, view: u64, ev: EventWire) -> Result<Option<Ev
                 && entry.pending_ext_lists > 0
             {
                 entry.pending_ext_lists -= 1;
+                remove_pending_locked(&mut st, PendingKey::Extensions(view));
                 true
             } else {
                 false

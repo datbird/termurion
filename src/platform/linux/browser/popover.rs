@@ -349,21 +349,22 @@ impl WebPopover {
                     avail.max,
                 );
                 if let Some(q) = &quad {
-                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                    // Cairo's pixels are premultiplied, and only a new frame is converted.
+                    let img = || egui::ColorImage::from_rgba_premultiplied(
                         [q.size.0 as usize, q.size.1 as usize],
                         &q.pixels,
                     );
                     let handle = match frame_tex {
                         Some((prev_key, h)) if *prev_key == q.key => h,
                         Some((prev_key, h)) => {
-                            h.set(img, egui::TextureOptions::LINEAR);
+                            h.set(img(), egui::TextureOptions::LINEAR);
                             *prev_key = q.key;
                             h
                         }
                         None => {
                             let h = ui.ctx().load_texture(
                                 "web-popover-frame",
-                                img,
+                                img(),
                                 egui::TextureOptions::LINEAR,
                             );
                             *frame_tex = Some((q.key, h));

@@ -308,46 +308,48 @@ pub fn set_rules(state: &Rc<RefCell<AdblockState>>, json: Option<&str>) {
         res: *mut gio::ffi::GAsyncResult,
         user_data: glib::ffi::gpointer,
     ) {
-        let ctx = unsafe { Box::from_raw(user_data as *mut SaveCtx) };
-        let mut err: *mut glib::ffi::GError = ptr::null_mut();
-        let raw_filter = unsafe {
-            ffi::webkit_user_content_filter_store_save_finish(
-                source.cast(),
-                res,
-                &mut err,
-            )
-        };
-        if !err.is_null() {
-            let _parsed: glib::Error = unsafe { from_glib_full(err) };
-        }
-        let compiled = unsafe { ContentFilter::from_full(raw_filter) };
-        let to_apply: Option<(ContentFilter, Vec<WebView>)> = {
-            let mut st = ctx.state.borrow_mut();
-            if st.compiling_id.as_deref() == Some(ctx.id.as_str()) {
-                st.compiling_id = None;
+        guard((), || {
+            let ctx = unsafe { Box::from_raw(user_data as *mut SaveCtx) };
+            let mut err: *mut glib::ffi::GError = ptr::null_mut();
+            let raw_filter = unsafe {
+                ffi::webkit_user_content_filter_store_save_finish(
+                    source.cast(),
+                    res,
+                    &mut err,
+                )
+            };
+            if !err.is_null() {
+                let _parsed: glib::Error = unsafe { from_glib_full(err) };
             }
-            if let Some(ref f) = compiled {
-                if st.cache.len() >= MAX_CACHED_LISTS {
-                    st.cache.clear();
+            let compiled = unsafe { ContentFilter::from_full(raw_filter) };
+            let to_apply: Option<(ContentFilter, Vec<WebView>)> = {
+                let mut st = ctx.state.borrow_mut();
+                if st.compiling_id.as_deref() == Some(ctx.id.as_str()) {
+                    st.compiling_id = None;
                 }
-                st.cache.insert(ctx.id.clone(), f.clone());
+                if let Some(ref f) = compiled {
+                    if st.cache.len() >= MAX_CACHED_LISTS {
+                        st.cache.clear();
+                    }
+                    st.cache.insert(ctx.id.clone(), f.clone());
+                }
+                if st.active_id.as_deref() == Some(ctx.id.as_str()) {
+                    compiled.map(|f| {
+                        let views = st
+                            .views
+                            .values()
+                            .filter_map(|(wv, on)| on.then(|| wv.clone()))
+                            .collect();
+                        (f, views)
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((f, views)) = to_apply {
+                apply_to_views(views, Some(&f));
             }
-            if st.active_id.as_deref() == Some(ctx.id.as_str()) {
-                compiled.map(|f| {
-                    let views = st
-                        .views
-                        .values()
-                        .filter_map(|(wv, on)| on.then(|| wv.clone()))
-                        .collect();
-                    (f, views)
-                })
-            } else {
-                None
-            }
-        };
-        if let Some((f, views)) = to_apply {
-            apply_to_views(views, Some(&f));
-        }
+        })
     }
 
     let ctx = Box::new(SaveCtx {
@@ -364,6 +366,11 @@ pub fn set_rules(state: &Rc<RefCell<AdblockState>>, json: Option<&str>) {
             Box::into_raw(ctx).cast(),
         );
     }
+}
+
+/// A panic must not unwind out of a C callback.
+fn guard(fallback: (), body: impl FnOnce()) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(fallback)
 }
 
 #[cfg(test)]

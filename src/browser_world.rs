@@ -1068,6 +1068,7 @@ mod tests {
         let live_host = host.split("#[cfg(test)]\nmod tests").next().unwrap();
         let sub = &live_host[live_host.find("fn devtools_subscribe(").unwrap()..live_host.find("pub fn watch_frames(").unwrap()];
         assert!(sub.contains("devtools_filter.offer(") && sub.contains("gate.note_dropped()"), "dropped before the queue");
+        assert!(!sub.contains("poster.post("), "the receiver posts nothing the filter did not pass");
         assert!(sub.contains("drain_held_world(") && sub.contains("handle_world_event("), "semantic host path decodes events");
         let decode_start = live_host.find("fn handle_world_event(").expect("handle_world_event");
         let decode = &live_host[decode_start..decode_start + live_host[decode_start..].find("\n}\n").unwrap()];
@@ -1126,17 +1127,10 @@ mod tests {
         let mut sent = Vec::new();
         while let Some(step) = s.next_step() {
             assert!(s.next_step().is_none(), "one step at a time");
-            let label = match &step {
-                Step::Open => {
-                    sent.push("Open".into());
-                    "{}"
-                }
-                Step::Install(w, src) => {
-                    sent.push(format!("Install({w:?}, {src})"));
-                    r#"{"id":"1"}"#
-                }
-            };
-            let _ = label;
+            match &step {
+                Step::Open => sent.push("Open".into()),
+                Step::Install(w, src) => sent.push(format!("Install({w:?}, {src})")),
+            }
             s.answered(Ok(match step {
                 Step::Open => "{}".into(),
                 Step::Install(_, _) => r#"{"id":"1"}"#.into(),

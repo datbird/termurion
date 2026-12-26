@@ -21,8 +21,8 @@ pub fn to_view_frame_flipped(
     let (left, top, right, bottom) = bounds_px;
     let x_pt = f64::from(left) / s;
     let top_pt = f64::from(top) / s;
-    let w_pt = f64::from((right - left).max(0)) / s;
-    let h_pt = f64::from((bottom - top).max(0)) / s;
+    let w_pt = f64::from(right.saturating_sub(left).max(0)) / s;
+    let h_pt = f64::from(bottom.saturating_sub(top).max(0)) / s;
     let y_pt = if flipped {
         top_pt
     } else {

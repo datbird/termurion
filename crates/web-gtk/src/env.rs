@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::io::Read as _;
 use std::net::Ipv6Addr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -27,6 +27,7 @@ pub fn format_proxy_uri(host: &str, port: u16) -> Option<String> {
     if host
         .bytes()
         .any(|b| b == 0 || b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        || host.chars().any(|c| c == '\\' || c.is_control() || c.is_whitespace())
     {
         return None;
     }
@@ -137,6 +138,7 @@ fn find_extension_dir() -> Option<PathBuf> {
     find_extension_dir_for(exe_dir)
 }
 
+#[derive(Clone)]
 pub struct Env {
     pub context: WebContext,
     pub data_manager: WebsiteDataManager,
@@ -147,6 +149,12 @@ pub struct Env {
     pub schemes: Rc<RefCell<SchemeRegistry>>,
     pub downloads: Rc<RefCell<DownloadRegistry>>,
     pub adblock: Rc<RefCell<AdblockState>>,
+}
+
+/// Cookies and storage are for this user alone; a folder that already exists is narrowed too.
+fn make_private_dir(dir: &Path) {
+    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 }
 
 pub fn is_persistent_browser(ephemeral: bool, store: StoreWire, data_dir: Option<&str>) -> bool {
@@ -171,8 +179,8 @@ impl Env {
         } else {
             let dir = valid_dir.unwrap();
             let cache_dir = Path::new(dir).join("cache");
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::create_dir_all(&cache_dir);
+            make_private_dir(Path::new(dir));
+            make_private_dir(&cache_dir);
             WebsiteDataManager::builder()
                 .base_data_directory(dir)
                 .base_cache_directory(cache_dir.to_string_lossy().as_ref())
@@ -226,8 +234,6 @@ impl Env {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -264,5 +270,18 @@ mod tests {
         assert!(!is_persistent_browser(false, StoreWire::Browser, None));
         assert!(!is_persistent_browser(false, StoreWire::Browser, Some("")));
         assert!(is_persistent_browser(false, StoreWire::Browser, Some("/tmp/b")));
+    }
+
+    #[test]
+    fn proxy_hosts_and_data_folders_are_strict() {
+        assert_eq!(format_proxy_uri("a\\b", 1), None);
+        assert_eq!(format_proxy_uri("a\u{a0}b", 1), None);
+        assert_eq!(format_proxy_uri("a\u{85}", 1), None);
+        let dir = std::env::temp_dir().join(format!("termurion-private-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_private_dir(&dir);
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,11 +38,25 @@ const finalUrl = new URL(resp.url, location.href);
 if (finalUrl.origin === 'null' || finalUrl.origin !== location.origin) {
     return { error: 'cross-origin redirect refused' };
 }
-const buf = await resp.arrayBuffer();
-if (buf.byteLength > cap) {
-    return { tooLarge: true };
+const chunks = [];
+let total = 0;
+const reader = resp.body ? resp.body.getReader() : null;
+while (reader) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+        await reader.cancel();
+        return { tooLarge: true };
+    }
+    chunks.push(value);
 }
-const bytes = new Uint8Array(buf);
+const bytes = new Uint8Array(total);
+let at = 0;
+for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+}
 const parts = [];
 const step = 0x8000;
 for (let i = 0; i < bytes.length; i += step) {
@@ -645,6 +659,16 @@ pub(crate) fn read_frame_resource(
                 }
                 Ok(None) | Err(_) => {}
             }
+        }
+        // The archive took a while: a page that moved on is not read for the old request.
+        let now = unsafe { wv_for_cb.URL() }.and_then(|u| u.absoluteString()).map(|s| s.to_string());
+        if now.unwrap_or_default() != main_origin {
+            poster.post(Event::ResourceRead {
+                view: view_id,
+                token,
+                result: Err("the page changed".into()),
+            });
+            return;
         }
         fetch_in_frame(
             &wv_for_cb,

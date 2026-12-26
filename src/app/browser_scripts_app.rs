@@ -1293,6 +1293,9 @@ mod tests {
         let mut files = app_sources();
         files.push(("app/browser_planted_app.rs".into(), "impl App {\n    pub(super) fn hover_tip(&mut self, pane: PaneId, r: &Routed) {\n        if !self.client_open(pane) { return; }\n    }\n}\n".into()));
         assert!(client_handler_violations(&files).iter().any(|w| w.contains("not a listed Client handler")), "an unlisted name still fails until it is listed");
+        // The state is written in one place, which also tells the engine.
+        let writes: usize = app_sources().iter().map(|(_, src)| src[..src.find("#[cfg(test)]").unwrap_or(src.len())].matches(".client_world = ").count()).sum();
+        assert_eq!(writes, 1, "bv.client_world is written only by set_client_world");
         let p = prod();
         let finish = &p[p.find("fn browser_world_finish").unwrap()..p.find("pub(super) fn browser_world_navigated").unwrap()];
         assert!(finish.contains("set_client_world(") && finish.contains("remove_world_script("), "Unavailable drops scripts and mirrors world_open");
@@ -1451,7 +1454,10 @@ mod tests {
         for (rel, src) in app_sources() {
             let live = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
             if rel != "app/browser_scripts_app.rs" {
-                assert!(!live.contains("route(") || !live.contains("World::Client,"), "{rel} routes World::Client");
+                for (at, _) in live.match_indices("route(") {
+                    let args = &live[at..at + live[at..].find(';').unwrap_or(live.len() - at)];
+                    assert!(!args.contains("World::Client"), "{rel} routes World::Client");
+                }
             }
         }
     }

@@ -173,6 +173,8 @@ define_class!(
                 };
                 let policy = if cancel_sub {
                     WKNavigationActionPolicy::Cancel
+                } else if should_download {
+                    subframe_download_policy(&inner_rc)
                 } else {
                     WKNavigationActionPolicy::Allow
                 };
@@ -646,7 +648,7 @@ define_class!(
                 ));
                 return;
             };
-            super::downloads::handle_auth_challenge(&inner_rc, challenge, completion_handler);
+            super::downloads::handle_auth_challenge(&inner_rc, challenge, completion_handler, true);
         }
 
         #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
@@ -776,6 +778,16 @@ fn map_nav_error(
     }
 }
 
+/// A subframe's `<a download>` follows the same rule as the page's.
+fn subframe_download_policy(inner: &std::rc::Rc<RefCell<Inner>>) -> WKNavigationActionPolicy {
+    let downloads = inner.borrow().setup.downloads;
+    if downloads && super::store::macos_version() >= (11, 3) {
+        WKNavigationActionPolicy::Download
+    } else {
+        WKNavigationActionPolicy::Cancel
+    }
+}
+
 fn post_nav_failure(
     weak: &Weak<RefCell<Inner>>,
     navigation: Option<&WKNavigation>,
@@ -792,7 +804,8 @@ fn post_nav_failure(
         let rec = if key != 0 {
             i.active_navs.remove(&key)
         } else {
-            None
+            // WebKit names no navigation: it is the current one, as a finish takes it.
+            i.current_main_nav.map(|nav| NavRecord { nav, url: String::new() })
         };
         let cert_failed = std::mem::take(&mut i.cert_failed);
         let auth_cancelled = std::mem::take(&mut i.auth_cancelled);

@@ -196,7 +196,7 @@ define_class!(
                 ));
                 return;
             };
-            handle_auth_challenge(&inner_rc, challenge, completion_handler);
+            handle_auth_challenge(&inner_rc, challenge, completion_handler, false);
         }
 
         #[unsafe(method(downloadDidFinish:))]
@@ -277,10 +277,13 @@ impl ActiveDownload {
 
 pub struct PendingAuth {
     pub handler: RcBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+    /// Asked for the page, not a download: only then does a refusal describe the page's load.
+    pub for_page: bool,
 }
 
 pub struct PendingTrust {
     pub handler: RcBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+    pub for_page: bool,
 }
 
 pub struct ShutdownDrain {
@@ -464,11 +467,11 @@ fn on_decide_destination(
 }
 
 pub fn answer_download(inner: &Rc<RefCell<Inner>>, token: u64, id: u64, path: Option<&Path>) {
-    let (pending, poster) = {
+    let (pending, poster, id_taken) = {
         let mut i = inner.borrow_mut();
         let mut removed = None;
         i.held_downloads.answer(token, |p| removed = Some(p));
-        (removed, i.poster.clone())
+        (removed, i.poster.clone(), i.dl_active.contains_key(&id))
     };
     let Some(pending) = pending else {
         return;
@@ -482,6 +485,9 @@ pub fn answer_download(inner: &Rc<RefCell<Inner>>, token: u64, id: u64, path: Op
         crate::localfs::LocalPath::judge(p)?;
         Some((p.to_path_buf(), s.to_string()))
     });
+
+    // An id already running would lose track of its download.
+    let valid_path = valid_path.filter(|_| !id_taken);
 
     let (Some((dest_path, path_str)), Some(_mtm)) = (valid_path, MainThreadMarker::new()) else {
         pending.handler.call((std::ptr::null_mut(),));
@@ -751,6 +757,7 @@ pub fn handle_auth_challenge(
     completion_handler: &block2::DynBlock<
         dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
     >,
+    for_page: bool,
 ) {
     let (fail_certs, basic_auth_enabled, view_id) = {
         let i = inner.borrow();
@@ -864,7 +871,7 @@ pub fn handle_auth_challenge(
         AuthMethodAction::ServerTrustEvaluate => {
             if trust_ptr.is_null() {
                 {
-                    inner.borrow_mut().cert_failed = true;
+                    inner.borrow_mut().cert_failed |= for_page;
                 }
                 completion_handler.call((
                     NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
@@ -876,7 +883,7 @@ pub fn handle_auth_challenge(
             let block = completion_handler.copy();
             let tok = {
                 let mut i = inner.borrow_mut();
-                i.held_trust.insert(PendingTrust { handler: block }, |t| {
+                i.held_trust.insert(PendingTrust { handler: block, for_page }, |t| {
                     t.handler.call((
                         NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
                         std::ptr::null_mut(),
@@ -930,7 +937,7 @@ pub fn handle_auth_challenge(
         if !i.setup.basic_auth || !i.perms.perm_limit.allow(Instant::now(), pending) {
             None
         } else {
-            let token = i.held_auths.insert(PendingAuth { handler: block }, |a| {
+            let token = i.held_auths.insert(PendingAuth { handler: block, for_page }, |a| {
                 a.handler.call((
                     NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
                     std::ptr::null_mut(),
@@ -966,7 +973,7 @@ pub fn answer_basic_auth(
         let mut i = inner.borrow_mut();
         let mut removed = None;
         i.held_auths.answer(token, |a| removed = Some(a));
-        if removed.is_some() && answer.is_none() {
+        if removed.as_ref().is_some_and(|a: &PendingAuth| a.for_page) && answer.is_none() {
             i.auth_cancelled = true;
         }
         removed

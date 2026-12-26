@@ -361,6 +361,9 @@ fn copy_surface_rect(
     let data = scratch.data().map_err(|_| ())?;
     let dst_stride = (dst_w as usize) * 4;
     let row_bytes = (rw as usize) * 4;
+    if src_stride < row_bytes {
+        return Err(());
+    }
     for y in 0..(rh as usize) {
         let src_off = y * src_stride;
         let dst_off = ((ry as usize) + y) * dst_stride + (rx as usize) * 4;

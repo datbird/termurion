@@ -1570,7 +1570,7 @@ mod macos {
                             _ => ("text/html; charset=utf-8", &html_srv),
                         };
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = stream.write_all(resp.as_bytes());

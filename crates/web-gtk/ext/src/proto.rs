@@ -242,7 +242,11 @@ pub fn same_origin(frame_url: &str, target_url: &str) -> bool {
 }
 
 pub fn origin_for_world_msg(uri: &str) -> String {
-    url_origin(uri).unwrap_or_else(|| truncate_bytes(uri, MAX_URL))
+    url_origin(uri).unwrap_or_else(|| {
+        // A web address with no origin (userinfo, bad port) is not passed on whole.
+        let web = uri.split_once(':').is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+        if web { String::new() } else { truncate_bytes(uri, MAX_URL) }
+    })
 }
 
 pub fn is_hello_payload(json: &str) -> bool {

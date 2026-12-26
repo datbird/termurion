@@ -55,7 +55,7 @@ pub fn enabled_schemes(resource_filters: &[String]) -> Vec<&'static str> {
 }
 
 fn header_clean(s: &str) -> bool {
-    !s.contains(['\r', '\n', '\0'])
+    !s.bytes().any(|b| b.is_ascii_control())
 }
 
 fn finish_err(req: &URISchemeRequest, msg: &str) {

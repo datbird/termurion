@@ -4,6 +4,8 @@ use gtk::prelude::*;
 use termurion_web_ipc::{InputWire, KeyKindWire, MouseButtonWire, MouseKindWire};
 use webkit2gtk::WebView;
 
+const MAX_TEXT_KEYS: usize = 4096;
+
 fn event_time_ms() -> u32 {
     (glib::monotonic_time() / 1000) as u32
 }
@@ -230,11 +232,12 @@ pub fn dispatch(webview: &WebView, ev: InputWire) {
                 KeyKindWire::Down | KeyKindWire::RawDown => gdk::EventType::KeyPress,
                 KeyKindWire::Up => gdk::EventType::KeyRelease,
             };
-            send_key_event(webview, &win, dev.as_ref(), etype, keyval, keycode as u16, mods);
+            send_key_event(webview, &win, dev.as_ref(), etype, keyval, u16::try_from(keycode).unwrap_or(0), mods);
         }
         InputWire::Text { text } => {
             let dev = keyboard_device();
-            for ch in text.chars() {
+            // Each character is two synthetic events on the main loop.
+            for ch in text.chars().take(MAX_TEXT_KEYS) {
                 let keyval = match ch {
                     '\n' | '\r' => *gdk::keys::constants::Return,
                     '\t' => *gdk::keys::constants::Tab,

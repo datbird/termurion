@@ -143,13 +143,21 @@ pub fn handle_key_event(inner: &Weak<RefCell<Inner>>, event: &NSEvent) -> bool {
     let vk = u32::from(super::super::keys::vk_of_mac(event.keyCode()));
     let mods = mods_from_flags(event.modifierFlags());
     let taken = key_decision(&gate, vk, mods);
-    poster.post(Event::Key {
-        view,
-        vk,
-        mods,
-        taken,
-    });
+    // An untaken key equivalent comes again as `keyDown:`; the app hears of it once.
+    let seen = (view, event.timestamp().to_bits(), event.keyCode());
+    if LAST_KEY.replace(Some(seen)) != Some(seen) {
+        poster.post(Event::Key {
+            view,
+            vk,
+            mods,
+            taken,
+        });
+    }
     taken
+}
+
+thread_local! {
+    static LAST_KEY: std::cell::Cell<Option<(ViewId, u64, u16)>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn handle_focus_change(inner: &Weak<RefCell<Inner>>, gained: bool) {
@@ -476,6 +484,7 @@ fn start_target_probe(
             try {{\n\
                 const doc = cur.contentDocument;\n\
                 if (doc) {{\n\
+                    frameUri = doc.location.href;\n\
                     const r = cur.getBoundingClientRect();\n\
                     const sub = doc.elementFromPoint(x - r.left, y - r.top);\n\
                     if (sub) cur = sub;\n\
@@ -636,7 +645,7 @@ pub fn on_right_mouse_down(inner: &Weak<RefCell<Inner>>, wv: &WKWebView, event: 
     };
     let allow = {
         let i = inner_rc.borrow();
-        i.setup.context_menu && i.visible != Some(false)
+        should_intercept_context_menu(i.setup.context_menu, i.visible, i.held_menus.len())
     };
     if !allow {
         return;

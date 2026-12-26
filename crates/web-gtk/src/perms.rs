@@ -438,6 +438,12 @@ pub fn answer_basic_auth(
                     cred.to_glib_none_mut().0,
                 );
             }
+            // Our own copies of the answer do not linger.
+            for s in [user, pass] {
+                let mut bytes = s.into_bytes();
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+            }
         }
         _ => {
             policy.borrow_mut().auth_cancelled = true;

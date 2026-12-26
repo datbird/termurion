@@ -1673,22 +1673,7 @@ fn set_event_view(ev: &mut Event, id: ViewId) {
 }
 
 fn resource_frame_ids(json: &str) -> Vec<Option<String>> {
-    fn walk(node: &serde_json::Value, depth: usize, out: &mut Vec<Option<String>>) {
-        if depth > 32 || out.len() >= crate::devtools::MAX_FRAMES || !node.get("frame").is_some_and(serde_json::Value::is_object) {
-            return;
-        }
-        let id = node.pointer("/frame/id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        out.push(id);
-        for child in node.get("childFrames").and_then(serde_json::Value::as_array).into_iter().flatten() {
-            walk(child, depth + 1, out);
-        }
-    }
-    let mut out = Vec::new();
-    if let Ok(tree) = serde_json::from_str::<serde_json::Value>(json)
-        && let Some(root) = tree.get("frameTree") {
-            walk(root, 0, &mut out);
-        }
-    out
+    serde_json::from_str(json).map(|tree| crate::devtools::frame_id_slots(&tree)).unwrap_or_default()
 }
 
 fn drain_held_world(inner: &Rc<RefCell<Inner>>) {
@@ -8608,7 +8593,6 @@ window.addEventListener('message', function (e) {
         failed: Vec<String>,
         navigated: Vec<(String, bool)>,
         main_ready: bool,
-        world_frames: Vec<webhost::FrameId>,
         world_messages: Vec<(Option<webhost::FrameId>, String, String)>,
         page_messages: Vec<(String, String)>,
         script_done: HashMap<u64, Result<String, String>>,
@@ -8660,7 +8644,6 @@ window.addEventListener('message', function (e) {
                 failed: Vec::new(),
                 navigated: Vec::new(),
                 main_ready: false,
-                world_frames: Vec::new(),
                 world_messages: Vec::new(),
                 page_messages: Vec::new(),
                 script_done: HashMap::new(),
@@ -8710,19 +8693,8 @@ window.addEventListener('message', function (e) {
                     };
                     self.engine().answer_request(token, answer);
                 }
-                Event::WorldFrame { frame, alive, .. } => match frame {
-                    None => self.main_ready = alive,
-                    Some(f) if alive => {
-                        if !self.world_frames.contains(&f) {
-                            self.world_frames.push(f);
-                        }
-                    }
-                    Some(f) => self.world_frames.retain(|x| *x != f),
-                },
-                Event::WorldReset { .. } => {
-                    self.main_ready = false;
-                    self.world_frames.clear();
-                }
+                Event::WorldFrame { frame: None, alive, .. } => self.main_ready = alive,
+                Event::WorldReset { .. } => self.main_ready = false,
                 Event::WorldMessage { frame, origin, payload, .. } => self.world_messages.push((frame, origin, payload)),
                 Event::Message { json, source, .. } => self.page_messages.push((source, json)),
                 Event::ScriptDone { token, json, .. } => {
@@ -8873,13 +8845,7 @@ window.addEventListener('message', function (e) {
                     let ok = p.navigated[n].1;
                     setup.checked(if ok { Ok(String::new()) } else { Err("reload failed".into()) });
                 }
-                browser_world::Check::Page(expr) => {
-                    let t = p.token();
-                    p.engine().eval_in_page(None, expr, webhost::PageEval::default(), t);
-                    assert!(p.wait(10, |p| p.script_done.contains_key(&t)), "page check answered");
-                    let r = p.script_done.remove(&t).unwrap();
-                    setup.checked(r);
-                }
+                browser_world::Check::Page(expr) => setup.checked(p.eval_page(expr)),
                 browser_world::Check::World(expr) => {
                     assert!(p.wait(10, |p| p.main_ready), "main frame world ready for isolation check");
                     let t = p.token();

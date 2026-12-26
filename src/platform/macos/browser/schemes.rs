@@ -184,11 +184,16 @@ define_class!(
                 return;
             };
             let ptr = url_scheme_task as *const ProtocolObject<dyn WKURLSchemeTask> as usize;
-            let mut i = inner_rc.borrow_mut();
-            if let Some((token, stopped)) = i.scheme_tasks_by_ptr.remove(&ptr) {
-                stopped.set(true);
-                i.held_schemes.answer(token, |_| {});
+            // The task is released after the borrow: its drop may call back in.
+            let mut held = None;
+            {
+                let mut i = inner_rc.borrow_mut();
+                if let Some((token, stopped)) = i.scheme_tasks_by_ptr.remove(&ptr) {
+                    stopped.set(true);
+                    i.held_schemes.answer(token, |h| held = Some(h));
+                }
             }
+            drop(held);
         }
     }
 );

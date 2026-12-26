@@ -57,6 +57,8 @@ mod linux {
     use std::rc::Rc;
     use std::time::Duration;
 
+    const MAX_ENVS: usize = 64;
+
     use termurion_web_ipc::msg::MAX_WHY;
     use termurion_web_ipc::{
         AnswerWire, EventWire, FromHelper, MAX_VIEWS, PROTO, ToHelper, check_hello,
@@ -308,6 +310,12 @@ mod linux {
                 proxy,
                 scale,
             } => {
+                {
+                    let st = state.borrow();
+                    if st.envs.len() >= MAX_ENVS && !st.envs.contains_key(&env) {
+                        return true;
+                    }
+                }
                 let p = proxy.as_ref().map(|(h, port)| (h.as_str(), *port));
                 let created = Env::new(env, store, data_dir.as_deref(), ephemeral, p, scale);
                 state.borrow_mut().envs.insert(env, created);
@@ -328,6 +336,8 @@ mod linux {
                         Err("duplicate view id")
                     } else if !st.envs.contains_key(&env) {
                         Err("unknown env")
+                    } else if !view::fits_frame(w, h) {
+                        Err("view too large")
                     } else {
                         Ok(())
                     }
@@ -347,11 +357,10 @@ mod linux {
                     return true;
                 }
                 // Build View without holding a mutable borrow on `state` across GTK/WebKit signals.
-                let created = {
-                    let st = state.borrow();
-                    let env_ref = st.envs.get(&env).unwrap();
-                    View::create(env_ref, view, &setup, w, h, conn.clone(), main_loop.clone())
+                let Some(env_ref) = state.borrow().envs.get(&env).cloned() else {
+                    return true;
                 };
+                let created = View::create(&env_ref, view, &setup, w, h, conn.clone(), main_loop.clone());
                 match created {
                     Ok(v) => {
                         state.borrow_mut().views.insert(view, v);

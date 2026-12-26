@@ -85,3 +85,46 @@ fn wrap_eval_script_handles_trailing_semis_and_top_level_await() {
     );
     assert_eq!(proto::wrap_eval_script("1 + 1;", false), "1 + 1;");
 }
+
+/// A panic that leaves an `extern "C"` function aborts the web process, so every callback body
+/// runs under `guard`.
+#[test]
+fn ext_callbacks_catch_panics() {
+    assert_eq!(linux::guard(7, || 1), 1);
+    assert_eq!(linux::guard(7, || panic!("boom")), 7);
+
+    let src = include_str!("lib.rs");
+    let mut seen = 0;
+    let mut at = 0;
+    while let Some(i) = src[at..].find("extern \"C\" fn ") {
+        let start = at + i + "extern \"C\" fn ".len();
+        at = start;
+        // A function pointer type has no name.
+        if src[start..].starts_with('(') {
+            continue;
+        }
+        let name = &src[start..start + src[start..].find('(').unwrap()];
+        let open = start + src[start..].find(" {\n").expect("body");
+        let first = src[open + 3..].trim_start();
+        assert!(first.starts_with("guard("), "{name} must run its body under guard(");
+        seen += 1;
+    }
+    assert!(seen >= 13, "only {seen} callbacks found");
+}
+
+#[test]
+fn world_message_origins_drop_userinfo() {
+    assert_eq!(proto::origin_for_world_msg("https://user:pw@a.example/x"), "");
+    assert_eq!(proto::origin_for_world_msg("https://a.example/x?q"), "https://a.example");
+    assert_eq!(proto::origin_for_world_msg("about:blank"), "about:blank");
+}
+
+#[test]
+fn same_origin_and_classify_js_edges() {
+    assert!(proto::same_origin("https://a.example/x", "https://A.example:443/y"));
+    assert!(!proto::same_origin("https://a.example", "http://a.example"));
+    assert!(!proto::same_origin("about:blank", "about:blank"));
+    assert!(!proto::same_origin("https://u@a.example", "https://a.example"));
+    assert!(proto::classify_js("  // only a comment") == proto::JsKind::Empty);
+    assert!(proto::classify_js("'return; await'") == proto::JsKind::SingleExpr { has_await: false });
+}

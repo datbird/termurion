@@ -1794,7 +1794,9 @@ mod tests {
         }
         assert_eq!(queued_v2_perm, 1);
         assert_eq!(queued_v2_auth, webhost::PERMISSIONS_PER_SECOND - 1);
+        let mut drained = 0;
         while let Some((n, _)) = termurion_web_ipc::recv(peer_fd.as_fd(), &mut buf).expect("drain") {
+            drained += 1;
             let msg = termurion_web_ipc::decode_to_helper(&buf[..n]).expect("decode");
             assert!(matches!(
                 msg,
@@ -1805,6 +1807,8 @@ mod tests {
                 }
             ));
         }
+
+        assert!(drained >= 3, "over-cap basic auth is denied, not dropped: {drained}");
 
         // NotificationShown: duplicate token=1 auto-released without taking cap, then the
         // cap a burst meets (the per-minute limit comes before MAX_HELD_NOTES).
@@ -1896,6 +1900,8 @@ mod tests {
         let bad_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xffdir"));
         assert!(validate_data_dir(false, bad_utf8).is_err());
         assert!(validate_data_dir(true, bad_utf8).is_ok());
+        // Valid UTF-8 that the path judge refuses (a network path) is refused too.
+        assert!(validate_data_dir(false, Path::new("//server/share/dir")).is_err());
     }
 
     #[test]
@@ -2779,6 +2785,21 @@ mod tests {
             world_events += 1;
         }
         assert!(world_events > 0 && world_events <= 300, "world burst not bounded: {world_events}");
+
+        // Distinct live frames with no reset between them stop at the frame cap. A view of its
+        // own, since the burst above used up view 23's event rate.
+        let (tx24, _rx24) = mpsc::channel::<Posted>();
+        let _view24 = WebView::for_test(helper.clone(), 24, tx24);
+        for i in 1..=260u64 {
+            let _ = helper::process_helper_packet(
+                &helper,
+                &mut hello_ok,
+                FromHelper::Event { view: 24, ev: EventWire::WorldFrame { frame: Some(i), alive: true } },
+                Vec::new(),
+            );
+        }
+        let held = helper.state.lock().expect("state").views[&24].frame_ids.len();
+        assert_eq!(held, crate::devtools::MAX_FRAMES);
 
         // 5. Starting / Navigated flood is rate-limited, and hard abuse fails the helper.
         let mut keep_going = true;

@@ -107,7 +107,14 @@ mod linux {
     struct ExtState {
         key: [u8; 32],
         client_world: *mut ffi::WebKitScriptWorld,
+        extension: *mut ffi::WebKitWebExtension,
         pages: HashMap<u64, PageEntry>,
+    }
+
+    /// A panic that leaves an `extern "C"` function aborts the web process; `fallback` is what
+    /// the caller gets instead.
+    pub(crate) fn guard<T>(fallback: T, body: impl FnOnce() -> T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(fallback)
     }
 
     thread_local! {
@@ -118,73 +125,80 @@ mod linux {
         data: ffi::gpointer,
         _where_the_object_was: *mut ffi::GObject,
     ) {
-        let page_id = unsafe { *Box::from_raw(data as *mut u64) };
-        let to_disarm = STATE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let Some(st) = opt.as_mut() else {
-                return Vec::new();
-            };
-            let Some(mut entry) = st.pages.remove(&page_id) else {
-                return Vec::new();
-            };
-            let mut list = Vec::new();
-            if let Some(m) = entry.main_frame.take() {
-                list.push(m);
+        guard((), || {
+            let page_id = unsafe { *Box::from_raw(data as *mut u64) };
+            let to_disarm = STATE.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let Some(st) = opt.as_mut() else {
+                    return Vec::new();
+                };
+                let Some(mut entry) = st.pages.remove(&page_id) else {
+                    return Vec::new();
+                };
+                let mut list = Vec::new();
+                if let Some(m) = entry.main_frame.take() {
+                    list.push(m);
+                }
+                for slot in entry.frames.clear() {
+                    list.push(slot.wf);
+                }
+                list
+            });
+            for wf in to_disarm {
+                unsafe { wf.disarm_and_free() };
             }
-            for slot in entry.frames.clear() {
-                list.push(slot.wf);
-            }
-            list
-        });
-        for wf in to_disarm {
-            unsafe { wf.disarm_and_free() };
-        }
+        })
     }
 
     unsafe extern "C" fn on_frame_weak_notify(
         data: ffi::gpointer,
         where_the_object_was: *mut ffi::GObject,
     ) {
-        let token_ptr = data as *mut (u64, FrameKind);
-        let (page_id, kind) = unsafe { *Box::from_raw(token_ptr) };
-        let notify_gone = STATE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let Some(st) = opt.as_mut() else {
-                return None;
-            };
-            let Some(entry) = st.pages.get_mut(&page_id) else {
-                return None;
-            };
-            match kind {
-                FrameKind::Main => {
-                    if entry
-                        .main_frame
-                        .as_ref()
-                        .is_some_and(|wf| wf.token == token_ptr && wf.ptr.cast() == where_the_object_was)
-                    {
-                        let _ = entry.main_frame.take();
+        guard((), || {
+            let token_ptr = data as *mut (u64, FrameKind);
+            let (page_id, kind) = unsafe { *Box::from_raw(token_ptr) };
+            let notify_gone = STATE.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let Some(st) = opt.as_mut() else {
+                    return None;
+                };
+                let Some(entry) = st.pages.get_mut(&page_id) else {
+                    return None;
+                };
+                match kind {
+                    FrameKind::Main => {
+                        if entry
+                            .main_frame
+                            .as_ref()
+                            .is_some_and(|wf| wf.token == token_ptr && wf.ptr.cast() == where_the_object_was)
+                        {
+                            let _ = entry.main_frame.take();
+                        }
+                        None
                     }
-                    None
-                }
-                FrameKind::Sub(fid) => {
-                    if entry.frames.get(fid).is_some_and(|slot| {
-                        slot.wf.token == token_ptr && slot.wf.ptr.cast() == where_the_object_was
-                    }) {
-                        let slot = entry.frames.remove(fid);
-                        if slot.is_some_and(|s| s.client_seen) {
-                            Some((entry.page, st.key, fid))
+                    FrameKind::Sub(fid) => {
+                        if entry.frames.get(fid).is_some_and(|slot| {
+                            slot.wf.token == token_ptr && slot.wf.ptr.cast() == where_the_object_was
+                        }) {
+                            let slot = entry.frames.remove(fid);
+                            if slot.is_some_and(|s| s.client_seen) {
+                                Some((st.extension, entry.page, st.key, fid))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
-                    } else {
-                        None
                     }
                 }
+            });
+            // A page being torn down takes no more messages.
+            if let Some((extension, page, key, fid)) = notify_gone
+                && unsafe { ffi::webkit_web_extension_get_page(extension, page_id) } == page
+            {
+                unsafe { send_event_to_view(page, &key, &ExtEvent::FrameGone { frame: fid }) };
             }
-        });
-        if let Some((page, key, fid)) = notify_gone {
-            unsafe { send_event_to_view(page, &key, &ExtEvent::FrameGone { frame: fid }) };
-        }
+        })
     }
 
     unsafe fn cstr_opt(ptr: *const c_char) -> String {
@@ -639,56 +653,64 @@ mod linux {
     }
 
     unsafe extern "C" fn drop_pending_rc(data: ffi::gpointer) {
-        unsafe { drop(Rc::from_raw(data as *const RefCell<Option<PendingReply>>)) };
+        guard((), || {
+            unsafe { drop(Rc::from_raw(data as *const RefCell<Option<PendingReply>>)) };
+        })
     }
 
     unsafe extern "C" fn on_promise_resolve(
         args: *mut ffi::GPtrArray,
         user_data: ffi::gpointer,
     ) {
-        let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
-        let val = if !args.is_null() && unsafe { (*args).len } >= 1 {
-            unsafe { *(*args).pdata as *mut ffi::JSCValue }
-        } else {
-            ptr::null_mut()
-        };
-        if let Some(pending) = cell.borrow_mut().take() {
-            unsafe {
-                pending.finish_with_val(val);
+        guard((), || {
+            let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
+            let val = if !args.is_null() && unsafe { (*args).len } >= 1 {
+                unsafe { *(*args).pdata as *mut ffi::JSCValue }
+            } else {
+                ptr::null_mut()
+            };
+            if let Some(pending) = cell.borrow_mut().take() {
+                unsafe {
+                    pending.finish_with_val(val);
+                }
             }
-        }
+        })
     }
 
     unsafe extern "C" fn on_promise_reject(
         args: *mut ffi::GPtrArray,
         user_data: ffi::gpointer,
     ) {
-        let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
-        let val = if !args.is_null() && unsafe { (*args).len } >= 1 {
-            unsafe { *(*args).pdata as *mut ffi::JSCValue }
-        } else {
-            ptr::null_mut()
-        };
-        if let Some(pending) = cell.borrow_mut().take() {
-            let ctx = pending.ctx;
-            let why = if !val.is_null() {
-                let res = unsafe { jsc_string_bounded(val, MAX_WHY) };
-                let _ = unsafe { take_exception_text(ctx) };
-                res.unwrap_or_else(|_| "promise rejected".to_string())
+        guard((), || {
+            let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
+            let val = if !args.is_null() && unsafe { (*args).len } >= 1 {
+                unsafe { *(*args).pdata as *mut ffi::JSCValue }
             } else {
-                "promise rejected".to_string()
+                ptr::null_mut()
             };
-            pending.finish_with_err(&why);
-        }
+            if let Some(pending) = cell.borrow_mut().take() {
+                let ctx = pending.ctx;
+                let why = if !val.is_null() {
+                    let res = unsafe { jsc_string_bounded(val, MAX_WHY) };
+                    let _ = unsafe { take_exception_text(ctx) };
+                    res.unwrap_or_else(|_| "promise rejected".to_string())
+                } else {
+                    "promise rejected".to_string()
+                };
+                pending.finish_with_err(&why);
+            }
+        })
     }
 
     unsafe extern "C" fn on_promise_timeout(user_data: ffi::gpointer) -> ffi::gboolean {
-        let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
-        if let Some(mut pending) = cell.borrow_mut().take() {
-            pending.timeout_id = 0;
-            pending.finish_with_err("script timed out");
-        }
-        ffi::FALSE
+        guard(ffi::FALSE, || {
+            let cell = unsafe { &*(user_data as *const RefCell<Option<PendingReply>>) };
+            if let Some(mut pending) = cell.borrow_mut().take() {
+                pending.timeout_id = 0;
+                pending.finish_with_err("script timed out");
+            }
+            ffi::FALSE
+        })
     }
 
     unsafe fn is_thenable(ctx: *mut ffi::JSCContext, val: *mut ffi::JSCValue) -> bool {
@@ -848,73 +870,77 @@ mod linux {
     }
 
     unsafe extern "C" fn drop_bridge_data(data: ffi::gpointer) {
-        unsafe { drop(Box::from_raw(data as *mut BridgeCallbackData)) };
+        guard((), || {
+            unsafe { drop(Box::from_raw(data as *mut BridgeCallbackData)) };
+        })
     }
 
     unsafe extern "C" fn on_bridge_call(
         args: *mut ffi::GPtrArray,
         user_data: ffi::gpointer,
     ) {
-        let cb = unsafe { &*(user_data as *const BridgeCallbackData) };
-        let first_arg = if !args.is_null() && unsafe { (*args).len } >= 1 {
-            unsafe { *(*args).pdata as *mut ffi::JSCValue }
-        } else {
-            ptr::null_mut()
-        };
+        guard((), || {
+            let cb = unsafe { &*(user_data as *const BridgeCallbackData) };
+            let first_arg = if !args.is_null() && unsafe { (*args).len } >= 1 {
+                unsafe { *(*args).pdata as *mut ffi::JSCValue }
+            } else {
+                ptr::null_mut()
+            };
 
-        let ctx = if !first_arg.is_null() {
-            unsafe { ffi::jsc_value_get_context(first_arg) }
-        } else {
-            ptr::null_mut()
-        };
+            let ctx = if !first_arg.is_null() {
+                unsafe { ffi::jsc_value_get_context(first_arg) }
+            } else {
+                ptr::null_mut()
+            };
 
-        let payload_opt: Option<String> = if first_arg.is_null() {
-            Some("null".to_string())
-        } else if unsafe { ffi::jsc_value_is_string(first_arg) != 0 } {
-            unsafe { jsc_string_bounded(first_arg, MAX_MESSAGE) }.ok()
-        } else if !ctx.is_null() {
-            unsafe { serialize_jsc_bounded(ctx, first_arg, MAX_MESSAGE) }.ok()
-        } else {
-            None
-        };
+            let payload_opt: Option<String> = if first_arg.is_null() {
+                Some("null".to_string())
+            } else if unsafe { ffi::jsc_value_is_string(first_arg) != 0 } {
+                unsafe { jsc_string_bounded(first_arg, MAX_MESSAGE) }.ok()
+            } else if !ctx.is_null() {
+                unsafe { serialize_jsc_bounded(ctx, first_arg, MAX_MESSAGE) }.ok()
+            } else {
+                None
+            };
 
-        if let Some(payload) = payload_opt
-            && payload.len() <= MAX_MESSAGE
-        {
-            let info = STATE.with(|cell| {
-                let opt = cell.borrow();
-                let st = opt.as_ref()?;
-                let entry = st.pages.get(&cb.page_id)?;
-                if cb.world == ExtWorld::Page && !entry.web_message {
-                    return None;
-                }
-                let (frame_id, is_main, frame_ptr) = match cb.kind {
-                    FrameKind::Main => (0u64, true, entry.main_frame.as_ref().map(|w| w.ptr)?),
-                    FrameKind::Sub(fid) => {
-                        let slot = entry.frames.get(fid)?;
-                        if cb.world == ExtWorld::Client && !slot.client_seen {
-                            return None;
-                        }
-                        (fid, false, slot.wf.ptr)
+            if let Some(payload) = payload_opt
+                && payload.len() <= MAX_MESSAGE
+            {
+                let info = STATE.with(|cell| {
+                    let opt = cell.borrow();
+                    let st = opt.as_ref()?;
+                    let entry = st.pages.get(&cb.page_id)?;
+                    if cb.world == ExtWorld::Page && !entry.web_message {
+                        return None;
                     }
-                };
-                let uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(frame_ptr)) };
-                Some((
-                    entry.page,
-                    st.key,
-                    ExtEvent::Msg {
-                        world: cb.world,
-                        frame: frame_id,
-                        main: is_main,
-                        uri: truncate_bytes(&uri, MAX_URL),
-                        payload,
-                    },
-                ))
-            });
-            if let Some((page, key, ev)) = info {
-                unsafe { send_event_to_view(page, &key, &ev) };
+                    let (frame_id, is_main, frame_ptr) = match cb.kind {
+                        FrameKind::Main => (0u64, true, entry.main_frame.as_ref().map(|w| w.ptr)?),
+                        FrameKind::Sub(fid) => {
+                            let slot = entry.frames.get(fid)?;
+                            if cb.world == ExtWorld::Client && !slot.client_seen {
+                                return None;
+                            }
+                            (fid, false, slot.wf.ptr)
+                        }
+                    };
+                    let uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(frame_ptr)) };
+                    Some((
+                        entry.page,
+                        st.key,
+                        ExtEvent::Msg {
+                            world: cb.world,
+                            frame: frame_id,
+                            main: is_main,
+                            uri: truncate_bytes(&uri, MAX_URL),
+                            payload,
+                        },
+                    ))
+                });
+                if let Some((page, key, ev)) = info {
+                    unsafe { send_event_to_view(page, &key, &ev) };
+                }
             }
-        }
+        })
     }
 
     unsafe fn install_client_fn(
@@ -1176,10 +1202,12 @@ mod linux {
         frame: *mut ffi::WebKitFrame,
         _user_data: ffi::gpointer,
     ) {
-        if page.is_null() || frame.is_null() {
-            return;
-        }
-        unsafe { setup_client_frame(page, frame) };
+        guard((), || {
+            if page.is_null() || frame.is_null() {
+                return;
+            }
+            unsafe { setup_client_frame(page, frame) };
+        })
     }
 
     /// A permission request names no frame, so a frame of another origin than the top page is
@@ -1206,113 +1234,115 @@ mod linux {
         frame: *mut ffi::WebKitFrame,
         _user_data: ffi::gpointer,
     ) {
-        if page.is_null() || frame.is_null() {
-            return;
-        }
-        let is_main = unsafe { ffi::webkit_frame_is_main_frame(frame) != 0 };
-        if !is_main {
-            unsafe { refuse_cross_origin_frame(frame) };
-        }
-        let res = STATE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            let st = opt.as_mut()?;
-            let key = st.key;
-            let page_id = unsafe { ensure_page_entry(st, page) };
-            let entry = st.pages.get_mut(&page_id)?;
-            if !entry.web_message {
-                return None;
+        guard((), || {
+            if page.is_null() || frame.is_null() {
+                return;
             }
-            if is_main {
-                if entry.main_frame.is_none() {
-                    entry.main_frame = Some(unsafe { WeakFrame::new(page_id, FrameKind::Main, frame) });
+            let is_main = unsafe { ffi::webkit_frame_is_main_frame(frame) != 0 };
+            if !is_main {
+                unsafe { refuse_cross_origin_frame(frame) };
+            }
+            let res = STATE.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let st = opt.as_mut()?;
+                let key = st.key;
+                let page_id = unsafe { ensure_page_entry(st, page) };
+                let entry = st.pages.get_mut(&page_id)?;
+                if !entry.web_message {
+                    return None;
                 }
-                Some((page_id, FrameKind::Main, None, None, key))
-            } else {
-                let mut existing_id = None;
-                for (&id, slot) in entry.frames.iter() {
-                    if slot.wf.ptr == frame {
-                        existing_id = Some(id);
-                        break;
+                if is_main {
+                    if entry.main_frame.is_none() {
+                        entry.main_frame = Some(unsafe { WeakFrame::new(page_id, FrameKind::Main, frame) });
                     }
-                }
-                if let Some(fid) = existing_id {
-                    let already_page = entry.frames.get(fid).is_some_and(|s| s.page_seen);
-                    if !already_page {
-                        if let Some(slot) = entry.frames.get_mut(fid) {
-                            slot.page_seen = true;
-                        }
-                        return Some((page_id, FrameKind::Sub(fid), None, None, key));
-                    }
-                    let old_slot = entry.frames.remove(fid)?;
-                    let gone_id = old_slot.client_seen.then_some(fid);
-                    let to_disarm = Some(old_slot.wf);
-                    let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
-                    let Some(new_fid) = entry.frames.insert(FrameSlot {
-                        wf: WeakFrame {
-                            ptr: frame,
-                            token: dummy_token,
-                        },
-                        client_seen: false,
-                        page_seen: true,
-                    }) else {
-                        unsafe {
-                            drop(Box::from_raw(dummy_token));
-                            if let Some(wf) = to_disarm {
-                                wf.disarm_and_free();
-                            }
-                        }
-                        return None;
-                    };
-                    unsafe {
-                        (*dummy_token).1 = FrameKind::Sub(new_fid);
-                        ffi::g_object_weak_ref(
-                            frame.cast(),
-                            Some(on_frame_weak_notify),
-                            dummy_token.cast(),
-                        );
-                    }
-                    Some((page_id, FrameKind::Sub(new_fid), to_disarm, gone_id, key))
+                    Some((page_id, FrameKind::Main, None, None, key))
                 } else {
-                    let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
-                    let Some(fid) = entry.frames.insert(FrameSlot {
-                        wf: WeakFrame {
-                            ptr: frame,
-                            token: dummy_token,
-                        },
-                        client_seen: false,
-                        page_seen: true,
-                    }) else {
-                        unsafe { drop(Box::from_raw(dummy_token)) };
-                        return None;
-                    };
-                    unsafe {
-                        (*dummy_token).1 = FrameKind::Sub(fid);
-                        ffi::g_object_weak_ref(
-                            frame.cast(),
-                            Some(on_frame_weak_notify),
-                            dummy_token.cast(),
-                        );
+                    let mut existing_id = None;
+                    for (&id, slot) in entry.frames.iter() {
+                        if slot.wf.ptr == frame {
+                            existing_id = Some(id);
+                            break;
+                        }
                     }
-                    Some((page_id, FrameKind::Sub(fid), None, None, key))
+                    if let Some(fid) = existing_id {
+                        let already_page = entry.frames.get(fid).is_some_and(|s| s.page_seen);
+                        if !already_page {
+                            if let Some(slot) = entry.frames.get_mut(fid) {
+                                slot.page_seen = true;
+                            }
+                            return Some((page_id, FrameKind::Sub(fid), None, None, key));
+                        }
+                        let old_slot = entry.frames.remove(fid)?;
+                        let gone_id = old_slot.client_seen.then_some(fid);
+                        let to_disarm = Some(old_slot.wf);
+                        let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
+                        let Some(new_fid) = entry.frames.insert(FrameSlot {
+                            wf: WeakFrame {
+                                ptr: frame,
+                                token: dummy_token,
+                            },
+                            client_seen: false,
+                            page_seen: true,
+                        }) else {
+                            unsafe {
+                                drop(Box::from_raw(dummy_token));
+                                if let Some(wf) = to_disarm {
+                                    wf.disarm_and_free();
+                                }
+                            }
+                            return None;
+                        };
+                        unsafe {
+                            (*dummy_token).1 = FrameKind::Sub(new_fid);
+                            ffi::g_object_weak_ref(
+                                frame.cast(),
+                                Some(on_frame_weak_notify),
+                                dummy_token.cast(),
+                            );
+                        }
+                        Some((page_id, FrameKind::Sub(new_fid), to_disarm, gone_id, key))
+                    } else {
+                        let dummy_token = Box::into_raw(Box::new((page_id, FrameKind::Sub(0))));
+                        let Some(fid) = entry.frames.insert(FrameSlot {
+                            wf: WeakFrame {
+                                ptr: frame,
+                                token: dummy_token,
+                            },
+                            client_seen: false,
+                            page_seen: true,
+                        }) else {
+                            unsafe { drop(Box::from_raw(dummy_token)) };
+                            return None;
+                        };
+                        unsafe {
+                            (*dummy_token).1 = FrameKind::Sub(fid);
+                            ffi::g_object_weak_ref(
+                                frame.cast(),
+                                Some(on_frame_weak_notify),
+                                dummy_token.cast(),
+                            );
+                        }
+                        Some((page_id, FrameKind::Sub(fid), None, None, key))
+                    }
+                }
+            });
+            let Some((page_id, kind, to_disarm, gone_id, key)) = res else {
+                return;
+            };
+            if let Some(wf) = to_disarm {
+                unsafe { wf.disarm_and_free() };
+            }
+            if let Some(old_id) = gone_id {
+                unsafe { send_event_to_view(page, &key, &ExtEvent::FrameGone { frame: old_id }) };
+            }
+            let ctx = unsafe { ffi::webkit_frame_get_js_context(frame) };
+            if !ctx.is_null() {
+                unsafe {
+                    install_page_bridge(ctx, page_id, kind);
+                    ffi::g_object_unref(ctx.cast());
                 }
             }
-        });
-        let Some((page_id, kind, to_disarm, gone_id, key)) = res else {
-            return;
-        };
-        if let Some(wf) = to_disarm {
-            unsafe { wf.disarm_and_free() };
-        }
-        if let Some(old_id) = gone_id {
-            unsafe { send_event_to_view(page, &key, &ExtEvent::FrameGone { frame: old_id }) };
-        }
-        let ctx = unsafe { ffi::webkit_frame_get_js_context(frame) };
-        if !ctx.is_null() {
-            unsafe {
-                install_page_bridge(ctx, page_id, kind);
-                ffi::g_object_unref(ctx.cast());
-            }
-        }
+        })
     }
 
     fn collect_frame_resources(
@@ -1424,379 +1454,387 @@ mod linux {
         msg: *mut ffi::WebKitUserMessage,
         _user_data: ffi::gpointer,
     ) -> ffi::gboolean {
-        if page.is_null() || msg.is_null() {
-            return ffi::FALSE;
-        }
-        let name = unsafe { cstr_opt(ffi::webkit_user_message_get_name(msg)) };
-        if name != USER_MSG_NAME {
-            return ffi::FALSE;
-        }
-        let params = unsafe { ffi::webkit_user_message_get_parameters(msg) };
-        if params.is_null() {
-            return ffi::FALSE;
-        }
-        let type_str = unsafe { cstr_opt(ffi::g_variant_get_type_string(params)) };
-        if type_str != "s" {
-            return ffi::FALSE;
-        }
-        let mut len: usize = 0;
-        let s_ptr = unsafe { ffi::g_variant_get_string(params, &mut len) };
-        let bytes = if s_ptr.is_null() || len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(s_ptr as *const u8, len) }
-        };
-        let Ok(req) = serde_json::from_slice::<HelperToExt>(bytes) else {
-            return ffi::FALSE;
-        };
-
-        let page_id = unsafe { ffi::webkit_web_page_get_id(page) };
-        let key_opt = STATE.with(|cell| cell.borrow().as_ref().map(|st| st.key));
-        let Some(key) = key_opt else {
-            return ffi::FALSE;
-        };
-
-        match req {
-            HelperToExt::Config { web_message } => {
-                let frame_targets = STATE.with(|cell| {
-                    let mut opt = cell.borrow_mut();
-                    let Some(st) = opt.as_mut() else {
-                        return Vec::new();
-                    };
-                    let pid = unsafe { ensure_page_entry(st, page) };
-                    let Some(entry) = st.pages.get_mut(&pid) else {
-                        return Vec::new();
-                    };
-                    entry.web_message = web_message;
-                    if !web_message {
-                        return Vec::new();
-                    }
-                    let mut list = Vec::new();
-                    let mf = entry
-                        .main_frame
-                        .as_ref()
-                        .map(|w| w.ptr)
-                        .unwrap_or_else(|| unsafe { ffi::webkit_web_page_get_main_frame(page) });
-                    if let Some(fref) = unsafe { FrameRef::clone_ref(mf) } {
-                        list.push((FrameKind::Main, fref));
-                    }
-                    for (&fid, slot) in entry.frames.iter_mut() {
-                        if let Some(fref) = unsafe { FrameRef::clone_ref(slot.wf.ptr) } {
-                            slot.page_seen = true;
-                            list.push((FrameKind::Sub(fid), fref));
-                        }
-                    }
-                    list
-                });
-                for (kind, fref) in frame_targets {
-                    let ctx = unsafe { ffi::webkit_frame_get_js_context(fref.0) };
-                    if !ctx.is_null() {
-                        unsafe {
-                            install_page_bridge(ctx, page_id, kind);
-                            ffi::g_object_unref(ctx.cast());
-                        }
-                    }
-                }
-                unsafe { reply_json(msg, &key, &ExtReply::Ok) };
-                ffi::TRUE
+        guard(ffi::FALSE, || {
+            if page.is_null() || msg.is_null() {
+                return ffi::FALSE;
             }
-            HelperToExt::OpenWorld => {
-                let main_frame = unsafe { ffi::webkit_web_page_get_main_frame(page) };
-                if let Some(fref) = unsafe { FrameRef::clone_ref(main_frame) } {
-                    unsafe { setup_client_frame(page, fref.0) };
-                }
-                unsafe { reply_json(msg, &key, &ExtReply::Ok) };
-                ffi::TRUE
+            let name = unsafe { cstr_opt(ffi::webkit_user_message_get_name(msg)) };
+            if name != USER_MSG_NAME {
+                return ffi::FALSE;
             }
-            HelperToExt::Eval {
-                world,
-                frame,
-                script,
-                await_promise,
-                max_bytes,
-            } => {
-                let target = STATE.with(|cell| {
-                    let opt = cell.borrow();
-                    let st = opt.as_ref()?;
-                    let entry = st.pages.get(&page_id)?;
-                    let frame_ptr = match (world, frame) {
-                        (_, None) => entry
+            let params = unsafe { ffi::webkit_user_message_get_parameters(msg) };
+            if params.is_null() {
+                return ffi::FALSE;
+            }
+            let type_str = unsafe { cstr_opt(ffi::g_variant_get_type_string(params)) };
+            if type_str != "s" {
+                return ffi::FALSE;
+            }
+            let mut len: usize = 0;
+            let s_ptr = unsafe { ffi::g_variant_get_string(params, &mut len) };
+            let bytes = if s_ptr.is_null() || len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(s_ptr as *const u8, len) }
+            };
+            let Ok(req) = serde_json::from_slice::<HelperToExt>(bytes) else {
+                return ffi::FALSE;
+            };
+
+            let page_id = unsafe { ffi::webkit_web_page_get_id(page) };
+            let key_opt = STATE.with(|cell| cell.borrow().as_ref().map(|st| st.key));
+            let Some(key) = key_opt else {
+                return ffi::FALSE;
+            };
+
+            match req {
+                HelperToExt::Config { web_message } => {
+                    let frame_targets = STATE.with(|cell| {
+                        let mut opt = cell.borrow_mut();
+                        let Some(st) = opt.as_mut() else {
+                            return Vec::new();
+                        };
+                        let pid = unsafe { ensure_page_entry(st, page) };
+                        let Some(entry) = st.pages.get_mut(&pid) else {
+                            return Vec::new();
+                        };
+                        entry.web_message = web_message;
+                        if !web_message {
+                            return Vec::new();
+                        }
+                        if entry.main_frame.is_none() {
+                            let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
+                            if !mf.is_null() {
+                                entry.main_frame = Some(unsafe { WeakFrame::new(pid, FrameKind::Main, mf) });
+                            }
+                        }
+                        let mut list = Vec::new();
+                        let mf = entry
                             .main_frame
                             .as_ref()
                             .map(|w| w.ptr)
-                            .or_else(|| {
-                                let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
-                                (!mf.is_null()).then_some(mf)
-                            })?,
-                        (ExtWorld::Client, Some(fid)) => {
-                            let slot = entry.frames.get(fid)?;
-                            slot.client_seen.then_some(slot.wf.ptr)?
+                            .unwrap_or_else(|| unsafe { ffi::webkit_web_page_get_main_frame(page) });
+                        if let Some(fref) = unsafe { FrameRef::clone_ref(mf) } {
+                            list.push((FrameKind::Main, fref));
                         }
-                        (ExtWorld::Page, Some(fid)) => entry.frames.get(fid)?.wf.ptr,
-                    };
-                    let fref = unsafe { FrameRef::clone_ref(frame_ptr) }?;
-                    Some((fref, st.client_world))
-                });
-                let Some((fref, client_world)) = target else {
-                    unsafe {
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "no context".to_string(),
-                            },
-                        );
+                        for (&fid, slot) in entry.frames.iter_mut() {
+                            if let Some(fref) = unsafe { FrameRef::clone_ref(slot.wf.ptr) } {
+                                slot.page_seen = true;
+                                list.push((FrameKind::Sub(fid), fref));
+                            }
+                        }
+                        list
+                    });
+                    for (kind, fref) in frame_targets {
+                        let ctx = unsafe { ffi::webkit_frame_get_js_context(fref.0) };
+                        if !ctx.is_null() {
+                            unsafe {
+                                install_page_bridge(ctx, page_id, kind);
+                                ffi::g_object_unref(ctx.cast());
+                            }
+                        }
                     }
-                    return ffi::TRUE;
-                };
-                let ctx = match world {
-                    ExtWorld::Client => unsafe {
-                        ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
-                    },
-                    ExtWorld::Page => unsafe { ffi::webkit_frame_get_js_context(fref.0) },
-                };
-                if ctx.is_null() {
-                    unsafe {
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "no context".to_string(),
-                            },
-                        );
+                    unsafe { reply_json(msg, &key, &ExtReply::Ok) };
+                    ffi::TRUE
+                }
+                HelperToExt::OpenWorld => {
+                    let main_frame = unsafe { ffi::webkit_web_page_get_main_frame(page) };
+                    if let Some(fref) = unsafe { FrameRef::clone_ref(main_frame) } {
+                        unsafe { setup_client_frame(page, fref.0) };
                     }
-                    return ffi::TRUE;
+                    unsafe { reply_json(msg, &key, &ExtReply::Ok) };
+                    ffi::TRUE
                 }
-                let capped = max_bytes.min(MAX_MESSAGE);
-                unsafe {
-                    evaluate_in_ctx(
-                        ctx,
-                        msg,
-                        &key,
-                        &script,
-                        await_promise,
-                        ReplyMode::Json { max_bytes: capped },
-                    );
-                    ffi::g_object_unref(ctx.cast());
-                }
-                ffi::TRUE
-            }
-            HelperToExt::Resources => {
-                let targets: Option<(Vec<(Option<u64>, FrameRef)>, *mut ffi::WebKitScriptWorld)> =
-                    STATE.with(|cell| {
+                HelperToExt::Eval {
+                    world,
+                    frame,
+                    script,
+                    await_promise,
+                    max_bytes,
+                } => {
+                    let target = STATE.with(|cell| {
                         let opt = cell.borrow();
                         let st = opt.as_ref()?;
                         let entry = st.pages.get(&page_id)?;
-                        let mut out = Vec::new();
-                        let main_ptr = entry
-                            .main_frame
-                            .as_ref()
-                            .map(|w| w.ptr)
-                            .or_else(|| {
-                                let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
-                                (!mf.is_null()).then_some(mf)
-                            });
-                        if let Some(mp) = main_ptr
-                            && let Some(fref) = unsafe { FrameRef::clone_ref(mp) }
-                        {
-                            out.push((None, fref));
-                        }
-                        for (&fid, slot) in entry.frames.iter() {
-                            if !slot.client_seen {
-                                continue;
+                        let frame_ptr = match (world, frame) {
+                            (_, None) => entry
+                                .main_frame
+                                .as_ref()
+                                .map(|w| w.ptr)
+                                .or_else(|| {
+                                    let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
+                                    (!mf.is_null()).then_some(mf)
+                                })?,
+                            (ExtWorld::Client, Some(fid)) => {
+                                let slot = entry.frames.get(fid)?;
+                                slot.client_seen.then_some(slot.wf.ptr)?
                             }
-                            if out.len() >= MAX_RESOURCE_FRAMES {
-                                break;
-                            }
-                            if let Some(fref) = unsafe { FrameRef::clone_ref(slot.wf.ptr) } {
-                                out.push((Some(fid), fref));
-                            }
-                        }
-                        Some((out, st.client_world))
+                            (ExtWorld::Page, Some(fid)) => entry.frames.get(fid)?.wf.ptr,
+                        };
+                        let fref = unsafe { FrameRef::clone_ref(frame_ptr) }?;
+                        Some((fref, st.client_world))
                     });
-                let Some((targets, client_world)) = targets else {
+                    let Some((fref, client_world)) = target else {
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "no context".to_string(),
+                                },
+                            );
+                        }
+                        return ffi::TRUE;
+                    };
+                    let ctx = match world {
+                        ExtWorld::Client => unsafe {
+                            ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
+                        },
+                        ExtWorld::Page => unsafe { ffi::webkit_frame_get_js_context(fref.0) },
+                    };
+                    if ctx.is_null() {
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "no context".to_string(),
+                                },
+                            );
+                        }
+                        return ffi::TRUE;
+                    }
+                    let capped = max_bytes.min(MAX_MESSAGE);
                     unsafe {
-                        reply_json(
+                        evaluate_in_ctx(
+                            ctx,
                             msg,
                             &key,
-                            &ExtReply::Err {
-                                why: "no view".to_string(),
-                            },
+                            &script,
+                            await_promise,
+                            ReplyMode::Json { max_bytes: capped },
                         );
+                        ffi::g_object_unref(ctx.cast());
                     }
-                    return ffi::TRUE;
-                };
-                let mut frames = Vec::new();
-                for (fid, fref) in &targets {
-                    let fallback = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fref.0)) };
+                    ffi::TRUE
+                }
+                HelperToExt::Resources => {
+                    let targets: Option<(Vec<(Option<u64>, FrameRef)>, *mut ffi::WebKitScriptWorld)> =
+                        STATE.with(|cell| {
+                            let opt = cell.borrow();
+                            let st = opt.as_ref()?;
+                            let entry = st.pages.get(&page_id)?;
+                            let mut out = Vec::new();
+                            let main_ptr = entry
+                                .main_frame
+                                .as_ref()
+                                .map(|w| w.ptr)
+                                .or_else(|| {
+                                    let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
+                                    (!mf.is_null()).then_some(mf)
+                                });
+                            if let Some(mp) = main_ptr
+                                && let Some(fref) = unsafe { FrameRef::clone_ref(mp) }
+                            {
+                                out.push((None, fref));
+                            }
+                            for (&fid, slot) in entry.frames.iter() {
+                                if !slot.client_seen {
+                                    continue;
+                                }
+                                if out.len() >= MAX_RESOURCE_FRAMES {
+                                    break;
+                                }
+                                if let Some(fref) = unsafe { FrameRef::clone_ref(slot.wf.ptr) } {
+                                    out.push((Some(fid), fref));
+                                }
+                            }
+                            Some((out, st.client_world))
+                        });
+                    let Some((targets, client_world)) = targets else {
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "no view".to_string(),
+                                },
+                            );
+                        }
+                        return ffi::TRUE;
+                    };
+                    let mut frames = Vec::new();
+                    for (fid, fref) in &targets {
+                        let fallback = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fref.0)) };
+                        let ctx = unsafe {
+                            ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
+                        };
+                        if ctx.is_null() {
+                            continue;
+                        }
+                        let res = collect_frame_resources(ctx, *fid, &fallback);
+                        unsafe { ffi::g_object_unref(ctx.cast()) };
+                        match res {
+                            Ok(fr) => frames.push(fr),
+                            Err(e) if fid.is_none() => {
+                                unsafe { reply_json(msg, &key, &ExtReply::Err { why: e }) };
+                                return ffi::TRUE;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if frames.is_empty() {
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "resource tree empty".to_string(),
+                                },
+                            );
+                        }
+                    } else {
+                        unsafe { reply_json(msg, &key, &ExtReply::ResourcesOk { frames }) };
+                    }
+                    ffi::TRUE
+                }
+                HelperToExt::Fetch { frame, url, cap } => {
+                    let target = STATE.with(|cell| {
+                        let opt = cell.borrow();
+                        let st = opt.as_ref()?;
+                        let entry = st.pages.get(&page_id)?;
+                        let frame_ptr = match frame {
+                            None => entry
+                                .main_frame
+                                .as_ref()
+                                .map(|w| w.ptr)
+                                .or_else(|| {
+                                    let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
+                                    (!mf.is_null()).then_some(mf)
+                                })?,
+                            Some(fid) => {
+                                let slot = entry.frames.get(fid)?;
+                                slot.client_seen.then_some(slot.wf.ptr)?
+                            }
+                        };
+                        let fref = unsafe { FrameRef::clone_ref(frame_ptr) }?;
+                        Some((fref, st.client_world))
+                    });
+                    let Some((fref, client_world)) = target else {
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "unknown frame".to_string(),
+                                },
+                            );
+                        }
+                        return ffi::TRUE;
+                    };
+                    let frame_uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fref.0)) };
+                    if !same_origin(&frame_uri, &url) {
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "cross-origin fetch refused".to_string(),
+                                },
+                            );
+                        }
+                        return ffi::TRUE;
+                    }
                     let ctx = unsafe {
                         ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
                     };
                     if ctx.is_null() {
-                        continue;
-                    }
-                    let res = collect_frame_resources(ctx, *fid, &fallback);
-                    unsafe { ffi::g_object_unref(ctx.cast()) };
-                    match res {
-                        Ok(fr) => frames.push(fr),
-                        Err(e) if fid.is_none() => {
-                            unsafe { reply_json(msg, &key, &ExtReply::Err { why: e }) };
-                            return ffi::TRUE;
+                        unsafe {
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "no context".to_string(),
+                                },
+                            );
                         }
-                        Err(_) => {}
+                        return ffi::TRUE;
                     }
-                }
-                if frames.is_empty() {
-                    unsafe {
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "resource tree empty".to_string(),
-                            },
-                        );
-                    }
-                } else {
-                    unsafe { reply_json(msg, &key, &ExtReply::ResourcesOk { frames }) };
-                }
-                ffi::TRUE
-            }
-            HelperToExt::Fetch { frame, url, cap } => {
-                let target = STATE.with(|cell| {
-                    let opt = cell.borrow();
-                    let st = opt.as_ref()?;
-                    let entry = st.pages.get(&page_id)?;
-                    let frame_ptr = match frame {
-                        None => entry
-                            .main_frame
-                            .as_ref()
-                            .map(|w| w.ptr)
-                            .or_else(|| {
-                                let mf = unsafe { ffi::webkit_web_page_get_main_frame(page) };
-                                (!mf.is_null()).then_some(mf)
-                            })?,
-                        Some(fid) => {
-                            let slot = entry.frames.get(fid)?;
-                            slot.client_seen.then_some(slot.wf.ptr)?
+                    let Ok(url_lit) = serde_json::to_string(&url) else {
+                        unsafe {
+                            ffi::g_object_unref(ctx.cast());
+                            reply_json(
+                                msg,
+                                &key,
+                                &ExtReply::Err {
+                                    why: "invalid url".to_string(),
+                                },
+                            );
                         }
+                        return ffi::TRUE;
                     };
-                    let fref = unsafe { FrameRef::clone_ref(frame_ptr) }?;
-                    Some((fref, st.client_world))
-                });
-                let Some((fref, client_world)) = target else {
-                    unsafe {
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "unknown frame".to_string(),
-                            },
-                        );
-                    }
-                    return ffi::TRUE;
-                };
-                let frame_uri = unsafe { cstr_opt(ffi::webkit_frame_get_uri(fref.0)) };
-                if !same_origin(&frame_uri, &url) {
-                    unsafe {
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "cross-origin fetch refused".to_string(),
-                            },
-                        );
-                    }
-                    return ffi::TRUE;
-                }
-                let ctx = unsafe {
-                    ffi::webkit_frame_get_js_context_for_script_world(fref.0, client_world)
-                };
-                if ctx.is_null() {
-                    unsafe {
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "no context".to_string(),
-                            },
-                        );
-                    }
-                    return ffi::TRUE;
-                }
-                let Ok(url_lit) = serde_json::to_string(&url) else {
-                    unsafe {
-                        ffi::g_object_unref(ctx.cast());
-                        reply_json(
-                            msg,
-                            &key,
-                            &ExtReply::Err {
-                                why: "invalid url".to_string(),
-                            },
-                        );
-                    }
-                    return ffi::TRUE;
-                };
-                let fetch_script = format!(
-                    "const target = new URL({url_lit}, location.href);\n\
-                     if (target.origin === 'null' || target.origin !== location.origin) {{\n\
-                         return {{ error: 'cross-origin fetch refused' }};\n\
-                     }}\n\
-                     const resp = await fetch(target.href, {{ cache: 'force-cache', credentials: 'same-origin' }});\n\
-                     if (!resp.ok) {{\n\
-                         return {{ error: 'http ' + resp.status }};\n\
-                     }}\n\
-                     if (!resp.url) {{\n\
-                         return {{ error: 'missing response url' }};\n\
-                     }}\n\
-                     const finalUrl = new URL(resp.url, location.href);\n\
-                     if (finalUrl.origin === 'null' || finalUrl.origin !== location.origin) {{\n\
-                         return {{ error: 'cross-origin redirect refused' }};\n\
-                     }}\n\
-                     if (!resp.body) {{\n\
-                         const buf = await resp.arrayBuffer();\n\
-                         if (buf.byteLength > {cap}) {{\n\
-                             return {{ error: 'the resource is too large' }};\n\
+                    let fetch_script = format!(
+                        "const target = new URL({url_lit}, location.href);\n\
+                         if (target.origin === 'null' || target.origin !== location.origin) {{\n\
+                             return {{ error: 'cross-origin fetch refused' }};\n\
                          }}\n\
-                         return new Uint8Array(buf);\n\
-                     }}\n\
-                     const reader = resp.body.getReader();\n\
-                     const chunks = [];\n\
-                     let total = 0;\n\
-                     while (true) {{\n\
-                         const step = await reader.read();\n\
-                         if (step.done) break;\n\
-                         const chunk = step.value;\n\
-                         if (chunk) {{\n\
-                             if (chunk.byteLength > {cap} - total) {{\n\
-                                 try {{ await reader.cancel(); }} catch (_e) {{}}\n\
+                         const resp = await fetch(target.href, {{ cache: 'force-cache', credentials: 'same-origin' }});\n\
+                         if (!resp.ok) {{\n\
+                             return {{ error: 'http ' + resp.status }};\n\
+                         }}\n\
+                         if (!resp.url) {{\n\
+                             return {{ error: 'missing response url' }};\n\
+                         }}\n\
+                         const finalUrl = new URL(resp.url, location.href);\n\
+                         if (finalUrl.origin === 'null' || finalUrl.origin !== location.origin) {{\n\
+                             return {{ error: 'cross-origin redirect refused' }};\n\
+                         }}\n\
+                         if (!resp.body) {{\n\
+                             const buf = await resp.arrayBuffer();\n\
+                             if (buf.byteLength > {cap}) {{\n\
                                  return {{ error: 'the resource is too large' }};\n\
                              }}\n\
-                             total += chunk.byteLength;\n\
-                             chunks.push(chunk);\n\
+                             return new Uint8Array(buf);\n\
                          }}\n\
-                     }}\n\
-                     const out = new Uint8Array(total);\n\
-                     let off = 0;\n\
-                     for (let i = 0; i < chunks.length; i++) {{\n\
-                         out.set(chunks[i], off);\n\
-                         off += chunks[i].byteLength;\n\
-                     }}\n\
-                     return out;"
-                );
-                unsafe {
-                    evaluate_in_ctx(
-                        ctx,
-                        msg,
-                        &key,
-                        &fetch_script,
-                        true,
-                        ReplyMode::FetchBytes { cap },
+                         const reader = resp.body.getReader();\n\
+                         const chunks = [];\n\
+                         let total = 0;\n\
+                         while (true) {{\n\
+                             const step = await reader.read();\n\
+                             if (step.done) break;\n\
+                             const chunk = step.value;\n\
+                             if (chunk) {{\n\
+                                 if (chunk.byteLength > {cap} - total) {{\n\
+                                     try {{ await reader.cancel(); }} catch (_e) {{}}\n\
+                                     return {{ error: 'the resource is too large' }};\n\
+                                 }}\n\
+                                 total += chunk.byteLength;\n\
+                                 chunks.push(chunk);\n\
+                             }}\n\
+                         }}\n\
+                         const out = new Uint8Array(total);\n\
+                         let off = 0;\n\
+                         for (let i = 0; i < chunks.length; i++) {{\n\
+                             out.set(chunks[i], off);\n\
+                             off += chunks[i].byteLength;\n\
+                         }}\n\
+                         return out;"
                     );
-                    ffi::g_object_unref(ctx.cast());
+                    unsafe {
+                        evaluate_in_ctx(
+                            ctx,
+                            msg,
+                            &key,
+                            &fetch_script,
+                            true,
+                            ReplyMode::FetchBytes { cap },
+                        );
+                        ffi::g_object_unref(ctx.cast());
+                    }
+                    ffi::TRUE
                 }
-                ffi::TRUE
             }
-        }
+        })
     }
 
     unsafe extern "C" fn on_page_created(
@@ -1804,34 +1842,36 @@ mod linux {
         page: *mut ffi::WebKitWebPage,
         _user_data: ffi::gpointer,
     ) {
-        if page.is_null() {
-            return;
-        }
-        STATE.with(|cell| {
-            let mut opt = cell.borrow_mut();
-            if let Some(st) = opt.as_mut() {
-                unsafe {
-                    ensure_page_entry(st, page);
-                }
+        guard((), || {
+            if page.is_null() {
+                return;
             }
-        });
-        unsafe {
-            ffi::g_signal_connect_data(
-                page.cast(),
-                c"user-message-received".as_ptr(),
-                Some(std::mem::transmute::<
-                    unsafe extern "C" fn(
-                        *mut ffi::WebKitWebPage,
-                        *mut ffi::WebKitUserMessage,
-                        ffi::gpointer,
-                    ) -> ffi::gboolean,
-                    unsafe extern "C" fn(),
-                >(on_page_user_message_received)),
-                ptr::null_mut(),
-                None,
-                0,
-            );
-        }
+            STATE.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                if let Some(st) = opt.as_mut() {
+                    unsafe {
+                        ensure_page_entry(st, page);
+                    }
+                }
+            });
+            unsafe {
+                ffi::g_signal_connect_data(
+                    page.cast(),
+                    c"user-message-received".as_ptr(),
+                    Some(std::mem::transmute::<
+                        unsafe extern "C" fn(
+                            *mut ffi::WebKitWebPage,
+                            *mut ffi::WebKitUserMessage,
+                            ffi::gpointer,
+                        ) -> ffi::gboolean,
+                        unsafe extern "C" fn(),
+                    >(on_page_user_message_received)),
+                    ptr::null_mut(),
+                    None,
+                    0,
+                );
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -1839,56 +1879,41 @@ mod linux {
         extension: *mut ffi::WebKitWebExtension,
         user_data: *const ffi::GVariant,
     ) {
-        if extension.is_null() || user_data.is_null() {
-            return;
-        }
-        let ty = unsafe { cstr_opt(ffi::g_variant_get_type_string(user_data)) };
-        if ty != "ay" {
-            return;
-        }
-        let mut n: usize = 0;
-        let ptr = unsafe { ffi::g_variant_get_fixed_array(user_data, &mut n, 1) };
-        if n != 32 || ptr.is_null() {
-            return;
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr as *const u8, 32) });
+        guard((), || {
+            if extension.is_null() || user_data.is_null() {
+                return;
+            }
+            let ty = unsafe { cstr_opt(ffi::g_variant_get_type_string(user_data)) };
+            if ty != "ay" {
+                return;
+            }
+            let mut n: usize = 0;
+            let ptr = unsafe { ffi::g_variant_get_fixed_array(user_data, &mut n, 1) };
+            if n != 32 || ptr.is_null() {
+                return;
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr as *const u8, 32) });
 
-        let c_world_name = CString::new(WORLD_NAME).expect("world name");
-        let client_world = unsafe { ffi::webkit_script_world_new_with_name(c_world_name.as_ptr()) };
-        if client_world.is_null() {
-            return;
-        }
-        let default_world = unsafe { ffi::webkit_script_world_get_default() };
+            let c_world_name = CString::new(WORLD_NAME).expect("world name");
+            let client_world = unsafe { ffi::webkit_script_world_new_with_name(c_world_name.as_ptr()) };
+            if client_world.is_null() {
+                return;
+            }
+            let default_world = unsafe { ffi::webkit_script_world_get_default() };
 
-        STATE.with(|cell| {
-            *cell.borrow_mut() = Some(ExtState {
-                key,
-                client_world,
-                pages: HashMap::new(),
+            STATE.with(|cell| {
+                *cell.borrow_mut() = Some(ExtState {
+                    key,
+                    client_world,
+                    extension,
+                    pages: HashMap::new(),
+                });
             });
-        });
 
-        unsafe {
-            ffi::g_signal_connect_data(
-                client_world.cast(),
-                c"window-object-cleared".as_ptr(),
-                Some(std::mem::transmute::<
-                    unsafe extern "C" fn(
-                        *mut ffi::WebKitScriptWorld,
-                        *mut ffi::WebKitWebPage,
-                        *mut ffi::WebKitFrame,
-                        ffi::gpointer,
-                    ),
-                    unsafe extern "C" fn(),
-                >(on_client_window_cleared)),
-                ptr::null_mut(),
-                None,
-                0,
-            );
-            if !default_world.is_null() {
+            unsafe {
                 ffi::g_signal_connect_data(
-                    default_world.cast(),
+                    client_world.cast(),
                     c"window-object-cleared".as_ptr(),
                     Some(std::mem::transmute::<
                         unsafe extern "C" fn(
@@ -1898,28 +1923,46 @@ mod linux {
                             ffi::gpointer,
                         ),
                         unsafe extern "C" fn(),
-                    >(on_page_window_cleared)),
+                    >(on_client_window_cleared)),
+                    ptr::null_mut(),
+                    None,
+                    0,
+                );
+                if !default_world.is_null() {
+                    ffi::g_signal_connect_data(
+                        default_world.cast(),
+                        c"window-object-cleared".as_ptr(),
+                        Some(std::mem::transmute::<
+                            unsafe extern "C" fn(
+                                *mut ffi::WebKitScriptWorld,
+                                *mut ffi::WebKitWebPage,
+                                *mut ffi::WebKitFrame,
+                                ffi::gpointer,
+                            ),
+                            unsafe extern "C" fn(),
+                        >(on_page_window_cleared)),
+                        ptr::null_mut(),
+                        None,
+                        0,
+                    );
+                }
+                ffi::g_signal_connect_data(
+                    extension.cast(),
+                    c"page-created".as_ptr(),
+                    Some(std::mem::transmute::<
+                        unsafe extern "C" fn(
+                            *mut ffi::WebKitWebExtension,
+                            *mut ffi::WebKitWebPage,
+                            ffi::gpointer,
+                        ),
+                        unsafe extern "C" fn(),
+                    >(on_page_created)),
                     ptr::null_mut(),
                     None,
                     0,
                 );
             }
-            ffi::g_signal_connect_data(
-                extension.cast(),
-                c"page-created".as_ptr(),
-                Some(std::mem::transmute::<
-                    unsafe extern "C" fn(
-                        *mut ffi::WebKitWebExtension,
-                        *mut ffi::WebKitWebPage,
-                        ffi::gpointer,
-                    ),
-                    unsafe extern "C" fn(),
-                >(on_page_created)),
-                ptr::null_mut(),
-                None,
-                0,
-            );
-        }
+        })
     }
 
     // Silence unused-import warning when compiled as cdylib without test harness.

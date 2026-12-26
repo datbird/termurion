@@ -55,6 +55,7 @@ mod tests {
             let mut in_test_attr = false;
             let mut test_brace_depth: usize = 0;
             let mut saw_open_brace = false;
+            let mut statement = String::new();
             for (idx, line) in text.lines().enumerate() {
                 let trimmed = line.trim();
                 if test_brace_depth == 0 && !in_test_attr {
@@ -79,9 +80,15 @@ mod tests {
                     }
                     continue;
                 }
-                let code = line.split("//").next().unwrap_or("");
-                if code.contains("IS_WINDOWS") && line_has_browser_term(code) {
-                    hits.push(format!("{}:{}: {}", path.display(), idx + 1, trimmed));
+                // A statement split over lines is judged whole.
+                let code = line.split("//").next().unwrap_or("").trim();
+                statement.push_str(code);
+                statement.push(' ');
+                if code.is_empty() || code.ends_with([';', '{', '}', ',']) {
+                    if statement.contains("IS_WINDOWS") && line_has_browser_term(&statement) {
+                        hits.push(format!("{}:{}: {}", path.display(), idx + 1, statement.trim()));
+                    }
+                    statement.clear();
                 }
             }
         }

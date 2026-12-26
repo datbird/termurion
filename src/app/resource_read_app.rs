@@ -35,7 +35,7 @@ impl App {
     /// sending anything; `done` always runs, also when the view is missing or closes (`browser_reset_world`).
     pub(super) fn resource_read(&mut self, pane: PaneId, req: ResourceReq, done: ReadDone) {
         if let ResourceReq::Content { url, cap, .. } = &req
-            && (url.is_empty() || url.len() > 8192 || *cap == 0)
+            && (url.is_empty() || url.len() > crate::devtools::MAX_ARG || *cap == 0)
         {
             done(self, pane, Err(crate::devtools::REFUSED.into()));
             return;

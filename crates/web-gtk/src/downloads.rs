@@ -179,6 +179,12 @@ pub fn ensure_connected(
                             total,
                         },
                     );
+                    // One that fails before it is answered is no longer held.
+                    let reg_fail = reg_dec.clone();
+                    dl.connect_failed(move |_, _| {
+                        let gone = reg_fail.borrow_mut().held.remove(&token);
+                        drop(gone);
+                    });
                     Outcome::Hold(token)
                 }
             };

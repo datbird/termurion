@@ -263,6 +263,10 @@ pub fn send(fd: BorrowedFd<'_>, msg: &[u8], fds: &[BorrowedFd<'_>]) -> Result<()
     if msg.len() > MAX_PACKET || fds.len() > MAX_FDS {
         return Err(SendError::TooBig);
     }
+    // An empty packet reads as end of file on the other side.
+    if msg.is_empty() {
+        return Err(SendError::Io(io::ErrorKind::InvalidInput));
+    }
 
     let mut cmsg_buf = CmsgBuf::new();
     let mut raw_fds = [0 as RawFd; MAX_FDS];
@@ -299,7 +303,7 @@ pub fn send(fd: BorrowedFd<'_>, msg: &[u8], fds: &[BorrowedFd<'_>]) -> Result<()
     }
 
     loop {
-        let rc = unsafe { libc::sendmsg(fd.as_raw_fd(), &hdr, libc::MSG_NOSIGNAL) };
+        let rc = unsafe { libc::sendmsg(fd.as_raw_fd(), &hdr, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
         if rc >= 0 {
             if rc as usize != msg.len() {
                 return Err(SendError::Io(io::ErrorKind::WriteZero));
@@ -342,7 +346,7 @@ pub fn recv(fd: BorrowedFd<'_>, buf: &mut [u8; MAX_PACKET]) -> Result<Option<(us
         hdr.msg_control = cmsg_buf.bytes.as_mut_ptr() as *mut libc::c_void;
         hdr.msg_controllen = cmsg_buf.bytes.len() as _;
 
-        let rc = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
+        let rc = unsafe { libc::recvmsg(fd.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             let raw = err.raw_os_error();
@@ -368,7 +372,8 @@ pub fn recv(fd: BorrowedFd<'_>, buf: &mut [u8; MAX_PACKET]) -> Result<Option<(us
                 let c = &*cmsg;
                 if c.cmsg_level == libc::SOL_SOCKET && c.cmsg_type == libc::SCM_RIGHTS {
                     let cmsg_len = c.cmsg_len as usize;
-                    if cmsg_len < header_len {
+                    let room = (hdr.msg_control as usize + hdr.msg_controllen as usize).saturating_sub(cmsg as usize);
+                    if cmsg_len < header_len || cmsg_len > room {
                         bad_cmsg = true;
                     } else {
                         let payload = cmsg_len - header_len;
@@ -471,18 +476,8 @@ pub fn seal_ro(fd: BorrowedFd<'_>) -> io::Result<()> {
 /// (mapped by the receiver with `map_frame`; use `memfd_unsealed` + `seal_ro` for immutable `Blob`s).
 pub fn memfd(name: &str, len: usize) -> io::Result<OwnedFd> {
     let fd = memfd_unsealed(name, len)?;
-    seal_size(fd.as_fd_checked())?;
+    seal_size(std::os::fd::AsFd::as_fd(&fd))?;
     Ok(fd)
-}
-
-trait AsFdExt {
-    fn as_fd_checked(&self) -> BorrowedFd<'_>;
-}
-
-impl AsFdExt for OwnedFd {
-    fn as_fd_checked(&self) -> BorrowedFd<'_> {
-        std::os::fd::AsFd::as_fd(self)
-    }
 }
 
 fn map_checked(fd: BorrowedFd<'_>, expect: usize, require_seals: libc::c_int) -> Result<MmapInner, MapError> {

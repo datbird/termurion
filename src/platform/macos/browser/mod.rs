@@ -366,7 +366,7 @@ pub(crate) fn finish_trust_evaluation(view_id: ViewId, token: u64, ok: bool) {
             let mut i = inner.borrow_mut();
             let mut removed = None;
             i.held_trust.answer(token, |t| removed = Some(t));
-            if removed.is_some() && !ok {
+            if removed.as_ref().is_some_and(|t: &downloads::PendingTrust| t.for_page) && !ok {
                 i.cert_failed = true;
             }
             removed
@@ -790,7 +790,16 @@ impl WebView {
         }
     }
 
+    /// Whether `url` parses, so a load of it will start.
+    fn loadable(url: &str) -> bool {
+        NSURL::URLWithString(&NSString::from_str(url)).is_some()
+    }
+
     pub fn navigate_model(&self, url: &str) {
+        // A url that starts no load leaves no mark for the next navigation to take.
+        if !Self::loadable(url) {
+            return;
+        }
         self.inner.borrow_mut().model_load = Some(Instant::now());
         self.navigate(url);
     }
@@ -812,6 +821,9 @@ impl WebView {
                 context: webhost::CONTEXT_DOCUMENT,
                 top_url: url.to_string(),
             });
+            return;
+        }
+        if !Self::loadable(url) {
             return;
         }
         self.inner.borrow_mut().termurion_uri = Some((url.to_string(), Instant::now()));
@@ -1876,6 +1888,9 @@ mod tests {
             ..Default::default()
         });
         assert!(inner_fresh.maybe_new_window("https://example.com/a", false).is_none());
+        let mut inner_off = make_inner(ViewSetup::default());
+        inner_off.setup.new_windows = false;
+        assert!(inner_off.maybe_new_window("https://example.com/a", true).is_none());
     }
 
     #[test]
@@ -2034,6 +2049,8 @@ mod tests {
         assert_eq!(world::format_origin("http", "example.com", 8080), "http://example.com:8080");
         assert_eq!(world::format_origin("https", "example.com", 8443), "https://example.com:8443");
         assert_eq!(world::format_origin("http", "127.0.0.1", 12345), "http://127.0.0.1:12345");
+        assert_eq!(world::format_origin("http", "::1", 8080), "http://[::1]:8080");
+        assert_eq!(world::format_origin("https", "[::1]", 443), "https://[::1]");
         assert_eq!(world::format_origin("", "", 0), "");
     }
 
@@ -2155,6 +2172,9 @@ mod tests {
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
         let shut_fn = &prod[prod.find("fn shut(").unwrap()..prod.find("fn back_item_is_first_about_blank").unwrap()];
         let stop_pos = shut_fn.find("wv.stopLoading()").expect("stopLoading in shut");
+        // Past the branch with no web view, nothing clears the map before `stopLoading`.
+        let with_view = shut_fn.find("if let Some(kvo) = kvo").expect("web view path");
+        assert!(!shut_fn[with_view..stop_pos].contains("scheme_tasks_by_ptr.clear()"));
         let refuse_pos = shut_fn.rfind("for refuse in scheme_refusals").expect("scheme_refusals loop in shut");
         let clear_pos = shut_fn.rfind("scheme_tasks_by_ptr.clear()").expect("clear after scheme_refusals");
         assert!(stop_pos < refuse_pos, "stopLoading must run before scheme_refusals");

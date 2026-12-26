@@ -35,7 +35,9 @@ pub const MAX_FRAMES: usize = 256;
 const MAX_DEPTH: usize = 32;
 
 /// The longest `frameId` or `url` a content read carries.
-const MAX_ARG: usize = 8192;
+pub const MAX_ARG: usize = 8192;
+/// The most resources one frame of a resource tree lists.
+pub const MAX_RESOURCES: usize = 1024;
 
 pub fn allowed(method: &str) -> bool {
     ALLOWED.contains(&method)
@@ -95,6 +97,12 @@ fn frame_id(node: &Value) -> Option<&str> {
 /// The frame ids of a `Page.getResourceTree` reply: the main frame, then child frames depth first.
 pub fn frame_ids(tree: &Value) -> Vec<String> {
     frames(tree).into_iter().filter_map(frame_id).map(str::to_string).collect()
+}
+
+/// `frame_ids` with a place kept for each frame that has no id, so positions match the indexes of
+/// `parse_resource_tree`.
+pub fn frame_id_slots(tree: &Value) -> Vec<Option<String>> {
+    frames(tree).into_iter().map(|n| frame_id(n).map(str::to_string)).collect()
 }
 
 /// The main frame's id and its own URL (which carries no fragment).
@@ -180,6 +188,9 @@ pub fn parse_resource_tree(json: &str) -> Result<Vec<crate::webhost::FrameResour
             res.push((url.to_string(), m.to_string()));
         }
         for r in resources(n) {
+            if res.len() >= MAX_RESOURCES {
+                break;
+            }
             if let Some(ru) = r.get("url").and_then(Value::as_str) {
                 if ru == url && doc_mime.is_some() {
                     continue;
@@ -394,5 +405,12 @@ mod tests {
         assert_eq!(b.take(&fit), Err(OVER_BUDGET));
         assert!(b.used() <= MAX_TOTAL);
         assert_eq!(b.take(&json!({"base64Encoded": true})), Err("no content"));
+    }
+
+    #[test]
+    fn a_frame_lists_a_bounded_number_of_resources() {
+        let many: Vec<Value> = (0..MAX_RESOURCES + 5).map(|i| json!({"url": format!("https://x/{i}"), "mimeType": "a/b"})).collect();
+        let tree = json!({"frameTree": {"frame": {"id": "M", "url": "https://x/"}, "resources": many}}).to_string();
+        assert_eq!(parse_resource_tree(&tree).unwrap()[0].resources.len(), MAX_RESOURCES);
     }
 }
