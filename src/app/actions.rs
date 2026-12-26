@@ -243,7 +243,7 @@ impl App {
             .and_then(|pane| crate::session_profile::has_name_of_its_own(&self.store, &pane.profile));
         // A new profile ends any session copy, as SetProfile does, keeping only a custom session name.
         self.remarry(id, &p.guid());
-        if let Some(name) = own_name {
+        if let Some(name) = crate::session_profile::name_kept_on_profile_change(own_name, &p.name()) {
             self.set_session_values(id, &[(crate::profile::NAME.to_string(), Some(toml::Value::String(name)))]);
         }
     }

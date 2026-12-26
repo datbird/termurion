@@ -33,6 +33,8 @@ impl App {
                 for n in p.own_mut().notes.by_id.values_mut() {
                     n.hidden = any_shown;
                 }
+                // Show Annotations' check follows.
+                self.menus_dirty = true;
             }
             _ => return false,
         }
@@ -86,6 +88,7 @@ impl App {
         let Some(p) = self.panes.get_mut(&id) else { return };
         let note = p.screen().add_note(a.line.0, a.column.0, b.line.0, b.column.0, "", false);
         if note != 0 {
+            self.menus_dirty = true;
             self.open_note(id, note, event_loop);
         }
     }
@@ -317,6 +320,7 @@ impl App {
     fn remove_annotation(&mut self, pane: PaneId, note: Option<u32>) {
         if let (Some(p), Some(n)) = (self.panes.get_mut(&pane), note) {
             p.screen().remove_note(n);
+            self.menus_dirty = true;
         }
         self.close_note_window();
         self.redraw();

@@ -379,7 +379,7 @@ impl App {
                     due = [due, Some(now + delay)].into_iter().flatten().min();
                 }
             }
-        self.fire_deferred(&id);
+            self.fire_deferred(&id);
         }
         due
     }

@@ -122,9 +122,10 @@ fn advance(q: &[char], posting: &HashMap<char, Vec<usize>>, idxs: &mut [usize]) 
 }
 
 /// The quality of a match, given the matched indexes and the document's char length
-/// (`qualityOfMatchWithMatcher:document:indexSet:`): 1.0 for an exact whole-document span, 0.9
-/// for a match starting at index 0 that does not reach the end, else 0.5 divided by the number
-/// of contiguous runs in `indexes` (each gap doubles as a penalty). Empty `indexes` is 0.0.
+/// (`qualityOfMatchWithMatcher:document:indexSet:`). A match starting at index 0 scores 1.0
+/// when it is one run over the whole document, 0.9 when it is one run that stops short, and
+/// 0.5 / (gaps + 0.5) when it has gaps. A match starting later scores 0.5 divided by its number
+/// of contiguous runs. Empty `indexes` is 0.0.
 pub fn quality(indexes: &[usize], doc_len: usize) -> f64 {
     if indexes.is_empty() {
         return 0.0;

@@ -39,6 +39,12 @@ pub fn has_name_of_its_own(store: &crate::store::Store, guid: &str) -> Option<St
     (orig.as_deref() != Some(own.as_str())).then_some(own)
 }
 
+/// The custom session name a profile change keeps (SetProfile): none when the new profile
+/// already has that name, so the session is not made a copy again for nothing.
+pub fn name_kept_on_profile_change(own: Option<String>, new_profile_name: &str) -> Option<String> {
+    own.filter(|n| n != new_profile_name)
+}
+
 /// The key that makes a profile a terminal's or a browser's.
 pub const TYPE_KEY: &str = "Custom Command";
 
@@ -163,6 +169,13 @@ impl SessionProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_custom_name_equal_to_the_new_profile_is_not_kept() {
+        assert_eq!(name_kept_on_profile_change(Some("Work".into()), "Work"), None);
+        assert_eq!(name_kept_on_profile_change(Some("Build box".into()), "Work"), Some("Build box".into()));
+        assert_eq!(name_kept_on_profile_change(None, "Work"), None);
+    }
 
     fn shared() -> Profile {
         let mut p = Profile::stock();
