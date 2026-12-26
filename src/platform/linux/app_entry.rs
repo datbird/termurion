@@ -109,7 +109,12 @@ pub fn install_in(data_home: &Path, system_dirs: &[PathBuf], appimage: &Path, ic
 /// from an AppImage mount (`/tmp/.mount_XXXX/usr/bin/termurion`). Anything else is ignored, so a
 /// value set by hand never becomes a program in a desktop entry.
 pub fn trusted_appimage(value: &Path, running: Option<&Path>, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
-    let mounted = running.is_some_and(|exe| exe.ancestors().skip(1).any(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".mount_"))));
+    // The runtime mounts the image (`.mount_XXXX`), or with --appimage-extract-and-run unpacks it
+    // (`appimage_extracted_<hash>`); either is gone after exit.
+    let mounted = running.is_some_and(|exe| exe.ancestors().skip(1).any(|a| a.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.starts_with(".mount_") || n.starts_with("appimage_extracted_")
+    })));
     (value.is_absolute() && mounted && is_file(value)).then(|| value.to_path_buf())
 }
 
@@ -279,6 +284,8 @@ mod tests {
         assert_eq!(trusted_appimage(Path::new("T.AppImage"), Some(mount), &|_| true), None, "relative");
         assert_eq!(trusted_appimage(&s.0.join("gone.AppImage"), Some(mount), &is_file), None, "no such file");
         assert_eq!(trusted_appimage(&file, Some(Path::new("/usr/bin/termurion")), &is_file), None, "not running from a mount");
+        let extracted = Path::new("/tmp/appimage_extracted_0123abcd/usr/bin/termurion");
+        assert_eq!(trusted_appimage(&file, Some(extracted), &is_file), Some(file.clone()), "--appimage-extract-and-run");
         assert_eq!(trusted_appimage(&file, None, &is_file), None);
     }
 
