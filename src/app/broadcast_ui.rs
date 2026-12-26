@@ -41,15 +41,19 @@ impl App {
 
     /// Whether `pane` is currently an active broadcast source in its window.
     pub(super) fn is_broadcast_source(&self, pane: PaneId) -> bool {
-        let exited: std::collections::BTreeSet<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_some() || p.browser_io().is_some()).map(|(id, _)| *id).collect();
         let check = |tabs: &[Tab], active: usize, broadcast: &crate::broadcast::Broadcast, btabs: &std::collections::BTreeSet<u64>| {
+            // Most panes are no source: nothing is built for them.
+            if !broadcast.sources.contains(&pane) {
+                return false;
+            }
+            let exited: std::collections::BTreeSet<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_some() || p.browser_io().is_some()).map(|(id, _)| *id).collect();
             let v = View {
                 tabs: tabs.iter().map(|t| TabView { broadcasting: btabs.contains(&t.id), panes: t.layout.panes() }).collect(),
                 current_tab: active,
                 current: tabs.get(active).map_or(0, |t| t.focused()),
-                exited: exited.clone(),
+                exited,
             };
-            broadcast.sources.contains(&pane) && broadcast.receives(&v, pane)
+            broadcast.receives(&v, pane)
         };
         if self.tabs.iter().any(|t| t.has_pane(pane)) {
             return check(&self.tabs, self.active, &self.broadcast, &self.broadcast_tabs);

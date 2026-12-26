@@ -833,11 +833,31 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Simulate window/tab/log/pid fields populated by App::scope_variables & Pty.
-        regular_vars.session.insert("termid", "w0t0p0:1".into());
-        regular_vars.session.insert("logFilename", "/tmp/session.log".into());
-        regular_vars.session.insert("pid", "100".into());
-        regular_vars.session.insert("effective_root_pid", "100".into());
+        // termid is the window's (App::scope_variables, which needs a window); the rest come
+        // from pane_own_variables on a pane with a log file and a live shell.
+        regular_vars.session.insert("termid", crate::session_env::termid(0, 0, 0, "1"));
+        struct FileSink(std::path::PathBuf);
+        impl crate::session_log::Sink for FileSink {
+            fn write(&mut self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn path(&self) -> Option<&std::path::Path> {
+                Some(&self.0)
+            }
+        }
+        let api = crate::platform::pty::test_api();
+        let shell = if crate::platform::IS_WINDOWS { "cmd.exe" } else { "/bin/sh" };
+        let live = crate::pane::Pane::start(4, &api, shell, None, &[], 80, 24, std::sync::Arc::new(|| {})).expect("a live shell");
+        let log_path = std::env::temp_dir().join("session.log");
+        live.state().log = Some(crate::session_log::Logger::new(crate::session_log::Style::PlainText, Box::new(FileSink(log_path.clone())), None, None, None));
+        let live_vars = crate::app::prompted_ui::pane_own_variables(&live, crate::app::prompted_ui::PaneVarInputs { pane: 4, ..Default::default() });
+        let pid = live.shell_pid().expect("the shell's pid").to_string();
+        assert_eq!(live_vars.session.get("pid"), Some(&pid));
+        assert_eq!(live_vars.session.get("effective_root_pid"), Some(&pid));
+        assert_eq!(live_vars.session.get("logFilename"), Some(&log_path.display().to_string()));
+        for name in ["logFilename", "pid", "effective_root_pid"] {
+            regular_vars.session.insert(name, live_vars.session[name].clone());
+        }
 
         let tmux_client = crate::pane::Pane::for_test_tmux(2, 9, 7, 80, 24);
         tmux_client.tmux_io().unwrap().info.borrow_mut().title = "pane-title".into();

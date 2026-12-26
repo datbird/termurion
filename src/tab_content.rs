@@ -591,7 +591,8 @@ pub fn evaluate_template(template: &str, html: bool, lookup: &dyn Fn(&str) -> Op
     match res {
         Ok(s) => crate::inert_files::display_text(&s, usize::MAX, true),
         Err(e) => {
-            let msg = format!("Error: {e}");
+            // A parse error can quote the template, which may hold program text.
+            let msg = crate::inert_files::display_text(&format!("Error: {e}"), usize::MAX, true);
             if html { escape_html_str(&msg) } else { msg }
         }
     }
@@ -1503,6 +1504,17 @@ mod tests {
         assert_eq!(evaluate_template("\\(tab.title)", false, &lookup), title);
         for t in ["\\(f())", "\\(other.f())", "\\(iterm2.unknown_function())"] {
             assert_eq!(evaluate_template(t, false, &lookup), format!("Error: {}", expr::CALLS_NOT_ALLOWED), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_template_error_is_shown_without_hidden_characters() {
+        let lookup = |_: &str| None;
+        // A syntax error quotes the expression, hidden characters and all.
+        for t in ["\\(1 +\u{7})", "\\(\u{1b}[31m)", "\\(x + \u{202e}*)"] {
+            let shown = evaluate_template(t, false, &lookup);
+            assert!(shown.starts_with("Error: "), "{t:?}: {shown:?}");
+            assert!(!shown.chars().any(crate::inert_files::is_hidden), "{t:?}: {shown:?}");
         }
     }
 }
