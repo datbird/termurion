@@ -207,8 +207,12 @@ pub fn import_to_store(store: &mut crate::store::Store, guids: &[String], import
         let merged = add_triggers(stored.as_ref(), imported);
         if stored.as_ref() != Some(&merged) {
             profile.set("Triggers", merged.clone());
-            dropped = dropped.max(dropped_by_limit(&merged, profile.get("Triggers").as_ref()));
-            changed.push(guid.clone());
+            let kept = profile.get("Triggers");
+            dropped = dropped.max(dropped_by_limit(&merged, kept.as_ref()));
+            // A profile already at the cap keeps its list: nothing changed.
+            if kept != stored {
+                changed.push(guid.clone());
+            }
         }
     }
     (changed, dropped)
@@ -653,5 +657,19 @@ mod tests {
         let list = crate::triggers::parse_list(&saved);
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].action.as_str(), list[0].regex.as_str()), ("BellTrigger", "^IMP_"));
+    }
+
+    #[test]
+    fn a_full_profile_is_not_marked_changed() {
+        let td = crate::test_tmp::TempDir::new("it2triggers-full");
+        let mut store = crate::store::Store::fresh(&td.file("profiles.toml"));
+        let guid = store.default_guid.clone();
+        let full: Vec<Table> = (0..MAX_TRIGGERS).map(|i| parse(&format!(r#"[{{"action":"BellTrigger","regex":"^R{i}_"}}]"#), "f").unwrap().remove(0)).collect();
+        let (changed, dropped) = import_to_store(&mut store, &[guid.clone()], &full);
+        assert_eq!((changed.len(), dropped), (1, 0));
+        let more = parse(r#"[{"action":"BellTrigger","regex":"^MORE_"}]"#, "m").unwrap();
+        let (changed, dropped) = import_to_store(&mut store, &[guid.clone()], &more);
+        assert!(changed.is_empty(), "a profile already at the cap kept its list: {changed:?}");
+        assert_eq!(dropped, 1);
     }
 }

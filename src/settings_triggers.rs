@@ -608,6 +608,11 @@ pub fn split_tab_status(v: &str) -> (String, String, String) {
     (p.next().unwrap_or("").to_string(), p.next().unwrap_or("").to_string(), p.next().unwrap_or("").to_string())
 }
 
+/// The status the tab-status menu shows and checks: an empty one is the first choice, Working.
+fn combo_status(status: &str) -> &str {
+    if status.is_empty() { triggers::TAB_STATUS_CHOICES[0].wire } else { status }
+}
+
 pub fn setting(key: &str, on: bool) -> String {
     format!("{key}\u{1}{}", if on { 1 } else { 0 })
 }
@@ -711,11 +716,8 @@ fn parameter(ui: &mut egui::Ui, info: &ActionInfo, value: &mut String, workgroup
             let mut dot_rgb = crate::tabstatus::xterm_color(&dot);
             let mut text_rgb = crate::tabstatus::xterm_color(&text);
             let mut changed = false;
-            let selected = if status.is_empty() {
-                "Working".to_string()
-            } else {
-                crate::status_tool::display_status(&status)
-            };
+            let status = combo_status(&status).to_string();
+            let selected = crate::status_tool::display_status(&status);
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("trigger-tab-status").selected_text(&selected).show_ui(ui, |ui| {
                     for choice in triggers::TAB_STATUS_CHOICES {
@@ -1207,6 +1209,18 @@ mod tests {
 
     fn trig(name: &str, regex: &str, action: &str, parameter: &str) -> Trigger {
         Trigger { regex: regex.into(), action: action.into(), parameter: parameter.into(), instant: false, enabled: true, name: name.into(), job: String::new(), match_type: 0, extra: toml::Table::new() }
+    }
+
+    #[test]
+    fn an_empty_tab_status_shows_and_checks_working() {
+        for status in ["", "work", "wait", "my own"] {
+            let shown = combo_status(status);
+            let label = crate::status_tool::display_status(shown);
+            let checked: Vec<_> = crate::triggers::TAB_STATUS_CHOICES.iter().filter(|c| c.wire == shown).map(|c| c.display).collect();
+            let want = if status == "my own" { Vec::new() } else { vec![label.as_str()] };
+            assert_eq!(checked, want, "{status:?} shows {label:?}");
+        }
+        assert_eq!(crate::status_tool::display_status(combo_status("")), "Working");
     }
 
     #[test]

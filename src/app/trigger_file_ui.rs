@@ -43,6 +43,32 @@ fn import_to(store: &mut Store, guids: &[String], imported: &[toml::Table]) -> (
     tf::import_to_store(store, guids, imported)
 }
 
+/// What the app does once an import is in the store, in order.
+#[derive(Debug, PartialEq)]
+enum AfterImport {
+    NotKept(usize),
+    Edited(String),
+    ProfilesMenu,
+    Applied(usize),
+    SaveNow,
+}
+
+fn after_import(changed: Vec<String>, dropped: usize) -> Vec<AfterImport> {
+    let mut steps = Vec::new();
+    if dropped > 0 {
+        steps.push(AfterImport::NotKept(dropped));
+    }
+    if !changed.is_empty() {
+        let n = changed.len();
+        steps.extend(changed.into_iter().map(AfterImport::Edited));
+        steps.push(AfterImport::ProfilesMenu);
+        steps.push(AfterImport::Applied(n));
+        // Flush right away so imported triggers survive an immediate quit (iTerm2 815d6472c).
+        steps.push(AfterImport::SaveNow);
+    }
+    steps
+}
+
 /// The profiles changed by `import_to` (their number).
 #[cfg(test)]
 pub(super) fn apply_import(store: &mut Store, guids: &[String], imported: &[toml::Table]) -> usize {
@@ -168,17 +194,14 @@ impl App {
             Some(Outcome::Ok) => {
                 if let Some(w) = self.trigger_import.take() {
                     let (changed, dropped) = import_to(&mut self.store, &w.list.selection, &w.imported);
-                    if dropped > 0 {
-                        self.ask_scripts(ask(tf::NOT_IMPORTED_HEADING, &tf::not_kept_text(dropped), &[crate::api_auth::OK], None, Warn::Persistent, Then::Nothing));
-                    }
-                    if !changed.is_empty() {
-                        for guid in &changed {
-                            self.dynamic_edited(guid);
+                    for step in after_import(changed, dropped) {
+                        match step {
+                            AfterImport::NotKept(n) => self.ask_scripts(ask(tf::NOT_IMPORTED_HEADING, &tf::not_kept_text(n), &[crate::api_auth::OK], None, Warn::Persistent, Then::Nothing)),
+                            AfterImport::Edited(guid) => self.dynamic_edited(&guid),
+                            AfterImport::ProfilesMenu => self.refresh_profiles_menu(),
+                            AfterImport::Applied(n) => self.apply_edit(Edit::Imported(n)),
+                            AfterImport::SaveNow => self.save_now(),
                         }
-                        self.refresh_profiles_menu();
-                        self.apply_edit(Edit::Imported(changed.len()));
-                        // Flush right away so imported triggers survive an immediate quit (iTerm2 815d6472c).
-                        self.save_now();
                     }
                 }
             }
@@ -265,11 +288,10 @@ mod tests {
 
     #[test]
     fn imported_triggers_flush_immediately_in_app() {
-        let src = include_str!("trigger_file_ui.rs");
-        let ev = &src[src.find("pub(super) fn trigger_import_event(").unwrap()..src.find("#[cfg(test)]\nmod tests").unwrap()];
-        let ok_branch = &ev[ev.find("Some(Outcome::Ok)").unwrap()..];
-        let apply_at = ok_branch.find("self.apply_edit(Edit::Imported(").expect("apply_edit on import");
-        let save_at = ok_branch.find("self.save_now()").expect("immediate save_now on import");
-        assert!(apply_at < save_at);
+        use AfterImport::*;
+        assert_eq!(after_import(vec!["G".into()], 0), [Edited("G".into()), ProfilesMenu, Applied(1), SaveNow]);
+        assert_eq!(after_import(vec!["A".into(), "B".into()], 2), [NotKept(2), Edited("A".into()), Edited("B".into()), ProfilesMenu, Applied(2), SaveNow]);
+        assert_eq!(after_import(Vec::new(), 1), [NotKept(1)], "nothing changed: nothing saved");
+        assert!(after_import(Vec::new(), 0).is_empty());
     }
 }
