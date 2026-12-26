@@ -197,29 +197,67 @@ mod tests {
         assert_eq!(left, vec!["note.txt", "t-3.dmp", "t-4.dmp", "t-5.dmp", "t-6.dmp", "t-7.dmp"]);
     }
 
+    /// The Windows half: the dump and the module names.
     #[cfg(windows)]
-    #[test]
-    fn a_dump_is_written_and_the_folder_pruned() {
-        let d = temp("dump");
-        for i in 0..7u64 {
-            let f = std::fs::File::create(d.join(format!("old-{i}.dmp"))).unwrap();
-            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1000 - i)).unwrap();
-        }
-        let p = write_dump(&d, "unit", None).expect("dump");
-        let bytes = std::fs::read(&p).unwrap();
-        assert!(bytes.len() > 1024 && &bytes[..4] == b"MDMP", "a minidump file");
-        let n = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "dmp")).count();
-        assert_eq!(n, KEEP);
-        assert!(p.exists(), "the new dump is among the newest");
-    }
+    mod win {
+        use super::*;
 
-    #[cfg(windows)]
-    #[test]
-    fn an_address_names_its_module() {
-        let here = an_address_names_its_module as fn() as usize;
-        let (module, offset) = describe(here);
-        let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(module, exe);
-        assert!(offset > 0);
+        /// MiniDumpWriteDump suspends every other thread of the process it dumps, and a suspended
+        /// thread that holds a lock the dump needs (the heap's) deadlocks it: under the full parallel
+        /// suite the whole test process stopped there. The dump is written by a child process that
+        /// runs only `dump_child`.
+        #[test]
+        fn a_dump_is_written_and_the_folder_pruned() {
+            use std::os::windows::process::CommandExt;
+            let d = temp("dump");
+            for i in 0..7u64 {
+                let f = std::fs::File::create(d.join(format!("old-{i}.dmp"))).unwrap();
+                f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1000 - i)).unwrap();
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "crashdump::tests::win::dump_child", "--ignored", "--test-threads=1", "--nocapture"])
+                .env("TERMURION_DUMP_CHILD", &*d)
+                .creation_flags(0x0800_0000)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            // Only the failure exit: a quiet process writes its dump in well under a second.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() >= end {
+                    let _ = child.kill();
+                    panic!("the child's dump never finished");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("DUMP_CHILD_RAN"), "the child ran its test");
+            let p = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("unit-{pid}-")))).expect("the child's dump");
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(bytes.len() > 1024 && &bytes[..4] == b"MDMP", "a minidump file");
+            let n = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "dmp")).count();
+            assert_eq!(n, KEEP);
+        }
+
+        /// The child half of `a_dump_is_written_and_the_folder_pruned`: dumps its own quiet process.
+        #[test]
+        #[ignore]
+        fn dump_child() {
+            let Some(d) = std::env::var_os("TERMURION_DUMP_CHILD") else { return };
+            write_dump(Path::new(&d), "unit", None).expect("dump");
+            println!("DUMP_CHILD_RAN");
+        }
+
+        #[test]
+        fn an_address_names_its_module() {
+            let here = an_address_names_its_module as fn() as usize;
+            let (module, offset) = describe(here);
+            let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+            assert_eq!(module, exe);
+            assert!(offset > 0);
+        }
     }
 }
