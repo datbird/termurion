@@ -441,7 +441,7 @@ def main():
     ap.add_argument("--work")
     ap.add_argument("--source", default=os.path.join(REPO, "src", "sh_line.rs"))
     a = ap.parse_args()
-    work = a.work or tempfile.mkdtemp(prefix="sh-line-fuzz-")
+    work = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix="sh-line-fuzz-")
     os.makedirs(work, exist_ok=True)
     tool = build_tool(work, a.source)
     env = dict(os.environ, PATH=make_path(work) + ":" + os.environ["PATH"], HOME=work)
