@@ -537,6 +537,11 @@ impl WgpuWindow {
         match target {
             Target::Surface(t) => {
                 let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::RenderPresent);
+                // Wayland: winit holds the next redraw until the frame callback, so a hidden window
+                // never reaches a FIFO present that waits on one (the main thread stopped while minimized).
+                if let Some(win) = &self.window {
+                    win.pre_present_notify();
+                }
                 self.on().queue.present(t);
             }
             #[cfg(test)]
@@ -1665,6 +1670,24 @@ pub(crate) mod tests {
         assert_eq!(bar.format, Some(wgpu::TextureFormat::Rgba8UnormSrgb), "the overlay is asked for an sRGB 8-bit target");
         let mid = read_floats(&on, wgpu_of(&win).offscreen_texture())[(h / 2 * w + w / 2) as usize];
         assert!((mid[0] - 0.6).abs() < 0.015 && (mid[1] - 0.1).abs() < 0.01 && (mid[3] - 1.0).abs() < 0.01, "{mid:?}");
+    }
+
+    /// HC-L7: every present tells the window first (`pre_present_notify`), so on Wayland winit
+    /// holds the next redraw until the compositor's frame callback. A minimized window then draws
+    /// nothing, instead of blocking the main thread in a FIFO present that waits for a callback a
+    /// hidden surface never gets.
+    #[test]
+    fn every_present_is_announced_to_the_window() {
+        for (file, src) in [("gpu_window.rs", include_str!("gpu_window.rs")), ("egui_host.rs", include_str!("egui_host.rs"))] {
+            let code = &src[..src.find(concat!("#[cfg(", "test)]\n", "pub(crate) mod tests")).or_else(|| src.find(concat!("#[cfg(", "test)]\n", "mod tests"))).unwrap_or(src.len())];
+            let mut n = 0;
+            for (at, _) in code.match_indices("queue.present(") {
+                let before = &code[at.saturating_sub(400)..at];
+                assert!(before.contains("pre_present_notify()"), "{file}: a present at byte {at} is not announced");
+                n += 1;
+            }
+            assert!(n >= 1, "{file}: no present found");
+        }
     }
 
     /// The app asks the window object for frames; it never touches a surface or a texture itself.

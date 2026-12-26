@@ -595,6 +595,8 @@ impl EguiHost {
             w.renderer.render(&mut pass, jobs, &screen);
         }
         w.queue.submit(extra.into_iter().chain(Some(encoder.finish())));
+        // As the terminal window does: on Wayland the next redraw waits for the frame callback.
+        self.window.pre_present_notify();
         w.queue.present(frame);
         for id in &textures_delta.free {
             w.renderer.free_texture(id);
