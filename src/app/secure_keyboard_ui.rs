@@ -18,17 +18,14 @@ impl App {
             return;
         }
         // The Settings row writes the same key as the menu: follow it, so the two stay in step.
-        let chosen = self.globals.bool(sk::KEY);
-        if chosen != self.secure_kb.enabled_by_user {
-            self.secure_kb.enabled_by_user = chosen;
-            self.secure_kb.event();
+        if self.secure_kb.follow_setting(self.globals.bool(sk::KEY)) {
             self.menus_dirty = true;
         }
         // Activation and resignation are iTerm2's events: a refused step is tried again on them.
         if edge {
             self.secure_kb.event();
             if !self.app_active {
-                self.open_detectors.clear();
+                self.open_detectors.values_mut().for_each(crate::secure_keyboard::Detector::resigned);
                 self.open_timers.clear();
             }
         }

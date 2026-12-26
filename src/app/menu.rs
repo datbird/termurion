@@ -2884,6 +2884,8 @@ mod tests {
             .collect();
         assert!(sub_items.iter().any(|i| i.separator), "Floating Panes submenu separates movement items");
         assert!(crate::app::seltools_ui::CHECKED.contains(&"toggleFloatingPanesHidden:"));
+        // Secure Keyboard Entry is made a check item (E1).
+        assert!(crate::app::seltools_ui::CHECKED.contains(&"toggleSecureInput:"));
     }
 
     #[test]

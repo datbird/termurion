@@ -647,7 +647,6 @@ mod tests {
             assert!(matches!(status(item), Status::NotApplicable(w) if w == "Secure Keyboard Entry is not available on ".to_string() + crate::platform::OS_NAME + " yet"));
             assert!(crate::platform::secure_input::set(true).is_err() && !crate::platform::secure_input::active());
         }
-        assert!(include_str!("app/seltools_ui.rs").contains("\"toggleSecureInput:\""), "the menu shows a check mark");
     }
 
     #[test]

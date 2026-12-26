@@ -6368,13 +6368,13 @@ help = "Context menu option in the Snippets toolbelt tool that toggles whether a
 
 [[setting]]
 key = "Secure Input"
-tab = "Advanced"
+tab = "Stored"
 section = "Terminal"
 label = "Secure Keyboard Entry"
 type = "bool"
 default = false
 only_on = "macos"
-help = "Secure Keyboard Entry\nSet by Termurion > Secure Keyboard Entry. While it is on and Termurion is in front, other programs cannot read your keystrokes. Windows and Linux have no such mode."
+help = "The choice Termurion > Secure Keyboard Entry keeps. While it is on and Termurion is in front, other programs cannot read your keystrokes. Windows and Linux have no such mode."
 
 [[setting]]
 key = "EnableSecureKeyboardEntryAutomatically"

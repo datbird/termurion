@@ -101,6 +101,17 @@ impl Controller {
         self.refused = false;
     }
 
+    /// The stored choice changed elsewhere (the Settings row, another window's menu): the model
+    /// takes it and a refused step may be tried again. True when it changed.
+    pub fn follow_setting(&mut self, chosen: bool) -> bool {
+        if chosen == self.enabled_by_user {
+            return false;
+        }
+        self.enabled_by_user = chosen;
+        self.event();
+        true
+    }
+
     /// Whether the warning is due after turning it on: once per launch, the person's choice only,
     /// and not for a prompt that asked for it (`warnIfNeeded`, `showMontereyWarning`).
     pub fn warning_due(&mut self, at_prompt: bool, system_on: bool) -> bool {
@@ -111,15 +122,35 @@ impl Controller {
         true
     }
 
-    /// The menu check: on while the system mode is on and wanted.
+    /// The menu item's state (`validateMenuItem:` for `toggleSecureInput:`): on while wanted,
+    /// mixed while the system mode is on without Termurion wanting it, else off.
+    pub fn menu_check(&self, system_on: bool, at_prompt: bool, auto: bool) -> MenuCheck {
+        if self.desired(at_prompt, auto) {
+            MenuCheck::On
+        } else if system_on {
+            MenuCheck::Mixed
+        } else {
+            MenuCheck::Off
+        }
+    }
+
+    /// The menu check mark. The native menus have no mixed mark, so mixed shows unchecked.
     pub fn checked(&self, system_on: bool, at_prompt: bool, auto: bool) -> bool {
-        system_on && self.desired(at_prompt, auto)
+        self.menu_check(system_on, at_prompt, auto) == MenuCheck::On
     }
 
     /// The corner indicator: (the person's choice, forced by another app or a prompt).
     pub fn indicator(&self, system_on: bool, show: bool) -> (bool, bool) {
         (system_on && self.enabled_by_user && show, system_on && !self.enabled_by_user && show)
     }
+}
+
+/// The Secure Keyboard Entry menu item's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCheck {
+    On,
+    Mixed,
+    Off,
 }
 
 /// Whether the app is watching commands for a failed `open` (set while the system mode is on, so
@@ -238,7 +269,21 @@ mod tests {
         assert_eq!(c.indicator(true, false), (false, false), "the setting hides it");
         assert_eq!(Controller::new(false).indicator(true, true), (false, true));
         assert_eq!(c.indicator(false, true), (false, false));
-        assert!(c.checked(true, false, false) && !c.checked(false, false, false));
+        assert!(c.checked(true, false, false));
+    }
+
+    /// iTerm2 `iTermApplicationDelegate.m` validateMenuItem: wanted is On whether or not the system
+    /// mode took; the mode on without being wanted (another app, or a refused off) is Mixed.
+    #[test]
+    fn the_menu_state_follows_iterm2() {
+        let on = Controller::new(true);
+        let off = Controller::new(false);
+        assert_eq!(on.menu_check(true, false, false), MenuCheck::On);
+        assert_eq!(on.menu_check(false, false, false), MenuCheck::On);
+        assert_eq!(off.menu_check(true, false, false), MenuCheck::Mixed);
+        assert_eq!(off.menu_check(false, false, false), MenuCheck::Off);
+        assert_eq!(off.menu_check(false, true, true), MenuCheck::On, "a password prompt with the automatic setting");
+        assert!(!off.checked(true, false, false), "mixed shows unchecked");
     }
 
     #[test]
@@ -294,9 +339,16 @@ mod tests {
     /// The Settings row and the menu share one key; the tick follows the key, and each pane has its own detector.
     #[test]
     fn secure_input_row_follows_the_menu_and_detectors_are_per_pane() {
+        let mut c = Controller::new(false);
+        c.applied(Plan::Enable, false);
+        assert!(c.follow_setting(true), "the row turned it on");
+        assert!(c.enabled_by_user && !c.refused, "a refused step is tried again");
+        assert!(!c.follow_setting(true), "no change, nothing to do");
+        assert!(c.follow_setting(false) && !c.enabled_by_user);
+        // The tick reads the key each pass (App glue, which no test can build).
         let ui = include_str!("app/secure_keyboard_ui.rs");
         let tick = &ui[ui.find("fn secure_keyboard_tick").unwrap()..ui.find("pub(super) fn toggle_secure_keyboard").unwrap()];
-        assert!(tick.contains("self.globals.bool(sk::KEY)") && tick.contains("self.secure_kb.enabled_by_user = chosen"));
+        assert!(tick.contains("self.secure_kb.follow_setting(self.globals.bool(sk::KEY))"));
         assert!(ui.contains("open_detectors.entry(pane)") && !ui.contains("self.open_detector."));
         let keys = include_str!("settings_keys.rs");
         assert!(!keys.contains(concat!("s.macos", "_only")), "Toggle Setting asks the per-OS rule");

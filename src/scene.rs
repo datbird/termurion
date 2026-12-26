@@ -4252,7 +4252,8 @@ pub enum IndicatorKind {
 
 impl IndicatorKind {
     /// Whether a press on it in a terminal pane's corner is Termurion's (the AI glyphs open their
-    /// menu; the pin and the bug show hover text); the others are drawn only.
+    /// menu; the pin, the bug and the Secure Keyboard Entry keys show hover text); the others are
+    /// drawn only.
     pub fn terminal_press(self) -> bool {
         matches!(self, IndicatorKind::AiLinked | IndicatorKind::AiStreaming | IndicatorKind::Pin | IndicatorKind::DebugLogging | IndicatorKind::SecureUser | IndicatorKind::SecureForced)
     }

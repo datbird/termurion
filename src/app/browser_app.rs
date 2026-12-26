@@ -918,6 +918,7 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return Vec::new() };
         let view = self.broadcast_view_in(true);
         let (ai_linked, ai_streaming) = self.chat_pane_state(pane);
+        let (secure_user, secure_forced) = self.secure_keyboard_indicator();
         let facts = scene::IndicatorFacts {
             maximized: self.tabs.iter().any(|t| t.zoomed == Some(pane)),
             sends: self.broadcast.sends(&view, pane),
@@ -926,8 +927,8 @@ impl App {
             alert_next: p.own().marks.alert_next,
             copy_mode: self.is_browser_copy_mode(pane),
             debug_logging: crate::dlog::is_on(),
-            secure_user: self.secure_keyboard_indicator().0,
-            secure_forced: self.secure_keyboard_indicator().1,
+            secure_user,
+            secure_forced,
             pinned: self.in_pinned_hotkey_window(),
             ai_linked,
             ai_streaming,

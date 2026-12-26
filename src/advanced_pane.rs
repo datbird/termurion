@@ -385,6 +385,7 @@ mod tests {
             ("NoSyncCustomSnoozeDurationMinutes", "Tabs", Kind::Int, int(90)),
             ("NoSyncSnippetsToolShowTags", "Toolbelt", Kind::Bool, bool(true)),
             ("NoSyncSnippetsToolShowCommandPreviews", "Toolbelt", Kind::Bool, bool(true)),
+            ("Secure Input", "Terminal", Kind::Bool, bool(false)),
         ];
         for (key, section, kind, default) in &expect {
             let s = schema::find_global(key).unwrap_or_else(|| panic!("{key}"));
