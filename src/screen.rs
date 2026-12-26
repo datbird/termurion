@@ -1265,6 +1265,16 @@ impl Screen {
         if orders.iter().all(|o| o.is_none()) {
             return false;
         }
+        // `extendPastNulls` (`iTermSelection.m:887-904`): on left-to-right lines the trailing
+        // blanks are on the right in both orders, so a drag into them goes to the width and one
+        // from them starts at the text's end; a right-to-left endpoint line is left alone.
+        let ltr = |o: &Option<std::sync::Arc<crate::bidi::Order>>| o.as_ref().is_none_or(|o| !o.paragraph_rtl);
+        if lo != hi && ltr(&orders[0]) && ltr(&orders[orders.len() - 1]) {
+            lo.1 = lo.1.min(self.blank_start(lo.0));
+            if hi.1 > self.blank_start(hi.0) {
+                hi.1 = cols;
+            }
+        }
         let mut runs = Vec::new();
         for (i, line) in (lo.0..=hi.0).enumerate() {
             let from = if line == lo.0 { lo.1 } else { 0 };
@@ -1574,6 +1584,24 @@ impl Screen {
         {
             sel.set_anchors(anchors);
         }
+    }
+
+    /// Where screen line `line`'s trailing blanks begin, in logical columns, whatever its order
+    /// (a trailing wide character keeps its second cell).
+    fn blank_start(&self, line: i32) -> usize {
+        use alacritty_terminal::grid::Dimensions;
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::{Flags, LineLength};
+        let grid = self.term.grid();
+        if line < -(grid.history_size() as i32) || line >= grid.screen_lines() as i32 {
+            return grid.columns();
+        }
+        let cells = &grid[Line(line)];
+        let mut len = cells.line_length().0;
+        if len < grid.columns() && cells[Column(len)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            len += 1;
+        }
+        len
     }
 
     /// The columns of buffer row `row` before its trailing blanks. A right-to-left row and one
@@ -4287,6 +4315,33 @@ mod tests {
         assert_eq!(inert.bidi_dir(), LineDir::Rtl);
         assert_eq!(LineDir::from_raw(inert.term().grid()[Line(0)].bidi_dir()), LineDir::Rtl);
         assert!(inert.row_order(0).unwrap().paragraph_rtl);
+    }
+
+    /// Review M3, `extendPastNulls` (`iTermSelection.m:887-904`): a visual drag on left-to-right
+    /// lines extends past the trailing blanks too; on a right-to-left line, whose blanks are on
+    /// the left, it does not.
+    #[test]
+    fn a_bidi_drag_on_ltr_lines_extends_past_trailing_blanks() {
+        use alacritty_terminal::index::{Column, Line, Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        let mut s = Screen::new(10, 3);
+        s.feed("ab \u{5d0}\u{5d1}".as_bytes());
+        let p = |col: usize| Point::new(Line(0), Column(col));
+        s.term_mut().selection = Some(Selection::new(SelectionType::Simple, p(0), Side::Left));
+        assert!(s.drag_visual_selection((0, 0, false), (0, 7, false)));
+        assert_eq!(s.subs().last().map(|x| (x.end.row, x.end.col)), Some((0, 9)), "{:?}", s.subs());
+        // Inside the text nothing moves.
+        assert!(s.drag_visual_selection((0, 0, false), (0, 3, true)));
+        assert_eq!(s.subs().last().map(|x| x.end.col), Some(4));
+        // A right-to-left line keeps the cells swept.
+        let mut r = Screen::new(10, 3);
+        r.set_bidi_state(false, crate::bidi::LineDir::Rtl);
+        r.feed("\u{5d0}\u{5d1} ab".as_bytes());
+        assert!(r.row_order(0).unwrap().paragraph_rtl);
+        r.term_mut().selection = Some(Selection::new(SelectionType::Simple, p(9), Side::Right));
+        assert!(r.drag_visual_selection((0, 9, true), (0, 2, false)));
+        let covered: usize = r.subs().iter().map(|x| x.end.col + 1 - x.start.col).sum();
+        assert_eq!(covered, 8, "the eight cells swept, no more: {:?}", r.subs());
     }
 
     #[test]
