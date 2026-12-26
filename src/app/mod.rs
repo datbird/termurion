@@ -1749,6 +1749,8 @@ pub struct App {
     tab_scroll: f32,
     /// The tab under the pointer, and whether the pointer is on its close button.
     tab_hover: Option<(usize, bool)>,
+    /// The pointer is on the vertical bar's Group By or Sort By button (its tooltip shows).
+    tab_button_hover: bool,
     /// Every layout brings the selected tab into view, until the bar is scrolled by hand.
     tab_keep_selected: bool,
     /// The selected tab's id and the tab count at the last layout: a change selects anew.
@@ -3412,6 +3414,7 @@ pub fn run() {
         rich_chip_lines: Vec::new(),
         tab_scroll: 0.0,
         tab_hover: None,
+        tab_button_hover: false,
         tab_keep_selected: true,
         tab_seen: None,
         tab_press: None,
@@ -4460,6 +4463,12 @@ impl App {
         };
         if hover != self.tab_hover {
             self.tab_hover = hover;
+            self.redraw();
+        }
+        // A button's tooltip follows the pointer and goes when it leaves.
+        let on_button = crate::tab_bar_order::button_tip(self.tab_bar_hit(x, y), self.tab_bar_order.mode).is_some();
+        if on_button || on_button != self.tab_button_hover {
+            self.tab_button_hover = on_button;
             self.redraw();
         }
         self.update_tab_tip();
@@ -8804,6 +8813,13 @@ impl App {
         if let Some(text) = self.tab_tip_shown().and_then(|i| self.tab_tip_text(i)) {
             let (x, y) = self.cursor;
             tip_rect = Some(scene::tab_tooltip(&mut frame, &text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
+        }
+        // The vertical bar's Group By and Sort By buttons (`TabBarGroup.ButtonToolTip`).
+        if tip_rect.is_none() {
+            let (x, y) = self.cursor;
+            if let Some(text) = crate::tab_bar_order::button_tip(self.tab_bar_hit(x, y), self.tab_bar_order.mode) {
+                tip_rect = Some(scene::tab_tooltip(&mut frame, text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
+            }
         }
         // A locked pane's lock mark (`SessionTitleView` lockButton_ toolTip).
         if tip_rect.is_none() {

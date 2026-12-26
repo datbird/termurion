@@ -147,6 +147,16 @@ pub struct OrderMode {
     pub sort: TabSortBy,
 }
 
+/// The tooltip of the vertical tab bar's button under the pointer: Group By's names the current
+/// grouping. Menu items show none (the native menus take no tooltips).
+pub fn button_tip(hit: Option<crate::tab_layout::Hit>, group: TabGroupBy) -> Option<&'static str> {
+    match hit? {
+        crate::tab_layout::Hit::OrderButton => Some(group.button_tooltip()),
+        crate::tab_layout::Hit::SortButton => Some(SORT_BUTTON_TOOLTIP),
+        _ => None,
+    }
+}
+
 /// Exact sort button tooltip (`TabBarSort.ButtonToolTip`).
 pub const SORT_BUTTON_TOOLTIP: &str = "Sort tabs within each group. Pick the sort that\u{2019}s shown again to reverse it.";
 
@@ -1696,6 +1706,16 @@ impl BarOrderState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bar_buttons_show_their_tooltips() {
+        use crate::tab_layout::Hit;
+        assert_eq!(button_tip(Some(Hit::OrderButton), TabGroupBy::None), Some("Group tabs. Tabs aren\u{2019}t grouped, apart from your own tab groups."));
+        assert_eq!(button_tip(Some(Hit::OrderButton), TabGroupBy::Status), Some("Group tabs. Tabs are in a section for each status."));
+        assert_eq!(button_tip(Some(Hit::SortButton), TabGroupBy::Directory), Some(SORT_BUTTON_TOOLTIP));
+        assert_eq!(button_tip(Some(Hit::Tab(0)), TabGroupBy::None), None);
+        assert_eq!(button_tip(None, TabGroupBy::None), None);
+    }
 
     fn order_tab(key: u64, pinned: bool, status_priority: usize, snoozed: bool, directory: Option<&str>) -> OrderTab {
         OrderTab {
