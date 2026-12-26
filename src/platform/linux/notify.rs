@@ -461,7 +461,30 @@ mod tests {
         calls: Arc<Mutex<Vec<Call>>>,
         closed: Arc<Mutex<Vec<u32>>>,
         senders: Arc<Mutex<Vec<String>>>,
-        hang: Duration,
+        gate: Arc<Gate>,
+    }
+
+    /// Holds the service's Notify answers until the test opens it: no race between sleeps.
+    #[derive(Default)]
+    struct Gate {
+        closed: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn shut() -> Arc<Gate> {
+            Arc::new(Gate { closed: Mutex::new(true), opened: std::sync::Condvar::new() })
+        }
+        fn open(&self) {
+            *self.closed.lock().unwrap() = false;
+            self.opened.notify_all();
+        }
+        fn pass(&self) {
+            let mut closed = self.closed.lock().unwrap();
+            while *closed {
+                closed = self.opened.wait(closed).unwrap();
+            }
+        }
     }
 
     #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -469,7 +492,7 @@ mod tests {
         #[allow(clippy::too_many_arguments)]
         fn notify(&self, #[zbus(header)] hdr: zbus::message::Header<'_>, app: String, _replaces: u32, _icon: String, title: String, body: String, actions: Vec<String>, hints: HashMap<String, zbus::zvariant::OwnedValue>, _timeout: i32) -> u32 {
             self.senders.lock().unwrap().push(hdr.sender().map(|s| s.to_string()).unwrap_or_default());
-            std::thread::sleep(self.hang);
+            self.gate.pass();
             let entry = hints.get("desktop-entry").and_then(|v| <String>::try_from(v.clone()).ok());
             let mut c = self.calls.lock().unwrap();
             c.push(Call { app, title, body, actions, entry });
@@ -515,7 +538,8 @@ mod tests {
     }
 
     fn bus() -> Bus {
-        bus_hanging(Duration::ZERO)
+        reset();
+        start_bus(Arc::default())
     }
 
     /// A clean slate: the shared connection and the last send's state belong to the last bus.
@@ -541,13 +565,8 @@ mod tests {
         got
     }
 
-    /// A bus whose Notify handler takes `hang` to answer.
-    fn bus_hanging(hang: Duration) -> Bus {
-        reset();
-        start_bus(hang)
-    }
-
-    fn start_bus(hang: Duration) -> Bus {
+    /// A bus whose Notify handler answers once `gate` is open.
+    fn start_bus(gate: Arc<Gate>) -> Bus {
         let saved = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
         let mut child = Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address=1"]).stdout(Stdio::piped()).spawn().expect("dbus-daemon");
         let mut addr = String::new();
@@ -562,7 +581,7 @@ mod tests {
             .unwrap()
             .name(BUS_NAME)
             .unwrap()
-            .serve_at(BUS_PATH, Daemon { calls: calls.clone(), closed: closed.clone(), senders: senders.clone(), hang })
+            .serve_at(BUS_PATH, Daemon { calls: calls.clone(), closed: closed.clone(), senders: senders.clone(), gate })
             .unwrap()
             .build()
             .unwrap();
@@ -612,11 +631,13 @@ mod tests {
         let failed = shown_count();
         wait_for("the failure", || lock(&FAILURE).is_some());
         // The service comes up; the next show still hears about the earlier failure, and retries.
-        // The service records a Notify only once it answers, 4 s on (under the 5 s call bound): a
-        // caller held for the retry would find it recorded on return. No wall-clock budget.
-        let b = start_bus(Duration::from_secs(4));
+        // The service answers only once the test opens its gate, after the caller is back: a
+        // caller held for the answer would time out, and the retry would never be live.
+        let gate = Gate::shut();
+        let b = start_bus(gate.clone());
         let e = show_with("t", "b", false).unwrap_err();
-        assert!(b.calls.lock().unwrap().is_empty(), "the caller waited for the retry's answer");
+        assert!(b.calls.lock().unwrap().is_empty(), "the service answered before its gate opened");
+        gate.open();
         assert!(e.starts_with("The last notification was not shown.") && e.contains("notification service"), "{e}");
         assert!(super::super::super::notify::went_out(&Err(e.clone())), "this show was queued: m6");
         wait_for("the retry", || !b.calls.lock().unwrap().is_empty());
@@ -785,7 +806,7 @@ mod tests {
         id_of(shown_count());
         let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap();
         b.conn.release_name(BUS_NAME).unwrap();
-        let daemon = Daemon { calls: Arc::default(), closed: Arc::default(), senders: Arc::default(), hang: Duration::ZERO };
+        let daemon = Daemon { calls: Arc::default(), closed: Arc::default(), senders: Arc::default(), gate: Arc::default() };
         let next = zbus::blocking::connection::Builder::address(addr.as_str()).unwrap().name(BUS_NAME).unwrap().serve_at(BUS_PATH, daemon).unwrap().build().unwrap();
         show_with("t", "b", false).expect("shown");
         let shown = shown_count();
@@ -827,12 +848,15 @@ mod tests {
     #[test]
     fn show_with_returns_at_once_while_the_daemon_hangs() {
         let _g = BUS.lock().unwrap_or_else(|e| e.into_inner());
-        let _b = bus_hanging(Duration::from_secs(1));
-        let t = Instant::now();
+        reset();
+        let gate = Gate::shut();
+        let b = start_bus(gate.clone());
         let r = show_with("t", "b", false);
-        assert!(t.elapsed() < Duration::from_millis(500), "show_with held the caller for {:?}", t.elapsed());
+        // The service has not answered: a caller held for the answer would only be back after the
+        // call bound, and its timed-out show would never be live below.
         assert!(r.is_ok(), "{r:?}");
-        // Let the sender finish its slow call, so it is idle for the next test.
+        assert!(b.calls.lock().unwrap().is_empty(), "the service answered before its gate opened");
+        gate.open();
         id_of(shown_count());
     }
 
