@@ -1145,10 +1145,25 @@ pub(crate) mod tests {
             self.pipe.shutdown();
         }
 
-        /// Output of session `id` until none comes for `quiet` (or `most` passes): the bytes
-        /// and the offset after the last one (0 when none came).
+        /// Output of session `id` from its first bytes until none comes for `quiet` (or `most`
+        /// passes): the bytes and the offset after the last one (0 when none came in 120 s).
         fn output_until_quiet(&self, id: u64, quiet: Duration, most: Duration) -> (u64, u64) {
             let (mut total, mut end) = (0u64, 0u64);
+            // The first output is waited for with only a failure exit: under the full parallel
+            // suite a flood's cmd.exe can take seconds to start in its ConPTY (a 500 ms quiet
+            // ended one run before any output came). `quiet` and `most` time what follows it.
+            let first = Instant::now() + Duration::from_secs(120);
+            loop {
+                match self.rx.recv_timeout(first.saturating_duration_since(Instant::now())) {
+                    Ok(Msg::Output { id: i, offset, bytes }) if i == id => {
+                        total += bytes.len() as u64;
+                        end = offset + bytes.len() as u64;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return (0, 0),
+                }
+            }
             let stop = Instant::now() + most;
             while let Ok(m) = self.rx.recv_timeout(quiet.min(stop.saturating_duration_since(Instant::now()))) {
                 if let Msg::Output { id: i, offset, bytes } = m
