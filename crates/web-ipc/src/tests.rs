@@ -630,3 +630,58 @@ fn canonical_nav_uri_preserves_reserved_escapes_userinfo_and_refuses_schemeless(
         false
     ));
 }
+
+/// A blob of `count` empty entries for one frame, over and over, never closed. A parser that stops at
+/// its cap says which cap; one that reads to the end can only say the JSON is bad.
+fn hostile_tree(frame_open: &str, per_frame: usize, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 64);
+    out.push(b'[');
+    while out.len() < len {
+        out.extend_from_slice(frame_open.as_bytes());
+        for _ in 0..per_frame {
+            out.extend_from_slice(br#"["",""],"#);
+            if out.len() >= len {
+                return out;
+            }
+        }
+        out.pop();
+        out.extend_from_slice(b"]},");
+    }
+    out
+}
+
+#[test]
+fn a_hostile_resource_tree_is_refused_as_soon_as_a_cap_is_passed() {
+    const OPEN: &str = r#"{"frame":null,"url":"u","resources":["#;
+    let refused = |bytes: &[u8]| msg::decode_resource_tree(bytes).unwrap_err().to_string();
+    let bound = |what: &'static str| msg::DecodeError::Bound(what).to_string();
+    // 64 MiB of empty entries: in one frame, then spread over many.
+    assert_eq!(refused(&hostile_tree(OPEN, usize::MAX, MAX_BLOB)), bound("frame_resources"));
+    assert_eq!(refused(&hostile_tree(OPEN, 60_000, MAX_BLOB)), bound("tree_resources"));
+    assert_eq!(refused(&hostile_tree(OPEN, 1, MAX_BLOB)), bound("resource_frames"));
+    // Strings that are each within their own cap, over the tree's.
+    let url = "x".repeat(msg::MAX_URL);
+    let entry = format!(r#"["{url}",""],"#);
+    let mut long = format!("[{OPEN}");
+    for _ in 0..msg::MAX_TREE_STRING_BYTES / msg::MAX_URL + 2 {
+        long.push_str(&entry);
+    }
+    assert_eq!(refused(long.as_bytes()), bound("tree_strings"));
+    let over = format!(r#"[{OPEN}["{url}x",""]]}}]"#);
+    assert_eq!(refused(over.as_bytes()), bound("resource_url"));
+}
+
+#[test]
+fn a_resource_tree_reads_from_a_blob_and_from_an_extension_reply() {
+    let tree = vec![FrameResourcesWire { frame: Some(2), url: "https://a.invalid/".into(), resources: vec![("https://a.invalid/x".into(), "a/b".into())] }];
+    let json = serde_json::to_string(&tree).expect("json");
+    assert_eq!(msg::decode_resource_tree(json.as_bytes()).expect("blob"), tree);
+    let reply = format!(r#"{{"op":"resources_ok","frames":{json}}}"#);
+    assert_eq!(msg::decode_ext_resource_tree(reply.as_bytes()).expect("reply"), tree);
+    for bad in [r#"{"op":"ok","frames":[]}"#, r#"{"frames":[]}"#, r#"{"op":"resources_ok","frames":[],"x":1}"#] {
+        assert!(msg::decode_ext_resource_tree(bad.as_bytes()).is_err(), "{bad}");
+    }
+    for bad in [r#"[{"url":"u","resources":[["a"]]}]"#, r#"[{"url":"u","resources":[["a","b","c"]]}]"#, r#"[{"url":"u","resources":[],"x":1}]"#, "[] []"] {
+        assert!(msg::decode_resource_tree(bad.as_bytes()).is_err(), "{bad}");
+    }
+}

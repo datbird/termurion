@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use glib::prelude::*;
 use gtk::prelude::*;
 use termurion_web_ipc::msg::{
+    MAX_TREE_BLOB, decode_ext_resource_tree,
     MAX_MESSAGE, MAX_SCRIPTS, MAX_TITLE, MAX_URL, MAX_WHY, WorldWire,
 };
 use termurion_web_ipc::{
@@ -1142,6 +1143,48 @@ fn send_to_ext(
     webview.send_message_to_page(&msg, gio::Cancellable::NONE, cb);
 }
 
+/// The JSON of an extension reply that carries no blob, once its name and key are checked.
+fn ext_reply_json(reply: &UserMessage, ext_key: &[u8; 32]) -> Result<String, &'static str> {
+    if reply.name().as_deref() != Some(ext_proto::USER_MSG_NAME) {
+        return Err("unexpected extension reply name");
+    }
+    let Some(params) = reply.parameters() else {
+        return Err("missing extension reply parameters");
+    };
+    if params.type_().as_str() != "(ays)" {
+        return Err("invalid extension reply signature");
+    }
+    let key_var = params.child_value(0);
+    let Ok(key_bytes) = key_var.fixed_array::<u8>() else {
+        return Err("invalid extension reply key");
+    };
+    if !ext_proto::ct_eq_32(key_bytes, ext_key) {
+        return Err("extension key mismatch");
+    }
+    let json_var = params.child_value(1);
+    let Some(json_str) = json_var.str() else {
+        return Err("invalid extension reply json");
+    };
+    Ok(json_str.to_owned())
+}
+
+/// The tree of an extension reply, read within the tree's caps. A small reply that is no tree may
+/// say why.
+fn read_ext_tree(json: &str) -> Result<Vec<FrameResourcesWire>, String> {
+    let bad = || "bad resource tree".to_string();
+    if json.len() > MAX_TREE_BLOB {
+        return Err(bad());
+    }
+    match decode_ext_resource_tree(json.as_bytes()) {
+        Ok(frames) => Ok(frames),
+        Err(_) if json.len() <= MAX_MESSAGE => match ext_proto::decode_ext_reply(json.as_bytes(), 0) {
+            Ok(ExtReply::Err { why }) => Err(why),
+            _ => Err(bad()),
+        },
+        Err(_) => Err(bad()),
+    }
+}
+
 fn decode_ext_reply_msg(
     reply: &UserMessage,
     ext_key: &[u8; 32],
@@ -1609,7 +1652,7 @@ fn resource_tree_packet(view: u64, token: u64, frames: Vec<FrameResourcesWire>) 
         }
     }
     match serde_json::to_vec(&frames) {
-        Ok(bytes) if bytes.len() <= MAX_BLOB => TreeSend::Blob(bytes),
+        Ok(bytes) if bytes.len() <= MAX_TREE_BLOB => TreeSend::Blob(bytes),
         _ => TreeSend::TooLarge,
     }
 }
@@ -1658,45 +1701,28 @@ fn resource_tree_op(
                 None,
             );
         };
-        match res {
-            Ok(msg) => match decode_ext_reply_msg(&msg, &ext_key, MAX_BLOB, 0) {
-                Ok((ExtReply::ResourcesOk { frames }, None)) => {
-                    let wire: Vec<FrameResourcesWire> = frames
-                        .into_iter()
-                        .map(|f| FrameResourcesWire {
-                            frame: f.frame,
-                            url: ext_proto::truncate_bytes(&f.url, MAX_URL),
-                            resources: f
-                                .resources
-                                .into_iter()
-                                .map(|(u, m)| {
-                                    (
-                                        ext_proto::truncate_bytes(&u, MAX_URL),
-                                        ext_proto::truncate_bytes(&m, ext_proto::MAX_MIME_LEN),
-                                    )
-                                })
-                                .collect(),
-                        })
-                        .collect();
-                    match resource_tree_packet(view, token, wire) {
-                        TreeSend::Inline(pkt) => {
-                            crate::send_packet(&conn_cb, &loop_cb, &pkt, None);
-                        }
-                        TreeSend::Blob(bytes) => match sealed_blob("web-tree", &bytes) {
-                            Ok(mfd) => {
-                                let blob = FromHelper::Blob { view, token, len: bytes.len() };
-                                crate::send_packet(&conn_cb, &loop_cb, &blob, Some(mfd.as_fd()));
-                            }
-                            Err(why) => send_err(why),
-                        },
-                        TreeSend::TooLarge => send_err("the resource tree is too large"),
-                    }
+        let tree = match res {
+            Ok(msg) => ext_reply_json(&msg, &ext_key)
+                .map_err(str::to_string)
+                .and_then(|json| read_ext_tree(&json)),
+            Err(e) => Err(e.to_string()),
+        };
+        let wire = match tree {
+            Ok(wire) => wire,
+            Err(why) => return send_err(&why),
+        };
+        match resource_tree_packet(view, token, wire) {
+            TreeSend::Inline(pkt) => {
+                crate::send_packet(&conn_cb, &loop_cb, &pkt, None);
+            }
+            TreeSend::Blob(bytes) => match sealed_blob("web-tree", &bytes) {
+                Ok(mfd) => {
+                    let blob = FromHelper::Blob { view, token, len: bytes.len() };
+                    crate::send_packet(&conn_cb, &loop_cb, &blob, Some(mfd.as_fd()));
                 }
-                Ok((ExtReply::Err { why }, _)) => send_err(&why),
-                Ok(_) => send_err("unexpected extension reply"),
                 Err(why) => send_err(why),
             },
-            Err(e) => send_err(&e.to_string()),
+            TreeSend::TooLarge => send_err("the resource tree is too large"),
         }
     });
 }

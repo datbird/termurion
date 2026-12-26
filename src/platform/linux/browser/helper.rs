@@ -1054,7 +1054,7 @@ impl Helper {
             let b = [1u8; 1];
             let _ = unsafe { libc::write(w.as_raw_fd(), b.as_ptr().cast(), 1) };
         }
-        let targets: Vec<(u64, Sink, Arc<ViewGate>)> = if let Ok(mut st) = self.state.lock() {
+        let targets: Vec<(u64, Sink, Arc<ViewGate>, bool)> = if let Ok(mut st) = self.state.lock() {
             st.pending.clear();
             st.pending_blobs.clear();
             st.pending_trees.clear();
@@ -1065,12 +1065,18 @@ impl Helper {
             st.pending_replies.clear();
             st.views
                 .drain()
-                .map(|(id, e)| (id, e.sink, e.view_gate))
+                .map(|(id, e)| (id, e.sink, e.view_gate, e.pending_clears > 0))
                 .collect()
         } else {
             Vec::new()
         };
-        for (view, sink, vg) in targets {
+        for (view, sink, vg, clearing) in targets {
+            if clearing {
+                let ev = Event::DataCleared { view, ok: false };
+                if let Ok(charge) = vg.admit(&ev) {
+                    let _ = sink.send(Posted::event(ev, Some(charge)));
+                }
+            }
             let ev = Event::ProcessFailed {
                 view,
                 kind: webhost::PROCESS_BROWSER_EXITED,
@@ -1607,10 +1613,9 @@ fn tree_from_wire(frames: Vec<FrameResourcesWire>) -> Vec<FrameResources> {
 
 fn read_tree_blob(len: usize, fd: Option<&OwnedFd>) -> Result<Vec<FrameResources>, String> {
     let bad = || "bad resource tree".to_string();
-    let fd = fd.filter(|_| len <= MAX_BLOB).ok_or_else(bad)?;
+    let fd = fd.filter(|_| len <= termurion_web_ipc::msg::MAX_TREE_BLOB).ok_or_else(bad)?;
     let mapping = termurion_web_ipc::map_ro(fd.as_fd(), len).map_err(|_| bad())?;
-    let frames: Vec<FrameResourcesWire> = serde_json::from_slice(&mapping.as_slice()[..len]).map_err(|_| bad())?;
-    termurion_web_ipc::check_resource_frames(&frames).map_err(|_| bad())?;
+    let frames = termurion_web_ipc::msg::decode_resource_tree(&mapping.as_slice()[..len]).map_err(|_| bad())?;
     Ok(tree_from_wire(frames))
 }
 

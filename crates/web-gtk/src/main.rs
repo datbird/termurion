@@ -336,7 +336,6 @@ mod linux {
                         Err("duplicate view id")
                     } else if !st.envs.contains_key(&env) {
                         Err("unknown env")
-
                     } else {
                         Ok(())
                     }
@@ -404,7 +403,7 @@ mod linux {
                         view, &host, &wv, &dm, &frames, &policy, &perms, &dl, &ab, &pr, &world,
                         token, op, fd, conn, main_loop,
                     );
-                } else if let Some(ev) = unknown_view_reply(&op) {
+                } else if let Some(ev) = unknown_view_reply(&op, token) {
                     // The app is waiting on this one.
                     crate::send_packet(conn, main_loop, &FromHelper::Event { view, ev }, None);
                 }
@@ -483,25 +482,108 @@ mod linux {
         }
     }
 
-    /// What a call for a view that does not exist (a refused create) is answered with.
-    fn unknown_view_reply(op: &Op) -> Option<EventWire> {
+    /// The failure answer of a call for a view that does not exist (a refused create), for every call
+    /// the app waits on. No wildcard: a new `Op` must choose here.
+    fn unknown_view_reply(op: &Op, token: u64) -> Option<EventWire> {
+        const WHY: &str = "no such view";
+        let done = || EventWire::ScriptDone { token, ok: false, text: WHY.to_string() };
         match op {
+            Op::ResourceTree => Some(EventWire::ResourceTree {
+                token,
+                ok: false,
+                frames: Vec::new(),
+                err: Some(WHY.to_string()),
+            }),
+            Op::ReadFrameResource { .. } | Op::Capture { .. } | Op::PrintPdf => {
+                Some(EventWire::ResourceReadFailed {
+                    token,
+                    why: WHY.to_string(),
+                })
+            }
             Op::ClearBrowsingData => Some(EventWire::DataCleared { ok: false }),
             Op::ListExtensions | Op::SetExtensionEnabled { .. } | Op::RemoveExtension { .. } => {
                 Some(EventWire::Extensions { list: Vec::new() })
             }
-            _ => None,
+            Op::AddExtension { .. } => Some(EventWire::ExtensionAdded {
+                token,
+                ok: false,
+                id: String::new(),
+                name: String::new(),
+                why: WHY.to_string(),
+            }),
+            // Always waited on.
+            Op::EvalInWorld { .. } | Op::EvalInPage { .. } | Op::OpenWorld => Some(done()),
+            // Waited on only under a token.
+            Op::InstallWorldScript { .. }
+            | Op::InsertText { .. }
+            | Op::DispatchKey { .. }
+            | Op::DispatchMouse { .. } => (token != 0).then(done),
+            Op::Navigate { .. }
+            | Op::NavigateModel { .. }
+            | Op::NavigateTermurion { .. }
+            | Op::Resize { .. }
+            | Op::SetVisible { .. }
+            | Op::Focus
+            | Op::PostJson { .. }
+            | Op::GoBack
+            | Op::GoForward
+            | Op::Reload
+            | Op::Stop
+            | Op::SetZoom { .. }
+            | Op::DeleteAllCookies
+            | Op::AllowScriptDialogs
+            | Op::NotificationReport { .. }
+            | Op::SetMuted { .. }
+            | Op::SetPermissionState { .. }
+            | Op::ReadPermissionStates
+            | Op::CancelDownload { .. }
+            | Op::WatchFrames
+            | Op::RemoveWorldScript { .. }
+            | Op::SetWorldOpen { .. }
+            | Op::ResetNavigationHistory
+            | Op::SetAdblockRules { .. }
+            | Op::SetSuppressInterruptions { .. } => None,
         }
     }
 
     #[cfg(test)]
     mod tests {
+        /// Every Call the app waits on gets that call's failure answer. `unknown_view_reply` matches
+        /// every `Op`, so a new one cannot be added without a choice there.
         #[test]
         fn a_call_for_an_unknown_view_is_answered() {
-            use termurion_web_ipc::{EventWire, Op};
-            assert_eq!(super::unknown_view_reply(&Op::ClearBrowsingData), Some(EventWire::DataCleared { ok: false }));
-            assert_eq!(super::unknown_view_reply(&Op::ListExtensions), Some(EventWire::Extensions { list: Vec::new() }));
-            assert_eq!(super::unknown_view_reply(&Op::Focus), None);
+            use termurion_web_ipc::{EventWire, KeyEventWire, KeyKindWire, MouseButtonWire, MouseEventWire, MouseKindWire, Op, PayloadWire, WorldWire};
+            let why = "no such view".to_string();
+            let script = || PayloadWire::Inline { text: "1".into() };
+            let done = EventWire::ScriptDone { token: 7, ok: false, text: why.clone() };
+            let unread = EventWire::ResourceReadFailed { token: 7, why: why.clone() };
+            let listed = EventWire::Extensions { list: Vec::new() };
+            let key = KeyEventWire { kind: KeyKindWire::Down, key: "a".into(), code: "KeyA".into(), vk: 65, mods: 0, text: None };
+            let mouse = MouseEventWire { kind: MouseKindWire::Moved, x: 0.0, y: 0.0, button: MouseButtonWire::None, clicks: 0, mods: 0 };
+            let watched = [
+                (Op::ResourceTree, EventWire::ResourceTree { token: 7, ok: false, frames: Vec::new(), err: Some(why.clone()) }),
+                (Op::ReadFrameResource { frame: None, url: "u".into(), cap: 1 }, unread.clone()),
+                (Op::Capture { jpeg: false }, unread.clone()),
+                (Op::PrintPdf, unread.clone()),
+                (Op::ClearBrowsingData, EventWire::DataCleared { ok: false }),
+                (Op::ListExtensions, listed.clone()),
+                (Op::SetExtensionEnabled { id: "i".into(), on: true }, listed.clone()),
+                (Op::RemoveExtension { id: "i".into() }, listed.clone()),
+                (Op::AddExtension { folder: "f".into() }, EventWire::ExtensionAdded { token: 7, ok: false, id: String::new(), name: String::new(), why: why.clone() }),
+                (Op::EvalInWorld { frame: None, script: script() }, done.clone()),
+                (Op::EvalInPage { frame: None, script: script(), await_promise: false, allow_unsafe_eval: false }, done.clone()),
+                (Op::OpenWorld, done.clone()),
+                (Op::InstallWorldScript { world: WorldWire::Page, source: script(), all_frames: false }, done.clone()),
+                (Op::InsertText { text: "t".into() }, done.clone()),
+                (Op::DispatchKey { event: key }, done.clone()),
+                (Op::DispatchMouse { event: mouse }, done.clone()),
+            ];
+            for (op, want) in watched {
+                assert_eq!(super::unknown_view_reply(&op, 7), Some(want), "{op:?}");
+            }
+            // Calls the app does not wait on are not answered: an unasked answer counts as abuse.
+            assert_eq!(super::unknown_view_reply(&Op::Focus, 0), None);
+            assert_eq!(super::unknown_view_reply(&Op::InsertText { text: "t".into() }, 0), None);
         }
 
         use std::os::fd::AsRawFd;

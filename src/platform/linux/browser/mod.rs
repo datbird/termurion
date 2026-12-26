@@ -2473,6 +2473,19 @@ mod tests {
         assert_eq!(got.expect("tree").expect("ok")[0].resources.len(), 5000);
     }
 
+    /// The settings page waits for the clear: a helper that dies answers it as failed.
+    #[test]
+    fn a_helper_that_dies_with_a_clear_pending_reports_the_clear_failed() {
+        let (helper, view, rx, _peer) = helper_with_one_view();
+        view.clear_browsing_data();
+        helper.fail_all_views("gone");
+        let events: Vec<Event> = rx.try_iter().filter_map(|p| p.event).collect();
+        assert!(
+            matches!(events.as_slice(), [Event::DataCleared { view: 1, ok: false }, Event::ProcessFailed { view: 1, .. }]),
+            "{events:?}"
+        );
+    }
+
     #[test]
     fn clear_data_and_extensions_round_trip() {
         let (parent_fd, peer_fd) = termurion_web_ipc::pair().expect("pair");

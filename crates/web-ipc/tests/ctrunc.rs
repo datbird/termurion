@@ -7,7 +7,10 @@ fn truncated_control_data_closes_every_fd_and_empty_packets_are_refused() {
     use std::os::fd::{AsFd, AsRawFd};
 
     let (a, b) = termurion_web_ipc::pair().expect("pair");
-    assert!(termurion_web_ipc::send(a.as_fd(), b"", &[]).is_err(), "empty packet");
+    assert!(
+        termurion_web_ipc::send(a.as_fd(), b"", &[]).is_err(),
+        "empty packet"
+    );
 
     // More descriptors than the receiver has room for: the kernel truncates the control data.
     let (mut reader, writer) = std::io::pipe().expect("pipe");
@@ -15,7 +18,10 @@ fn truncated_control_data_closes_every_fd_and_empty_packets_are_refused() {
     let bytes = std::mem::size_of_val(&raw);
     let mut control = [0u64; 64];
     let mut byte = [b'x'];
-    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: 1 };
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
     let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
     hdr.msg_iov = &mut iov;
     hdr.msg_iovlen = 1;

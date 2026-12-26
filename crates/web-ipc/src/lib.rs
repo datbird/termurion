@@ -16,9 +16,10 @@ pub const fn max_rows(width: u32) -> u32 {
 pub mod msg;
 #[cfg(target_os = "linux")]
 pub mod sock;
+mod tree;
 
 pub use msg::{
-    AnswerWire, BytesWire, DecodeError, EncodeError, EventWire, FrameResourcesWire, check_resource_frames, FromHelper, InputWire,
+    AnswerWire, BytesWire, DecodeError, EncodeError, EventWire, FrameResourcesWire, FromHelper, InputWire,
     KeyEventWire, KeyKindWire, MenuEntryWire, MenuTargetWire, MouseButtonWire, MouseEventWire, MouseKindWire,
     NavInfoWire, NoteReportWire, Op, PayloadWire, PolicyActWire, ProtoError, StoreWire, ToHelper,
     ViewSetupWire, WorldWire, check_hello, decode_from_helper, decode_to_helper, encode_from_helper,

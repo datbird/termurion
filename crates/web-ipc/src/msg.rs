@@ -20,6 +20,12 @@ pub const MAX_MENU_LABEL: usize = 256;
 pub const MAX_MENU_LINK_TEXT: usize = 1024;
 pub const MAX_RESOURCE_FRAMES: usize = 256;
 pub const MAX_RESOURCES_PER_FRAME: usize = 100_000;
+/// The most entries, and bytes of url and mime, a whole tree holds. Together they keep what a reader
+/// builds from a hostile tree under about 64 MB.
+pub const MAX_TREE_RESOURCES: usize = 150_000;
+pub const MAX_TREE_STRING_BYTES: usize = 24 * 1024 * 1024;
+/// The most JSON a tree may be: it also bounds the parser's buffer for one escaped string.
+pub const MAX_TREE_BLOB: usize = 32 * 1024 * 1024;
 pub const MAX_SCRIPTS: usize = 32;
 pub const MAX_FILTERS: usize = 32;
 pub const MAX_HEADERS: usize = 64;
@@ -398,8 +404,10 @@ pub struct FrameResourcesWire {
     pub resources: Vec<(String, String)>,
 }
 
-/// The bounds of a resource tree, whether it came in a packet or in a blob.
-pub fn check_resource_frames(frames: &[FrameResourcesWire]) -> Result<(), DecodeError> {
+pub use crate::tree::{decode_ext_resource_tree, decode_resource_tree};
+
+/// The bounds of a resource tree that came in a packet.
+fn check_resource_frames(frames: &[FrameResourcesWire]) -> Result<(), DecodeError> {
     if frames.len() > MAX_RESOURCE_FRAMES {
         return Err(DecodeError::Bound("resource_frames"));
     }
