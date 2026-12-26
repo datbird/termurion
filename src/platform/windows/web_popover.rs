@@ -297,7 +297,7 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         let _td = TempDir::new("popsrc");
-        let folder = _td.to_path_buf();
+        let folder = _td.file("webview2");
         let (tx, rx) = mpsc::channel::<Posted>();
         let pump = |secs: u64, on: &mut dyn FnMut(&Event) -> bool| -> bool {
             let end = Instant::now() + Duration::from_secs(secs);

@@ -261,7 +261,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let _td = TempDir::new("svg");
-        let folder = _td.to_path_buf();
+        let folder = _td.file("webview2");
         let (tx, rx) = mpsc::channel::<Posted>();
         let cell: Rc<RefCell<Option<Result<Env, String>>>> = Rc::new(RefCell::new(None));
         let c2 = cell.clone();

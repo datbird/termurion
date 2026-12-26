@@ -3456,6 +3456,36 @@ fn register_main_responses(inner: &Rc<RefCell<Inner>>, view: &ICoreWebView2, tok
 mod tests {
     use crate::test_tmp::TempDir;
 
+    /// HC-W1: a test's WebView2 folder is a path inside its scratch folder that does not exist yet,
+    /// so `prepare_folder` makes it owner-only at once. A folder the scratch helper already made
+    /// has the inherited access list, and `prepare_folder` refuses it while a repair runs.
+    #[test]
+    fn test_webview2_folders_are_made_by_prepare_folder() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut checked = 0;
+        for file in ["src/webhost_win.rs", "src/svg_raster_win.rs", "src/platform/windows/web_popover.rs"] {
+            let text = std::fs::read_to_string(format!("{root}/{file}")).unwrap();
+            let tests = &text[text.find(concat!("#[cfg(", "test)]")).unwrap()..];
+            for (at, _) in tests.match_indices(concat!("Env::", "create(")) {
+                let before = &tests[..at];
+                let line = &before[before.rfind("let folder = ").unwrap_or(0)..];
+                let line = line.lines().next().unwrap_or_default();
+                if line.contains("TempDir") || line.contains("td.to_path_buf()") {
+                    panic!("{file}: {line} hands WebView2 a folder that already exists");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 7, "every test environment was checked ({checked})");
+    }
+
+    /// A fresh scratch folder passes at once: `prepare_folder` makes and protects it.
+    #[test]
+    fn prepare_folder_takes_a_new_folder_at_once() {
+        let td = TempDir::new("wv2-fresh");
+        assert_eq!(super::prepare_folder(&td.file("webview2")), Ok(()));
+    }
+
 
     /// Task 7 review I1: the host's cap counts RUNNING downloads. Eight finished ones leave the set, so
     /// the ninth proceeds; a refusal is said (an event), never silent.
@@ -4190,7 +4220,7 @@ mod tests {
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, windows::core::w!("termurion-wv2-test"), WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, None, None, None, None) }.expect("a window");
         assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
         let _td = TempDir::new("wv2-ui");
-        let folder = _td.to_path_buf();
+        let folder = _td.file("webview2");
         let (tx, rx) = mpsc::channel::<Posted>();
         let env_cell: Rc<RefCell<Option<Result<Env, String>>>> = Rc::new(RefCell::new(None));
         let cell = env_cell.clone();
@@ -4263,7 +4293,7 @@ mod tests {
         unsafe { RegisterClassW(&wc) };
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, windows::core::w!("termurion-wv2-method"), WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, None, None, None, None) }.expect("a window");
         let _td = TempDir::new("wv2-method");
-        let folder = _td.to_path_buf();
+        let folder = _td.file("webview2");
         let (tx, rx) = mpsc::channel::<Posted>();
         let env_cell: Rc<RefCell<Option<Result<Env, String>>>> = Rc::new(RefCell::new(None));
         let cell = env_cell.clone();
@@ -4370,7 +4400,7 @@ mod tests {
         unsafe { RegisterClassW(&wc) };
         let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, windows::core::w!("termurion-menu-test"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 300, None, None, None, None) }.expect("a window");
         let _td = TempDir::new("wv2-menu");
-        let folder = _td.to_path_buf();
+        let folder = _td.file("webview2");
         let (tx, rx) = mpsc::channel::<Posted>();
         let env_cell: Rc<RefCell<Option<Result<Env, String>>>> = Rc::new(RefCell::new(None));
         let cell = env_cell.clone();
@@ -4642,7 +4672,7 @@ mod probe {
             // Created, never shown: nothing appears on the desktop.
             let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, class, windows::core::w!("termurion-world-probe"), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, None, None) }.expect("a window");
             let _td = TempDir::new("probe");
-            let folder = _td.to_path_buf();
+            let folder = _td.file("webview2");
             let (tx, rx) = mpsc::channel::<Posted>();
             let (probe_tx, probe_rx) = mpsc::channel::<(Option<String>, String, String)>();
             let mut p = Probe {
@@ -8614,7 +8644,7 @@ window.addEventListener('message', function (e) {
             // Created, never shown: nothing appears on the desktop.
             let hwnd = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, class, windows::core::w!("termurion-semantic-probe"), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, None, None) }.expect("a window");
             let td = TempDir::new("probe");
-            let folder = td.to_path_buf();
+            let folder = td.file("webview2");
             std::mem::forget(td);
             let (tx, rx) = mpsc::channel::<Posted>();
             let mut p = SemanticProbe {
