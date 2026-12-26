@@ -558,10 +558,21 @@ impl ConfirmWindow {
         heading: &str,
         text: &str,
     ) -> Result<ConfirmWindow, String> {
+        ConfirmWindow::open_owned(event_loop, gpu, heading, text, None)
+    }
+
+    /// `open`, owned by the window `owner` (see `EguiHost::open_dialog_owned`).
+    pub fn open_owned(
+        event_loop: &ActiveEventLoop,
+        gpu: &crate::gpu_shared::GpuShared,
+        heading: &str,
+        text: &str,
+        owner: Option<isize>,
+    ) -> Result<ConfirmWindow, String> {
         // Windows words (Explorer, taskbar) read as the Mac's on macOS.
         let (heading, text) = (crate::platform::native_words(heading), std::borrow::Cow::<str>::Owned(dialog_words(text)));
         let (heading, text) = (heading.as_ref(), text.as_ref());
-        let host = EguiHost::open_dialog(event_loop, gpu, heading, 480.0, window_height(text))?;
+        let host = EguiHost::open_dialog_owned(event_loop, gpu, heading, 480.0, window_height(text), owner)?;
         Ok(ConfirmWindow { host, text: text.into(), suppress: false, checkbox: true, checkbox_label: Self::SUPPRESS, ok: "OK".into(), cancel: Some("Cancel".into()), enter_cancels: false, actions: Vec::new(), shortcuts: Vec::new(), underline: false, forget: false, close: None, spaces: None, gated: None, read: false, guard: None })
     }
 
@@ -615,7 +626,24 @@ impl ConfirmWindow {
         underline: bool,
         forget: bool,
     ) -> Result<ConfirmWindow, String> {
-        let mut w = ConfirmWindow::open(event_loop, gpu, heading, text)?;
+        ConfirmWindow::actions_owned(event_loop, gpu, heading, text, labels, checkbox, shortcuts, underline, forget, None)
+    }
+
+    /// `actions`, owned by the window `owner` (see `EguiHost::open_dialog_owned`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn actions_owned(
+        event_loop: &ActiveEventLoop,
+        gpu: &crate::gpu_shared::GpuShared,
+        heading: &str,
+        text: &str,
+        labels: &[&str],
+        checkbox: Option<&'static str>,
+        shortcuts: &[Option<(usize, char)>],
+        underline: bool,
+        forget: bool,
+        owner: Option<isize>,
+    ) -> Result<ConfirmWindow, String> {
+        let mut w = ConfirmWindow::open_owned(event_loop, gpu, heading, text, owner)?;
         w.checkbox = checkbox.is_some();
         w.checkbox_label = checkbox.unwrap_or(Self::SUPPRESS);
         w.cancel = None;

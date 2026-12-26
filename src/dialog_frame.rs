@@ -549,7 +549,7 @@ mod tests {
         for (file, n) in [("prompt_ui.rs", 2), ("pwm_ui.rs", 2), ("basic_auth_ui.rs", 1), ("ai_key_ui.rs", 1), ("ai_engage_ui.rs", 2), ("code_review_ui.rs", 1), ("clip_add_ui.rs", 1), ("app/locale_ui.rs", 1), ("bookmark_tag_ui.rs", 1), ("snooze_prompt_ui.rs", 1)] {
             let text = std::fs::read_to_string(src.join(file)).unwrap();
             let prod = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
-            let opened = prod.matches("EguiHost::open_dialog(").count() + prod.matches(".as_dialog(").count();
+            let opened = prod.matches("EguiHost::open_dialog(").count() + prod.matches("EguiHost::open_dialog_owned(").count() + prod.matches(".as_dialog(").count();
             assert_eq!((opened, prod.matches(".paint_dialog(").count()), (n, n), "{file}");
         }
     }

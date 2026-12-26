@@ -39,12 +39,13 @@ pub(super) fn record_answer(spec: &Spec, index: usize, store: &dyn Store, catalo
 
 /// `App::open_warning_window` with the GPU handles and "AlertsIndicateShortcuts" (`underline`)
 /// given, for a caller that holds part of the app borrowed.
-pub(super) fn open_warning(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, spec: &Spec, remembered: Option<&str>, underline: bool) -> Result<ConfirmWindow, String> {
+/// `owner`: the window it stays above (the one that raised it), where the OS has owned windows.
+pub(super) fn open_warning(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, spec: &Spec, remembered: Option<&str>, underline: bool, owner: Option<isize>) -> Result<ConfirmWindow, String> {
     let labels: Vec<&str> = spec.labels.iter().map(String::as_str).collect();
     let heading = spec.shown_heading();
     let shown = spec.shown_text();
     let text = remembered.map_or_else(|| shown.clone(), |saved| warnings::remembered_text(&shown, saved));
-    ConfirmWindow::actions(event_loop, gpu, heading, &text, &labels, warnings::checkbox_label(spec), &warnings::shortcuts_with(&spec.labels, warnings::has_text_field(spec)), underline, remembered.is_some())
+    ConfirmWindow::actions_owned(event_loop, gpu, heading, &text, &labels, warnings::checkbox_label(spec), &warnings::shortcuts_with(&spec.labels, warnings::has_text_field(spec)), underline, remembered.is_some(), owner)
 }
 
 impl App {
@@ -124,7 +125,7 @@ impl App {
     /// explanation and "Permanently Forget Saved Selection" after the buttons.
     pub(super) fn open_warning_window(&self, event_loop: &ActiveEventLoop, spec: &Spec, remembered: Option<&str>) -> Result<ConfirmWindow, String> {
         let g = self.gpu.as_ref().ok_or_else(|| "no window".to_string())?;
-        open_warning(event_loop, &g.shared(), spec, remembered, self.globals.bool("AlertsIndicateShortcuts"))
+        open_warning(event_loop, &g.shared(), spec, remembered, self.globals.bool("AlertsIndicateShortcuts"), None)
     }
 
     /// A warning shown in its own window answered with button `index`: "Permanently Forget

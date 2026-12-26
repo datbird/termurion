@@ -208,7 +208,25 @@ impl EguiHost {
         w: f64,
         h: f64,
     ) -> Result<EguiHost, String> {
-        let host = Self::open_with(event_loop, gpu, crate::dialog_frame::attributes(title, w, h))?;
+        Self::open_dialog_owned(event_loop, gpu, title, w, h, None)
+    }
+
+    /// `open_dialog` owned by the window `owner` (a native handle): it stays above that window, as
+    /// iTerm2's warnings stay over the app, where the OS has owned windows (Windows).
+    pub fn open_dialog_owned(
+        event_loop: &ActiveEventLoop,
+        gpu: &crate::gpu_shared::GpuShared,
+        title: &str,
+        w: f64,
+        h: f64,
+        owner: Option<isize>,
+    ) -> Result<EguiHost, String> {
+        let attrs = crate::dialog_frame::attributes(title, w, h);
+        let attrs = match owner {
+            Some(o) => crate::platform::window_style::owner_window(attrs, o),
+            None => attrs,
+        };
+        let host = Self::open_with(event_loop, gpu, attrs)?;
         host.track_taskbar();
         Ok(host.as_dialog(title, h))
     }

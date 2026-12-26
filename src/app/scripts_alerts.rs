@@ -611,7 +611,8 @@ impl App {
         let Some(shared) = gpu else { return };
         let Some(ask) = self.scripts_alerts.remove(at) else { return };
         let underline = self.globals.bool("AlertsIndicateShortcuts");
-        match super::warnings_app::open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline) {
+        // Owned by the window that is current, so a click on it never buries the question.
+        match super::warnings_app::open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline, self.hwnd()) {
             Ok(mut w) => {
                 // The entry question's Enter waits until the whole body has been shown (13y1 review).
                 if matches!(ask.then, Then::EnterWorkgroup { .. } | Then::RestoreWorkgroup { .. }) {
@@ -648,7 +649,8 @@ impl App {
     pub(super) fn scripts_alert_event(&mut self, window: WindowId, event: &WindowEvent) -> bool {
         let Some((w, ask)) = self.scripts_alert.as_mut().filter(|(w, _)| w.id() == window) else { return false };
         let answer = match event {
-            WindowEvent::CloseRequested => {
+            // An owned alert goes with its owner window: that is a close too.
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 let fallback = match w.close_answer() {
                     ConfirmResult::Action { index, .. } => index,
                     _ => 0,
@@ -949,6 +951,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HC-W6: a question a window raised (the "Open in Termurion?" link question among them) is
+    /// owned by that window, so a click on the terminal never buries it (iTerm2 shows its warnings
+    /// modal over the app). A question whose owner went away first closes as a closed window does.
+    #[test]
+    fn alerts_are_owned_by_the_window_that_raised_them() {
+        let src = include_str!("scripts_alerts.rs");
+        let open = &src[src.find("let underline = self.globals.bool(\"AlertsIndicateShortcuts\");").unwrap()..];
+        assert!(open[..400].contains("open_warning(event_loop, &shared, &ask.spec, ask.remembered.as_deref(), underline, self.hwnd())"), "the current window owns it");
+        let ev = &src[src.find("pub(super) fn scripts_alert_event(").unwrap()..];
+        assert!(ev[..600].contains("WindowEvent::CloseRequested | WindowEvent::Destroyed"), "an alert its owner took with it is a closed one");
+        let w = include_str!("warnings_app.rs");
+        assert!(w.contains("ConfirmWindow::actions_owned("), "the owner reaches the window");
+        let p = include_str!("../prompt_ui.rs");
+        assert!(p.contains("EguiHost::open_dialog_owned(event_loop, gpu, heading, 480.0, window_height(text), owner)"));
+    }
 
     /// The entry question's default (Return) is Cancel; Return, Escape and a closed window all cancel,
     /// and only the second button, by click or access key, enters.

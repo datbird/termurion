@@ -626,7 +626,7 @@ impl App {
                 ConfirmKind::Broadcast(..) => ConfirmWindow::choice(event_loop, &g.shared(), &c.heading, &c.text, pwm::TITLE_CANCEL, BROADCAST_ENTER),
                 ConfirmKind::Warning => ConfirmWindow::warning(event_loop, &g.shared(), &c.heading, &c.text),
                 ConfirmKind::Autofill(..) => ConfirmWindow::choice(event_loop, &g.shared(), &c.heading, &c.text, pwm::TITLE_CANCEL, crate::browser_autofill::CONFIRM_FILL),
-                ConfirmKind::Notice(spec) => super::warnings_app::open_warning(event_loop, &g.shared(), spec, c.remembered.as_deref(), underline),
+                ConfirmKind::Notice(spec) => super::warnings_app::open_warning(event_loop, &g.shared(), spec, c.remembered.as_deref(), underline, None),
             };
             match opened {
                 Ok(mut w) => {

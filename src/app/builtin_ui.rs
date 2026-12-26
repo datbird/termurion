@@ -1062,7 +1062,7 @@ impl App {
             }
             Dialog::Consent { spec, remembered, run, .. } => {
                 let underline = self.globals.bool("AlertsIndicateShortcuts");
-                super::warnings_app::open_warning(event_loop, &g.shared(), &spec, remembered.as_deref(), underline).map(|window| Open::Consent { window, token, spec, remembered: remembered.is_some(), run })
+                super::warnings_app::open_warning(event_loop, &g.shared(), &spec, remembered.as_deref(), underline, None).map(|window| Open::Consent { window, token, spec, remembered: remembered.is_some(), run })
             }
         };
         match opened {
