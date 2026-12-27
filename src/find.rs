@@ -833,13 +833,14 @@ mod tests {
 
     #[test]
     fn find_over_a_large_buffer_is_quick() {
-        // This thread's CPU time, not the clock, so a busy machine does not fail the test, and a
-        // buffer ten times as big must cost about ten times as much: a debug build's speed is
-        // not judged, a search that grows faster than the buffer (rescanning rows, about 100x) is.
-        // M10: the small run is the least of three (preemption and cache misses only add), the
-        // bound is 40x, and the slack covers Windows' 15.6 ms thread time tick.
+        // This thread's CPU time, not the clock, so a busy machine does not fail the test. Ten
+        // searches of a buffer and one of a buffer ten times as big do the same work when the
+        // search is linear, and the big one costs about ten times as much when it rescans rows: a
+        // debug build's speed is not judged, a search that grows faster than the buffer is. Ten
+        // searches keep the small side well above Windows' 15.6 ms thread time tick (M10: one
+        // search of the small buffer could read 0).
         let cpu = crate::platform::clock::thread_cpu_time;
-        let search = |n: usize| {
+        let search = |n: usize, times: usize| {
             let mut s = Screen::with_scrollback(80, 24, n);
             let mut text = String::new();
             for i in 0..n {
@@ -847,13 +848,15 @@ mod tests {
             }
             s.feed(text.as_bytes());
             let before = cpu();
-            let hits = find_all(&s, "needle").unwrap();
-            assert_eq!(hits.len(), n / 1000);
+            for _ in 0..times {
+                let hits = find_all(&s, "needle").unwrap();
+                assert_eq!(hits.len(), n / 1000);
+            }
             cpu() - before
         };
-        let small = (0..3).map(|_| search(10_000)).min().unwrap();
-        let big = search(100_000);
-        assert!(big < small * 40 + std::time::Duration::from_millis(100), "10x the rows took {big:?} against {small:?}");
+        let small = search(10_000, 10);
+        let big = search(100_000, 1);
+        assert!(big < small * 4 + std::time::Duration::from_millis(50), "10x the rows took {big:?} against ten searches of a tenth in {small:?}");
         assert!(big < std::time::Duration::from_secs(20), "{big:?}");
     }
 
