@@ -3508,8 +3508,10 @@ impl<T: EventListener> Handler for Term<T> {
         self.damage_cursor();
         self.grid.cursor = self.saved_cursor_mut().clone();
         self.grid.cursor.input_needs_wrap = false;
-        // The main screen's cursor, in tmux mode, may come from a size the alternate screen no
-        // longer has (`clampSavedCursorToScreenSize`).
+        // Kept inside the screen, for every pane: the main screen is not resized while away
+        // (patch 35), so in tmux mode its saved cursor may come from a size the alternate screen
+        // no longer has. iTerm2 clamps both saved cursors on a resize instead
+        // (`clampSavedCursorToScreenSize`); a cursor already inside is unchanged.
         let (lines, cols) = (self.screen_lines() as i32, self.columns());
         let point = &mut self.grid.cursor.point;
         point.line = point.line.min(Line(lines - 1));
