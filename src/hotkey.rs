@@ -72,6 +72,14 @@ impl Shortcut {
     }
 }
 
+/// At the end of a show's roll the hotkey window takes the keyboard back when another window of
+/// Termurion's took it meanwhile (iTerm2's `rollInFinished` makes the window key): a later departure
+/// then auto-hides it as usual. When another app is in front, nothing changes (iTerm2 does not
+/// activate itself there).
+pub fn retakes_focus_after_show(front_is_ours: bool, front_is_this_window: bool) -> bool {
+    front_is_ours && !front_is_this_window
+}
+
 /// The double-tap key stored in a profile: 0 Control, 1 Shift, 2 Alt. iTerm2's 3 (Command) is the Win
 /// key here, which no shortcut uses (FIXES 13), so a saved 3 reads as Control.
 pub fn tap_key(stored: i64) -> u8 {
@@ -461,6 +469,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// R2-M2: the end of a show takes the keyboard back from another Termurion window only.
+    #[test]
+    fn a_show_retakes_focus_only_from_our_own_windows() {
+        assert!(retakes_focus_after_show(true, false), "another Termurion window took it");
+        assert!(!retakes_focus_after_show(true, true), "the hotkey window has it");
+        assert!(!retakes_focus_after_show(false, false), "another app has it: nothing changes");
+    }
 
     fn short(keycode: u16, flags: u64, ch: &str) -> Shortcut {
         Shortcut { keycode, flags, chars: ch.into(), chars_ignoring: ch.into() }
