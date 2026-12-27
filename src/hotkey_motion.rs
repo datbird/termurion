@@ -90,28 +90,37 @@ pub fn eases(style: i64) -> bool {
     slides(style) || matches!(style, frames::LEFT_PERCENT | frames::LEFT_CELLS)
 }
 
-/// The two ways a window can fade, by the surface it presents on.
+/// The two ways a window can fade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FadePath {
-    /// A layered window with `LWA_ALPHA` (a window on the opaque swap chain).
+    /// The window's own opacity (a layered window with `LWA_ALPHA` on Windows, the window's
+    /// alpha value on macOS, the opacity property on X11): the whole window fades, title bar
+    /// included, as iTerm2 animates the window's `alphaValue`. Either surface.
     Layered,
-    /// The renderer scales the premultiplied target (a window on the alpha surface).
+    /// The renderer scales the premultiplied target (a window on the alpha surface): only the
+    /// client drawing fades, so it is used only when the layered path is off.
     Composed,
 }
 
-/// Step 0's results (`fade_probe.rs`, `m13u-rulings.txt`). The layered path ships off until a
-/// desktop-session check on the Windows test machine (Intel and NVIDIA) shows non-blank frames (checklist row);
-/// flip it to true then. An opaque hotkey window shows and hides at once until it is.
-pub const FADE_LAYERED: bool = false;
+/// The layered path is on: the desktop-session check on the Windows test machine
+/// (`handcheck-fade-report.md`, Intel UHD 770 and NVIDIA RTX 4080 SUPER) recorded a clean,
+/// linear 250 ms fade of the whole window, title bar included, with no blank, black or
+/// flashing frame, as iTerm2's fade.
+pub const FADE_LAYERED: bool = true;
 pub const FADE_COMPOSED: bool = true;
 
-/// How a window fades, or None to show and hide it at once.
+/// How a window fades, or None to show and hide it at once. The layered path fades the whole
+/// window on either surface (the desktop check found it clean on the see-through window too, where
+/// the composed path left the title bar and menu row unfaded); the composed path is the fallback
+/// for a see-through window while the layered path is off.
 pub fn fade_path(alpha_surface: bool, layered_ok: bool, composed_ok: bool, present_failed: bool) -> Option<FadePath> {
-    match (present_failed, alpha_surface) {
-        (true, _) => None,
-        (false, true) => composed_ok.then_some(FadePath::Composed),
-        (false, false) => layered_ok.then_some(FadePath::Layered),
+    if present_failed {
+        return None;
     }
+    if layered_ok {
+        return Some(FadePath::Layered);
+    }
+    (alpha_surface && composed_ok).then_some(FadePath::Composed)
 }
 
 #[cfg(test)]
@@ -176,14 +185,16 @@ mod tests {
 
     #[test]
     fn fade_allowed_follows_the_probe() {
-        // An opaque-surface window takes the layered path, an alpha-surface window the composed one.
+        // The layered path fades the whole window, title bar included, on either surface.
         assert_eq!(fade_path(false, true, true, false), Some(FadePath::Layered));
-        assert_eq!(fade_path(true, true, true, false), Some(FadePath::Composed));
-        // Each path follows its own probe.
+        assert_eq!(fade_path(true, true, true, false), Some(FadePath::Layered));
+        assert_eq!(fade_path(true, true, false, false), Some(FadePath::Layered));
+        // With it off, only a see-through window fades, through the renderer.
         assert_eq!(fade_path(false, false, true, false), None);
-        assert_eq!(fade_path(true, true, false, false), None);
-        assert_eq!(fade_path(false, true, false, false), Some(FadePath::Layered));
         assert_eq!(fade_path(true, false, true, false), Some(FadePath::Composed));
+        assert_eq!(fade_path(true, false, false, false), None);
+        // The shipped flags: every hotkey window fades the whole window.
+        assert_eq!(fade_path(true, FADE_LAYERED, FADE_COMPOSED, false), Some(FadePath::Layered));
         // A present error during a fade ends fading for the rest of the run.
         assert_eq!(fade_path(false, true, true, true), None);
         assert_eq!(fade_path(true, true, true, true), None);
@@ -191,9 +202,9 @@ mod tests {
 
     #[test]
     #[allow(clippy::assertions_on_constants)] // the test pins a constant's value on purpose
-    fn opaque_fade_ships_off_until_confirmed() {
-        // Ruling: the layered path is unproven on a desktop session (Intel and NVIDIA), so it ships off.
-        assert!(!FADE_LAYERED);
+    fn opaque_fade_ships_on() {
+        // The desktop-session check passed on Intel and NVIDIA (handcheck-fade-report.md).
+        assert!(FADE_LAYERED);
     }
 
     #[test]
