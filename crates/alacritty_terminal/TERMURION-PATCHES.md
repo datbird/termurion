@@ -373,14 +373,18 @@ test data) is left out. Changes:
 61. `term/mod.rs`: DEC 47 and 1047 (`swap_alt_keeping_cursor`), as iTerm2's `VT100Terminal.m`
     handles them: the alternate screen keeps what it showed last time and the cursor keeps its
     place across the switch, with its colors, attributes and charsets; each screen keeps its own
-    DECSC cursor; DECRST 1047 clears the alternate screen first. DECRQM answers both. DECSET 1049
-    homes the cursor after the switch, as iTerm2 does.
+    DECSC cursor; DECRST 1047 clears the alternate screen first. DECRQM answers both.
 
 62. `term/mod.rs`: `scroll_down_relative` moves `kitty_primary_bottom_abs` down with the region
     (never past its bottom), so an ED 2 later in the same batch still pushes a scrolled image's
     rows into history.
 
-63. `term/mod.rs`: rows written on the alternate screen take no OSC 1337 block (`Term::block`),
-    so a full-screen app started inside a block shows no block bars.
+63. `term/mod.rs`: DECSET and DECRST 1049, 1048 and DECSC/DECRC as iTerm2's `VT100Terminal.m`
+    has them. 1049 always saves the shown screen's cursor, shows the alternate screen (or clears
+    it when it already shows) and homes through the origin-aware `goto`; DECRST 1049 shows the
+    main screen and restores its saved cursor, whichever screen was showing. 1048 saves and
+    restores the cursor. DECSC also saves, per screen, the GL charset choice, origin mode and
+    wraparound (`SavedModes`, iTerm2's `VT100SavedCursor`); DECRC restores wraparound only from a
+    cursor that was saved. RIS forgets both; DECSTR saves the reset state.
 
 To update alacritty_terminal, copy the new version here and apply these changes again.

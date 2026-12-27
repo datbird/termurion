@@ -3694,8 +3694,12 @@ impl Screen {
         self.shell_mut().machine_id = None;
         self.marks.program_ended();
         self.restart_scanner();
-        // The reset reaches the parser itself (the answers to it are not wanted).
-        let _ = self.feed_raw(b"\x1b[?1049l");
+        // The reset reaches the parser itself (the answers to it are not wanted). DECRST 1049
+        // also restores the main screen's saved cursor, so it is sent only to leave the
+        // alternate screen, as iTerm2 only shows the main screen here.
+        if self.alt_screen() {
+            let _ = self.feed_raw(b"\x1b[?1049l");
+        }
         let (row, col) = {
             let c = self.term.grid().cursor.point;
             (c.line.0.max(0) + 1, c.column.0 + 1)
@@ -5341,6 +5345,65 @@ mod tests {
             s.feed(format!("\x1b[32m\x1b[?{mode}h\x1b[1;1Hx").as_bytes());
             assert_eq!(s.term().grid()[Line(0)][Column(0)].fg, Color::Named(NamedColor::Green), "{mode}: the color carries in");
         }
+    }
+
+    /// N6: 1049 homes through the origin-aware goto, as `cursorToX:Y:` does (DECOM on: the top
+    /// of the scroll region).
+    #[test]
+    fn dec_1049_homes_within_the_origin() {
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[3;5r\x1b[?6h\x1b[2;2H\x1b[?1049h");
+        assert_eq!(at(&s), (2, 0), "home is the region's top in origin mode");
+    }
+
+    /// DECSET and DECRST 1048 save and restore the cursor (`VT100Terminal.m` `case 1048`).
+    #[test]
+    fn dec_1048_saves_and_restores_the_cursor() {
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[3;5H\x1b[?1048h\x1b[1;1H\x1b[?1048l");
+        assert_eq!(at(&s), (2, 4));
+    }
+
+    /// 1049 on the screen already showing, as iTerm2 does it (`VT100Terminal.m` `case 1049` and
+    /// the table above `case 47`): main to main restores the cursor; alternate to alternate saves
+    /// the cursor, clears the screen and homes.
+    #[test]
+    fn dec_1049_on_the_screen_already_showing() {
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        let alt = |s: &Screen| s.term().mode().contains(TermMode::ALT_SCREEN);
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[3;5H\x1b7\x1b[1;1H\x1b[?1049l");
+        assert!(!alt(&s));
+        assert_eq!(at(&s), (2, 4), "main to main restores the cursor");
+        s.feed(b"\x1b[?1049hxyz\x1b[2;3H\x1b[?1049h");
+        assert!(alt(&s));
+        assert_eq!(at(&s), (0, 0), "alternate to alternate homes");
+        assert_eq!(s.all_text().trim_end(), "", "and clears the screen");
+        s.feed(b"\x1b8");
+        assert_eq!(at(&s), (1, 2), "and saved the alternate screen's cursor first");
+    }
+
+    /// DECSC and DECRC hold what iTerm2's saved cursor holds (`saveCursor`, `restoreCursor`):
+    /// the GL charset choice, origin mode and wraparound with the position, rendition and charsets.
+    /// A cursor never saved restores no wraparound.
+    #[test]
+    fn decsc_saves_the_charset_choice_origin_and_wraparound() {
+        use alacritty_terminal::index::{Column, Line};
+        let mode = |s: &Screen| *s.term().mode();
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[?6h\x1b7\x1b[?6l\x1b8");
+        assert!(mode(&s).contains(TermMode::ORIGIN), "origin mode comes back");
+        s.feed(b"\x1b[?6l\x1b[?7l\x1b7\x1b[?7h\x1b8");
+        assert!(!mode(&s).contains(TermMode::LINE_WRAP), "wraparound comes back");
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b)0\x0e\x1b7\x0f\x1b8\x1b[1;1Hq");
+        assert_eq!(s.term().grid()[Line(0)][Column(0)].c, '\u{2500}', "the G1 choice comes back");
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[?7l\x1b[?6h\x1b8");
+        assert!(!mode(&s).contains(TermMode::LINE_WRAP), "an unsaved cursor leaves wraparound");
+        assert!(!mode(&s).contains(TermMode::ORIGIN), "and restores no origin mode");
     }
 
     /// 1049 as iTerm2 handles it: DECSC, switch, clear, cursor home; leaving restores the cursor

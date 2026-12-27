@@ -301,6 +301,16 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+/// Termurion patch: what `DECSC` saves beyond the grid's cursor (iTerm2's `VT100SavedCursor`
+/// `charset`, `origin`, `wraparound`, `invalid`).
+#[derive(Clone, Copy, Debug, Default)]
+struct SavedModes {
+    charset: CharsetIndex,
+    origin: bool,
+    wraparound: bool,
+    valid: bool,
+}
+
 /// Termurion patch 58: screen-level events recorded in stream order for kitty graphics stores.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KittyScreenOp {
@@ -396,6 +406,10 @@ pub struct Term<T> {
 
     /// Termurion patch: saved `char_protected_mode` for `DECSC`/`DECRC` (main and alt screens).
     saved_protected_mode: [ProtectedMode; 2],
+
+    /// Termurion patch: the rest of what `DECSC` saves per screen, as iTerm2's
+    /// `VT100SavedCursor` holds it: the GL charset choice, origin mode and wraparound.
+    saved_modes: [SavedModes; 2],
 
     /// Scroll region.
     ///
@@ -770,6 +784,7 @@ impl<T> Term<T> {
             char_protected_mode: ProtectedMode::None,
             screen_protected_mode: ProtectedMode::None,
             saved_protected_mode: [ProtectedMode::None; 2],
+            saved_modes: [SavedModes::default(); 2],
         }
     }
 
@@ -1269,15 +1284,7 @@ impl<T> Term<T> {
             return;
         }
         if !enter && clear_on_leave {
-            // `terminalClearScreen` (`eraseScreenAndRemoveSelection`): nothing goes to history.
-            let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
-            self.grid.reset_region(..);
-            self.alt_epoch += 1;
-            self.kitty_ops.push(KittyScreenOp::EraseDisplayAll {
-                alt_screen: true,
-                abs_base_before,
-                abs_base_after: abs_base_before,
-            });
+            self.erase_alt_screen();
         }
         let cursor = self.grid.cursor.clone();
         self.swap_alt_resetting(false, false);
@@ -1289,6 +1296,31 @@ impl<T> Term<T> {
             self.grid.cursor.point.column.min(Column(self.columns().saturating_sub(1))),
         );
         self.grid.cursor.input_needs_wrap = false;
+    }
+
+    /// Termurion patch: iTerm2's `terminalClearScreen` on the alternate screen
+    /// (`eraseScreenAndRemoveSelection`): nothing goes to history.
+    fn erase_alt_screen(&mut self) {
+        let abs_base_before = self.grid.dropped() as i64 + self.grid.history_size() as i64;
+        self.grid.reset_region(..);
+        self.alt_epoch += 1;
+        self.kitty_ops.push(KittyScreenOp::EraseDisplayAll {
+            alt_screen: true,
+            abs_base_before,
+            abs_base_after: abs_base_before,
+        });
+        self.selection = None;
+        self.mark_fully_damaged();
+    }
+
+    /// Termurion patch: the modes `DECSC` saves, as they are now.
+    fn modes_to_save(&self) -> SavedModes {
+        SavedModes {
+            charset: self.active_charset,
+            origin: self.mode.contains(TermMode::ORIGIN),
+            wraparound: self.mode.contains(TermMode::LINE_WRAP),
+            valid: true,
+        }
     }
 
     fn swap_alt_resetting(&mut self, reset_alt: bool, save_primary_cursor: bool) {
@@ -3435,6 +3467,8 @@ impl<T: EventListener> Handler for Term<T> {
         self.grid.saved_cursor = self.grid.cursor.clone();
         self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
             self.char_protected_mode;
+        self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
+            self.modes_to_save();
     }
 
     #[inline]
@@ -3444,6 +3478,14 @@ impl<T: EventListener> Handler for Term<T> {
         self.damage_cursor();
         self.grid.cursor = self.grid.saved_cursor.clone();
         self.grid.cursor.input_needs_wrap = false;
+        // Termurion patch: the GL choice and origin mode come back; wraparound only from a
+        // cursor that was saved (iTerm2's `restoreCursor`, `invalid`).
+        let modes = self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))];
+        self.active_charset = modes.charset;
+        self.mode.set(TermMode::ORIGIN, modes.origin);
+        if modes.valid {
+            self.mode.set(TermMode::LINE_WRAP, modes.wraparound);
+        }
         let saved =
             self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))];
         if saved != self.char_protected_mode {
@@ -3627,6 +3669,7 @@ impl<T: EventListener> Handler for Term<T> {
         self.saved_private_modes.clear();
         self.reset_protected_mode();
         self.saved_protected_mode = [ProtectedMode::None; 2];
+        self.saved_modes = [SavedModes::default(); 2];
         self.attr_stream_mode = true;
         self.emulation_level = self.max_emulation_level;
 
@@ -3671,6 +3714,9 @@ impl<T: EventListener> Handler for Term<T> {
         self.grid.saved_cursor.input_needs_wrap = false;
         self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
             ProtectedMode::None;
+        // Termurion patch: iTerm2's `softReset` saves the cursor after its resets.
+        self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
+            self.modes_to_save();
         self.attr_stream_mode = true;
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
@@ -3830,6 +3876,11 @@ impl<T: EventListener> Handler for Term<T> {
                 self.swap_alt_keeping_cursor(true, false);
                 return;
             },
+            PrivateMode::Unknown(1048) => {
+                // Termurion patch: DECSET 1048 saves the cursor (`VT100Terminal.m` `case 1048`).
+                self.save_cursor_position();
+                return;
+            },
             PrivateMode::Unknown(1036) => {
                 // Termurion patch: DECSET 1036, metaSendsEscape.
                 self.mode.insert(TermMode::META_SENDS_ESCAPE);
@@ -3854,13 +3905,17 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Setting private mode: {mode:?}");
         match mode {
             NamedPrivateMode::UrgencyHints => self.mode.insert(TermMode::URGENCY_HINTS),
+            // Termurion patch: as iTerm2's `case 1049`: save the cursor (the screen shown's),
+            // show the alternate screen, clear it, and home through the origin-aware goto
+            // (`cursorToX:Y:`), whichever screen was showing.
             NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
-                if !self.mode.contains(TermMode::ALT_SCREEN) {
+                self.save_cursor_position();
+                if self.mode.contains(TermMode::ALT_SCREEN) {
+                    self.erase_alt_screen();
+                } else {
                     self.swap_alt();
-                    // Termurion patch: iTerm2 homes the cursor after the clear (`case 1049`).
-                    self.grid.cursor.point = Point::new(Line(0), Column(0));
-                    self.grid.cursor.input_needs_wrap = false;
                 }
+                self.goto(0, 0);
             },
             NamedPrivateMode::ShowCursor => self.mode.insert(TermMode::SHOW_CURSOR),
             NamedPrivateMode::CursorKeys => self.mode.insert(TermMode::APP_CURSOR),
@@ -3933,6 +3988,11 @@ impl<T: EventListener> Handler for Term<T> {
                 self.swap_alt_keeping_cursor(false, mode == 1047);
                 return;
             },
+            PrivateMode::Unknown(1048) => {
+                // Termurion patch: DECRST 1048 restores the cursor.
+                self.restore_cursor_position();
+                return;
+            },
             PrivateMode::Unknown(1036) => {
                 // Termurion patch: DECSET 1036, metaSendsEscape.
                 self.mode.remove(TermMode::META_SENDS_ESCAPE);
@@ -3958,10 +4018,13 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Unsetting private mode: {mode:?}");
         match mode {
             NamedPrivateMode::UrgencyHints => self.mode.remove(TermMode::URGENCY_HINTS),
+            // Termurion patch: as iTerm2's `case 1049`: show the main screen, then restore its
+            // saved cursor, whichever screen was showing.
             NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
                 if self.mode.contains(TermMode::ALT_SCREEN) {
                     self.swap_alt();
                 }
+                self.restore_cursor_position();
             },
             NamedPrivateMode::ShowCursor => self.mode.remove(TermMode::SHOW_CURSOR),
             NamedPrivateMode::CursorKeys => self.mode.remove(TermMode::APP_CURSOR),

@@ -612,7 +612,11 @@ impl Screen {
     pub fn append_end_message(&mut self, text: &str, divider: &str) {
         // The scanner may sit inside a string the program left open; it would swallow the bytes.
         self.restart_scanner();
-        self.feed_message(b"\x1b[?1049l");
+        // DECRST 1049 also restores the main screen's saved cursor: only to leave the
+        // alternate screen.
+        if self.alt_screen() {
+            self.feed_message(b"\x1b[?1049l");
+        }
         let (row, col) = {
             let c = self.term.grid().cursor.point;
             (c.line.0.max(0) + 1, c.column.0 + 1)
