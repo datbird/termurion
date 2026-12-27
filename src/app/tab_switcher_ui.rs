@@ -1215,7 +1215,7 @@ impl App {
             tab_switcher::HeldKeyStep::Wait => {}
             tab_switcher::HeldKeyStep::Drop => {
                 self.held_page_key = None;
-                crate::dlog!("tab switcher: a key passed on to a page was dropped: the page did not take focus in time");
+                crate::dlog!("tab switcher: a press passed on to a page was dropped: the page did not take focus in time");
             }
             tab_switcher::HeldKeyStep::Send => {
                 let Some(HeldPageKey { pane, events, .. }) = self.held_page_key.take() else { return };
