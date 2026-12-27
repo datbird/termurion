@@ -133,6 +133,13 @@ pub fn drawn_on(drawn: Option<((u32, u32), u64)>, content: u64) -> Option<(u32, 
     drawn.filter(|(_, c)| *c == content).map(|(size, _)| size)
 }
 
+/// The configure mark a show's layered fade holds presents under (`holds`): only while the
+/// window already shows a frame at its size, the pre-show frame or the one it hid with. A
+/// pre-show frame that met Outdated or Lost presented nothing, so the window presents live.
+pub fn show_hold(drawn: Option<(u32, u32)>, window: Option<(u32, u32)>, configured: u64) -> Option<u64> {
+    (window.is_some() && drawn == window).then_some(configured)
+}
+
 /// Whether a Resized configures the surface. Where fades skip presents (Windows) a surface already
 /// at that size is left alone (a show resized it first, and a configure would end its hold); the
 /// other platforms configure on every Resized (the Metal configure also takes the scale).
@@ -157,6 +164,14 @@ pub fn fade_path(alpha_surface: bool, layered_ok: bool, composed_ok: bool, prese
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_show_holds_only_a_frame_it_has() {
+        assert_eq!(show_hold(Some((640, 400)), Some((640, 400)), 7), Some(7));
+        assert_eq!(show_hold(None, Some((640, 400)), 7), None, "the pre-show frame presented nothing");
+        assert_eq!(show_hold(Some((800, 500)), Some((640, 400)), 7), None, "a frame at another size");
+        assert_eq!(show_hold(None, None, 7), None);
+    }
 
     const WORK: Rect = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1040.0 };
 

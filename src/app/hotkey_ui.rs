@@ -479,7 +479,13 @@ impl App {
             (Some(FadePath::Layered), Some(m)) => crate::platform::hotkey::start_fader(hwnd, m, now),
             _ => None,
         };
-        let held = self.gpu.as_ref().map(|g| g.win.marks().configured);
+        // Read after the pre-show frame: one that met Outdated or Lost left no frame to hold.
+        let held = self.gpu.as_ref().and_then(|g| {
+            let marks = g.win.marks();
+            let window = g.window.inner_size();
+            let drawn = self.hotkey.as_ref().and_then(|h| h.drawn_on(marks));
+            hotkey_motion::show_hold(drawn, super::usable_size(window.width, window.height), marks.configured)
+        });
         if let Some(h) = self.hotkey.as_mut() {
             h.shown = true;
             h.roll = motion.map(|motion| Roll { motion, fade, start: now, hiding: false, by_key: true, held });
@@ -1012,6 +1018,25 @@ mod tests {
         assert!(h.holds(true, win.marks()), "no configure, the hold stays");
     }
 
+    /// R4-M1: a pre-show frame that met Lost (the surface made again) presented nothing, so the
+    /// show holds no frame and the window presents live; one that presented is held.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_failed_pre_show_frame_holds_nothing() {
+        let size = (640, 400);
+        let mut win = offscreen(size);
+        let mut h = HotkeyWin::new("g".into());
+        win.render(&crate::scene::Frame::default(), None, None).unwrap();
+        h.drawn = Some((win.size(), win.marks().content));
+        let hold = |h: &HotkeyWin, win: &crate::gpu_window::WindowGpu| hotkey_motion::show_hold(h.drawn_on(win.marks()), Some(size), win.marks().configured);
+        assert_eq!(hold(&h, &win), Some(win.marks().configured), "the presented frame is held");
+        let _ = win.remake_surface();
+        assert_eq!(hold(&h, &win), None, "a Lost pre-show frame leaves nothing to hold");
+        let src = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let show = &src[src.find("fn roll_in").unwrap()..src.find("fn roll_out").unwrap()];
+        assert!(show.contains("hotkey_motion::show_hold("), "roll_in holds through show_hold");
+    }
+
     /// Fix round 4, R3-M2: a remade surface, a rebuilt one and one configured at a new size have
     /// presented nothing, so the next show draws first; a configure at the same size keeps the frame.
     #[cfg(not(target_os = "macos"))]
@@ -1049,7 +1074,8 @@ mod tests {
         let one = wgpu_src.split("fn configure_surface(").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(one.contains("s.configure(device, config);") && one.contains("marks.note("), "{one}");
         let metal = include_str!("../metal_backend/window.rs");
-        assert_eq!(metal.matches("s.configure_as(").count(), 1, "one Metal configure");
+        // A raw `Surface::configure` would pass a count of `configure_as` alone.
+        assert_eq!(metal.matches(".configure(&").count() + metal.matches(".configure_as(&").count(), 1, "one Metal configure");
         let one = metal.split("fn configure_as(&self, made: bool)").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(one.contains("self.marks.note(self.size, made);"), "{one}");
     }
