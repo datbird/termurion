@@ -1256,12 +1256,14 @@ impl<T> Term<T> {
     }
 
     pub fn swap_alt(&mut self) {
-        self.swap_alt_resetting(true);
+        self.swap_alt_resetting(true, true);
     }
 
     /// Termurion patch: DEC 47 and 1047 as iTerm2 handles them (`VT100Terminal.m`): the alternate
-    /// screen keeps what it showed last time, and the cursor keeps its place across the switch.
-    /// 1047 (`clear_on_leave`) clears the alternate screen as it leaves.
+    /// screen keeps what it showed last time, and the cursor keeps its place across the switch,
+    /// with its colors, attributes and charsets, which belong to the terminal, not the screen.
+    /// Each screen keeps its own DECSC cursor (`mainSavedCursor_`, `altSavedCursor_`). 1047
+    /// (`clear_on_leave`) clears the alternate screen as it leaves.
     fn swap_alt_keeping_cursor(&mut self, enter: bool, clear_on_leave: bool) {
         if enter == self.mode.contains(TermMode::ALT_SCREEN) {
             return;
@@ -1277,16 +1279,19 @@ impl<T> Term<T> {
                 abs_base_after: abs_base_before,
             });
         }
-        let point = self.grid.cursor.point;
-        self.swap_alt_resetting(false);
+        let cursor = self.grid.cursor.clone();
+        self.swap_alt_resetting(false, false);
+        let protected = self.grid.cursor.template.flags.contains(Flags::PROTECTED);
+        self.grid.cursor = cursor;
+        self.grid.cursor.template.flags.set(Flags::PROTECTED, protected);
         self.grid.cursor.point = Point::new(
-            point.line.min(Line(self.screen_lines() as i32 - 1)),
-            point.column.min(Column(self.columns().saturating_sub(1))),
+            self.grid.cursor.point.line.min(Line(self.screen_lines() as i32 - 1)),
+            self.grid.cursor.point.column.min(Column(self.columns().saturating_sub(1))),
         );
         self.grid.cursor.input_needs_wrap = false;
     }
 
-    fn swap_alt_resetting(&mut self, reset_alt: bool) {
+    fn swap_alt_resetting(&mut self, reset_alt: bool, save_primary_cursor: bool) {
         if !self.mode.contains(TermMode::ALT_SCREEN) {
             let alt_abs_base = self.inactive_grid.dropped() as i64 + self.inactive_grid.history_size() as i64;
             self.kitty_ops.push(KittyScreenOp::EnteredAlt { alt_abs_base });
@@ -1294,8 +1299,11 @@ impl<T> Term<T> {
             // Set alt screen cursor to the current primary screen cursor.
             self.inactive_grid.cursor = self.grid.cursor.clone();
 
-            // Drop information about the primary screens saved cursor.
-            self.grid.saved_cursor = self.grid.cursor.clone();
+            // Drop information about the primary screens saved cursor (Termurion patch: not for
+            // DEC 47 and 1047, which leave each screen's saved cursor alone).
+            if save_primary_cursor {
+                self.grid.saved_cursor = self.grid.cursor.clone();
+            }
 
             // Reset alternate screen contents (Termurion patch: not for DEC 47 and 1047).
             if reset_alt {
@@ -2313,7 +2321,9 @@ impl<T> Term<T> {
         // Termurion patch 36: a row written now is this screen's, whatever it held before.
         self.grid[line].alt = false;
         self.apply_bidi_write(line, c);
-        if self.block != 0 {
+        // Termurion patch: the alternate screen's rows belong to no block (a full-screen app
+        // gets no block bars).
+        if self.block != 0 && !self.mode.contains(TermMode::ALT_SCREEN) {
             self.grid[line].block = self.block;
         }
 
@@ -2716,7 +2726,7 @@ impl<T: EventListener> Handler for Term<T> {
                 row.rtl = false;
                 row.bidi_dir = 0;
             }
-            if self.block != 0 {
+            if self.block != 0 && !self.mode.contains(TermMode::ALT_SCREEN) {
                 row.block = self.block;
             }
 
@@ -3138,7 +3148,7 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Linefeed");
         self.grid.cursor.input_needs_wrap = false;
         // Termurion patch: a line feed inside a block keeps the row it leaves (blank lines too).
-        if self.block != 0 {
+        if self.block != 0 && !self.mode.contains(TermMode::ALT_SCREEN) {
             let line = self.grid.cursor.point.line;
             self.grid[line].block = self.block;
         }
@@ -3849,6 +3859,9 @@ impl<T: EventListener> Handler for Term<T> {
             NamedPrivateMode::SwapScreenAndSetRestoreCursor => {
                 if !self.mode.contains(TermMode::ALT_SCREEN) {
                     self.swap_alt();
+                    // Termurion patch: iTerm2 homes the cursor after the clear (`case 1049`).
+                    self.grid.cursor.point = Point::new(Line(0), Column(0));
+                    self.grid.cursor.input_needs_wrap = false;
                 }
             },
             NamedPrivateMode::ShowCursor => self.mode.insert(TermMode::SHOW_CURSOR),

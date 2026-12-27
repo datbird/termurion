@@ -372,10 +372,15 @@ test data) is left out. Changes:
 
 61. `term/mod.rs`: DEC 47 and 1047 (`swap_alt_keeping_cursor`), as iTerm2's `VT100Terminal.m`
     handles them: the alternate screen keeps what it showed last time and the cursor keeps its
-    place across the switch; DECRST 1047 clears the alternate screen first. DECRQM answers both.
+    place across the switch, with its colors, attributes and charsets; each screen keeps its own
+    DECSC cursor; DECRST 1047 clears the alternate screen first. DECRQM answers both. DECSET 1049
+    homes the cursor after the switch, as iTerm2 does.
 
 62. `term/mod.rs`: `scroll_down_relative` moves `kitty_primary_bottom_abs` down with the region
     (never past its bottom), so an ED 2 later in the same batch still pushes a scrolled image's
     rows into history.
+
+63. `term/mod.rs`: rows written on the alternate screen take no OSC 1337 block (`Term::block`),
+    so a full-screen app started inside a block shows no block bars.
 
 To update alacritty_terminal, copy the new version here and apply these changes again.

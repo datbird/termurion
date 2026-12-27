@@ -5307,6 +5307,54 @@ mod tests {
         assert_eq!(s.all_text().trim_end(), "three\nfour\nfive", "the main screen stays");
     }
 
+    /// N2: each screen keeps its own DECSC cursor, which 47 and 1047 leave alone
+    /// (`VT100Terminal.m` keeps `mainSavedCursor_` and `altSavedCursor_` apart).
+    #[test]
+    fn dec_47_keeps_the_main_screens_saved_cursor() {
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        for mode in ["47", "1047"] {
+            let mut s = Screen::new(20, 6);
+            s.feed(format!("\x1b[3;5H\x1b7\x1b[1;1H\x1b[?{mode}h\x1b[5;9H\x1b[?{mode}l\x1b8").as_bytes());
+            assert_eq!(at(&s), (2, 4), "{mode}: ESC 8 restores where ESC 7 saved");
+            // The alternate screen's own saved cursor is its own.
+            s.feed(format!("\x1b[?{mode}h\x1b[2;2H\x1b7\x1b[?{mode}l\x1b[?{mode}h\x1b[6;6H\x1b8").as_bytes());
+            assert_eq!(at(&s), (1, 1), "{mode}: the alternate screen restores its own");
+        }
+    }
+
+    /// N2: colors, SGR attributes and charsets belong to the terminal, not the screen, so what the
+    /// alternate screen set under 47 or 1047 carries back (iTerm2's `graphicRendition_`, `_charset`).
+    #[test]
+    fn dec_47_carries_colors_and_charsets_back() {
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        for mode in ["47", "1047"] {
+            let mut s = Screen::new(20, 6);
+            s.feed(format!("\x1b[?{mode}h\x1b[31;1m\x1b(0\x1b[?{mode}l\x1b[1;1Hq").as_bytes());
+            let cell = &s.term().grid()[Line(0)][Column(0)];
+            assert_eq!(cell.c, '\u{2500}', "{mode}: the line drawing charset carries back");
+            assert_eq!(cell.fg, Color::Named(NamedColor::Red), "{mode}: the color carries back");
+            assert!(cell.flags.contains(Flags::BOLD), "{mode}: bold carries back");
+            // And into the alternate screen.
+            let mut s = Screen::new(20, 6);
+            s.feed(format!("\x1b[32m\x1b[?{mode}h\x1b[1;1Hx").as_bytes());
+            assert_eq!(s.term().grid()[Line(0)][Column(0)].fg, Color::Named(NamedColor::Green), "{mode}: the color carries in");
+        }
+    }
+
+    /// 1049 as iTerm2 handles it: DECSC, switch, clear, cursor home; leaving restores the cursor
+    /// (`VT100Terminal.m` `case 1049`).
+    #[test]
+    fn dec_1049_saves_clears_and_homes() {
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[3;5H\x1b[?1049h");
+        assert_eq!(at(&s), (0, 0), "entering homes the cursor");
+        s.feed(b"\x1b[5;9H\x1b[?1049l");
+        assert_eq!(at(&s), (2, 4), "leaving restores it");
+    }
+
     /// DEC 47 and 1047 as iTerm2 handles them (`VT100Terminal.m` `case 47`, `case 1047`): the
     /// alternate screen keeps what it showed last time and the cursor keeps its place across the
     /// switch, and 1047 clears the alternate screen as it leaves. DECRQM answers both.
