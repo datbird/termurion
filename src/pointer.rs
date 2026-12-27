@@ -59,6 +59,7 @@ pub fn status(b: &PointerBinding) -> Status {
     match b.action.as_str() {
         // macOS has `open -g`; elsewhere the opener can only ask.
         "kOpenTargetInBackgroundPointerAction" if !cfg!(target_os = "macos") => Status::Partial("Asks the app not to take the focus; a browser may still come to the front."),
+        "kQuickLookAction" => Status::Partial("Previews web links. Local files open in their default app; iTerm2 shows them in a Quick Look panel."),
         _ => Status::Done,
     }
 }
@@ -261,7 +262,7 @@ mod tests {
         for a in ["kNextWindowPointerAction", "kPrevWindowPointerAction", "kNewWindowWithProfilePointerAction", "kMovePanePointerAction", "kNewFloatingPaneWithProfilePointerAction"] {
             assert_eq!(status(&PointerBinding::new(a, "")), Status::Done, "{a}");
         }
-        assert_eq!(status(&PointerBinding::new("kQuickLookAction", "")), Status::Done);
+        assert!(matches!(status(&PointerBinding::new("kQuickLookAction", "")), Status::Partial(_)));
         let behind = status(&PointerBinding::new("kOpenTargetInBackgroundPointerAction", ""));
         assert_eq!(behind == Status::Done, cfg!(target_os = "macos"), "{behind:?}");
         assert_eq!(ACTIONS.len(), 33);

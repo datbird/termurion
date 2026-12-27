@@ -65,7 +65,7 @@ Also in 1.1.20, not from upstream: freed image tiles mark their rows (`908a4250`
 | 4838e5ab2 | Vertical tab bar Group By and Sort By | b027be00, d8b7aa1c |
 | 857e6facc | Cascade Windows (z-order and minimum size after 1.1.21) | 5d04b026, 2483dccd, 62484c58, e11b6701 |
 | 3095d1d69, 98339d24f, eb1658e3c | Global Search over peers, the LLM setting hides AI, API profile_guid | b7192deb, e35d3e86 |
-| 2bc844723, 1b7b50018, 476467213, b60b56916, db075165a, 7b6360b1e, 32127a1f9, 7383bf467, 9a61dea7c | Web notification and location correctness, Control-Tab switcher over a page | 6409fee1, f8664b9a, 6e1b6f48, dd412efc |
+| 2bc844723, 1b7b50018, 476467213, db075165a, 32127a1f9, 7383bf467, 9a61dea7c | Web notification and location correctness, Control-Tab switcher over a page | 6409fee1, f8664b9a, 6e1b6f48, dd412efc |
 | 89ed9c888, 4059f0fa9, 00d501628, 33ea85c75, 6d7dafcb5, 2ac0efa2e, 944ac95c8 | Natural-width complex scripts behind upstream's setting | b1fdc014, ce6c8044, f82c1636 |
 | 3d08ff7c9, 438e97e06 (parts) | Find tags, note boxes, Find Cursor and screenshot boxes follow the drawn columns | bfcf434f, 80e7b151 |
 | 97a204edb, f161880a6, d35b3de3b | "Reset to <default>" on Settings fields | 391a688e, 67ee2c7e |
@@ -82,6 +82,7 @@ Also in 1.1.21, from the inventory check and older upstream features rather than
 | 260b1f8d0, fddb08449, 648fc74d4, fc8926368 | Already implemented |
 | 7b6360b1e | Termurion never asked for dismissal responses |
 | b60b56916 | Bridge messages already reach the app in order |
+| 5e7cc84ed | Not ported: diagnostic logging of why a session's output stopped being processed |
 | 689f9ab4b, d3d3ee714 | Not ported yet: they change how rows draw with natural width off (00-roadmap.md) |
 | c9f1ca0f0 (function calls half) | Titles and badges already evaluate with no calls |
 | 68449bfde, 1c07c823e, 36a758170, e91d51295, 01163b456 | The log takes only safe values; global search never switches screens; percent edge styles are sized from the screen each time |
