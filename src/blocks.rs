@@ -30,7 +30,8 @@ pub struct Blocks {
     /// (iTerm2's screen-side `_currentBlockIDList`).
     open: Vec<(String, u32)>,
     /// The open blocks written text is stamped with, innermost last (the terminal's
-    /// `currentBlockIDList`): the same as `open` until a soft reset empties it.
+    /// `currentBlockIDList`): the same as `open` until a soft reset empties it, or a render=1 end
+    /// takes a block off `open` only and leaves it here.
     written: Vec<(String, u32)>,
     /// The newest number for each id, and each number's type.
     pub by_id: std::collections::HashMap<String, u32>,
