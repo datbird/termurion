@@ -4,6 +4,11 @@
 fn main() {
     #[cfg(windows)]
     termurion::dll::harden_process();
+    // A crash helper (`crashdump`) only waits to write its parent's dump.
+    #[cfg(windows)]
+    if let Some(code) = termurion::crashdump::run_as_helper() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     termurion::crashdump::install();
     // `--version` and `--help` print and end: they never start a session host.

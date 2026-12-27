@@ -944,6 +944,7 @@ mod tests {
         ("platform/windows/proc.rs", "start_detached", "the spawn funnel itself: it runs the path it is given; its callers are checked through the start_detached( token"),
         ("platform/unix/proc.rs", "start_detached", "the spawn funnel itself on Unix: it runs the path it is given, null stdio, its own session; its callers are checked through the start_detached( token"),
         ("host.rs", "reopen_app", "restarts Termurion's own exe, found beside the host's own exe"),
+        ("crashdump.rs", "install", "starts this program's own exe (current_exe) as its crash helper, with a fixed argument; never pane text"),
         ("probe.rs", "wsl", "`wsl.exe` with Termurion's own arguments"),
         ("platform/windows/pty.rs", "start", "a pane's shell, from its profile"),
         ("platform/windows/pty.rs", "start_pipes", "a pane's shell, from its profile"),
