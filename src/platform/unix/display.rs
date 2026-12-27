@@ -54,6 +54,7 @@ pub fn blur_refusal() -> Option<Unsupported> {
     return compositor_refusal(crate::platform::linux::blur::available());
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn compositor_refusal(can_blur: bool) -> Option<Unsupported> {
     (!can_blur).then_some(Unsupported { feature: "Window blur on this compositor", plural: false })
 }

@@ -5,7 +5,9 @@ use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 
 use super::super::Unsupported;
 use super::super::dialog::{Answer, Buttons, Kind, buttons};
-use crate::palette::{Rgb, rgb};
+use crate::palette::Rgb;
+#[cfg(not(target_os = "macos"))]
+use crate::palette::rgb;
 
 /// Whether a program can draw a box. macOS has its own; on Linux rfd shells out to zenity and,
 /// when that fails, quietly answers Cancel, so look for it once and say so when it is missing.

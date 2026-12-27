@@ -892,6 +892,11 @@ Milestone 13 closed (2026-10-11, with 13y2: the gaps sweep). What the sub-parts 
   opaque document (about:blank, srcdoc or a data: URL) that the frame's parent page loads into
   the frame in that gap. The parent can navigate the frame whenever it likes, and the click
   reveals the session, which tells it when.
+- macOS web notifications (R-B1c): the posting document's mark (`DOC_MARK`) is read just after
+  the post, so a frame that posts and at once loads another document of the same origin can
+  have that later document marked instead, and a later click goes to it. It needs the frame's
+  own origin, so it gives no cross-origin access. A full fix has the bridge script send its own
+  content-world mark with the post.
 - Linux web notifications (R-D7a): WebKitGTK hands saved answers only to web processes it starts
   after them, so a revoke leaves `Notification.permission` reading `granted` in a page whose
   process is already running until a new process takes it; Termurion still refuses its banners.

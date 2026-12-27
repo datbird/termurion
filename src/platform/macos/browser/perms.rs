@@ -852,7 +852,8 @@ fn handle_notification_message(
             enum ShowAction {
                 Ignore,
                 RejectLimit(Retained<super::delegate::TermurionWebView>, String),
-                Post(Poster, Event),
+                /// The note to post, and the view and token its document mark goes to.
+                Post(Poster, Event, Option<(Retained<super::delegate::TermurionWebView>, u64)>),
             }
             let frame_clone = frame_info.clone();
             let refused = !frame_may_notify(inner, &frame_info, &origin);
@@ -881,18 +882,6 @@ fn handle_notification_message(
                         },
                         |_| {},
                     );
-                    // The posting document's number, so a click or close reaches no later one.
-                    if let (Some(wv), Some(mtm)) = (i.web_view.clone(), MainThreadMarker::new()) {
-                        let weak = Rc::downgrade(inner);
-                        let wk: &objc2_web_kit::WKWebView = &wv;
-                        call_js_in_world_n(wk, mtm, true, Some(&frame_info), DOC_MARK, json!({}), Some(Box::new(move |n| {
-                            if let Some(i) = weak.upgrade()
-                                && let Some(h) = i.borrow_mut().perms.held_notes.get_mut(tok)
-                            {
-                                h.doc = n;
-                            }
-                        })));
-                    }
                     let view = i.id;
                     ShowAction::Post(
                         i.poster.clone(),
@@ -903,6 +892,7 @@ fn handle_notification_message(
                             title: webhost::cap_note_title(&title),
                             body: webhost::cap_note_body(&body),
                         },
+                        i.web_view.clone().map(|wv| (wv, tok)),
                     )
                 }
             };
@@ -920,7 +910,22 @@ fn handle_notification_message(
                         );
                     }
                 }
-                ShowAction::Post(poster, ev) => poster.post(ev),
+                ShowAction::Post(poster, ev, mark) => {
+                    // The posting document's number, so a click or close reaches no later one.
+                    // Asked after the borrow: no RefCell borrow is held across a WebKit call.
+                    if let (Some((wv, tok)), Some(mtm)) = (mark, MainThreadMarker::new()) {
+                        let weak = Rc::downgrade(inner);
+                        let wk: &objc2_web_kit::WKWebView = &wv;
+                        call_js_in_world_n(wk, mtm, true, Some(&frame_info), DOC_MARK, json!({}), Some(Box::new(move |n| {
+                            if let Some(i) = weak.upgrade()
+                                && let Some(h) = i.borrow_mut().perms.held_notes.get_mut(tok)
+                            {
+                                h.doc = n;
+                            }
+                        })));
+                    }
+                    poster.post(ev);
+                }
             }
         }
         "close" => {
@@ -2111,6 +2116,19 @@ mod tests {
         assert!(secret_matches("abc123", "abc123"));
         assert!(!secret_matches("abc123", "abc124"));
         assert!(!secret_matches("", ""));
+    }
+
+    /// The document mark is asked once the show arm's borrow has ended: its completion borrows
+    /// again, and WebKit may call it at once.
+    #[test]
+    fn the_doc_mark_is_asked_outside_the_borrow() {
+        let src = include_str!("perms.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let show = &prod[prod.find("enum ShowAction").unwrap()..];
+        let borrow = show.find("let mut i = inner.borrow_mut();").unwrap();
+        let block_end = borrow + show[borrow..].find("match action {").unwrap();
+        let mark = show.find("DOC_MARK").unwrap();
+        assert!(mark > block_end, "DOC_MARK is asked inside the borrow_mut block");
     }
 
     #[test]

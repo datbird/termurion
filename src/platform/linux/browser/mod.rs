@@ -55,8 +55,8 @@ fn helper_bin_path() -> Option<PathBuf> {
 }
 
 pub fn page_key_dispatch() -> Result<(), Unsupported> {
-    // The helper does not carry out DispatchKey yet.
-    Err(Unsupported { feature: "Passing a key to a web page", plural: false })
+    // A passed-on key goes the way a typed one does (`dispatch_key`).
+    Ok(())
 }
 
 pub fn available() -> Result<(), Unsupported> {
@@ -1179,12 +1179,12 @@ impl WebEngine for WebView {
     }
 
     fn dispatch_key(&self, e: &KeyEvent, token: u64) {
-        self.send_call_op(
-            token,
-            Op::DispatchKey { event: input::key_event_to_wire(e) },
-            None,
-            token != 0,
-        );
+        // The helper has no DispatchKey: the key goes in as a typed key does, past the gate
+        // (Termurion already chose to pass it on), and the call is answered here.
+        self.send_input(input::key_event_to_input(e));
+        if token != 0 {
+            self.post_local_event(Event::ScriptDone { view: self.id, token, json: Ok("true".into()) });
+        }
     }
 
     fn dispatch_mouse(&self, e: &MouseEvent, token: u64) {
@@ -1224,6 +1224,26 @@ mod tests {
     use crate::mouse::Mods;
     use crate::test_tmp::TempDir;
     use crate::webhost::{self, Event, KeyGate, KeyTable, Posted, Runtime};
+
+    /// A key the tab switcher passes on reaches the page as a typed key, with its modifiers
+    /// moved to the wire's bits, and its call is answered so nothing waits for it.
+    #[test]
+    fn a_passed_on_key_reaches_the_page_and_its_call_is_answered() {
+        use termurion_web_ipc::{InputWire, KeyKindWire};
+        assert!(page_key_dispatch().is_ok());
+        let e = KeyEvent { kind: webhost::KeyKind::Down, key: "A".into(), code: "KeyA".into(), vk: 0x41, text: Some("A".into()), mods: crate::browser_keys::SHIFT | crate::browser_keys::CTRL };
+        let InputWire::Key { kind, keyval, mods, .. } = input::key_event_to_input(&e) else { panic!("a key") };
+        assert_eq!((kind, keyval, mods), (KeyKindWire::Down, 0x41, 8 | 2));
+        let enter = KeyEvent { kind: webhost::KeyKind::Up, key: "Enter".into(), code: "Enter".into(), vk: 0x0D, text: None, mods: crate::browser_keys::ALT | crate::browser_keys::WIN };
+        let InputWire::Key { kind, keyval, mods, .. } = input::key_event_to_input(&enter) else { panic!("a key") };
+        assert_eq!((kind, keyval, mods), (KeyKindWire::Up, 0xFF0D, 1 | 4));
+        let (parent_fd, _peer_fd) = termurion_web_ipc::pair().expect("pair");
+        let (tx, rx) = mpsc::channel::<Posted>();
+        let view = WebView::for_test_with_gate(helper::Helper::for_test(parent_fd, 999_998), 1, tx, KeyGate::default());
+        <WebView as WebEngine>::dispatch_key(&view, &e, 7);
+        let answered = std::iter::from_fn(|| rx.try_recv().ok()).any(|p| matches!(p.event, Some(Event::ScriptDone { token: 7, json: Ok(_), .. })));
+        assert!(answered, "the call is answered");
+    }
 
     #[test]
     fn missing_webkit_shows_the_install_hint() {

@@ -2,7 +2,7 @@
 //! `termurion-web-gtk` IPC messages, enforcing `KeyGate` before forwarding keys to the page.
 
 use termurion_web_ipc::{
-    InputWire, KeyEventWire, KeyKindWire, MouseButtonWire, MouseEventWire, MouseKindWire,
+    InputWire, KeyKindWire, MouseButtonWire, MouseEventWire, MouseKindWire,
 };
 use winit::event::MouseButton;
 use winit::keyboard::{Key, NamedKey, PhysicalKey};
@@ -287,19 +287,29 @@ pub(crate) fn forward_wheel(view: &WebView, dx: f64, dy: f64, x_css: f64, y_css:
     view.send_input(InputWire::Wheel { dx, dy, x: x_css, y: y_css, mods: wire_mods(mods) });
 }
 
-pub(crate) fn key_event_to_wire(e: &KeyEvent) -> KeyEventWire {
-    let kind = match e.kind {
-        KeyKind::Down => KeyKindWire::Down,
-        KeyKind::RawDown => KeyKindWire::RawDown,
-        KeyKind::Up => KeyKindWire::Up,
+/// A key Termurion passes on to the page (the tab switcher's), as the helper's typed-key input.
+/// `e.mods` is the `browser_keys` mask; the wire's is Alt 1, Ctrl 2, Meta 4, Shift 8.
+pub(crate) fn key_event_to_input(e: &KeyEvent) -> InputWire {
+    use crate::browser_keys::{ALT, CTRL, SHIFT, WIN};
+    let mut chars = e.key.chars();
+    let keyval = match (chars.next(), chars.next()) {
+        (Some(c), None) => char_to_keysym(c),
+        _ => keyval_from_key_and_vk(&Key::Unidentified(winit::keyboard::NativeKey::Unidentified), e.vk),
     };
-    KeyEventWire {
-        kind,
+    let bit = |m: u8, w: u8| if e.mods & m != 0 { w } else { 0 };
+    InputWire::Key {
+        kind: match e.kind {
+            KeyKind::Down => KeyKindWire::Down,
+            KeyKind::RawDown => KeyKindWire::RawDown,
+            KeyKind::Up => KeyKindWire::Up,
+        },
+        keyval,
+        keycode: 0,
         key: e.key.clone(),
         code: e.code.clone(),
         vk: e.vk,
         text: e.text.clone(),
-        mods: e.mods,
+        mods: bit(ALT, 1) | bit(CTRL, 2) | bit(WIN, 4) | bit(SHIFT, 8),
     }
 }
 

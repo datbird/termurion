@@ -339,7 +339,7 @@ mod tests {
         let want = [
             "Bell sound is", "Browser is", "Double-tap hotkeys are", "Dragging out of the window is", "Dropping files into a program is", "Services are", "Trackpad gestures are", "Checking for updates is", "Disable App Nap is", "Open With is", "Run command in login shell is",
             "Keeping a question over its window is",
-            "Notifications are", "Passing a key to a web page is", "Password manager is", "Printing is",
+            "Notifications are", "Password manager is", "Printing is",
             "System beep is", "The automation API is", "Transparency is", "Transparency on this display is", "Window blur is", "The color dialog is",
             "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Window blur on this compositor is", "X is",
         ];
