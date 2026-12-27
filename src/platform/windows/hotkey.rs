@@ -49,8 +49,14 @@ pub const FADE_SKIPS_PRESENTS: bool = true;
 pub struct Fader {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Closed by the thread as it ends (its sender drops), so a drop can wait for it with a bound.
+    ended: std::sync::mpsc::Receiver<()>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+
+/// The longest a dropped fader waits for its thread: a DwmFlush can wait while DWM composes nothing
+/// (monitors off, a GPU reset), and the UI thread must not.
+pub const FADER_JOIN: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Fader {
     /// Windows refused an alpha step.
@@ -62,14 +68,23 @@ impl Fader {
     pub fn finish(self) {}
 }
 
-/// A fader dropped any way (a window closed mid-fade) stops and is joined, so the thread never
-/// outlives the window: it checks the stop flag before each step, and waits for at most one
-/// composed frame.
+/// A fader dropped any way (a window closed mid-fade) stops and waits for its thread, up to
+/// `FADER_JOIN`. The thread checks the stop flag before each step, so one still waiting in DwmFlush
+/// past the bound is let go and ends without another step when the flush returns.
 impl Drop for Fader {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        match self.ended.recv_timeout(FADER_JOIN) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| crate::host_base::log("hotkey fade: the fade thread did not end in 500 ms; it was let go"));
+                drop(self.thread.take());
+            }
+            _ => {
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
         }
     }
 }
@@ -77,14 +92,31 @@ impl Drop for Fader {
 /// Starts stepping `hwnd`'s opacity along `motion` from `start`. The window must already be
 /// layered (`set_alpha` below 1). None when the thread could not start (the UI thread then steps).
 pub fn start_fader(hwnd: isize, motion: crate::hotkey_motion::Motion, start: std::time::Instant) -> Option<Fader> {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
+    // SAFETY: a plain call on a window handle; a destroyed window just refuses.
+    let step = move |a: u8| unsafe { SetLayeredWindowAttributes(hwnd as _, 0, a, LWA_ALPHA) } != 0;
+    let wait = || {
+        // One step per composed frame; a refused flush (composition off) falls back to a timer.
+        // SAFETY: no arguments.
+        if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    };
+    spawn_fader(motion, start, step, wait)
+}
+
+/// The fade thread: `step` sets an alpha (false when refused), `wait` waits for the next frame.
+fn spawn_fader(motion: crate::hotkey_motion::Motion, start: std::time::Instant, step: impl Fn(u8) -> bool + Send + 'static, wait: impl Fn() + Send + 'static) -> Option<Fader> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let failed = std::sync::Arc::new(AtomicBool::new(false));
     let (s, f) = (stop.clone(), failed.clone());
+    let (tx, ended) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::Builder::new()
         .name("hotkey fade".into())
         .spawn(move || {
+            // Dropped as the thread ends, which is what the bounded wait in Drop hears.
+            let _ended = tx;
             let mut last = None;
             loop {
                 if s.load(Ordering::Relaxed) {
@@ -93,8 +125,7 @@ pub fn start_fader(hwnd: isize, motion: crate::hotkey_motion::Motion, start: std
                 let (_, alpha, done) = motion.at(start.elapsed());
                 let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
                 if last != Some(a) {
-                    // SAFETY: a plain call on a window handle; a destroyed window just refuses.
-                    if unsafe { SetLayeredWindowAttributes(hwnd as _, 0, a, LWA_ALPHA) } == 0 {
+                    if !step(a) {
                         f.store(true, Ordering::Relaxed);
                         return;
                     }
@@ -103,15 +134,11 @@ pub fn start_fader(hwnd: isize, motion: crate::hotkey_motion::Motion, start: std
                 if done {
                     return;
                 }
-                // One step per composed frame; a refused flush (composition off) falls back to a timer.
-                // SAFETY: no arguments.
-                if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } != 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                }
+                wait();
             }
         })
         .ok()?;
-    Some(Fader { stop, failed, thread: Some(thread) })
+    Some(Fader { stop, failed, ended, thread: Some(thread) })
 }
 
 pub fn foreground() -> isize {
@@ -196,5 +223,23 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         gone.finish();
+    }
+
+    /// R2-M1: a fader whose thread is stuck in its frame wait (DWM composing nothing) is let go
+    /// after `FADER_JOIN`, never held for the wait; a quick one is joined.
+    #[test]
+    fn a_dropped_fader_waits_for_its_thread_with_a_bound() {
+        use crate::hotkey_motion::Motion;
+        let motion = Motion { from: (0.0, 0.0), to: (0.0, 0.0), duration: std::time::Duration::from_secs(10), alpha: (0.0, 1.0), ease: false };
+        let stuck = spawn_fader(motion, std::time::Instant::now(), |_| true, || std::thread::sleep(std::time::Duration::from_secs(5))).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t = std::time::Instant::now();
+        drop(stuck);
+        let took = t.elapsed();
+        assert!(took >= FADER_JOIN - std::time::Duration::from_millis(50) && took < FADER_JOIN + std::time::Duration::from_millis(1500), "{took:?}");
+        let quick = spawn_fader(motion, std::time::Instant::now(), |_| true, || std::thread::sleep(std::time::Duration::from_millis(5))).unwrap();
+        let t = std::time::Instant::now();
+        drop(quick);
+        assert!(t.elapsed() < std::time::Duration::from_millis(400), "joined at its next step: {:?}", t.elapsed());
     }
 }
