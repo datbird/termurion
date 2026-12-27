@@ -355,6 +355,52 @@ fn create_instance_with(name: &str, first: bool, sddl: &str) -> Result<HANDLE, S
     }
 }
 
+/// An anonymous pipe that only this user can open, with the named pipes' DACL and label
+/// (`pipe_sddl`); neither end is inheritable. (read end, write end).
+pub fn owner_only_pipe() -> Result<(std::os::windows::io::OwnedHandle, std::os::windows::io::OwnedHandle), String> {
+    use std::os::windows::io::FromRawHandle;
+    unsafe {
+        let sddl = wide(&pipe_sddl(&user_sid()?, elevated()?));
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) == 0 {
+            return Err(last_error("ConvertStringSecurityDescriptorToSecurityDescriptorW"));
+        }
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+        let (mut r, mut w): (HANDLE, HANDLE) = (null_mut(), null_mut());
+        let ok = windows_sys::Win32::System::Pipes::CreatePipe(&mut r, &mut w, &sa, 0);
+        let err = std::io::Error::last_os_error();
+        LocalFree(sd as HLOCAL);
+        if ok == 0 {
+            return Err(format!("could not create a pipe: {err}"));
+        }
+        Ok((std::os::windows::io::OwnedHandle::from_raw_handle(r), std::os::windows::io::OwnedHandle::from_raw_handle(w)))
+    }
+}
+
+/// The DACL of an open kernel object as SDDL (`D:P(A;;GA;;;S-1-...)`).
+pub fn object_dacl_sddl(object: impl std::os::windows::io::AsHandle) -> Result<String, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    unsafe {
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let err = GetSecurityInfo(object.as_handle().as_raw_handle(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd);
+        if err != 0 {
+            return Err(format!("GetSecurityInfo failed: {}", std::io::Error::from_raw_os_error(err as i32)));
+        }
+        let mut text: *mut u16 = null_mut();
+        let mut len = 0u32;
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, &mut len);
+        LocalFree(sd as HLOCAL);
+        if ok == 0 {
+            return Err(last_error("ConvertSecurityDescriptorToStringSecurityDescriptorW"));
+        }
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(text, len.saturating_sub(1) as usize));
+        LocalFree(text as HLOCAL);
+        Ok(out)
+    }
+}
+
 /// One overlapped operation with its own event, waited for to the end.
 struct Op {
     ov: OVERLAPPED,

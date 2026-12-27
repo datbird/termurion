@@ -2708,6 +2708,9 @@ pub fn run() {
             }
         }
     }
+    // This start is Termurion's own (no hand-off, no print-and-exit): its crash helper starts, off
+    // this thread.
+    crate::crashdump::start_helper();
     // A panic on the main thread (it ends Termurion) takes the keyboard hook down first, so no remap
     // outlives it; a worker thread's panic leaves the hook alone.
     let previous_hook = std::panic::take_hook();

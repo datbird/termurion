@@ -17,6 +17,8 @@ fn main() {
         termurion::platform::util_console::write_to_caller(&termurion::launch::host_print_exit_text(p), false);
         return;
     }
+    // A real session host: its crash helper starts, off this thread.
+    termurion::crashdump::start_helper();
     #[cfg(windows)]
     std::process::exit(run());
     #[cfg(unix)]
