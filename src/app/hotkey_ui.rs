@@ -23,6 +23,8 @@ pub(super) struct HotkeyWin {
     pub previous: Option<isize>,
     /// The opacity the renderer draws the frame at on an alpha surface (1.0 outside a fade).
     pub fade: f32,
+    /// The thread stepping a layered fade's opacity, where the platform has one.
+    pub fader: Option<crate::platform::hotkey::Fader>,
 }
 
 pub(super) struct Roll {
@@ -41,8 +43,14 @@ impl HotkeyWin {
         self.roll.as_ref().is_some_and(|r| r.fade.is_some())
     }
 
+    /// A layered fade is running: the window shows the frame it already has, and no frame is
+    /// presented until the fade ends.
+    pub(super) fn layered_fading(&self) -> bool {
+        self.roll.as_ref().is_some_and(|r| r.fade == Some(FadePath::Layered))
+    }
+
     pub(super) fn new(guid: String) -> HotkeyWin {
-        HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0 }
+        HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0, fader: None }
     }
 }
 
@@ -422,9 +430,15 @@ impl App {
         // Where winit's own request is too early or too weak, the window manager is asked as a pager would.
         crate::platform::hotkey::take_focus(hwnd);
         let now = Instant::now();
+        // A layered fade's steps run on their own thread where the platform has one.
+        let fader = match (fade, motion) {
+            (Some(FadePath::Layered), Some(m)) => crate::platform::hotkey::start_fader(hwnd, m, now),
+            _ => None,
+        };
         if let Some(h) = self.hotkey.as_mut() {
             h.shown = true;
             h.roll = motion.map(|motion| Roll { motion, fade, start: now, hiding: false, by_key: true });
+            h.fader = fader;
         }
         if let Some(w) = self.current_window() {
             self.last_window = Some(w);
@@ -449,9 +463,22 @@ impl App {
             return self.finish_hide(by_key, None);
         }
         let motion = Motion { from: (shown.x, shown.y), to: slide.unwrap_or((shown.x, shown.y)), duration: self.hotkey_duration(), alpha: (1.0, if fade.is_some() { 0.0 } else { 1.0 }), ease: hotkey_motion::eases(self.win_style) };
+        let now = Instant::now();
+        let mut fader = None;
+        if fade == Some(FadePath::Layered)
+            && let Some(hwnd) = self.view()
+        {
+            // Layered at full opacity first (a step below 1 adds the style; 0.999 rounds to 255).
+            if crate::platform::hotkey::set_alpha(hwnd, 0.999) {
+                fader = crate::platform::hotkey::start_fader(hwnd, motion, now);
+            } else {
+                self.fade_failed = true;
+            }
+        }
         if let Some(h) = self.hotkey.as_mut() {
             h.fade = 1.0;
-            h.roll = Some(Roll { motion, fade, start: Instant::now(), hiding: true, by_key });
+            h.roll = Some(Roll { motion, fade, start: now, hiding: true, by_key });
+            h.fader = fader;
         }
     }
 
@@ -463,16 +490,21 @@ impl App {
             return None;
         }
         let alpha_surface = self.win_alpha_surface == crate::transparency::SurfaceKind::Alpha;
+        let path = hotkey_motion::fade_path(alpha_surface, hotkey_motion::FADE_LAYERED, hotkey_motion::FADE_COMPOSED, self.fade_failed);
         // An alpha-surface window that is not drawing see-through has an opaque alpha mode: scaling
-        // its target would darken it, not fade it.
-        if alpha_surface && !self.see_through_now() {
+        // its target would darken it, not fade it. The window's own opacity fades it either way.
+        if path == Some(FadePath::Composed) && !self.see_through_now() {
             return None;
         }
-        hotkey_motion::fade_path(alpha_surface, hotkey_motion::FADE_LAYERED, hotkey_motion::FADE_COMPOSED, self.fade_failed)
+        path
     }
 
     /// Puts the current window back to full opacity (the layered style off, the renderer's fade 1).
     fn end_fade(&mut self) {
+        // The fade thread is done (or stopped) before the style comes off.
+        if let Some(f) = self.hotkey.as_mut().and_then(|h| h.fader.take()) {
+            f.finish();
+        }
         if let Some(hwnd) = self.view() {
             crate::platform::hotkey::set_alpha(hwnd, 1.0);
         }
@@ -597,9 +629,15 @@ impl App {
                 (pos, done) = (motion.to, true);
                 self.end_fade();
             } else if fade == Some(FadePath::Layered) {
+                let threaded = self.hotkey.as_ref().and_then(|h| h.fader.as_ref()).map(|f| f.failed());
                 let hwnd = self.view();
-                // The last step of a show is full opacity (the style comes off); a hide ends at 0.
-                if hwnd.is_none_or(|h| !crate::platform::hotkey::set_alpha(h, alpha)) {
+                // The fade thread steps the opacity; without one this tick does. The last step of a
+                // show is full opacity (the style comes off); a hide ends at 0.
+                let refused = match threaded {
+                    Some(failed) => failed,
+                    None => hwnd.is_none_or(|h| !crate::platform::hotkey::set_alpha(h, alpha)),
+                };
+                if refused {
                     self.fade_failed = true;
                     (pos, done) = (motion.to, true);
                     self.end_fade();

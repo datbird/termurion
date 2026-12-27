@@ -117,6 +117,22 @@ pub fn cloak(h: isize, on: bool) {
     });
 }
 
+/// Fades step on the UI thread here (`start_fader` gives none).
+pub struct Fader;
+
+impl Fader {
+    pub fn failed(&self) -> bool {
+        false
+    }
+
+    pub fn finish(self) {}
+}
+
+/// No fade thread on this platform: the UI thread steps the opacity.
+pub fn start_fader(_window: isize, _motion: crate::hotkey_motion::Motion, _start: std::time::Instant) -> Option<Fader> {
+    None
+}
+
 /// Opacity for a compositing window manager; 1.0 removes the property. False when it was not set.
 pub fn set_alpha(h: isize, alpha: f32) -> bool {
     let Some(w) = win(h) else { return false };

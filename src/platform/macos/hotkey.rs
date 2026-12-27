@@ -89,6 +89,22 @@ pub fn cloak(view: isize, on: bool) {
     w.setIgnoresMouseEvents(on);
 }
 
+/// Fades step on the UI thread here (`start_fader` gives none).
+pub struct Fader;
+
+impl Fader {
+    pub fn failed(&self) -> bool {
+        false
+    }
+
+    pub fn finish(self) {}
+}
+
+/// No fade thread on this platform: the UI thread steps the opacity.
+pub fn start_fader(_window: isize, _motion: crate::hotkey_motion::Motion, _start: std::time::Instant) -> Option<Fader> {
+    None
+}
+
 /// A fade step: kept, and shown unless the window is cloaked. False when there is no window.
 pub fn set_alpha(view: isize, a: f32) -> bool {
     let Some(w) = window_of(view) else { return false };
