@@ -2321,9 +2321,7 @@ impl<T> Term<T> {
         // Termurion patch 36: a row written now is this screen's, whatever it held before.
         self.grid[line].alt = false;
         self.apply_bidi_write(line, c);
-        // Termurion patch: the alternate screen's rows belong to no block (a full-screen app
-        // gets no block bars).
-        if self.block != 0 && !self.mode.contains(TermMode::ALT_SCREEN) {
+        if self.block != 0 {
             self.grid[line].block = self.block;
         }
 
@@ -2726,7 +2724,7 @@ impl<T: EventListener> Handler for Term<T> {
                 row.rtl = false;
                 row.bidi_dir = 0;
             }
-            if self.block != 0 && !self.mode.contains(TermMode::ALT_SCREEN) {
+            if self.block != 0 {
                 row.block = self.block;
             }
 
@@ -3148,7 +3146,7 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Linefeed");
         self.grid.cursor.input_needs_wrap = false;
         // Termurion patch: a line feed inside a block keeps the row it leaves (blank lines too).
-        if self.block != 0 && !self.mode.contains(TermMode::ALT_SCREEN) {
+        if self.block != 0 {
             let line = self.grid.cursor.point.line;
             self.grid[line].block = self.block;
         }

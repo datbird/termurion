@@ -374,14 +374,22 @@ mod tests {
     }
 
     #[test]
-    fn block_hover_walks_rows_and_skips_the_alt_screen() {
+    fn block_hover_walks_rows_and_an_open_block_spans_the_alt_screen() {
         let mut s = Screen::new(20, 8);
         s.feed(b"\x1b]1337;Block=id=b;attr=start\x07a\r\nb\r\nc\x1b]1337;Block=id=b;attr=end\x07\r\nx");
         let n = s.blocks.by_id["b"];
         assert_eq!(s.block_at_line(1), Some((n, 0, 2)));
         s.feed(b"\x1b]1337;Block=id=v;attr=start\x07");
         s.feed(b"\x1b[?1049hvim\r\nrows");
-        assert_eq!(s.block_at_line(0), None, "no bars or pill over a full-screen app");
+        // As in iTerm2, an open block stays open across the switch, so the alternate screen's
+        // rows belong to it (`updateExternalAttributes`, `appendLineFeed`).
+        let v = s.blocks.by_id["v"];
+        assert_eq!(s.block_at_line(0), Some((v, 0, 1)), "the alternate screen's rows are the open block's");
+        // A new block neither starts nor ends on the alternate screen (`terminalBlock`).
+        s.feed(b"\x1b]1337;Block=id=w;attr=start\x07");
+        assert!(!s.blocks.by_id.contains_key("w"), "no block starts on the alternate screen");
+        s.feed(b"\x1b]1337;Block=id=v;attr=end\x07\r\nmore");
+        assert_eq!(s.block_at_line(2), Some((v, 0, 2)), "nor ends there");
     }
 
     #[test]
