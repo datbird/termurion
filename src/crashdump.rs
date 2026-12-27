@@ -64,7 +64,10 @@ mod win {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::windows::io::AsRawHandle;
-    use std::process::{Child, Command, Stdio};
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::OwnedHandle;
+    use std::process::Command;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HANDLE};
@@ -86,6 +89,8 @@ mod win {
     const ANSWER: &str = "crash-helper: ";
     /// How long a crash waits for its dump.
     const HELPER_WAIT_MS: u32 = 120_000;
+    /// How long a crash waits for its host.log line once the dump is done (or was not written).
+    const REPORT_WAIT_MS: u32 = 10_000;
     /// CREATE_NO_WINDOW: a console build's helper gets no console window.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -104,7 +109,8 @@ mod win {
     /// dump for good. From another process the dump needs none of the crashed process's locks,
     /// and the crash only writes a line to a pipe and waits. Both pipes let only this user in.
     pub(crate) struct Helper {
-        pub(crate) child: Child,
+        /// The helper's process.
+        pub(crate) process: OwnedHandle,
         pub(crate) stdin: File,
         stdout: std::sync::Mutex<File>,
     }
@@ -118,21 +124,100 @@ mod win {
         TimedOut,
     }
 
-    /// Starts `cmd` as the crash helper of this process, dumping as `exe` into `dir`.
-    pub(crate) fn start_helper(mut cmd: Command, dir: &Path, exe: &str) -> std::io::Result<Helper> {
-        use std::os::windows::process::CommandExt;
+    /// Starts `cmd` (its program, arguments and environment) as the crash helper of this
+    /// process, dumping as `exe` into `dir`. It inherits its two pipe ends and NUL, nothing
+    /// else: it lives as long as this process, so an inheritable handle another spawn holds
+    /// open for a moment (a pty's or git's pipe end) would be held for good.
+    pub(crate) fn start_helper(cmd: Command, dir: &Path, exe: &str) -> std::io::Result<Helper> {
         let pipe = |what| crate::platform::windows::ipc::owner_only_pipe().map_err(|e| std::io::Error::other(format!("{what}: {e}")));
         let (in_read, in_write) = pipe("stdin")?;
         let (out_read, out_write) = pipe("stdout")?;
-        let child = cmd
-            .env(HELPER_ENV, format!("{}\t{exe}", std::process::id()))
-            .env(HELPER_DIR_ENV, dir)
-            .stdin(Stdio::from(in_read))
-            .stdout(Stdio::from(out_write))
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        Ok(Helper { child, stdin: File::from(in_write), stdout: std::sync::Mutex::new(File::from(out_read)) })
+        let null = std::fs::OpenOptions::new().write(true).open("NUL")?;
+        let program = PathBuf::from(cmd.get_program());
+        let mut line = crate::git_run_win::quote_arg(&program.to_string_lossy());
+        for a in cmd.get_args() {
+            line.push(' ');
+            line.push_str(&crate::git_run_win::quote_arg(&a.to_string_lossy()));
+        }
+        // This process's environment, the command's own changes, then the helper's two.
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let mut set = |k: &OsStr, v: Option<&OsStr>| {
+            vars.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
+            if let Some(v) = v {
+                vars.push((k.to_owned(), v.to_owned()));
+            }
+        };
+        for (k, v) in cmd.get_envs() {
+            set(k, v);
+        }
+        set(OsStr::new(HELPER_ENV), Some(OsStr::new(&format!("{}\t{exe}", std::process::id()))));
+        set(OsStr::new(HELPER_DIR_ENV), Some(dir.as_os_str()));
+        vars.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
+        let mut env: Vec<u16> = Vec::new();
+        for (k, v) in vars {
+            env.extend(k.encode_wide());
+            env.push(u16::from(b'='));
+            env.extend(v.encode_wide());
+            env.push(0);
+        }
+        env.push(0);
+        let handles = [in_read.as_raw_handle() as HANDLE, out_write.as_raw_handle() as HANDLE, null.as_raw_handle() as HANDLE];
+        // SAFETY: the three handles are open for the whole call.
+        let process = unsafe { spawn_with(&program, &line, &env, handles) }.map_err(std::io::Error::other)?;
+        // The child has its own copies of its ends.
+        drop((in_read, out_write, null));
+        Ok(Helper { process, stdin: File::from(in_write), stdout: std::sync::Mutex::new(File::from(out_read)) })
+    }
+
+    /// CreateProcessW with a handle list: only `handles` (stdin, stdout, stderr) are inherited,
+    /// and they are inheritable only during the call.
+    unsafe fn spawn_with(app: &Path, line: &str, env: &[u16], handles: [HANDLE; 3]) -> Result<OwnedHandle, String> {
+        use std::os::windows::io::FromRawHandle;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        };
+        let os_err = |what: &str| format!("{what} failed: {}", std::io::Error::last_os_error());
+        let wide = |s: &OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        unsafe {
+            let mut size = 0usize;
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            let mut buf = vec![0u8; size];
+            let attrs = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+            if InitializeProcThreadAttributeList(attrs, 1, 0, &mut size) == 0 {
+                return Err(os_err("InitializeProcThreadAttributeList"));
+            }
+            if UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, handles.as_ptr().cast(), std::mem::size_of_val(&handles), null_mut(), null()) == 0 {
+                DeleteProcThreadAttributeList(attrs);
+                return Err(os_err("UpdateProcThreadAttribute"));
+            }
+            let mut si: STARTUPINFOEXW = std::mem::zeroed();
+            si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = handles[0];
+            si.StartupInfo.hStdOutput = handles[1];
+            si.StartupInfo.hStdError = handles[2];
+            si.lpAttributeList = attrs;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let app = wide(app.as_os_str());
+            let mut cmd = wide(OsStr::new(line));
+            for h in handles {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+            let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+            let ok = CreateProcessW(app.as_ptr(), cmd.as_mut_ptr(), null(), null(), 1, flags, env.as_ptr().cast(), null(), &si.StartupInfo, &mut pi);
+            for h in handles {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+            DeleteProcThreadAttributeList(attrs);
+            if ok == 0 {
+                return Err(os_err("CreateProcessW (crash helper)"));
+            }
+            CloseHandle(pi.hThread);
+            Ok(OwnedHandle::from_raw_handle(pi.hProcess as _))
+        }
     }
 
     impl Helper {
@@ -148,7 +233,7 @@ mod win {
                 return Err(NotHanded::NotRunning);
             }
             // SAFETY: the process handle lives as long as `self`.
-            if unsafe { WaitForSingleObject(self.child.as_raw_handle() as HANDLE, HELPER_WAIT_MS) } != 0 {
+            if unsafe { WaitForSingleObject(self.process.as_raw_handle() as HANDLE, HELPER_WAIT_MS) } != 0 {
                 return Err(NotHanded::TimedOut);
             }
             Ok(())
@@ -178,7 +263,7 @@ mod win {
             let out = String::from_utf8_lossy(&bytes).into_owned();
             let mut code = 0u32;
             // SAFETY: the process handle lives as long as `self`.
-            unsafe { GetExitCodeProcess(self.child.as_raw_handle() as HANDLE, &mut code) };
+            unsafe { GetExitCodeProcess(self.process.as_raw_handle() as HANDLE, &mut code) };
             parse_answer(&out, code)
         }
     }
@@ -302,17 +387,38 @@ mod win {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let (thread, ptrs) = (unsafe { GetCurrentThreadId() }, info as usize);
-        // The dump first, on this thread: a line to the helper and a wait, little stack, no heap.
+        // The hand-over to the helper needs no heap: a line to its pipe and a wait.
         let handed = HELPER.get().map(|h| h.hand_over(thread, ptrs));
-        // A fresh thread has stack to spare for the log line (and an in-process dump), which a
-        // stack overflow's own thread does not. The crashed thread waits, so the pointers stay valid.
-        match std::thread::Builder::new().spawn(move || report(thread, ptrs, handed)) {
-            Ok(h) => {
-                let _ = h.join();
-            }
-            Err(_) => report(thread, ptrs, handed),
-        }
+        // The log line (and an in-process dump) may use the heap, so it runs on its own thread,
+        // waited on for a bounded time. The crashed thread waits, so the pointers stay valid.
+        let wait = match handed {
+            Some(Ok(())) | Some(Err(NotHanded::TimedOut)) => REPORT_WAIT_MS,
+            _ => HELPER_WAIT_MS,
+        };
+        run_bounded(wait, move || report(thread, ptrs, handed));
         EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// Runs `work` on a fresh thread (it has stack to spare, which a stack overflow's own
+    /// thread does not) and waits at most `ms` for it; false when it did not end in time. A
+    /// thread that cannot start or finish (the crashed thread holds the loader lock, a heap
+    /// lock or the log's) must never hang the crash: Windows Error Reporting then ends the
+    /// process, the stuck thread with it. With no thread to be had, `work` runs here.
+    pub(crate) fn run_bounded(ms: u32, work: impl FnOnce() + Clone + Send + 'static) -> bool {
+        match std::thread::Builder::new().spawn(work.clone()) {
+            Ok(h) => {
+                // SAFETY: the thread's handle lives as long as `h`.
+                if unsafe { WaitForSingleObject(h.as_raw_handle() as HANDLE, ms) } != 0 {
+                    return false;
+                }
+                let _ = h.join();
+                true
+            }
+            Err(_) => {
+                work();
+                true
+            }
+        }
     }
 
     /// The dump path a crash took, for host.log.
@@ -520,14 +626,65 @@ mod tests {
             let d = temp("idle");
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "crashdump::tests::win::helper_child", "--ignored", "--test-threads=1", "--nocapture"]);
-            let super::super::win::Helper { mut child, stdin, .. } = super::super::win::start_helper(cmd, &d, "unit").expect("the helper starts");
+            let super::super::win::Helper { process, stdin, .. } = super::super::win::start_helper(cmd, &d, "unit").expect("the helper starts");
             drop(stdin);
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
-            while child.try_wait().unwrap().is_none() {
-                assert!(std::time::Instant::now() < end, "the helper never ended");
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the process handle is open until the end of the test.
+            let waited = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process.as_raw_handle() as _, 120_000) };
+            assert_eq!(waited, 0, "the helper never ended");
             assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "no dump");
+        }
+
+        /// The helper inherits only its own pipe ends: an inheritable handle of this process
+        /// (a pty's pipe end during its spawn) is not held open by it.
+        #[test]
+        fn the_helper_inherits_no_other_handle() {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+            use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+            let d = temp("inherit");
+            let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
+            let (mut r, mut w) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: plain out parameters.
+            assert_ne!(unsafe { CreatePipe(&mut r, &mut w, &sa, 0) }, 0);
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "crashdump::tests::win::helper_child", "--ignored", "--test-threads=1", "--nocapture"]);
+            let helper = super::super::win::start_helper(cmd, &d, "unit").expect("the helper starts");
+            // SAFETY: closed once; the read end is closed at the end.
+            unsafe { CloseHandle(w) };
+            // The helper waits on its stdin for the whole check. Another test's short-lived
+            // child may hold a copy for a moment, so the pipe has a while to break.
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let mut avail = 0u32;
+                // SAFETY: a peek of the byte count only.
+                let ok = unsafe { PeekNamedPipe(r, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) };
+                if ok == 0 {
+                    break;
+                }
+                assert!(std::time::Instant::now() < end, "the crash helper holds a handle it was not given");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // SAFETY: closed once.
+            unsafe { CloseHandle(r) };
+            drop(helper);
+        }
+
+        /// A report that never ends (its thread cannot start, or blocks on a lock the crashed
+        /// thread holds) does not hold the crash past the bound.
+        #[test]
+        fn a_stuck_report_never_holds_the_crash() {
+            use super::super::win::run_bounded;
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            let start = std::time::Instant::now();
+            let ended = run_bounded(300, move || {
+                let _ = rx.lock().unwrap().recv();
+            });
+            assert!(!ended, "the stuck report was waited for");
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", start.elapsed());
+            drop(tx);
+            assert!(run_bounded(10_000, || {}), "a report that ends is waited for");
         }
 
         /// The helper half of the tests above: runs as the crash helper does.

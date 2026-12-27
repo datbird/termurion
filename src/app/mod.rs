@@ -9122,7 +9122,7 @@ impl App {
             && shown.is_some()
         {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| crate::rlog!("{} {} not available on {} yet", why.feature, if why.plural { "are" } else { "is" }, crate::platform::OS_NAME));
+            ONCE.call_once(|| crate::rlog!("{} {} not available on {} yet", why.feature, why.verb(), crate::platform::OS_NAME));
         }
         let skip = Skip { same, fx_active: gpu.fx.as_ref().is_some_and(|f| f.active()), bar_busy: bar_changes, alpha_changed, fade: frame.fade };
         if skip_gpu(&skip) {

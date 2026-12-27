@@ -34,6 +34,8 @@ pub(super) struct AccessPane {
 /// The least time between two snapshot builds: one frame, as iTerm2 refreshes accessibility on its
 /// cadence timer and Windows Terminal raises UIA events once per painted frame.
 pub(super) const BUILD_GAP: Duration = Duration::from_millis(16);
+/// How long a window stays asked after a client's last request while nothing holds its providers.
+const CLIENT_QUIET: Duration = Duration::from_secs(30);
 
 /// None when a snapshot may be built now, else when the held-back build may run (every pty wake
 /// inside the gap folds into that one build).
@@ -238,6 +240,13 @@ impl App {
     /// `about_to_wait`: while a client listens, publishes what changed and says what to announce;
     /// otherwise it forgets everything and arms nothing.
     pub(super) fn access_tick(&mut self) {
+        // A window whose clients all let go (a screen reader quit) builds nothing until one asks
+        // again, though another UI Automation client keeps `listening` true.
+        for (key, asked) in &self.access_asked {
+            if asked.load(Ordering::SeqCst) && self.uia_hosts.get(key).is_some_and(|h| !h.has_clients(CLIENT_QUIET)) {
+                asked.store(false, Ordering::SeqCst);
+            }
+        }
         let asked_current = self.windows.current().is_some_and(|k| self.access_asked_window(k));
         if access_gate(Host::listening(), self.access_asked_any(), asked_current) == Gate::Idle {
             self.access_trackers.clear();

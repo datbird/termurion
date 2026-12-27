@@ -71,7 +71,7 @@ fn run_with(git: &Path, dir: &Path, args: &[String], timeout: Duration, cap: Opt
 }
 
 /// One argument as the C runtime (and git's) reads the command line back.
-fn quote_arg(a: &str) -> String {
+pub(crate) fn quote_arg(a: &str) -> String {
     if !a.is_empty() && !a.contains([' ', '\t', '\n', '\u{b}', '"']) {
         return a.to_string();
     }

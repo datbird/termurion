@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -326,6 +326,29 @@ struct Shared {
     closed: Arc<AtomicBool>,
     /// The subclass is already removed (by WM_NCDESTROY): `Host::drop` must not touch the handle.
     unhooked: AtomicBool,
+    /// When a client last asked for the root or called a provider, in ms since `epoch()`.
+    last_call: AtomicU64,
+}
+
+/// The clock `last_call` counts from.
+fn epoch() -> std::time::Instant {
+    static AT: OnceLock<std::time::Instant> = OnceLock::new();
+    *AT.get_or_init(std::time::Instant::now)
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64
+}
+
+/// The COM reference count of `p` (an AddRef and its Release).
+fn refs(p: &impl Interface) -> u32 {
+    // SAFETY: every COM vtable starts with IUnknown's; the AddRef is undone at once.
+    unsafe {
+        let raw = p.as_raw();
+        let vt = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*vt).AddRef)(raw);
+        ((*vt).Release)(raw)
+    }
 }
 
 /// The vtable of `RangeProvider`'s interface, recorded when the first range is made: a range a
@@ -335,6 +358,7 @@ static RANGE_VTBL: OnceLock<usize> = OnceLock::new();
 impl Shared {
     /// The snapshot while the window is open.
     fn snap(&self) -> Result<Arc<WindowSnapshot>> {
+        self.last_call.store(now_ms(), Ordering::Relaxed);
         if self.closed.load(Ordering::SeqCst) {
             return Err(unavailable());
         }
@@ -900,6 +924,7 @@ unsafe extern "system" fn proc(hwnd: windows_sys::Win32::Foundation::HWND, msg: 
             // SAFETY: data is the Arc<Shared> the Host keeps alive for as long as this subclass is installed.
             let shared = unsafe { &*(data as *const Shared) };
             let root = lock(&shared.root).clone()?;
+            shared.last_call.store(now_ms(), Ordering::Relaxed);
             shared.send(Request::Attach);
             // SAFETY: handing the root provider to UI Automation for this window.
             Some(unsafe { UiaReturnRawElementProvider(HWND(hwnd), WPARAM(wparam), LPARAM(lparam), &root) }.0)
@@ -929,7 +954,7 @@ impl Host {
     /// `send` is called on UI Automation's threads and must only post.
     #[allow(clippy::arc_with_non_send_sync)] // the Arc is shared with the window procedure on the owning thread (the refdata pointer), never sent across threads
     pub fn install(hwnd: isize, send: Box<dyn Fn(Request) + Send + Sync>) -> std::result::Result<Host, String> {
-        let shared = Arc::new(Shared { hwnd, snap: Mutex::new(Arc::default()), send, root: Mutex::new(None), panes: Mutex::new(HashMap::new()), closed: Arc::new(AtomicBool::new(false)), unhooked: AtomicBool::new(false) });
+        let shared = Arc::new(Shared { hwnd, snap: Mutex::new(Arc::default()), send, root: Mutex::new(None), panes: Mutex::new(HashMap::new()), closed: Arc::new(AtomicBool::new(false)), unhooked: AtomicBool::new(false), last_call: AtomicU64::new(now_ms()) });
         let root: IRawElementProviderSimple = RootProvider { shared: shared.clone() }.into();
         *lock(&shared.root) = Some(root);
         // SAFETY: hwnd is a live window of this thread; the refdata outlives the subclass (Drop removes it first).
@@ -1002,6 +1027,18 @@ impl Host {
             let _ = tx.try_send(RaiseJob::Focus { closed: self.shared.closed.clone(), provider: SendProvider(p) });
         }
         true
+    }
+
+    /// Whether a client may still read this window: one asked within `quiet`, or something
+    /// outside the host still holds the root or a pane provider (UI Automation keeps them while
+    /// a client is connected). False once a screen reader has quit and let go of them all.
+    pub fn has_clients(&self, quiet: std::time::Duration) -> bool {
+        if now_ms().saturating_sub(self.shared.last_call.load(Ordering::Relaxed)) < quiet.as_millis() as u64 {
+            return true;
+        }
+        // The host's own references: one for the root, one per cached pane. One lock at a time.
+        let root = lock(&self.shared.root).as_ref().is_some_and(|r| refs(r) > 1);
+        root || lock(&self.shared.panes).values().any(|p| refs(p) > 1)
     }
 
     /// Whether the window's destruction closed this host and removed its subclass (the tests read it).
@@ -1213,6 +1250,24 @@ mod tests {
             let enc = doc.GetEnclosingElement().unwrap();
             assert_eq!(variant_str(&enc.GetPropertyValue(UIA_NamePropertyId).unwrap()), "shell");
         }
+    }
+
+    /// A window counts as read while a client holds its root or a pane, or asked lately; once
+    /// every reference is let go and it is quiet, it has no client.
+    #[test]
+    fn a_client_counts_while_it_holds_a_provider() {
+        let w = Win::new();
+        let (h, _s) = host(&w, win_snap(vec![pane(7, &["ab"])]));
+        let quiet = std::time::Duration::ZERO;
+        assert!(h.has_clients(std::time::Duration::from_secs(3600)), "asked lately");
+        assert!(!h.has_clients(quiet), "nothing holds a provider");
+        let root = h.root_provider();
+        assert!(h.has_clients(quiet), "a client holds the root");
+        let tp = text_provider(&root);
+        drop(root);
+        assert!(h.has_clients(quiet), "a client holds a pane");
+        drop(tp);
+        assert!(!h.has_clients(quiet), "every provider was let go");
     }
 
     #[test]

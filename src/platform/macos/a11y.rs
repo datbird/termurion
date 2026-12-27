@@ -326,6 +326,12 @@ impl Host {
     }
 
     /// VoiceOver (or another assistive app) has asked a window for its elements.
+    /// Whether a client may still read this window. AccessKit's adapters build only on request,
+    /// so a window here is never dropped from the asked set.
+    pub fn has_clients(&self, _quiet: std::time::Duration) -> bool {
+        true
+    }
+
     pub fn listening() -> bool {
         readers() > 0
     }

@@ -155,8 +155,7 @@ impl App {
         static TOLD: std::sync::Once = std::sync::Once::new();
         let Some(why) = why else { return };
         TOLD.call_once(|| {
-            let verb = if why.plural { "are" } else { "is" };
-            crate::rlog!("{} {} not available on {} yet", why.feature, verb, crate::platform::OS_NAME);
+            crate::rlog!("{} {} not available on {} yet", why.feature, why.verb(), crate::platform::OS_NAME);
             self.banners.set("blur", why.to_string());
         });
     }
@@ -170,7 +169,7 @@ impl App {
         let text = crate::platform::display::transparency_unavailable_text();
         match crate::platform::display::transparency_unsupported() {
             None => crate::rlog!("transparency needs Direct3D 12"),
-            Some(why) => crate::rlog!("{} is not available on {} yet", why.feature, crate::platform::OS_NAME),
+            Some(why) => crate::rlog!("{} {} not available on {} yet", why.feature, why.verb(), crate::platform::OS_NAME),
         }
         self.banners.set_standing("transparency", text, "this system has no such effect");
     }

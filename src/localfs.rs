@@ -880,6 +880,7 @@ pub(crate) mod tests {
         ("host.rs", "reopen_app", 1, "the person's own profile folder as the working folder of the Termurion the host restarts"),
         ("bin/termurion-host.rs", "run", 2, "Termurion's own exe beside the host's own exe"),
         ("crashdump.rs", "install", 1, "Termurion's own crashes folder under %LOCALAPPDATA%"),
+        ("crashdump.rs", "start_helper", 1, "the NUL device, not a path"),
         ("crashdump.rs", "prune", 3, "Termurion's own crashes folder under %LOCALAPPDATA% (only .dmp files)"),
         ("crashdump.rs", "write_dump", 3, "Termurion's own crashes folder under %LOCALAPPDATA%"),
         ("profile.rs", "default_font", 1, "the system's own Monaco font file at its fixed path; nothing is read from it"),
