@@ -17,6 +17,12 @@ pub const CTRL: u8 = 2;
 pub const ALT: u8 = 4;
 pub const WIN: u8 = 8;
 
+/// The mask of held modifiers (Shift, Ctrl, Alt, and the Win or Cmd key).
+pub fn of_mods(m: crate::mouse::Mods) -> u8 {
+    let bit = |on: bool, b: u8| if on { b } else { 0 };
+    bit(m.shift, SHIFT) | bit(m.ctrl, CTRL) | bit(m.alt, ALT) | bit(m.cmd, WIN)
+}
+
 /// iTerm2's `ScrollMovement` (`BAP:8-15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scroll {

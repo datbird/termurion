@@ -54,6 +54,10 @@ fn helper_bin_path() -> Option<PathBuf> {
     Some(dir.join("termurion-web-gtk"))
 }
 
+/// The helper sends no focus event. A page that was just shown drops a key sent before it has
+/// drawn, so the signal is its first frame after the show (`frames_drawn`).
+pub const REPORTS_PAGE_FOCUS: bool = false;
+
 pub fn page_key_dispatch() -> Result<(), Unsupported> {
     // A passed-on key goes the way a typed one does (`dispatch_key`).
     Ok(())
@@ -158,6 +162,11 @@ pub fn web_tick() {
 
 pub fn take_frame_dirty(view: u64) -> bool {
     helper::take_any_frame_dirty(view)
+}
+
+/// How many frames view `view` has drawn so far.
+pub fn frames_drawn(view: u64) -> u64 {
+    helper::any_frames_drawn(view)
 }
 
 pub fn frame_quad(view: u64, rect: Rect) -> Option<ImageQuad> {

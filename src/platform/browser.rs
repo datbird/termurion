@@ -181,6 +181,16 @@ pub fn available() -> Result<(), Unsupported> {
 }
 
 /// Whether a key can be handed to a page as if typed there (the tab switcher passes keys on).
+/// Whether a page tells Termurion when it takes keyboard focus (`Event::Focus(view, true)`).
+/// WebView2 and WKWebView do; the WebKitGTK helper does not, so on Linux the page's first frame
+/// after it was shown is the signal (`frames_drawn`).
+pub const REPORTS_PAGE_FOCUS: bool = imp::REPORTS_PAGE_FOCUS;
+
+/// How many frames a view has drawn (Linux; 0 where the focus report is the signal).
+pub fn frames_drawn(view: crate::webhost::ViewId) -> u64 {
+    imp::frames_drawn(view)
+}
+
 pub fn page_key_dispatch() -> Result<(), Unsupported> {
     imp::page_key_dispatch()
 }

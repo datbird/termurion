@@ -15,20 +15,7 @@ use crate::webhost::{Event, KeyEvent, KeyKind, MouseButton as WebMouseButton, Mo
 /// `browser_keys` modifier bitmask expected by `KeyGate::takes` and `Event::Key`:
 /// Shift 1, Ctrl 2, Alt 4, Win 8.
 pub(crate) fn gate_mods(m: Mods) -> u8 {
-    let mut bits = 0u8;
-    if m.shift {
-        bits |= crate::browser_keys::SHIFT;
-    }
-    if m.ctrl {
-        bits |= crate::browser_keys::CTRL;
-    }
-    if m.alt {
-        bits |= crate::browser_keys::ALT;
-    }
-    if m.cmd {
-        bits |= crate::browser_keys::WIN;
-    }
-    bits
+    crate::browser_keys::of_mods(m)
 }
 
 /// Wire / `webhost::KeyEvent` modifier bitmask expected by `crates/web-gtk/src/input.rs`:

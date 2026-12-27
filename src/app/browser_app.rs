@@ -338,6 +338,13 @@ impl App {
             let rect = shown.iter().find(|(p, _)| *p == pane).map(|(_, r)| *r);
             match rect {
                 Some(rect) => {
+                    // A key the switcher passed on to this page waits for the page to be shown:
+                    // the frames it has drawn before this show are counted, so only a later
+                    // one says it is up (`held_page_key_tick`).
+                    let drawn = self.browser_views.get(&pane).map(|b| crate::platform::browser::frames_drawn(b.id)).unwrap_or(0);
+                    if let Some(h) = self.held_page_key.as_mut().filter(|h| h.pane == pane && h.shown.is_none()) {
+                        h.shown = Some(drawn);
+                    }
                     self.show_browser_view(pane, rect, hwnd, focused == Some(pane) && in_front && self.browser_page_may_focus(pane), bar_menu_open);
                     self.basic_auth_visible(pane, true);
                 }
@@ -376,6 +383,7 @@ impl App {
                 crate::platform::browser::focus_window(hwnd);
             }
         }
+        self.held_page_key_tick();
     }
 
     /// Makes (when the environment is ready), places and shows pane `pane`'s view.

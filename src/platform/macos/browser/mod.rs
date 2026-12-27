@@ -55,6 +55,14 @@ thread_local! {
     static LIVE: RefCell<Vec<Weak<RefCell<Inner>>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Becoming first responder is posted as `Event::Focus(view, true)` (`input::handle_focus_change`).
+pub const REPORTS_PAGE_FOCUS: bool = true;
+
+/// Not counted: the focus report is the signal here.
+pub fn frames_drawn(_view: u64) -> u64 {
+    0
+}
+
 pub fn page_key_dispatch() -> Result<(), Unsupported> {
     Ok(())
 }

@@ -214,6 +214,32 @@ pub fn pass_on(routed: bool, browser: bool) -> PassOn {
     }
 }
 
+/// What to do with a key the switcher passed on to a page, held until that page has keyboard
+/// focus: the tab switched to is shown and focused on the next placement pass, after the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldKeyStep {
+    /// The page has focus: the key goes now.
+    Send,
+    /// Not yet: keep it.
+    Wait,
+    /// The bound passed first: the key is dropped (logged once), never sent late.
+    Drop,
+}
+
+/// `reports_focus`: the engine tells Termurion when a page takes focus (WebView2, WKWebView);
+/// `focus_reported`: it did, for this page; `shown`: the page was shown and has drawn a frame
+/// since (the signal where the engine reports nothing, as the WebKitGTK helper: a key sent to a
+/// page that has not drawn since its show is dropped); `timed_out`: the bound passed. The bound wins, so a key never
+/// arrives long after it was typed.
+pub fn held_key_step(reports_focus: bool, focus_reported: bool, shown: bool, timed_out: bool) -> HeldKeyStep {
+    let ready = if reports_focus { focus_reported } else { shown };
+    match (timed_out, ready) {
+        (true, _) => HeldKeyStep::Drop,
+        (false, true) => HeldKeyStep::Send,
+        (false, false) => HeldKeyStep::Wait,
+    }
+}
+
 /// Whether any modifier from `cycle` is still held in `current`
 /// (`(modifierFlags & _cycleModifierFlags) != 0` in `PTYTabView.m`).
 pub fn modifiers_still_held(cycle: Mods, current: Mods) -> bool {
@@ -548,6 +574,23 @@ pub fn group_origin(size: (f32, f32), anchor: Rect, avoiding: Rect, work: Rect) 
 mod tests {
     use super::*;
     use crate::mru::Mru;
+
+    /// A passed-on key waits for the page switched to to have focus, and never goes late.
+    #[test]
+    fn a_held_key_goes_only_once_the_page_has_focus() {
+        use HeldKeyStep::*;
+        // The engine reports focus (WebView2, WKWebView): only the report sends it.
+        assert_eq!(held_key_step(true, false, false, false), Wait);
+        assert_eq!(held_key_step(true, false, true, false), Wait, "asked is not taken");
+        assert_eq!(held_key_step(true, true, true, false), Send);
+        // No report (the WebKitGTK helper): a frame drawn after the show sends it.
+        assert_eq!(held_key_step(false, false, false, false), Wait, "not shown and focused yet");
+        assert_eq!(held_key_step(false, false, true, false), Send);
+        // The bound wins over a late focus.
+        assert_eq!(held_key_step(true, true, true, true), Drop);
+        assert_eq!(held_key_step(false, false, true, true), Drop);
+        assert_eq!(held_key_step(false, false, false, true), Drop);
+    }
 
     fn item(id: u64, title: &str, last_seen: Option<Instant>) -> SwitcherItem {
         SwitcherItem {

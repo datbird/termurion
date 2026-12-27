@@ -292,6 +292,8 @@ impl App {
             self.banners.set("webview2", format!("The WebView2 Runtime folder in Advanced > Web Browser was not used: {why}"));
         }
         self.web_focus_recheck();
+        // A held passed-on key whose page never took focus is dropped at its bound.
+        self.held_page_key_tick();
         self.web_popover_tick();
         browser_host::web_tick();
         self.browser_tip_tick(event_loop);
@@ -442,6 +444,10 @@ impl App {
             Event::Focus(v, true) => self.web_focus_view = Some(*v),
             Event::Focus(v, false) if self.web_focus_view == Some(*v) => self.web_focus_view = None,
             _ => {}
+        }
+        // A page that took focus may have a key the switcher passed on waiting for it.
+        if matches!(event, Event::Focus(_, true)) {
+            self.held_page_key_tick();
         }
         let lifecycle = matches!(event, Event::Created(_) | Event::Failed(..) | Event::ProcessFailed { .. } | Event::Focus(..));
         if self.tool_view_event(event) && !lifecycle {

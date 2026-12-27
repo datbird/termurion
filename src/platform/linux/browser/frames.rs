@@ -150,6 +150,11 @@ impl ViewFrames {
         self.latest.as_ref()
     }
 
+    /// How many frames were applied: a count that moves only when the view drew.
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
     pub(crate) fn take_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.dirty, false)
     }

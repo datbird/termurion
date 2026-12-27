@@ -6,6 +6,14 @@ pub use super::web_popover::{WebPopover, default_browser_name};
 pub use crate::svg_raster_win::Rasterizer;
 pub use crate::webhost_win::{Env, WebView, cleanup_files, close_all, fixed_runtime_check, focus_window, foreground_root, local_appdata, prepare_folder, runtime_version};
 
+/// The controller's GotFocus is posted as `Event::Focus(view, true)`.
+pub const REPORTS_PAGE_FOCUS: bool = true;
+
+/// Not counted: the focus report is the signal here.
+pub fn frames_drawn(_view: u64) -> u64 {
+    0
+}
+
 pub fn page_key_dispatch() -> Result<(), Unsupported> {
     Ok(())
 }

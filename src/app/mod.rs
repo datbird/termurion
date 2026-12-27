@@ -2524,6 +2524,8 @@ pub struct App {
     /// The last web view that reported gaining the keyboard (any kind), until it reports losing it.
     /// App-wide, never per window.
     web_focus_view: Option<crate::webhost::ViewId>,
+    /// A key the tab switcher passed on to a page, held until that page has focus (or a bound).
+    held_page_key: Option<tab_switcher_ui::HeldPageKey>,
     /// The tool views of every window, by view id, with whether the view failed (13x Task 2).
     /// App-wide: an event names a view, not a window.
     tool_view_ids: HashMap<crate::webhost::ViewId, bool>,
@@ -3800,6 +3802,7 @@ pub fn run() {
         file_pool: None,
         web_focus_held: None,
         web_focus_view: None,
+        held_page_key: None,
         tool_view_ids: HashMap::new(),
         tool_restarts: HashMap::new(),
         browser_views: HashMap::new(),

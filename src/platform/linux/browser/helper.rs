@@ -1099,6 +1099,11 @@ impl Helper {
             .is_some_and(|v| v.frames.take_dirty())
     }
 
+    pub(crate) fn frames_drawn(&self, view: u64) -> Option<u64> {
+        let st = self.state.lock().ok()?;
+        Some(st.views.get(&view)?.frames.seq())
+    }
+
     pub(crate) fn latest_rgba(&self, view: u64) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         let st = self.state.lock().ok()?;
         let cur = st.views.get(&view)?.frames.current()?;
@@ -1506,6 +1511,11 @@ pub(crate) fn take_any_frame_dirty(view: u64) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn any_frames_drawn(view: u64) -> u64 {
+    let Ok(reg) = helpers_reg().lock() else { return 0 };
+    reg.iter().find_map(|h| h.frames_drawn(view)).unwrap_or(0)
 }
 
 pub(crate) fn any_frame_quad(view: u64, rect: Rect) -> Option<ImageQuad> {
