@@ -433,12 +433,23 @@ mod tests {
         assert_eq!((s.default.clone(), s.tab.as_str()), (Some(toml::Value::Integer(100_000)), "Advanced"));
     }
 
+    /// The rows of the macOS input features work on macOS, and are greyed out only elsewhere.
+    #[test]
+    fn mac_input_rows_are_enabled_on_macos() {
+        let profile_fn = crate::schema::find("Function Key").expect("Function Key");
+        let rows = ["FunctionKey", "ThreeFingerEmulates", "HapticFeedbackForEsc", "SoundForEsc", "VisualIndicatorForEsc", "MaximumBytesToProvideToServices", "PerformDictionaryLookupOnQuickLook"].map(setting);
+        for s in rows.iter().copied().chain([profile_fn]) {
+            assert_eq!((!s.macos_only, s.only_on.as_deref()), (true, Some("macos")), "{}", s.key);
+            assert_eq!(s.unavailable_here(), !cfg!(target_os = "macos"), "{}", s.key);
+        }
+    }
+
     /// PTYSession.m mitigateTouchBarStupidityForEvent: and its three settings.
     #[test]
     fn esc_feedback_follows_the_three_settings() {
         for (key, label) in [("HapticFeedbackForEsc", "Haptic feedback when pressing esc"), ("SoundForEsc", "Key click for esc key"), ("VisualIndicatorForEsc", "Visual esc key indicator")] {
             let s = setting(key);
-            assert_eq!((s.label.as_str(), s.default.clone(), s.macos_only), (label, Some(toml::Value::Boolean(false)), true), "{key}");
+            assert_eq!((s.label.as_str(), s.default.clone()), (label, Some(toml::Value::Boolean(false))), "{key}");
         }
         let on = EscSettings { haptic: true, sound: true, visual: true };
         let bar = TOUCH_BAR_KEYBOARD;

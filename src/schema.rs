@@ -80,8 +80,8 @@ fn number(v: &toml::Value) -> Option<f64> {
 }
 
 impl Setting {
-    /// The row cannot be changed on this OS: it has no Windows counterpart (`macos_only`), or it
-    /// belongs to another OS (`only_on`).
+    /// The row cannot be changed on this OS: Termurion has the iTerm2 setting on no OS
+    /// (`macos_only`, greyed everywhere), or it belongs to another OS (`only_on`).
     pub fn unavailable_here(&self) -> bool {
         self.macos_only || self.only_on.as_deref().is_some_and(|os| os != std::env::consts::OS)
     }
@@ -203,6 +203,39 @@ pub fn default_fits(s: &Setting) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every `.rs` file under `dir`, with its path.
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                rust_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+
+    /// `macos_only` greys a row on every OS, macOS too: it is for an iTerm2 setting Termurion
+    /// has nowhere. A row some code reads has a feature, so it is `only_on = "macos"` instead.
+    /// Only the files that list rows by key (labels, search, the settings pages) may name it.
+    #[test]
+    fn no_macos_only_row_is_read_by_any_code() {
+        const LISTS: &[&str] = &["ui_labels.rs", "settings_search.rs", "settings_ui.rs", "schema.rs"];
+        let mut files = Vec::new();
+        rust_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let mut wrong = Vec::new();
+        for s in profile().iter().chain(global()).filter(|s| s.macos_only) {
+            assert!(s.only_on.is_none(), "{}: macos_only and only_on together", s.key);
+            let quoted = format!("\"{}\"", s.key);
+            for (path, text) in &files {
+                if !LISTS.iter().any(|l| path.ends_with(l)) && text.contains(&quoted) {
+                    wrong.push(format!("{} (read in {})", s.key, path.display()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "macos_only rows that code reads: {wrong:?}");
+    }
 
     #[test]
     fn hdr_help_has_no_static_sdr_note() {

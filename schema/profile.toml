@@ -3106,7 +3106,7 @@ default = 0
 choices = [ { value = 0, label = "Normal" }, { value = 1, label = "Hyper" }, { value = 2, label = "Meta" }, { value = 3, label = "Super" } ]
 help = "Remaps the hardware Fn key to a bucky bit."
 light_dark = false
-macos_only = true
+only_on = "macos"
 
 [[setting]]
 key = "Keyboard Map"

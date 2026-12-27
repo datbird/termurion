@@ -120,6 +120,7 @@ const RELEASE_NOT_APPLICABLE: (&str, &str) = ("captureNextMetalFrame:", "Termuri
 /// Commands that work with a known difference for now.
 const PARTIAL: &[(&str, &str)] = &[
     ("toggleSelectionRespectsSoftBoundaries:", "Double-click and Smart Selection stop at pane dividers; a drag still crosses them."),
+    ("cascadeWindows:", "Windows stack in window-number order, not the real front-to-back order, and panes and the toolbelt set no minimum size."),
 ];
 
 /// A "selector" or "selector|Label" entry names this item.
@@ -383,6 +384,12 @@ mod tests {
                 assert!(matches!(status(find(sel, label)), Status::NotApplicable(w) if w == why), "{sel}");
             }
         }
+    }
+
+    /// A command with a known gap shows its note: Cascade Windows is partial in the parity table too.
+    #[test]
+    fn cascade_windows_is_partial() {
+        assert!(matches!(status(find("cascadeWindows:", "Cascade Windows")), Status::Partial(n) if n.contains("window-number order")));
     }
 
     #[test]
