@@ -727,10 +727,10 @@ fn decode_saved_store(v: &Value) -> Option<crate::kitty::SavedStore> {
             let (pixels_zlib, indexed) = if let Some(s) = entry.get("Indexed").and_then(Value::as_str) {
                 let z = b64(s)?;
                 let has_alpha = entry.get("Has Alpha").and_then(Value::as_bool).unwrap_or(false);
-                (Vec::new(), Some((z, has_alpha)))
+                (crate::kitty::Zlib::from(Vec::new()), Some((z.into(), has_alpha)))
             } else if let Some(s) = entry.get("Pixels").and_then(Value::as_str) {
                 let z = b64(s)?;
-                (z, None)
+                (z.into(), None)
             } else {
                 return None;
             };
@@ -1319,7 +1319,7 @@ mod tests {
             idless: false,
             width: 10,
             height: 20,
-            pixels_zlib: pz.clone(),
+            pixels_zlib: crate::kitty::Zlib::from(&pz[..]),
             indexed: None,
         };
         let mk_pl = |ref_id, image_id, src: (u32, u32, u32, u32), vis: Option<std::ops::Range<usize>>| crate::kitty::DirectPlacement {

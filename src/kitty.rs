@@ -297,6 +297,13 @@ pub struct SavedStore {
     pub next_seq: u64,
 }
 
+/// Compressed pixels, shared between the save cache and a save, so a save copies none.
+pub type Zlib = std::sync::Arc<[u8]>;
+
+/// How many compressed bytes one store keeps cached between saves. An image past it is still
+/// saved, only compressed again the next time.
+pub const SAVE_CACHE_BYTES: usize = 64 << 20;
+
 /// Serializable snapshot of one stored kitty image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedImage {
@@ -306,8 +313,8 @@ pub struct SavedImage {
     pub idless: bool,
     pub width: u32,
     pub height: u32,
-    pub pixels_zlib: Vec<u8>,
-    pub indexed: Option<(Vec<u8>, bool)>,
+    pub pixels_zlib: Zlib,
+    pub indexed: Option<(Zlib, bool)>,
 }
 
 /// Deserialized kitty graphics state awaiting restoration onto a `Screen`.
@@ -366,11 +373,13 @@ pub struct Kitty {
     /// Compressed pixels from the last session save, by image uid, so a save does not compress
     /// an unchanged image again.
     saved_zlib: SavedZlib,
+    /// The most compressed bytes `saved_zlib` keeps (`SAVE_CACHE_BYTES`).
+    save_cache_cap: usize,
 }
 
 /// Each image's compressed save bytes by its uid (a recolor or new data gets a new uid).
 #[derive(Debug, Default)]
-struct SavedZlib(std::sync::Mutex<HashMap<u64, Vec<u8>>>);
+struct SavedZlib(std::sync::Mutex<HashMap<u64, Zlib>>);
 
 impl Clone for SavedZlib {
     fn clone(&self) -> Self {
@@ -414,6 +423,7 @@ impl Default for Kitty {
             next_held_id: 0,
             budget: BUDGET,
             saved_zlib: SavedZlib::default(),
+            save_cache_cap: SAVE_CACHE_BYTES,
         }
     }
 }
@@ -1380,7 +1390,8 @@ impl Kitty {
 
         let mut images = Vec::new();
         let mut cache = self.saved_zlib.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut fresh: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut fresh: HashMap<u64, Zlib> = HashMap::new();
+        let mut fresh_bytes = 0usize;
         for (&id, &(width, height, ref rgba, _)) in &self.images {
             let Some(meta) = self.meta.get(&id) else { continue };
             let keep = used_images.contains(&id) || (keeps_unplaced_with_ids && !meta.idless);
@@ -1396,12 +1407,17 @@ impl Kitty {
                         continue;
                     }
                     let Ok(z) = enc.finish() else { continue };
-                    z
+                    Zlib::from(z)
                 }
             };
-            fresh.insert(meta.uid, z.clone());
+            // Cached only within the cap, so a store of large photos does not keep a second
+            // copy of them all between saves.
+            if fresh_bytes + z.len() <= self.save_cache_cap {
+                fresh_bytes += z.len();
+                fresh.insert(meta.uid, z.clone());
+            }
             let (pixels_zlib, indexed) = match idx {
-                Some(i) => (Vec::new(), Some((z, i.has_alpha))),
+                Some(i) => (Zlib::from(Vec::new()), Some((z, i.has_alpha))),
                 None => (z, None),
             };
             images.push(SavedImage {
@@ -1462,14 +1478,14 @@ impl Kitty {
             let (rgba, indexed) = if let Some((z, has_alpha)) = simg.indexed {
                 let mut raw = Vec::new();
                 let need = pixels * if has_alpha { 2 } else { 1 };
-                if flate2::read::ZlibDecoder::new(z.as_slice()).take(need as u64 + 1).read_to_end(&mut raw).is_err() || raw.len() != need {
+                if flate2::read::ZlibDecoder::new(&z[..]).take(need as u64 + 1).read_to_end(&mut raw).is_err() || raw.len() != need {
                     continue;
                 }
                 let rgba = indexed_to_rgba(&raw, pixels, has_alpha, palette);
                 (rgba, Some(IndexedPixels { indices: raw, width: simg.width, height: simg.height, has_alpha, palette: *palette }))
             } else {
                 let mut rgba = Vec::new();
-                if flate2::read::ZlibDecoder::new(simg.pixels_zlib.as_slice()).take(rgba_bytes as u64 + 1).read_to_end(&mut rgba).is_err() || rgba.len() != rgba_bytes {
+                if flate2::read::ZlibDecoder::new(&simg.pixels_zlib[..]).take(rgba_bytes as u64 + 1).read_to_end(&mut rgba).is_err() || rgba.len() != rgba_bytes {
                     continue;
                 }
                 (rgba, None)
@@ -6615,13 +6631,39 @@ mod tests {
         let uid = s.kitty.image_entry(1).unwrap().3;
         assert_eq!(s.kitty.saved_zlib.0.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![uid]);
         // A cached entry is what the next save writes, so a planted one shows it was not compressed again.
-        s.kitty.saved_zlib.0.lock().unwrap().insert(uid, b"cached".to_vec());
-        assert_eq!(s.kitty.encode_store(0, true).unwrap().images[0].pixels_zlib, b"cached");
+        s.kitty.saved_zlib.0.lock().unwrap().insert(uid, Zlib::from(&b"cached"[..]));
+        assert_eq!(s.kitty.encode_store(0, true).unwrap().images[0].pixels_zlib[..], b"cached"[..]);
         // New data under the id: a new uid, compressed afresh, and the old entry is gone.
         assert_eq!(send(&mut s, "a=T,i=1,f=32,s=2,v=1", &[1, 2, 3, 255, 4, 5, 6, 255]), "\x1b_Gi=1;OK\x1b\\");
         let again = s.kitty.encode_store(0, true).unwrap();
         assert_eq!(again.images[0].pixels_zlib, first.images[0].pixels_zlib);
         assert!(!s.kitty.saved_zlib.0.lock().unwrap().contains_key(&uid));
+    }
+
+    /// The save cache shares its bytes with the save (no copy of each image per save) and keeps
+    /// no more than its cap between saves; an image past the cap is still saved.
+    #[test]
+    fn the_save_cache_is_shared_and_capped() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        for i in 1..=3u32 {
+            let px: Vec<u8> = (0..64u32).flat_map(|n| [(n * 7 + i) as u8, (n * 13) as u8, (n * 31 + i) as u8, 255]).collect();
+            assert_eq!(send(&mut s, &format!("a=T,i={i},f=32,s=8,v=8"), &px), format!("\x1b_Gi={i};OK\x1b\\"));
+        }
+        let saved = s.kitty.encode_store(0, true).expect("saved");
+        let cache = s.kitty.saved_zlib.0.lock().unwrap().clone();
+        assert_eq!(cache.len(), 3);
+        for img in &saved.images {
+            let uid = s.kitty.meta[&img.id].uid;
+            assert!(std::sync::Arc::ptr_eq(&cache[&uid], &img.pixels_zlib), "image {}: the save holds the cached bytes, not a copy", img.id);
+        }
+        let one = saved.images[0].pixels_zlib.len();
+        s.kitty.save_cache_cap = one;
+        s.kitty.saved_zlib.0.lock().unwrap().clear();
+        let capped = s.kitty.encode_store(0, true).expect("saved");
+        assert_eq!(capped.images.len(), 3, "every image is saved");
+        let kept: usize = s.kitty.saved_zlib.0.lock().unwrap().values().map(|z| z.len()).sum();
+        assert!(kept <= one, "cached {kept} bytes past the cap {one}");
     }
 
     /// A program can put one tiny image again and again without moving the cursor. The store
