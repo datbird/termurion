@@ -351,10 +351,15 @@ mod tests {
     }
 
     /// Kills what a failed test left in a process group: the children outlive every wait here.
+    /// Only while the test is failing and the group is still there: after a pass the group is
+    /// gone, and its number may by then name another test's (N3).
     struct GroupGuard(u32);
 
     impl Drop for GroupGuard {
         fn drop(&mut self) {
+            if !std::thread::panicking() || !pg_alive(self.0) {
+                return;
+            }
             if let Ok(p) = libc::pid_t::try_from(self.0)
                 && p > 0
             {
@@ -381,6 +386,22 @@ mod tests {
         assert!(pg_alive(pg), "the grandchild should be running in group {pg}");
         co.stop();
         assert!(pg_gone(pg), "grandchild in process group {pg} still alive");
+    }
+
+    /// N3: a guard dropped by a test that passed kills nothing, so a group number reused by then
+    /// (another test's coprocess) is left alone.
+    #[test]
+    fn a_guard_kills_nothing_after_a_pass() {
+        use std::os::unix::process::CommandExt;
+        let mut other = std::process::Command::new("sleep").arg("300").process_group(0).spawn().unwrap();
+        let pg = other.id();
+        drop(GroupGuard(pg));
+        // A killed group shows within moments; this is long enough to see the kill.
+        std::thread::sleep(Duration::from_millis(200));
+        let alive = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(alive, "the guard killed group {pg} after a passing test");
     }
 
     #[test]
