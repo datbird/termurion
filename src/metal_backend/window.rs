@@ -65,6 +65,8 @@ pub struct MetalWindow {
     /// A test window draws into a texture of its own in place of a drawable.
     #[cfg(test)]
     offscreen: Option<Texture>,
+    /// Every configure of the layer (`configure_as`), for a hotkey fade.
+    marks: crate::gpu_window::SurfaceMarks,
 }
 
 /// A `w` by `h` render target in `format`; `views` lets it be viewed as non-sRGB too.
@@ -145,6 +147,7 @@ impl MetalWindow {
             caps_override: None,
             #[cfg(test)]
             offscreen: None,
+            marks: crate::gpu_window::SurfaceMarks::default(),
         })
     }
 
@@ -233,9 +236,21 @@ impl MetalWindow {
     }
 
     fn configure(&self) {
+        self.configure_as(false);
+    }
+
+    /// The one place this window's layer is configured: the marks follow every configure (`made`:
+    /// set up again after a loss or on a new device).
+    fn configure_as(&self, made: bool) {
         if let Some(s) = &self.surface {
             s.configure_as(&self.shared.device, self.size, self.scale, self.format, false);
         }
+        self.marks.note(self.size, made);
+    }
+
+    /// Where the layer stands (`gpu_window::SurfaceGen`).
+    pub fn marks(&self) -> crate::gpu_window::SurfaceGen {
+        self.marks.now()
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -570,7 +585,7 @@ impl MetalWindow {
         self.chain = None;
         self.effect = None;
         self.capture_chain = None;
-        self.configure();
+        self.configure_as(true);
         self.stale = Some("a new Metal device".to_string());
         self.in_step()
     }
@@ -578,7 +593,7 @@ impl MetalWindow {
     /// The layer outlives a lost drawable: it is only set up again, and text a Metal failure left
     /// apart starts over.
     pub fn remake_surface(&mut self) -> Result<(), String> {
-        self.configure();
+        self.configure_as(true);
         self.in_step()
     }
 

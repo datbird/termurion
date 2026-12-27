@@ -119,6 +119,27 @@ pub fn needs_frame(drawn: Option<(u32, u32)>, surface: (u32, u32), window: (u32,
     surface != window || drawn != Some(window)
 }
 
+/// Whether a layered fade still holds presents: only where fades skip them (`skips`, Windows), and
+/// only while the surface has not been configured since the hold began (`held`, the surface's
+/// configure mark then). Any configure (a resize, a scale change's resize, Outdated, Lost, a GPU
+/// rebuild) ends the hold: the window then presents live for the rest of the fade.
+pub fn holds(skips: bool, layered: bool, held: Option<u64>, configured: u64) -> bool {
+    skips && layered && held == Some(configured)
+}
+
+/// The size of the frame a window last presented, if its surface still has it: a surface
+/// configured at a new size or made again since (`content` moved on) has presented nothing.
+pub fn drawn_on(drawn: Option<((u32, u32), u64)>, content: u64) -> Option<(u32, u32)> {
+    drawn.filter(|(_, c)| *c == content).map(|(size, _)| size)
+}
+
+/// Whether a Resized configures the surface. Where fades skip presents (Windows) a surface already
+/// at that size is left alone (a show resized it first, and a configure would end its hold); the
+/// other platforms configure on every Resized (the Metal configure also takes the scale).
+pub fn resize_configures(skips: bool, surface: (u32, u32), size: (u32, u32)) -> bool {
+    !skips || surface != size
+}
+
 /// How a window fades, or None to show and hide it at once. The layered path fades the whole
 /// window on either surface (the desktop check found it clean on the see-through window too, where
 /// the composed path left the title bar and menu row unfaded); the composed path is the fallback
@@ -233,6 +254,22 @@ mod tests {
     #[test]
     fn the_present_gate_is_windows_only() {
         assert_eq!(crate::platform::hotkey::FADE_SKIPS_PRESENTS, crate::platform::IS_WINDOWS);
+    }
+
+    /// Fix round 4: any configure during a held fade ends the hold.
+    #[test]
+    fn a_configure_ends_the_hold() {
+        assert!(holds(true, true, Some(7), 7));
+        assert!(!holds(true, true, Some(7), 8), "configured since");
+        assert!(!holds(false, true, Some(7), 7), "X11 and macOS present as they fade");
+        assert!(!holds(true, false, Some(7), 7), "a slide or a composed fade");
+        assert!(!holds(true, true, None, 7));
+        assert_eq!(drawn_on(Some(((800, 600), 3)), 3), Some((800, 600)));
+        assert_eq!(drawn_on(Some(((800, 600), 3)), 4), None, "made again or resized since");
+        // R3-M1: the same-size skip is Windows only.
+        assert!(!resize_configures(true, (800, 600), (800, 600)));
+        assert!(resize_configures(true, (800, 600), (900, 600)));
+        assert!(resize_configures(false, (800, 600), (800, 600)), "macOS and X11 configure on every Resized");
     }
 
     #[test]

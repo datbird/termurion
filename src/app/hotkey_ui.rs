@@ -25,8 +25,9 @@ pub(super) struct HotkeyWin {
     pub fade: f32,
     /// The thread stepping a layered fade's opacity, where the platform has one.
     pub fader: Option<crate::platform::hotkey::Fader>,
-    /// The surface size of the last frame it presented (None before the first).
-    pub drawn: Option<(u32, u32)>,
+    /// The surface size of the last frame it presented and the surface's content mark then
+    /// (`gpu_window::SurfaceGen`); read through `drawn_on`.
+    pub drawn: Option<((u32, u32), u64)>,
 }
 
 pub(super) struct Roll {
@@ -37,6 +38,8 @@ pub(super) struct Roll {
     hiding: bool,
     /// A hide by the hotkey returns focus to the previous window; an auto-hide does not.
     by_key: bool,
+    /// The surface's configure mark when a layered fade began holding presents.
+    held: Option<u64>,
 }
 
 impl HotkeyWin {
@@ -46,14 +49,31 @@ impl HotkeyWin {
     }
 
     /// A layered fade is running where such a fade presents nothing (Windows): the window shows
-    /// the frame it already has, and no frame is presented until the fade ends.
-    pub(super) fn holds_presents(&self) -> bool {
-        crate::platform::hotkey::FADE_SKIPS_PRESENTS && self.roll.as_ref().is_some_and(|r| r.fade == Some(FadePath::Layered))
+    /// the frame it already has, and no frame is presented until the fade ends. A configure of the
+    /// surface since the fade began ends the hold (`hotkey_motion::holds`).
+    pub(super) fn holds_presents(&self, surface: crate::gpu_window::SurfaceGen) -> bool {
+        self.holds(crate::platform::hotkey::FADE_SKIPS_PRESENTS, surface)
+    }
+
+    fn holds(&self, skips: bool, surface: crate::gpu_window::SurfaceGen) -> bool {
+        self.roll.as_ref().is_some_and(|r| hotkey_motion::holds(skips, r.fade == Some(FadePath::Layered), r.held, surface.configured))
+    }
+
+    /// The size of the frame the window shows, if its surface has not been made again or
+    /// configured at a new size since it presented it.
+    pub(super) fn drawn_on(&self, surface: crate::gpu_window::SurfaceGen) -> Option<(u32, u32)> {
+        hotkey_motion::drawn_on(self.drawn, surface.content)
     }
 
     pub(super) fn new(guid: String) -> HotkeyWin {
         HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0, fader: None, drawn: None }
     }
+}
+
+/// Whether a Resized configures the surface: Windows leaves one already at that size alone (a
+/// hotkey show sized it first); macOS and X11 configure on every Resized.
+pub(super) fn resize_configures(surface: (u32, u32), size: (u32, u32)) -> bool {
+    hotkey_motion::resize_configures(crate::platform::hotkey::FADE_SKIPS_PRESENTS, surface, size)
 }
 
 /// The id of the app hotkey (Show/hide all windows); profile hotkeys count from 1.
@@ -422,7 +442,7 @@ impl App {
             // Drawn at opacity 0 before the window shows, so the last frame it hid with does not flash.
             if let Some(h) = self.hotkey.as_mut() {
                 h.shown = true;
-                h.roll = motion.map(|motion| Roll { motion, fade, start: Instant::now(), hiding: false, by_key: true });
+                h.roll = motion.map(|motion| Roll { motion, fade, start: Instant::now(), hiding: false, by_key: true, held: None });
             }
             self.render();
         } else if fade == Some(FadePath::Layered) && crate::platform::hotkey::FADE_SKIPS_PRESENTS {
@@ -439,8 +459,9 @@ impl App {
             // A window with no frame at that size (a new one, resized while hidden, moved to
             // another monitor) draws one now, while cloaked: the fade presents nothing, and would
             // show an empty or stretched surface.
+            let marks = self.gpu.as_ref().map(|g| g.win.marks()).unwrap_or_default();
             let surface = self.gpu.as_ref().map(|g| g.win.size());
-            let drawn = self.hotkey.as_ref().and_then(|h| h.drawn);
+            let drawn = self.hotkey.as_ref().and_then(|h| h.drawn_on(marks));
             if let (Some(window), Some(surface)) = (window, surface)
                 && hotkey_motion::needs_frame(drawn, surface, window)
             {
@@ -458,9 +479,10 @@ impl App {
             (Some(FadePath::Layered), Some(m)) => crate::platform::hotkey::start_fader(hwnd, m, now),
             _ => None,
         };
+        let held = self.gpu.as_ref().map(|g| g.win.marks().configured);
         if let Some(h) = self.hotkey.as_mut() {
             h.shown = true;
-            h.roll = motion.map(|motion| Roll { motion, fade, start: now, hiding: false, by_key: true });
+            h.roll = motion.map(|motion| Roll { motion, fade, start: now, hiding: false, by_key: true, held });
             h.fader = fader;
         }
         if let Some(w) = self.current_window() {
@@ -498,9 +520,10 @@ impl App {
                 self.fade_failed = true;
             }
         }
+        let held = self.gpu.as_ref().map(|g| g.win.marks().configured);
         if let Some(h) = self.hotkey.as_mut() {
             h.fade = 1.0;
-            h.roll = Some(Roll { motion, fade, start: now, hiding: true, by_key });
+            h.roll = Some(Roll { motion, fade, start: now, hiding: true, by_key, held });
             h.fader = fader;
         }
     }
@@ -927,6 +950,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use super::*;
+
     #[test]
     fn roll_in_all_spaces_sets_fullscreen_auxiliary_without_move_to_active_space() {
         let src = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
@@ -934,5 +960,97 @@ mod tests {
         let body = &body[..body.find("\n    }\n").unwrap()];
         assert!(body.contains("allow_fullscreen_auxiliary(hwnd)"));
         assert!(body.contains("if follows_space") && body.contains("join_active_space(hwnd)"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn offscreen(size: (u32, u32)) -> crate::gpu_window::WindowGpu {
+        let on = crate::gpu_window::tests::handles();
+        let r = crate::render::Renderer::new(&on.device, &on.queue, wgpu::TextureFormat::Bgra8UnormSrgb, "monospace", 16.0);
+        crate::gpu_window::WindowGpu::Wgpu(crate::gpu_window::WgpuWindow::offscreen(&on, r, wgpu::TextureFormat::Bgra8UnormSrgb, size))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn held_show() -> HotkeyWin {
+        let mut h = HotkeyWin::new("g".into());
+        h.shown = true;
+        let motion = Motion { from: (0.0, 0.0), to: (0.0, 0.0), duration: Duration::from_millis(250), alpha: (0.0, 1.0), ease: false };
+        h.roll = Some(Roll { motion, fade: Some(FadePath::Layered), start: Instant::now(), hiding: false, by_key: true, held: None });
+        h
+    }
+
+    /// Fix round 4, NI1: a move to a monitor at another scale leaves two buffered Resized events
+    /// (winit's DPI size, then the style's) after the frame drawn before the show. The late one
+    /// configures the surface: the hold ends and the window presents live for the rest of the fade.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn two_late_resizes_end_the_hold_and_present_live() {
+        let (b1, b2) = ((900, 700), (1200, 900));
+        let mut win = offscreen(b2);
+        let mut h = held_show();
+        // The frame drawn before the show, at the style's size, then the hold begins.
+        win.render(&crate::scene::Frame::default(), None, None).expect("the frame before the show");
+        h.drawn = Some((b2, win.marks().content));
+        h.roll.as_mut().unwrap().held = Some(win.marks().configured);
+        assert!(h.holds(true, win.marks()), "the show holds presents");
+        // The Resized arm's surface work for each buffered event.
+        for (w, ht) in [b1, b2] {
+            if hotkey_motion::resize_configures(true, win.size(), (w, ht)) {
+                win.resize(w, ht, 1.0);
+            }
+        }
+        assert!(!h.holds(true, win.marks()), "a configure during the hold ends it");
+        assert_eq!(h.drawn_on(win.marks()), None, "the frame before the show is gone");
+        assert!(h.fading(), "the opacity steps keep going");
+        win.render(&crate::scene::Frame::default(), None, None).expect("a live present");
+        assert_eq!(win.size(), b2, "at the style's size");
+        // One buffered Resized at the size the show already took leaves the hold alone.
+        let mut h = held_show();
+        h.roll.as_mut().unwrap().held = Some(win.marks().configured);
+        if hotkey_motion::resize_configures(true, win.size(), b2) {
+            win.resize(b2.0, b2.1, 1.0);
+        }
+        assert!(h.holds(true, win.marks()), "no configure, the hold stays");
+    }
+
+    /// Fix round 4, R3-M2: a remade surface, a rebuilt one and one configured at a new size have
+    /// presented nothing, so the next show draws first; a configure at the same size keeps the frame.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_remade_rebuilt_or_resized_surface_has_no_frame() {
+        let size = (640, 400);
+        let mut win = offscreen(size);
+        let mut h = HotkeyWin::new("g".into());
+        let present = |win: &mut crate::gpu_window::WindowGpu, h: &mut HotkeyWin| {
+            win.render(&crate::scene::Frame::default(), None, None).unwrap();
+            h.drawn = Some((win.size(), win.marks().content));
+            assert!(!hotkey_motion::needs_frame(h.drawn_on(win.marks()), win.size(), win.size()), "the frame is current");
+        };
+        present(&mut win, &mut h);
+        win.resize(size.0, size.1, 1.0);
+        assert_eq!(h.drawn_on(win.marks()), Some(size), "the same size keeps it");
+        let _ = win.remake_surface();
+        assert!(hotkey_motion::needs_frame(h.drawn_on(win.marks()), win.size(), size), "remade");
+        present(&mut win, &mut h);
+        let on = crate::gpu_window::tests::handles();
+        win.rebuild(&on.shared(), None).expect("a test rebuild");
+        assert!(hotkey_motion::needs_frame(h.drawn_on(win.marks()), win.size(), size), "rebuilt");
+        present(&mut win, &mut h);
+        win.resize(800, 500, 1.0);
+        win.resize(size.0, size.1, 1.0);
+        assert!(hotkey_motion::needs_frame(h.drawn_on(win.marks()), win.size(), size), "configured at a new size, even back again");
+    }
+
+    /// Fix round 4: every configure of a wgpu or Metal surface goes through the one function that
+    /// keeps the marks, so a new caller cannot configure without ending a hold.
+    #[test]
+    fn every_surface_configure_keeps_the_marks() {
+        let wgpu_src = include_str!("../gpu_window.rs").split("pub(crate) mod tests").next().unwrap();
+        assert_eq!(wgpu_src.matches(".configure(").count() - wgpu_src.matches(".configure()").count(), 1, "one raw configure");
+        let one = wgpu_src.split("fn configure_surface(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(one.contains("s.configure(device, config);") && one.contains("marks.note("), "{one}");
+        let metal = include_str!("../metal_backend/window.rs");
+        assert_eq!(metal.matches("s.configure_as(").count(), 1, "one Metal configure");
+        let one = metal.split("fn configure_as(&self, made: bool)").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(one.contains("self.marks.note(self.size, made);"), "{one}");
     }
 }

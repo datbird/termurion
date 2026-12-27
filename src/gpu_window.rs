@@ -47,6 +47,43 @@ impl GpuHandles {
     }
 }
 
+/// Where a window's surface stands: `configured` changes on every configure, `content` when the
+/// surface is configured at a new size or made again (it has presented nothing since). A hotkey
+/// fade that holds presents reads both (`HotkeyWin::holds_presents`, `HotkeyWin::drawn_on`).
+/// Marks are unique in the process, so a new window never repeats an old one's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceGen {
+    pub configured: u64,
+    pub content: u64,
+}
+
+/// Every configure of a terminal window's surface notes itself here (`note`), in the backend's one
+/// configure path, so no caller can configure without the hotkey fade knowing.
+#[derive(Debug, Default)]
+pub struct SurfaceMarks {
+    now: std::cell::Cell<SurfaceGen>,
+    size: std::cell::Cell<(u32, u32)>,
+}
+
+impl SurfaceMarks {
+    /// A configure at `size`; `made`: the surface was made again (remade, rebuilt, opened).
+    pub fn note(&self, size: (u32, u32), made: bool) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut g = self.now.get();
+        g.configured = n;
+        if made || self.size.get() != size {
+            g.content = n;
+        }
+        self.now.set(g);
+        self.size.set(size);
+    }
+
+    pub fn now(&self) -> SurfaceGen {
+        self.now.get()
+    }
+}
+
 /// What a frame's effects need: the packed uniforms and where they may draw.
 pub struct FxFrame<'a> {
     pub uniforms: &'a Uniforms,
@@ -236,6 +273,7 @@ pub struct WgpuWindow {
     /// What a test says the display can do.
     #[cfg(test)]
     caps_override: Option<DisplayCaps>,
+    marks: SurfaceMarks,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -284,11 +322,11 @@ impl WgpuWindow {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
-        surface.configure(&on.device, &config);
         let mut renderer = Renderer::new(&on.device, &on.queue, format, font, px);
         renderer.set_view_formats(render_fx_gpu::view_formats_supported(&on.adapter));
-        Ok(WindowGpu::Wgpu(WgpuWindow::new(Some(surface), config, primary.clone(), alpha.then(|| on.clone()), renderer, Some(window))))
+        let w = WgpuWindow::new(Some(surface), config, primary.clone(), alpha.then(|| on.clone()), renderer, Some(window));
+        w.configure_as(true);
+        Ok(WindowGpu::Wgpu(w))
     }
 
     fn new(surface: Option<wgpu::Surface<'static>>, config: wgpu::SurfaceConfiguration, primary: GpuHandles, alpha: Option<GpuHandles>, renderer: Renderer, window: Option<Arc<Window>>) -> WgpuWindow {
@@ -311,6 +349,7 @@ impl WgpuWindow {
             offscreen: None,
             #[cfg(test)]
             caps_override: None,
+            marks: SurfaceMarks::default(),
         }
     }
 
@@ -337,6 +376,7 @@ impl WgpuWindow {
         };
         let mut w = WgpuWindow::new(None, config, on.clone(), None, renderer, None);
         w.offscreen = Some(w.offscreen_target());
+        w.configure_as(true);
         w
     }
 
@@ -372,10 +412,12 @@ impl WgpuWindow {
     }
 
     fn configure(&self) {
-        if let Some(s) = &self.surface {
-            let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
-            s.configure(&self.on().device, &self.config);
-        }
+        self.configure_as(false);
+    }
+
+    /// `configure` for a surface that was just made: it has presented nothing.
+    fn configure_as(&self, made: bool) {
+        configure_surface(&self.marks, self.surface.as_ref(), &self.on().device, &self.config, made);
     }
 
     fn wants_raw_out(&self) -> bool {
@@ -682,10 +724,7 @@ impl WgpuWindow {
                 wide_config.alpha_mode = crate::transparency::pick_alpha_mode(&caps.alpha_modes, false);
             }
             let scope = on.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            {
-                let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
-                surface.configure(&on.device, &wide_config);
-            }
+            configure_surface(&self.marks, Some(surface), &on.device, &wide_config, false);
             if let Some(e) = render_fx_gpu::ready(&on.device, scope.pop()) {
                 self.configure();
                 return Err(format!("the surface refused scRGB: {e}"));
@@ -854,6 +893,15 @@ impl WgpuWindow {
         // A Linux window that loses its see-through handles draws opaque from now on.
         let goes_opaque = self.alpha.is_some() && target.is_none();
         let on = target.as_ref().unwrap_or(&primary);
+        // A test window has no surface to make: its renderer moves and it counts as made again.
+        #[cfg(test)]
+        if self.offscreen.is_some() {
+            self.renderer.rebuild_gpu(&on.device, &on.queue, self.config.format);
+            self.primary = primary.clone();
+            self.configure_as(true);
+            self.offscreen = Some(self.offscreen_target());
+            return Ok(());
+        }
         let window = self.window.clone().ok_or("no window")?;
         // Made before the old surface goes: a failure leaves the window as it was.
         let surface = on.instance.create_surface(window).map_err(|e| format!("no surface: {e}"))?;
@@ -869,9 +917,7 @@ impl WgpuWindow {
         self.wide = None;
         self.wide_refused = None;
         self.config = wgpu::SurfaceConfiguration { usage, format, alpha_mode, view_formats, color_space: wgpu::SurfaceColorSpace::Auto, ..self.config.clone() };
-        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
-        surface.configure(&on.device, &self.config);
-        drop(_wd);
+        configure_surface(&self.marks, Some(&surface), &on.device, &self.config, true);
         // The atlas, rows and spare lists start over with the backend (`Renderer::rebuild_gpu`).
         self.renderer.rebuild_gpu(&on.device, &on.queue, format);
         self.renderer.set_view_formats(render_fx_gpu::view_formats_supported(&on.adapter));
@@ -883,6 +929,17 @@ impl WgpuWindow {
         self.primary = primary;
         Ok(())
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+/// The one place a terminal window's wgpu surface is configured: the marks follow every configure.
+/// A test window with no surface still counts its configures.
+fn configure_surface(marks: &SurfaceMarks, surface: Option<&wgpu::Surface<'static>>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, made: bool) {
+    if let Some(s) = surface {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
+        s.configure(device, config);
+    }
+    marks.note((config.width, config.height), made);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -944,6 +1001,16 @@ pub fn build_effects(win: &mut WindowGpu, plugins: &[crate::render_fx::Plugin], 
 }
 
 impl WindowGpu {
+    /// Where the surface stands: what a hotkey fade's hold and its last frame are checked against.
+    pub fn marks(&self) -> SurfaceGen {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            WindowGpu::Wgpu(w) => w.marks.now(),
+            #[cfg(target_os = "macos")]
+            WindowGpu::Metal(w) => w.marks(),
+        }
+    }
+
     /// The surface's size in pixels.
     pub fn size(&self) -> (u32, u32) {
         match self {
@@ -1038,7 +1105,8 @@ impl WindowGpu {
                     None => Err("no window".to_string()),
                 };
                 let made = made.map(|s| w.surface = Some(s));
-                w.configure();
+                // Lost or made again, it shows nothing it presented before.
+                w.configure_as(true);
                 made
             }
             #[cfg(target_os = "macos")]

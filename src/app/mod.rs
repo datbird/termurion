@@ -8939,8 +8939,9 @@ impl App {
     fn render(&mut self) {
         // A layered fade on Windows shows the frame the window already has: nothing is presented
         // until it ends (a present while the window fades waited up to 440 ms for its drawable on
-        // Intel). X11 and macOS draw as they fade.
-        if self.hotkey.as_ref().is_some_and(|h| h.holds_presents()) {
+        // Intel). X11 and macOS draw as they fade. A configure during the fade ends the hold.
+        let marks = self.gpu.as_ref().map(|g| g.win.marks()).unwrap_or_default();
+        if self.hotkey.as_ref().is_some_and(|h| h.holds_presents(marks)) {
             return;
         }
         // Before the timed phases (13w S12): each browser view is placed for this frame, so the
@@ -9212,7 +9213,7 @@ impl App {
             // The size of the frame a hotkey window now shows: only a frame that was presented, at
             // its surface's size, so a show knows whether it must draw first.
             if let Some(hk) = self.hotkey.as_mut() {
-                hk.drawn = Some((w, h));
+                hk.drawn = Some(((w, h), gpu.win.marks().content));
             }
             // Animated effects keep the window drawing while they run, at the pace "Effects
             // animation" allows; a frame not due yet waits in the idle loop (`fx_frame_tick`).
@@ -10415,10 +10416,10 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         g.layout = None;
                     }
-                // A surface already at this size (a hotkey show resized it first) is not configured
-                // again: that would drop the frame the show just presented.
+                // On Windows a surface already at this size (a hotkey show resized it first) is not
+                // configured again: that would end the show's hold on presents.
                 if let Some(g) = self.gpu.as_mut()
-                    && g.win.size() != (w, h)
+                    && hotkey_ui::resize_configures(g.win.size(), (w, h))
                 {
                     g.resize(w, h);
                 }
@@ -12021,6 +12022,19 @@ mod tests {
         assert!(after_choice.trim_start().split("self.place_browser_views();").next().unwrap().lines().all(|l| l.trim().starts_with("//") || l.trim().is_empty()));
     }
 
+    /// Fix round 4, R3-M1: the Resized arm leaves a surface already at the size alone only where a
+    /// fade holds presents (Windows). macOS (its Metal configure also takes the scale) and X11
+    /// configure on every Resized, as before.
+    #[test]
+    fn the_resized_skip_is_windows_only() {
+        let src = include_str!("mod.rs");
+        let arm = fn_body(src, "WindowEvent::Resized(size) => {", "            ");
+        assert!(arm.contains("hotkey_ui::resize_configures(g.win.size(), (w, h))"), "{arm}");
+        let hk = include_str!("hotkey_ui.rs");
+        let gate = fn_body(hk, "pub(super) fn resize_configures(", "");
+        assert!(gate.contains("hotkey_motion::resize_configures(crate::platform::hotkey::FADE_SKIPS_PRESENTS, surface, size)"), "{gate}");
+    }
+
     /// HC-F1: a layered hotkey fade presents nothing until it ends. On Intel a present while the
     /// window faded waited up to 440 ms for its drawable on every other show, holding back the
     /// fade's steps; the window shows the frame it already has meanwhile. The steps themselves run
@@ -12029,7 +12043,7 @@ mod tests {
     fn a_layered_fade_presents_nothing_and_steps_off_thread() {
         let src = include_str!("mod.rs");
         let render = fn_body(src, "fn render(&mut self)", "    ");
-        let skip = render.find("holds_presents()").expect("render checks for a layered fade");
+        let skip = render.find("holds_presents(marks)").expect("render checks for a layered fade");
         assert!(skip < render.find("self.render_frame(timing);").unwrap(), "before any frame is drawn");
         assert!(render[skip..].trim_start_matches(|c| c != '{').starts_with("{\n            return;"), "and returns");
         let hk = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
@@ -12041,7 +12055,7 @@ mod tests {
         // The surface takes the window's real size (a move to another monitor) before that frame.
         assert!(roll_in.find("g.resize(w, h);").unwrap() < first, "the surface is resized first");
         // Only a presented frame counts, at its surface's size.
-        assert!(src.contains("let drawn = match rendered {") && src.split("let drawn = match rendered {").nth(1).unwrap().split("// Animated effects keep the window drawing").next().unwrap().contains("hk.drawn = Some((w, h));"), "drawn is set after a present, from the surface size");
+        assert!(src.contains("let drawn = match rendered {") && src.split("let drawn = match rendered {").nth(1).unwrap().split("// Animated effects keep the window drawing").next().unwrap().contains("hk.drawn = Some(((w, h), gpu.win.marks().content));"), "drawn is set after a present, from the surface size");
         // R2-M2: the end of a show makes the window key only when the front window is Termurion's.
         let tick = fn_body(hk, "fn tick_hotkeys(&mut self)", "    ");
         let ask = tick.find("hotkey::retakes_focus_after_show(ours(fg), fg == hwnd)").expect("the show's end asks");
