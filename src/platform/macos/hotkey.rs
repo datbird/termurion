@@ -89,6 +89,9 @@ pub fn cloak(view: isize, on: bool) {
     w.setIgnoresMouseEvents(on);
 }
 
+/// A fade presents frames as usual here: the window draws live content while its alphaValue fades, as iTerm2.
+pub const FADE_SKIPS_PRESENTS: bool = false;
+
 /// Fades step on the UI thread here (`start_fader` gives none).
 pub struct Fader;
 

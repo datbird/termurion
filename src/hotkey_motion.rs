@@ -102,12 +102,20 @@ pub enum FadePath {
     Composed,
 }
 
-/// The layered path is on: the desktop-session check on the Windows test machine
-/// (`handcheck-fade-report.md`, Intel UHD 770 and NVIDIA RTX 4080 SUPER) recorded a clean,
-/// linear 250 ms fade of the whole window, title bar included, with no blank, black or
-/// flashing frame, as iTerm2's fade.
+/// The layered path is on: the desktop-session check on the Windows test machine (Intel UHD 770
+/// and NVIDIA RTX 4080 SUPER) recorded a clean, linear 250 ms fade of the whole window, title bar
+/// included, with no blank, black or flashing frame, as iTerm2's fade. The ruling is in
+/// docs/superpowers/rulings/m13u-rulings.txt (FADE_LAYERED).
 pub const FADE_LAYERED: bool = true;
 pub const FADE_COMPOSED: bool = true;
+
+/// Whether a window must draw and present a frame before its fade starts: it has none at its
+/// current size (a new window, or one resized while hidden). Where a fade presents nothing
+/// (`platform::hotkey::FADE_SKIPS_PRESENTS`), it would otherwise fade in an empty or stretched
+/// surface.
+pub fn needs_frame(drawn: Option<(u32, u32)>, size: (u32, u32)) -> bool {
+    drawn != Some(size)
+}
 
 /// How a window fades, or None to show and hide it at once. The layered path fades the whole
 /// window on either surface (the desktop check found it clean on the see-through window too, where
@@ -203,8 +211,22 @@ mod tests {
     #[test]
     #[allow(clippy::assertions_on_constants)] // the test pins a constant's value on purpose
     fn opaque_fade_ships_on() {
-        // The desktop-session check passed on Intel and NVIDIA (handcheck-fade-report.md).
+        // The desktop-session check passed on Intel and NVIDIA (docs/superpowers/rulings/m13u-rulings.txt).
         assert!(FADE_LAYERED);
+    }
+
+    /// NI1: a window with no frame at its size draws one before the fade.
+    #[test]
+    fn a_window_with_no_frame_at_its_size_draws_first() {
+        assert!(needs_frame(None, (800, 600)), "a new window");
+        assert!(needs_frame(Some((800, 600)), (1024, 600)), "resized while hidden");
+        assert!(!needs_frame(Some((800, 600)), (800, 600)), "its frame is current");
+    }
+
+    /// NI2: only Windows holds presents back during a fade; X11 and macOS draw as they fade.
+    #[test]
+    fn the_present_gate_is_windows_only() {
+        assert_eq!(crate::platform::hotkey::FADE_SKIPS_PRESENTS, crate::platform::IS_WINDOWS);
     }
 
     #[test]

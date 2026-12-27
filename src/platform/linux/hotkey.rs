@@ -117,6 +117,9 @@ pub fn cloak(h: isize, on: bool) {
     });
 }
 
+/// A fade presents frames as usual here: an unmapped X window keeps no contents, so a fade presents as it goes, as iTerm2 draws live content.
+pub const FADE_SKIPS_PRESENTS: bool = false;
+
 /// Fades step on the UI thread here (`start_fader` gives none).
 pub struct Fader;
 

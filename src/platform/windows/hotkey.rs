@@ -38,6 +38,10 @@ pub fn set_alpha(hwnd: isize, alpha: f32) -> bool {
     }
 }
 
+/// A layered fade presents no frame while it runs: on Intel a present then waited up to 440 ms
+/// for its drawable. DWM keeps the frame the window last presented, which shows during the fade.
+pub const FADE_SKIPS_PRESENTS: bool = true;
+
 /// A fade that steps the window's opacity on a thread of its own, once per desktop composition
 /// (DwmFlush), so a busy or blocked UI thread (a frame waiting for its drawable) never holds a step
 /// back. The UI thread adds the layered style before and takes it off after; this thread only sets
@@ -55,17 +59,18 @@ impl Fader {
     }
 
     /// Stops the steps (the last one already ran when the motion is over) and waits for the thread.
-    pub fn finish(mut self) {
+    pub fn finish(self) {}
+}
+
+/// A fader dropped any way (a window closed mid-fade) stops and is joined, so the thread never
+/// outlives the window: it checks the stop flag before each step, and waits for at most one
+/// composed frame.
+impl Drop for Fader {
+    fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-    }
-}
-
-impl Drop for Fader {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -82,6 +87,9 @@ pub fn start_fader(hwnd: isize, motion: crate::hotkey_motion::Motion, start: std
         .spawn(move || {
             let mut last = None;
             loop {
+                if s.load(Ordering::Relaxed) {
+                    return;
+                }
                 let (_, alpha, done) = motion.at(start.elapsed());
                 let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
                 if last != Some(a) {
@@ -92,7 +100,7 @@ pub fn start_fader(hwnd: isize, motion: crate::hotkey_motion::Motion, start: std
                     }
                     last = Some(a);
                 }
-                if done || s.load(Ordering::Relaxed) {
+                if done {
                     return;
                 }
                 // One step per composed frame; a refused flush (composition off) falls back to a timer.

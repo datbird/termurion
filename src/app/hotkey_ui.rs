@@ -25,6 +25,8 @@ pub(super) struct HotkeyWin {
     pub fade: f32,
     /// The thread stepping a layered fade's opacity, where the platform has one.
     pub fader: Option<crate::platform::hotkey::Fader>,
+    /// The window size of the last frame it drew (None before the first).
+    pub drawn: Option<(u32, u32)>,
 }
 
 pub(super) struct Roll {
@@ -43,14 +45,14 @@ impl HotkeyWin {
         self.roll.as_ref().is_some_and(|r| r.fade.is_some())
     }
 
-    /// A layered fade is running: the window shows the frame it already has, and no frame is
-    /// presented until the fade ends.
-    pub(super) fn layered_fading(&self) -> bool {
-        self.roll.as_ref().is_some_and(|r| r.fade == Some(FadePath::Layered))
+    /// A layered fade is running where such a fade presents nothing (Windows): the window shows
+    /// the frame it already has, and no frame is presented until the fade ends.
+    pub(super) fn holds_presents(&self) -> bool {
+        crate::platform::hotkey::FADE_SKIPS_PRESENTS && self.roll.as_ref().is_some_and(|r| r.fade == Some(FadePath::Layered))
     }
 
     pub(super) fn new(guid: String) -> HotkeyWin {
-        HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0, fader: None }
+        HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0, fader: None, drawn: None }
     }
 }
 
@@ -423,6 +425,14 @@ impl App {
                 h.roll = motion.map(|motion| Roll { motion, fade, start: Instant::now(), hiding: false, by_key: true });
             }
             self.render();
+        } else if fade == Some(FadePath::Layered) && crate::platform::hotkey::FADE_SKIPS_PRESENTS {
+            // A window with no frame at its size (a new one, or resized while hidden) draws one
+            // now, while cloaked: the fade presents nothing, and would show an empty surface.
+            let size = self.gpu.as_ref().map(|g| g.window.inner_size()).map(|s| (s.width, s.height));
+            let drawn = self.hotkey.as_ref().and_then(|h| h.drawn);
+            if size.is_some_and(|s| hotkey_motion::needs_frame(drawn, s)) {
+                self.render();
+            }
         }
         let Some(g) = &self.gpu else { return };
         crate::platform::hotkey::cloak(hwnd, false);

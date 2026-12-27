@@ -8925,9 +8925,10 @@ impl App {
 
     /// Draws the current window.
     fn render(&mut self) {
-        // A layered fade shows the frame the window already has: nothing is presented until it
-        // ends (a present while the window fades waited up to 440 ms for its drawable on Intel).
-        if self.hotkey.as_ref().is_some_and(|h| h.layered_fading()) {
+        // A layered fade on Windows shows the frame the window already has: nothing is presented
+        // until it ends (a present while the window fades waited up to 440 ms for its drawable on
+        // Intel). X11 and macOS draw as they fade.
+        if self.hotkey.as_ref().is_some_and(|h| h.holds_presents()) {
             return;
         }
         // Before the timed phases (13w S12): each browser view is placed for this frame, so the
@@ -8937,6 +8938,11 @@ impl App {
         let timing = self.globals.bool("LogDrawingPerformance");
         let started = timing.then(Instant::now);
         self.render_frame(timing);
+        // The size of the frame a hotkey window shows, so a show knows whether it must draw first.
+        let size = self.gpu.as_ref().map(|g| g.window.inner_size()).map(|s| (s.width, s.height));
+        if let Some(h) = self.hotkey.as_mut() {
+            h.drawn = size;
+        }
         if let Some(started) = started {
             self.draw_timers.stats[0].add(started.elapsed().as_secs_f64(), 1);
             if self.draw_timers.due(Instant::now(), crate::perf::DRAW_EVERY) {
@@ -12007,11 +12013,15 @@ mod tests {
     fn a_layered_fade_presents_nothing_and_steps_off_thread() {
         let src = include_str!("mod.rs");
         let render = fn_body(src, "fn render(&mut self)", "    ");
-        let skip = render.find("layered_fading()").expect("render checks for a layered fade");
+        let skip = render.find("holds_presents()").expect("render checks for a layered fade");
         assert!(skip < render.find("self.render_frame(timing);").unwrap(), "before any frame is drawn");
         assert!(render[skip..].trim_start_matches(|c| c != '{').starts_with("{\n            return;"), "and returns");
         let hk = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
         assert_eq!(hk.matches("crate::platform::hotkey::start_fader(hwnd").count(), 2, "a show and a hide start the fade thread");
+        // NI1: a show whose window has no frame at its size draws one before the uncloak.
+        let roll_in = fn_body(hk, "fn roll_in(&mut self)", "    ");
+        let first = roll_in.find("hotkey_motion::needs_frame(drawn, s)").expect("the show asks whether a frame is needed");
+        assert!(first < roll_in.find("cloak(hwnd, false)").unwrap(), "and draws it while still cloaked");
         let end_fade = fn_body(hk, "fn end_fade(&mut self)", "    ");
         assert!(end_fade.find("f.finish()").unwrap() < end_fade.find("set_alpha(hwnd, 1.0)").unwrap(), "the thread ends before the style comes off");
     }
