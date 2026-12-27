@@ -373,6 +373,10 @@ pub struct Term<T> {
     /// Termurion patch: how many soft resets (DECSTR, DECSCL) the parser has done.
     pub soft_resets: u64,
 
+    /// Termurion patch: a tmux pane. DECSC and DECRC use only the main screen's saved cursor
+    /// then, as tmux does (iTerm2's `savedCursor` in `_tmuxMode`).
+    pub tmux_mode: bool,
+
     /// Cursor for keyboard selection.
     pub vi_mode_cursor: ViModeCursor,
 
@@ -726,6 +730,7 @@ impl<T> Term<T> {
             block: 0,
             line_block: 0,
             soft_resets: 0,
+            tmux_mode: false,
             inactive_grid,
             scroll_region,
             lr_mode: false,
@@ -1320,6 +1325,22 @@ impl<T> Term<T> {
         });
         self.selection = None;
         self.mark_fully_damaged();
+    }
+
+    /// Termurion patch: the `saved_modes` and `saved_protected_mode` slot DECSC and DECRC use:
+    /// the shown screen's, or the main screen's in tmux mode (iTerm2's `savedCursor`).
+    fn saved_slot(&self) -> usize {
+        usize::from(!self.tmux_mode && self.mode.contains(TermMode::ALT_SCREEN))
+    }
+
+    /// Termurion patch: the saved cursor DECSC and DECRC use, kept by its screen's grid: the
+    /// shown screen's, or the main screen's in tmux mode.
+    fn saved_cursor_mut(&mut self) -> &mut crate::grid::Cursor<Cell> {
+        if self.tmux_mode && self.mode.contains(TermMode::ALT_SCREEN) {
+            &mut self.inactive_grid.saved_cursor
+        } else {
+            &mut self.grid.saved_cursor
+        }
     }
 
     /// Termurion patch: the modes `DECSC` saves, as they are now.
@@ -3474,11 +3495,10 @@ impl<T: EventListener> Handler for Term<T> {
     fn save_cursor_position(&mut self) {
         trace!("Saving cursor position");
 
-        self.grid.saved_cursor = self.grid.cursor.clone();
-        self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
-            self.char_protected_mode;
-        self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
-            self.modes_to_save();
+        *self.saved_cursor_mut() = self.grid.cursor.clone();
+        let slot = self.saved_slot();
+        self.saved_protected_mode[slot] = self.char_protected_mode;
+        self.saved_modes[slot] = self.modes_to_save();
     }
 
     #[inline]
@@ -3486,18 +3506,24 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Restoring cursor position");
 
         self.damage_cursor();
-        self.grid.cursor = self.grid.saved_cursor.clone();
+        self.grid.cursor = self.saved_cursor_mut().clone();
         self.grid.cursor.input_needs_wrap = false;
+        // The main screen's cursor, in tmux mode, may come from a size the alternate screen no
+        // longer has (`clampSavedCursorToScreenSize`).
+        let (lines, cols) = (self.screen_lines() as i32, self.columns());
+        let point = &mut self.grid.cursor.point;
+        point.line = point.line.min(Line(lines - 1));
+        point.column = point.column.min(Column(cols.saturating_sub(1)));
+        let slot = self.saved_slot();
         // Termurion patch: the GL choice and origin mode come back; wraparound only from a
         // cursor that was saved (iTerm2's `restoreCursor`, `invalid`).
-        let modes = self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))];
+        let modes = self.saved_modes[slot];
         self.active_charset = modes.charset;
         self.mode.set(TermMode::ORIGIN, modes.origin);
         if modes.valid {
             self.mode.set(TermMode::LINE_WRAP, modes.wraparound);
         }
-        let saved =
-            self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))];
+        let saved = self.saved_protected_mode[slot];
         if saved != self.char_protected_mode {
             self.char_protected_mode = saved;
             self.screen_protected_mode = saved;
@@ -3726,14 +3752,14 @@ impl<T: EventListener> Handler for Term<T> {
         // The terminal's block list goes (`currentBlockIDList = nil`); the screen's stays.
         self.block = 0;
         self.reset_protected_mode();
-        self.grid.saved_cursor = self.grid.cursor.clone();
-        self.grid.saved_cursor.point = Point::default();
-        self.grid.saved_cursor.input_needs_wrap = false;
-        self.saved_protected_mode[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
-            ProtectedMode::None;
+        let mut saved = self.grid.cursor.clone();
+        saved.point = Point::default();
+        saved.input_needs_wrap = false;
+        *self.saved_cursor_mut() = saved;
+        let slot = self.saved_slot();
+        self.saved_protected_mode[slot] = ProtectedMode::None;
         // Termurion patch: iTerm2's `softReset` saves the cursor after its resets.
-        self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
-            self.modes_to_save();
+        self.saved_modes[slot] = self.modes_to_save();
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
     }

@@ -988,7 +988,7 @@ impl Pane {
     pub fn tmux(id: PaneId, gateway: PaneId, pane: u32, cols: u16, rows: u16) -> Pane {
         let mut p = Pane::with_io(id, Io::Tmux(TmuxIo::new(gateway, pane)), cols.max(1), rows.max(1));
         p.screen().pty_backed = false;
-        p.screen().tmux_pane = true;
+        p.screen().set_tmux_pane(true);
         p.tmux_size = Some((cols, rows));
         p
     }

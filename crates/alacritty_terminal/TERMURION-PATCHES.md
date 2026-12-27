@@ -396,4 +396,9 @@ test data) is left out. Changes:
     itself in `Term.soft_resets`, which the screen reads for its own share (its block list, mode
     2031).
 
+65. `term/mod.rs`: `Term.tmux_mode`, set for a tmux pane. DECSC, DECRC and DECSTR's save then use
+    only the main screen's saved cursor and its `SavedModes` slot, on either screen, as iTerm2's
+    `savedCursor` does in `_tmuxMode` (`saved_slot`, `saved_cursor_mut`). DECRC keeps the
+    restored cursor inside the screen it lands on.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

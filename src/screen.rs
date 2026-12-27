@@ -290,10 +290,6 @@ pub struct Screen {
     /// Output comes through ConPTY, whose own screen must match this one, so the terminal
     /// never moves the cursor on its own (no fresh line for a prompt).
     pub pty_backed: bool,
-    /// A tmux pane: the program's kitty keyboard requests are tmux's to answer, and tmux cannot
-    /// restore them after a detach, so they are not acted on (keys encode the same before and
-    /// after one).
-    pub tmux_pane: bool,
     /// The row number (`row_number`) of the restored-session banner bar and its text, filled to
     /// the width the pane had when it was fed. A narrowing cuts that row's fill (`cut_bar_tail`)
     /// while the row still shows that text; once written over it is forgotten.
@@ -993,7 +989,6 @@ impl Screen {
             shell: crate::marks::Shell::default(),
             place_prompt_first_column: true,
             pty_backed: false,
-            tmux_pane: false,
             restored_bar: None,
             restore_fit: None,
             clock: None,
@@ -2405,7 +2400,7 @@ impl Screen {
     /// The kitty keyboard protocol flags programs currently enabled on this screen.
     pub fn app_kitty_flags(&self) -> u8 {
         use crate::keyproto as kp;
-        if self.tmux_pane {
+        if self.tmux_pane() {
             return 0;
         }
         let m = self.term.mode();
@@ -2430,7 +2425,7 @@ impl Screen {
         use crate::keyproto::Keyboard;
         let app = self.app_kitty_flags();
         // Flags carried in by a restored arrangement count as off in a tmux pane too.
-        let kitty = if self.tmux_pane { 0 } else { (app | self.keys.kitty_on) & !self.keys.kitty_off };
+        let kitty = if self.tmux_pane() { 0 } else { (app | self.keys.kitty_on) & !self.keys.kitty_off };
         let mode = if self.keys.raw {
             KeyMode::Raw
         } else {
@@ -2488,6 +2483,18 @@ impl Screen {
         let bg = self.term.colors()[NamedColor::Background as usize].unwrap_or(self.palette.bg);
         let brightness = 0.299 * bg.r as f32 + 0.587 * bg.g as f32 + 0.114 * bg.b as f32;
         brightness < 128.0
+    }
+
+    /// A tmux pane: the program's kitty keyboard requests are tmux's to answer, and tmux cannot
+    /// restore them after a detach, so they are not acted on (keys encode the same before and
+    /// after one). Its terminal keeps one saved cursor, as tmux does (`Term::tmux_mode`).
+    pub fn tmux_pane(&self) -> bool {
+        self.term.tmux_mode
+    }
+
+    /// Marks this screen as a tmux pane's (iTerm2's `terminal.tmuxMode`, set for a tmux client).
+    pub fn set_tmux_pane(&mut self, on: bool) {
+        self.term.tmux_mode = on;
     }
 
     /// Whether DEC mode 2031 (color scheme reports) is on.
@@ -5409,6 +5416,27 @@ mod tests {
         assert!(!mode(&s).contains(TermMode::ORIGIN), "and restores no origin mode");
     }
 
+    /// A tmux pane has one saved cursor, the main screen's, as tmux does (`savedCursor`,
+    /// `_tmuxMode`): DECSC and DECRC on the alternate screen use it too, with its modes.
+    #[test]
+    fn a_tmux_pane_uses_only_the_main_screens_saved_cursor() {
+        let at = |s: &Screen| (s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0);
+        let mut s = Screen::new(20, 6);
+        s.set_tmux_pane(true);
+        s.feed(b"\x1b[?6h\x1b[3;5H\x1b7\x1b[?6l\x1b[?47h\x1b[1;1H\x1b8");
+        assert_eq!(at(&s), (2, 4), "the alternate screen restores the main screen's saved cursor");
+        assert!(s.term().mode().contains(TermMode::ORIGIN), "and its modes");
+        s.feed(b"\x1b[?6l\x1b[2;2H\x1b7\x1b[?47l\x1b[6;6H\x1b8");
+        assert_eq!(at(&s), (1, 1), "a cursor saved on the alternate screen is the main screen's");
+        // 1049 saves on entry and restores on leave through the same one.
+        s.feed(b"\x1b[4;4H\x1b[?1049h\x1b[2;7H\x1b7\x1b[?1049l");
+        assert_eq!(at(&s), (1, 6), "the cursor saved on the alternate screen is the one restored");
+        // A pane outside tmux keeps one per screen.
+        let mut s = Screen::new(20, 6);
+        s.feed(b"\x1b[3;5H\x1b7\x1b[?47h\x1b[1;1H\x1b8");
+        assert_eq!(at(&s), (0, 0), "outside tmux the alternate screen has its own");
+    }
+
     /// 1049 as iTerm2 handles it: DECSC, switch, clear, cursor home; leaving restores the cursor
     /// (`VT100Terminal.m` `case 1049`).
     #[test]
@@ -5810,7 +5838,7 @@ mod tests {
     fn key_encoding_is_stable_across_a_detach() {
         use crate::keyproto::KeyMode;
         let mut s = Screen::new(80, 24);
-        s.tmux_pane = true;
+        s.set_tmux_pane(true);
         let before = s.keyboard();
         s.feed(b"\x1b[>4;2m\x1b[>31u");
         assert_eq!(s.app_kitty_flags(), 0, "the pane's kitty requests are not acted on");
@@ -5824,7 +5852,7 @@ mod tests {
         let mut plain = Screen::new(80, 24);
         plain.feed(b"\x1b[>31u");
         assert_eq!(plain.keyboard().kitty, 31);
-        assert!(crate::pane::Pane::tmux(5, 1, 3, 20, 4).screen().tmux_pane, "every tmux pane is marked");
+        assert!(crate::pane::Pane::tmux(5, 1, 3, 20, 4).screen().tmux_pane(), "every tmux pane is marked");
     }
 
     #[test]
