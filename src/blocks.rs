@@ -57,10 +57,13 @@ impl Blocks {
         n
     }
 
-    /// A block ends: it leaves both lists.
-    pub fn end(&mut self, id: &str) {
+    /// A block ends: it leaves both lists, or with render=1 the screen's list only (iTerm2's
+    /// `terminalBlock:` changes the terminal's `currentBlockIDList` only when not rendering).
+    pub fn end(&mut self, id: &str, render: bool) {
         self.open.retain(|(i, _)| i != id);
-        self.written.retain(|(i, _)| i != id);
+        if !render {
+            self.written.retain(|(i, _)| i != id);
+        }
     }
 
     /// The innermost open block's number (0 for none): what a line feed stamps.
@@ -436,6 +439,23 @@ mod tests {
         let a = s.blocks.by_id["a"];
         assert_eq!(row(&s, 0), a, "the line feed stamps the block still open");
         assert_eq!(row(&s, 1), 0, "written text carries none");
+    }
+
+    /// A block end with render=1 takes the block off the screen's list only (`terminalBlock:` updates
+    /// the terminal's `currentBlockIDList` only when not rendering): written text keeps its stamp,
+    /// line feeds do not.
+    #[test]
+    fn a_rendered_block_end_leaves_the_terminals_list() {
+        let mut s = Screen::new(20, 8);
+        s.feed(b"\x1b]1337;Block=id=r;attr=start\x07a\r\n");
+        let r = s.blocks.by_id["r"];
+        s.feed(b"\x1b]1337;Block=id=r;attr=end;render=1\x07");
+        assert_eq!(s.term().block, r, "written text still carries the rendered block");
+        assert_eq!(s.term().line_block, 0, "a line feed no longer stamps it");
+        // A plain end takes it off both.
+        let mut s = Screen::new(20, 8);
+        s.feed(b"\x1b]1337;Block=id=p;attr=start\x07a\x1b]1337;Block=id=p;attr=end\x07");
+        assert_eq!((s.term().block, s.term().line_block), (0, 0));
     }
 
     #[test]
