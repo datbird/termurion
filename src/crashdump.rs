@@ -156,10 +156,26 @@ mod win {
 
         /// The helper's answer once it ended: the dump's path, or why there is none.
         pub(crate) fn answer(&self) -> Result<PathBuf, String> {
-            let mut out = String::new();
+            // Only what is in the pipe now: the helper has ended, and a process that inherited a
+            // copy of its write end by chance (a raw CreateProcess on another thread during the
+            // spawn) must not hold the read open until that process ends.
+            let mut bytes = Vec::new();
             if let Ok(mut pipe) = self.stdout.lock() {
-                let _ = pipe.read_to_string(&mut out);
+                loop {
+                    let mut avail = 0u32;
+                    // SAFETY: a peek of the pipe's byte count only.
+                    let ok = unsafe { windows_sys::Win32::System::Pipes::PeekNamedPipe(pipe.as_raw_handle() as HANDLE, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) };
+                    if ok == 0 || avail == 0 {
+                        break;
+                    }
+                    let mut buf = vec![0u8; avail as usize];
+                    match pipe.read(&mut buf) {
+                        Ok(n) if n > 0 => bytes.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
             }
+            let out = String::from_utf8_lossy(&bytes).into_owned();
             let mut code = 0u32;
             // SAFETY: the process handle lives as long as `self`.
             unsafe { GetExitCodeProcess(self.child.as_raw_handle() as HANDLE, &mut code) };
