@@ -280,10 +280,23 @@ fn option_layer_bytes_on(layer: bool, key: &Key, shifted: Option<&Key>, typed: O
     Some(with_alt(own.clone().into_bytes(), mods, e))
 }
 
-/// iTerm2's `it_shouldSendOptionModifiedKey`: Option is held (`alt_held`) and set to Meta or Esc+
-/// (`alt_sends`, the held side's), so its keys skip the dead keys and input methods.
-pub fn option_sends_itself(alt_held: bool, alt_sends: Option<i64>) -> bool {
-    alt_held && alt_sends.is_some_and(|a| a != 0)
+/// The device-dependent Option bits of an `NSEvent`'s modifier flags (`NX_DEVICELALTKEYMASK`,
+/// `NX_DEVICERALTKEYMASK`), which iTerm2 reads as `.leftOption` and `.rightOption`.
+pub const LEFT_OPTION_FLAG: usize = 0x20;
+pub const RIGHT_OPTION_FLAG: usize = 0x40;
+
+/// Whether a key down skips the input context, as iTerm2's `shouldSendEventToController` decides:
+/// never while marked text was up at key down (`_hadMarkedTextBeforeHandlingKeypressEvent`), else
+/// when the event's own Option side is set to Meta or Esc+ (`it_shouldSendOptionModifiedKey`:
+/// the right side wins when both are down) and the key has characters. `left_sends` and
+/// `right_sends` are the focused session's sides.
+pub fn option_skips_input_context(flags: usize, has_chars: bool, marked_text: bool, left_sends: bool, right_sends: bool) -> bool {
+    if marked_text || !has_chars {
+        return false;
+    }
+    let right = flags & RIGHT_OPTION_FLAG != 0;
+    let left = flags & LEFT_OPTION_FLAG != 0 && !right;
+    (left && left_sends) || (right && right_sends)
 }
 
 /// Movement Keys Scroll Outside Interactive Apps: with no modifiers and no alternate
@@ -455,15 +468,20 @@ mod tests {
         assert_eq!(option_layer_bytes_on(true, &t("\u{2264}"), Some(&t(",")), Some("\u{2264}"), ALT, esc), Some(b"\x1b,".to_vec()));
     }
 
-    /// M1: Option-e and Option-u under Meta or Esc+ are ESC e and ESC u in iTerm2, never a dead
-    /// key: those keys bypass the input context (`keyMapperShouldBypassPreCocoaForEvent`).
+    /// M1, N1, N4: Option-e and Option-u under Meta or Esc+ are ESC e and ESC u in iTerm2, never
+    /// a dead key: those keys skip the input context. The event's own flags say which Option is
+    /// down, and marked text up at key down keeps the key in the input context.
     #[test]
     fn option_as_meta_or_esc_plus_skips_the_input_context() {
-        assert!(option_sends_itself(true, Some(1)), "Meta");
-        assert!(option_sends_itself(true, Some(2)), "Esc+");
-        assert!(!option_sends_itself(true, Some(0)), "Normal keeps its dead keys");
-        assert!(!option_sends_itself(false, Some(2)), "Option is not held");
-        assert!(!option_sends_itself(true, None), "no terminal is focused");
+        let (l, r) = (LEFT_OPTION_FLAG, RIGHT_OPTION_FLAG);
+        assert!(option_skips_input_context(l, true, false, true, false), "left Esc+");
+        assert!(option_skips_input_context(r, true, false, false, true), "right Meta");
+        assert!(!option_skips_input_context(l, true, false, false, true), "left Normal keeps its dead keys");
+        assert!(!option_skips_input_context(r, true, false, true, false), "right Normal keeps its dead keys");
+        assert!(!option_skips_input_context(l | r, true, false, true, false), "both down: the right side decides");
+        assert!(!option_skips_input_context(0, true, false, true, true), "Option is not down in this event");
+        assert!(!option_skips_input_context(l, false, false, true, true), "no characters");
+        assert!(!option_skips_input_context(l, true, true, true, true), "marked text is up: the input method gets the key");
     }
 
     #[test]

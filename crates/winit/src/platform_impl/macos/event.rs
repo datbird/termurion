@@ -101,19 +101,20 @@ pub(crate) fn set_key_translator(translate: fn(u16) -> Option<(u16, char)>) {
 }
 
 // Termurion patch: see `platform::macos::set_input_context_bypass`.
-static INPUT_CONTEXT_BYPASS: std::sync::OnceLock<fn(usize, bool) -> bool> =
+static INPUT_CONTEXT_BYPASS: std::sync::OnceLock<fn(usize, bool, bool) -> bool> =
     std::sync::OnceLock::new();
 
-pub(crate) fn set_input_context_bypass(bypass: fn(usize, bool) -> bool) {
+pub(crate) fn set_input_context_bypass(bypass: fn(usize, bool, bool) -> bool) {
     let _ = INPUT_CONTEXT_BYPASS.set(bypass);
 }
 
 /// True when the app says this key skips the input context (no dead key, no input method).
-pub(crate) fn bypasses_input_context(event: &NSEvent) -> bool {
+/// `had_marked_text` is whether marked text was up when the key came down.
+pub(crate) fn bypasses_input_context(event: &NSEvent, had_marked_text: bool) -> bool {
     let Some(bypass) = INPUT_CONTEXT_BYPASS.get() else { return false };
     let flags = unsafe { event.modifierFlags() }.0 as usize;
     let has_chars = unsafe { event.charactersIgnoringModifiers() }.is_some_and(|s| s.length() > 0);
-    bypass(flags, has_chars)
+    bypass(flags, has_chars, had_marked_text)
 }
 
 /// The event as the translator says it should read, None to keep it.

@@ -100,8 +100,9 @@ pub fn set_key_translator(translate: fn(u16) -> Option<(u16, char)>) {
 
 // Termurion patch: lets the app keep a key down out of the input context, as iTerm2 does for
 // Option set to Meta or Esc+ (`keyMapperShouldBypassPreCocoaForEvent`). `bypass` gets the event's
-// raw modifier flags and whether `charactersIgnoringModifiers` is non-empty. Set once.
-pub fn set_input_context_bypass(bypass: fn(usize, bool) -> bool) {
+// raw modifier flags, whether `charactersIgnoringModifiers` is non-empty, and whether marked
+// text was up when the key came down. Set once.
+pub fn set_input_context_bypass(bypass: fn(usize, bool, bool) -> bool) {
     crate::platform_impl::set_input_context_bypass(bypass);
 }
 

@@ -33,19 +33,19 @@ pub fn shift_only_key(ev: &winit::event::KeyEvent) -> winit::keyboard::Key {
     }
 }
 
-/// Whether the key about to come skips the input context (iTerm2's
-/// `keyMapperShouldBypassPreCocoaForEvent`): Option is held and set to Meta or Esc+ on its side.
-/// The app sets it as the modifiers change; macOS reads it on each key down.
-static OPTION_SENDS_ITSELF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Which Option sides of the focused session send their keys themselves (Meta or Esc+): bit 0
+/// left, bit 1 right. The app keeps it current; macOS reads it on each key down, with the
+/// event's own flags (`keys::option_skips_input_context`).
+static OPTION_SIDES_SEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn set_option_sends_itself(on: bool) {
-    OPTION_SENDS_ITSELF.store(on, std::sync::atomic::Ordering::Relaxed);
+pub fn set_option_sides_send(left: bool, right: bool) {
+    OPTION_SIDES_SEND.store(u8::from(left) | (u8::from(right) << 1), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// iTerm2's `it_shouldSendOptionModifiedKey`: a key with no characters goes through the input
-/// context as usual (`NSEvent+iTerm.swift`).
-pub fn option_skips_input_context(has_chars: bool) -> bool {
-    has_chars && OPTION_SENDS_ITSELF.load(std::sync::atomic::Ordering::Relaxed)
+/// The macOS input context bypass: `flags` are the key down's own modifier flags.
+pub fn option_skips_input_context(flags: usize, has_chars: bool, marked_text: bool) -> bool {
+    let sides = OPTION_SIDES_SEND.load(std::sync::atomic::Ordering::Relaxed);
+    crate::keys::option_skips_input_context(flags, has_chars, marked_text, sides & 1 != 0, sides & 2 != 0)
 }
 
 /// On macOS winit's super modifier is Cmd and Termurion uses it as the shortcut key. Elsewhere the

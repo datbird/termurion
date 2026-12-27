@@ -9700,6 +9700,8 @@ impl ApplicationHandler<UserEvent> for App {
         // Focus and join notes from this turn's events (a flag-free read when there are none).
         self.flush_tab_vars();
         self.services_follow_focus();
+        // The macOS key bypass follows the focused session's Option sides (N4).
+        self.sync_option_sides();
         // The next paint is outside a drag: it only draws.
         self.waits += 1;
         if self.fx_wake_pass(event_loop) {

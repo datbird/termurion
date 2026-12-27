@@ -32,6 +32,8 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
 7. Keys that skip the input context on macOS. `platform::macos::set_input_context_bypass` and
    `platform_impl/macos/view.rs` (`key_down`) let Termurion keep a key out of
    `interpretKeyEvents`, as iTerm2's `keyMapperShouldBypassPreCocoaForEvent` does for Option set to
-   Meta or Esc+, so Option-e there is ESC e and not a dead key.
+   Meta or Esc+, so Option-e there is ESC e and not a dead key. The app is told whether marked
+   text was up at key down, and never skips the input context then (iTerm2's
+   `shouldSendEventToController` with `_hadMarkedTextBeforeHandlingKeypressEvent`).
 
 To update winit, copy the new version here and apply these changes again.

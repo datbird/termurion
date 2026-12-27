@@ -454,6 +454,9 @@ declare_class!(
 
             // Get the characters from the event.
             let old_ime_state = self.ivars().ime_state.get();
+            // Termurion patch: whether marked text was up at key down, before anything below
+            // changes it (iTerm2's `_hadMarkedTextBeforeHandlingKeypressEvent`).
+            let had_marked_text = self.ivars().marked_text.borrow().length() > 0;
             self.ivars().forward_key_to_app.set(false);
             let event = replace_event(event, self.option_as_alt());
 
@@ -464,7 +467,9 @@ declare_class!(
             // `doCommandBySelector`. (doCommandBySelector means that the keyboard input
             // is not handled by IME and should be handled by the application)
             // Termurion patch: a key the app sends itself skips the input context.
-            if self.ivars().ime_allowed.get() && !super::event::bypasses_input_context(&event) {
+            if self.ivars().ime_allowed.get()
+                && !super::event::bypasses_input_context(&event, had_marked_text)
+            {
                 let events_for_nsview = NSArray::from_slice(&[&*event]);
                 unsafe { self.interpretKeyEvents(&events_for_nsview) };
 

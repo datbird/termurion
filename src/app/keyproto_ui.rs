@@ -30,10 +30,14 @@ impl App {
         if mods.alt {
             self.alt_side = if sides.ralt { AltSide::Right } else { AltSide::Left };
         }
-        // M1: Option as Meta or Esc+ sends the key itself, so it skips the dead keys and input
-        // methods (`keyMapperShouldBypassPreCocoaForEvent`): Option-e is ESC e.
-        let sends_itself = keys::option_sends_itself(mods.alt, self.focused_id().and_then(|p| self.alt_sends_of(p)));
-        crate::platform::keys::set_option_sends_itself(sends_itself);
+        self.sync_option_sides();
+    }
+
+    /// M1, N4: which Option sides of the focused session send their keys themselves, for the
+    /// macOS input context bypass, which reads the held side from each key down's own flags.
+    pub(super) fn sync_option_sides(&self) {
+        let (left, right) = self.focused_id().and_then(|p| self.key_options_of(p)).map_or((false, false), |(o, _)| (o.left_option != 0, o.right_option != 0));
+        crate::platform::keys::set_option_sides_send(left, right);
     }
 
     /// The Remap modifiers setting changed: the hook follows it, and the modifiers are read again.

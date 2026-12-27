@@ -212,7 +212,7 @@ fn once(mtm: MainThreadMarker) {
         // winit reads fn with an arrow as the arrow again when fn is remapped.
         winit::platform::macos::set_key_translator(macinput::fn_translation);
         // Option as Meta or Esc+ keeps its keys out of the input context, as iTerm2 does.
-        winit::platform::macos::set_input_context_bypass(|_flags, has_chars| crate::platform::keys::option_skips_input_context(has_chars));
+        winit::platform::macos::set_input_context_bypass(crate::platform::keys::option_skips_input_context);
     });
 }
 
