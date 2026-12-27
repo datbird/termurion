@@ -101,7 +101,7 @@ pub const DONE: &[&str] = &[
 const NOT_APPLICABLE: &[(&str, &str)] = &[
     (
         "pairCompanionDevice:",
-        "iTerm2's companion is a proprietary iPhone pairing over its relay, with no Windows host story; the item stays hidden, as iTerm2 hides it unless pairing is allowed.",
+        "iTerm2's companion is a proprietary iPhone pairing over its relay, which Termurion has no host story for; the item stays hidden, as iTerm2 hides it unless pairing is allowed.",
     ),
     (
         "installAlreadyDownloadedPythonRuntime:",
@@ -224,8 +224,8 @@ pub fn no_window_item(chord: &Chord) -> Option<String> {
 /// Hiding other apps is a macOS thing: each item keeps its own reason where there is none.
 fn app_hiding_reason(selector: &str) -> Option<&'static str> {
     match selector {
-        "hideOtherApplications:" => Some("macOS hides other applications; Windows has no such command."),
-        "unhideAllApplications:" => Some("macOS unhides applications; Windows has no such command."),
+        "hideOtherApplications:" => Some("macOS hides other applications; Windows and Linux have no such command."),
+        "unhideAllApplications:" => Some("macOS unhides applications; Windows and Linux have no such command."),
         _ => None,
     }
 }
@@ -370,12 +370,12 @@ mod tests {
         }
     }
 
-    /// Windows keeps the two reasons it always had, word for word.
+    /// Where apps cannot be hidden, each item says so for both of those systems.
     #[test]
-    fn hiding_other_apps_keeps_its_windows_reasons() {
+    fn hiding_other_apps_says_why_where_it_cannot() {
         let pairs = [
-            ("hideOtherApplications:", "Hide Others", "macOS hides other applications; Windows has no such command."),
-            ("unhideAllApplications:", "Show All", "macOS unhides applications; Windows has no such command."),
+            ("hideOtherApplications:", "Hide Others", "macOS hides other applications; Windows and Linux have no such command."),
+            ("unhideAllApplications:", "Show All", "macOS unhides applications; Windows and Linux have no such command."),
         ];
         for (sel, label, why) in pairs {
             assert_eq!(app_hiding_reason(sel), Some(why));
