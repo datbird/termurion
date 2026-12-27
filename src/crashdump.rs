@@ -49,7 +49,7 @@ pub use win::{HELPER_ARG, describe, install, run_as_helper};
 
 /// Starts the crash helper on its own thread (Windows; nothing elsewhere). Called once a start is
 /// known to be a real one: not a hand-off to a running Termurion, `--version` or another short
-/// command-line start. A crash before the helper is up writes its dump in process, as before.
+/// command-line start. A crash before the helper is up starts one for its dump.
 pub fn start_helper() {
     #[cfg(windows)]
     win::start_helper_in_background();
@@ -76,7 +76,7 @@ mod win {
         SetUnhandledExceptionFilter,
     };
     use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetProcAddress};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, GetProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, WaitForSingleObject};
 
     /// The first argument that makes termurion.exe or termurion-host.exe the crash helper of the
     /// process that started it (`run_as_helper`).
@@ -88,9 +88,11 @@ mod win {
     /// The helper's answer starts with this (`ok <path>` or `err <why>` follows).
     const ANSWER: &str = "crash-helper: ";
     /// How long a crash waits for its dump.
-    const HELPER_WAIT_MS: u32 = 120_000;
-    /// How long a crash waits for its host.log line once the dump is done (or was not written).
-    const REPORT_WAIT_MS: u32 = 10_000;
+    pub(crate) const HELPER_WAIT_MS: u32 = 120_000;
+    /// How long a crash waits for its host.log line once the dump is done.
+    pub(crate) const REPORT_WAIT_MS: u32 = 10_000;
+    /// How long a crash with no helper up allows for starting one.
+    const FRESH_START_MS: u32 = 20_000;
     /// CREATE_NO_WINDOW: a console build's helper gets no console window.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -118,7 +120,7 @@ mod win {
     /// Why a crash could not hand over to the helper.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum NotHanded {
-        /// The helper has ended (its pipe is closed): the dump is written in process.
+        /// The helper has ended (its pipe is closed): a fresh helper writes the dump.
         NotRunning,
         /// The helper took the crash and did not end in time: no second dump is tried.
         TimedOut,
@@ -348,7 +350,7 @@ mod win {
 
     /// Installs the filter and creates the crashes folder. Call once, right after
     /// `dll::harden_process()`. The crash helper comes later (`start_helper`); until it is up a
-    /// crash writes its dump in process.
+    /// crash starts one for its dump.
     pub fn install() {
         let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "termurion".into());
         let dir = crashes_dir();
@@ -366,19 +368,21 @@ mod win {
             return;
         }
         let _ = std::thread::Builder::new().name("crash helper".into()).spawn(move || {
-            let helper = std::env::current_exe().and_then(|me| {
-                let mut cmd = Command::new(me);
-                cmd.arg(HELPER_ARG);
-                start_helper(cmd, dir, exe)
-            });
-            match helper {
+            match own_helper(dir, exe) {
                 // A second start (a race of two calls) drops its helper, whose closed pipe ends it.
                 Ok(h) => {
                     let _ = HELPER.set(h);
                 }
-                Err(e) => crate::host_base::log(&format!("the crash helper did not start ({e}): a crash will write its dump in process")),
+                Err(e) => crate::host_base::log(&format!("the crash helper did not start ({e}): a crash will try to start one then")),
             }
         });
+    }
+
+    /// This program's own exe started as the crash helper of this process.
+    fn own_helper(dir: &Path, exe: &str) -> std::io::Result<Helper> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg(HELPER_ARG);
+        start_helper(cmd, dir, exe)
     }
 
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
@@ -389,23 +393,41 @@ mod win {
         let (thread, ptrs) = (unsafe { GetCurrentThreadId() }, info as usize);
         // The hand-over to the helper needs no heap: a line to its pipe and a wait.
         let handed = HELPER.get().map(|h| h.hand_over(thread, ptrs));
-        // The log line (and an in-process dump) may use the heap, so it runs on its own thread,
-        // waited on for a bounded time. The crashed thread waits, so the pointers stay valid.
-        let wait = match handed {
-            Some(Ok(())) | Some(Err(NotHanded::TimedOut)) => REPORT_WAIT_MS,
-            _ => HELPER_WAIT_MS,
-        };
-        run_bounded(wait, move || report(thread, ptrs, handed));
+        // The log line (and, with no helper up, a fresh helper's start) may use the heap, so it
+        // runs on its own thread, waited on for a bounded time. The crashed thread waits, so the
+        // pointers stay valid.
+        if let Some(wait) = report_wait(handed) {
+            run_bounded(wait, move || report(thread, ptrs, handed));
+        }
         EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// How long the crashed thread waits for its report, or None for no report at all. Every
+    /// wait has an end, because no dump is ever written from inside this process: such a dump
+    /// suspends every other thread, the waiting crashed thread too, and a suspended thread
+    /// holding the heap's lock would stop it, and the crash, for good.
+    /// - The helper wrote the dump: its threads are resumed, so the report gets a short wait.
+    /// - The helper took the crash and did not finish: it may still hold this process's threads
+    ///   suspended, and starting a thread allocates, so no report is made. The dump is the
+    ///   helper's; only the host.log line is lost.
+    /// - No helper is up: the report starts one, which waits `HELPER_WAIT_MS` for its dump, so
+    ///   the crashed thread waits for that and the start and the log line on top.
+    pub(crate) fn report_wait(handed: Option<Result<(), NotHanded>>) -> Option<u32> {
+        match handed {
+            Some(Ok(())) => Some(REPORT_WAIT_MS),
+            Some(Err(NotHanded::TimedOut)) => None,
+            None | Some(Err(NotHanded::NotRunning)) => Some(FRESH_START_MS + HELPER_WAIT_MS + REPORT_WAIT_MS),
+        }
     }
 
     /// Runs `work` on a fresh thread (it has stack to spare, which a stack overflow's own
     /// thread does not) and waits at most `ms` for it; false when it did not end in time. A
     /// thread that cannot start or finish (the crashed thread holds the loader lock, a heap
     /// lock or the log's) must never hang the crash: Windows Error Reporting then ends the
-    /// process, the stuck thread with it. With no thread to be had, `work` runs here.
-    pub(crate) fn run_bounded(ms: u32, work: impl FnOnce() + Clone + Send + 'static) -> bool {
-        match std::thread::Builder::new().spawn(work.clone()) {
+    /// process, the stuck thread with it. With no thread to be had, `work` is skipped: on the
+    /// crashed thread it could wait on a lock that thread holds itself, with no bound.
+    pub(crate) fn run_bounded(ms: u32, work: impl FnOnce() + Send + 'static) -> bool {
+        match std::thread::Builder::new().spawn(work) {
             Ok(h) => {
                 // SAFETY: the thread's handle lives as long as `h`.
                 if unsafe { WaitForSingleObject(h.as_raw_handle() as HANDLE, ms) } != 0 {
@@ -414,10 +436,19 @@ mod win {
                 let _ = h.join();
                 true
             }
-            Err(_) => {
-                work();
-                true
-            }
+            Err(_) => false,
+        }
+    }
+
+    /// Starts a crash helper with `start`, hands it the crash and returns its answer. A crash
+    /// with no helper up takes this path, so its dump is still written from outside. With no
+    /// helper to be had there is no dump.
+    pub(crate) fn dump_from_outside(start: impl FnOnce() -> std::io::Result<Helper>, thread: u32, ptrs: usize) -> Result<PathBuf, String> {
+        let helper = start().map_err(|e| format!("the crash helper did not start: {e}"))?;
+        match helper.hand_over(thread, ptrs) {
+            Ok(()) => helper.answer(),
+            Err(NotHanded::NotRunning) => Err("the crash helper ended before it took the crash".to_string()),
+            Err(NotHanded::TimedOut) => Err("the crash helper did not finish in time".to_string()),
         }
     }
 
@@ -426,8 +457,8 @@ mod win {
         match handed {
             Some(Ok(())) => "crash dump: written by the crash helper",
             Some(Err(NotHanded::TimedOut)) => "crash dump: the crash helper did not finish in time",
-            Some(Err(NotHanded::NotRunning)) => "crash dump: written in process (the crash helper had ended)",
-            None => "crash dump: written in process (the crash helper was not up yet)",
+            Some(Err(NotHanded::NotRunning)) => "crash dump: written by a crash helper started for it (the crash helper had ended)",
+            None => "crash dump: written by a crash helper started for it (the crash helper was not up yet)",
         }
     }
 
@@ -442,8 +473,9 @@ mod win {
         let dump = match (handed, HELPER.get()) {
             (Some(Ok(())), Some(h)) => h.answer(),
             (Some(Err(NotHanded::TimedOut)), _) => Err("the crash helper did not finish in time".to_string()),
-            // No helper to take it: the dump is written here, as before the helper existed.
-            _ => write_dump(dir, exe, Target::Own, Some((thread, ptrs))),
+            // No helper to take it: one is started for this crash, so the dump is still
+            // written from outside.
+            _ => dump_from_outside(|| own_helper(dir, exe), thread, ptrs),
         };
         crate::host_base::log(path_line(handed));
         let (module, offset) = describe(addr);
@@ -470,12 +502,10 @@ mod win {
         (if name.is_empty() { "?".into() } else { name }, addr.wrapping_sub(module as usize))
     }
 
-    /// The process a dump is of.
+    /// The process a dump is of: always another one (the helper's parent), by a handle with
+    /// query and read access. A dump is never written from inside the process it is of.
     #[derive(Clone, Copy)]
     pub(crate) enum Target {
-        /// This process: the in-process path, for a crash before the helper is up.
-        Own,
-        /// Another process (the helper's parent), by a handle with query and read access.
         Process(HANDLE, u32),
     }
 
@@ -491,12 +521,9 @@ mod win {
             let p = GetProcAddress(lib, c"MiniDumpWriteDump".as_ptr().cast()).ok_or("no MiniDumpWriteDump")?;
             std::mem::transmute::<unsafe extern "system" fn() -> isize, WriteFn>(p)
         };
-        // SAFETY: plain queries.
-        let (process, pid, client) = match target {
-            Target::Own => unsafe { (GetCurrentProcess(), GetCurrentProcessId(), 0) },
-            // ClientPointers: the pointers are in the dumped process, not this one.
-            Target::Process(h, pid) => (h, pid, 1),
-        };
+        // ClientPointers: the pointers are in the dumped process, not this one.
+        let Target::Process(process, pid) = target;
+        let client = 1;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let path = dir.join(dump_name(exe, pid, secs));
         let kind = MiniDumpWithDataSegs | MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithUnloadedModules;
@@ -714,16 +741,42 @@ mod tests {
         fn the_dump_path_is_logged() {
             use super::super::win::{NotHanded, path_line};
             assert_eq!(path_line(Some(Ok(()))), "crash dump: written by the crash helper");
-            assert_eq!(path_line(None), "crash dump: written in process (the crash helper was not up yet)");
-            assert_eq!(path_line(Some(Err(NotHanded::NotRunning))), "crash dump: written in process (the crash helper had ended)");
+            assert_eq!(path_line(None), "crash dump: written by a crash helper started for it (the crash helper was not up yet)");
+            assert_eq!(path_line(Some(Err(NotHanded::NotRunning))), "crash dump: written by a crash helper started for it (the crash helper had ended)");
         }
 
-        /// The path before the helper is up: this process writes its own dump.
+        /// Every wait of the crashed thread has an end. A helper that took the crash and did not
+        /// finish may still hold this process's threads suspended, so no thread is started for
+        /// it (a thread start allocates, and a suspended thread may hold the heap). With no
+        /// helper up, the report starts one and waits for it, so the crashed thread waits longer
+        /// than that, and never for a dump written from inside this process.
         #[test]
-        fn an_in_process_dump_is_written() {
-            let d = temp("own");
-            let p = super::super::win::write_dump(&d, "unit", super::super::win::Target::Own, None).expect("the dump");
+        fn every_crash_wait_is_bounded() {
+            use super::super::win::{HELPER_WAIT_MS, NotHanded, REPORT_WAIT_MS, report_wait};
+            assert_eq!(report_wait(Some(Err(NotHanded::TimedOut))), None, "no thread while the helper may hold threads suspended");
+            assert_eq!(report_wait(Some(Ok(()))), Some(REPORT_WAIT_MS));
+            for handed in [None, Some(Err(NotHanded::NotRunning))] {
+                let ms = report_wait(handed).expect("a report");
+                assert!(ms > HELPER_WAIT_MS, "{handed:?}: the crash outwaits the fresh helper ({ms} ms)");
+            }
+        }
+
+        /// With no helper up, a crash starts one and its dump is still written from outside, so
+        /// the waiting crashed thread is never suspended by a dump of its own process.
+        #[test]
+        fn a_crash_with_no_helper_up_is_dumped_from_outside() {
+            let d = temp("fresh");
+            let start = || {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "crashdump::tests::win::helper_child", "--ignored", "--test-threads=1", "--nocapture"]);
+                super::super::win::start_helper(cmd, &d, "unit")
+            };
+            let p = super::super::win::dump_from_outside(start, 0, 0).expect("the dump");
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with(&format!("unit-{}-", std::process::id())), "this process's dump: {name}");
             assert!(std::fs::read(&p).unwrap().starts_with(b"MDMP"));
+            let failed = super::super::win::dump_from_outside(|| Err(std::io::Error::other("no spawn")), 0, 0);
+            assert!(failed.unwrap_err().contains("no spawn"), "no in-process dump in its place");
         }
 
         #[test]
