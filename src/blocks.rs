@@ -26,8 +26,12 @@ pub const MAX_OPEN: usize = 64;
 #[derive(Clone, Debug, Default)]
 pub struct Blocks {
     next: u32,
-    /// Blocks open now, innermost last: (id, number).
+    /// Blocks open now, innermost last: (id, number). Line feeds stamp rows with the innermost
+    /// (iTerm2's screen-side `_currentBlockIDList`).
     open: Vec<(String, u32)>,
+    /// The open blocks written text is stamped with, innermost last (the terminal's
+    /// `currentBlockIDList`): the same as `open` until a soft reset empties it.
+    written: Vec<(String, u32)>,
     /// The newest number for each id, and each number's type.
     pub by_id: std::collections::HashMap<String, u32>,
     pub types: std::collections::HashMap<u32, String>,
@@ -40,10 +44,12 @@ impl Blocks {
     pub fn start(&mut self, id: &str, kind: Option<&str>) -> u32 {
         self.next += 1;
         let n = self.next;
-        if self.open.len() >= MAX_OPEN {
-            self.open.remove(0);
+        for list in [&mut self.open, &mut self.written] {
+            if list.len() >= MAX_OPEN {
+                list.remove(0);
+            }
+            list.push((id.to_string(), n));
         }
-        self.open.push((id.to_string(), n));
         self.by_id.insert(id.to_string(), n);
         if let Some(k) = kind {
             self.types.insert(n, k.to_string());
@@ -51,15 +57,26 @@ impl Blocks {
         n
     }
 
-    /// A block ends. The number rows get stamped with now (the innermost open block's, or 0).
-    pub fn end(&mut self, id: &str) -> u32 {
+    /// A block ends: it leaves both lists.
+    pub fn end(&mut self, id: &str) {
         self.open.retain(|(i, _)| i != id);
-        self.current()
+        self.written.retain(|(i, _)| i != id);
     }
 
-    /// The innermost open block's number (0 for none).
+    /// The innermost open block's number (0 for none): what a line feed stamps.
     pub fn current(&self) -> u32 {
         self.open.last().map_or(0, |(_, n)| *n)
+    }
+
+    /// The number written text is stamped with (0 for none).
+    pub fn written(&self) -> u32 {
+        self.written.last().map_or(0, |(_, n)| *n)
+    }
+
+    /// A soft reset (DECSTR): written text carries no block until one starts (`softReset`,
+    /// `currentBlockIDList = nil`); the open blocks stay open.
+    pub fn soft_reset(&mut self) {
+        self.written.clear();
     }
 }
 
@@ -390,6 +407,35 @@ mod tests {
         assert!(!s.blocks.by_id.contains_key("w"), "no block starts on the alternate screen");
         s.feed(b"\x1b]1337;Block=id=v;attr=end\x07\r\nmore");
         assert_eq!(s.block_at_line(2), Some((v, 0, 2)), "nor ends there");
+    }
+
+    /// A soft reset empties the terminal's block list (`softReset`, `currentBlockIDList = nil`), so
+    /// text written after it carries no block; the screen's own list (`_currentBlockIDList`) still
+    /// stamps the row at each line feed, and the block still ends.
+    #[test]
+    fn a_soft_reset_stops_stamping_written_text_with_the_open_block() {
+        use alacritty_terminal::index::Line;
+        let row = |s: &Screen, l: i32| s.term().grid()[Line(l)].block();
+        let mut s = Screen::new(20, 8);
+        s.feed(b"\x1b]1337;Block=id=d;attr=start\x07a\r\n\x1b[!pb");
+        let d = s.blocks.by_id["d"];
+        assert_eq!(row(&s, 0), d);
+        assert_eq!(row(&s, 1), 0, "text written after the soft reset carries no block");
+        s.feed(b"\r\nc");
+        assert_eq!(row(&s, 1), d, "a line feed still stamps the row with the open block");
+        assert_eq!(row(&s, 2), 0);
+        s.feed(b"\x1b]1337;Block=id=d;attr=end\x07\r\nz");
+        assert_eq!(row(&s, 2), 0, "the block still ends");
+        // A block started after the reset is in both lists; ending it leaves the older one only
+        // in the screen's.
+        let mut s = Screen::new(20, 8);
+        s.feed(b"\x1b]1337;Block=id=a;attr=start\x07\x1b[!p\x1b]1337;Block=id=b;attr=start\x07x");
+        let b = s.blocks.by_id["b"];
+        assert_eq!(row(&s, 0), b);
+        s.feed(b"\x1b]1337;Block=id=b;attr=end\x07\r\ny");
+        let a = s.blocks.by_id["a"];
+        assert_eq!(row(&s, 0), a, "the line feed stamps the block still open");
+        assert_eq!(row(&s, 1), 0, "written text carries none");
     }
 
     #[test]

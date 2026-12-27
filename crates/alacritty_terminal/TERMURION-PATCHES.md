@@ -47,7 +47,8 @@ test data) is left out. Changes:
 
 10. `grid/row.rs`: `Row` has a `block` slot (`block()`, `set_block()`), cleared by `reset`, merged by
     `absorb_tags` and kept by split rows like `time`. `term/mod.rs`: `Term.block` (0 for none) is
-    stamped on the row `write_at_cursor` writes and on the row a line feed leaves (OSC 1337 Block).
+    stamped on the row `write_at_cursor` writes, and `Term.line_block` on the row a line feed
+    leaves (OSC 1337 Block). A soft reset clears `block` only (patch 64).
 
 11. `grid/row.rs`: `Row` has a `button` slot (`button()`, `set_button()`), the key of the OSC 1337
     buttons on the row, cleared by `reset` and merged by `absorb_tags`. Split rows do not keep it:
@@ -386,5 +387,13 @@ test data) is left out. Changes:
     restores the cursor. DECSC also saves, per screen, the GL charset choice, origin mode and
     wraparound (`SavedModes`, iTerm2's `VT100SavedCursor`); DECRC restores wraparound only from a
     cursor that was saved. RIS forgets both; DECSTR saves the reset state.
+
+64. `term/mod.rs`: `soft_reset` (DECSTR, and DECSCL through it) resets what iTerm2's
+    `VT100Terminal.m` `softReset` resets, and no more: mouse reporting, focus reports, bracketed
+    paste, BDSM, SCP and DECSACE stay; of the rendition, colors, bold, blink, invisible, the
+    underlines, strikethrough and reverse go, and faint, italic, overline and the underline and
+    dark-mode colors stay. It clears `Term.block` (the terminal's `currentBlockIDList`) and counts
+    itself in `Term.soft_resets`, which the screen reads for its own share (its block list, mode
+    2031).
 
 To update alacritty_terminal, copy the new version here and apply these changes again.

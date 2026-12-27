@@ -391,6 +391,8 @@ pub struct Screen {
     pub(crate) dnd_answered: u16,
     /// OSC 1337 Block: the blocks this screen knows.
     pub blocks: crate::blocks::Blocks,
+    /// The parser's soft reset count (`Term::soft_resets`) this screen has acted on.
+    pub(crate) soft_resets_seen: u64,
     /// OSC 1337 Button: the buttons written into the text.
     pub buttons: crate::blocks::Buttons,
     /// The profile's triggers and where checking has reached.
@@ -1032,6 +1034,7 @@ impl Screen {
             tab_status_gen: 0,
             own_vars_moved: false,
             blocks: crate::blocks::Blocks::default(),
+            soft_resets_seen: 0,
             buttons: crate::blocks::Buttons::default(),
             portholes: std::collections::HashMap::new(),
             triggers: crate::trigger_eval::TriggerState::default(),
@@ -5552,6 +5555,41 @@ mod tests {
         assert_eq!(s.mouse_modes(), Modes { tracking: Tracking::Off, sgr: false });
         let mode = *s.term().mode();
         assert!(mode.contains(TermMode::SHOW_CURSOR) && !mode.contains(TermMode::BRACKETED_PASTE));
+    }
+
+    /// DECSTR from the program resets what iTerm2's `softReset` resets and keeps the rest: mouse
+    /// reporting, bracketed paste, focus reports, BDSM and DECSACE stay; of the rendition, faint,
+    /// italic, overline and the underline color stay; light/dark reports and a synchronized update
+    /// end.
+    #[test]
+    fn decstr_resets_what_iterm2s_soft_reset_resets() {
+        use alacritty_terminal::index::{Column, Line};
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(20, 5);
+        s.feed(b"\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[8l\x1b[2*x");
+        s.feed(b"\x1b[1;2;3;4;5;7;8;9;53;31;42m\x1b[58;5;1m\x1b[?2031h");
+        s.feed(b"\x1b[!p");
+        assert_eq!(s.mouse_modes(), Modes { tracking: Tracking::Drag, sgr: true }, "mouse reporting stays");
+        let mode = *s.term().mode();
+        assert!(mode.contains(TermMode::BRACKETED_PASTE), "bracketed paste stays");
+        assert!(mode.contains(TermMode::FOCUS_IN_OUT), "focus reports stay");
+        assert!(s.term().bidi_explicit, "BDSM stays");
+        assert!(!s.color_scheme_reports(), "light/dark reports end (sendUnsolicitedDarkModeDSR)");
+        s.feed(b"\x1b[1;1Hx");
+        let cell = &s.term().grid()[Line(0)][Column(0)];
+        let kept = Flags::DIM | Flags::ITALIC | Flags::OVERLINE;
+        assert_eq!(cell.flags & !Flags::OCCUPIED, kept, "faint, italic and overline stay");
+        assert!(cell.underline_color().is_some(), "the underline color stays");
+        assert_eq!(cell.fg, alacritty_terminal::vte::ansi::Color::Named(alacritty_terminal::vte::ansi::NamedColor::Foreground));
+        assert_eq!(cell.bg, alacritty_terminal::vte::ansi::Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background));
+        // DECSACE 2 (rectangle) stays: DECCARA after the reset changes only the rectangle.
+        s.feed(b"\x1b[1;1Habcdef\x1b[2;1Hghijkl\x1b[1;2;2;3;1$r");
+        assert!(!s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::BOLD), "the rectangle extent stays");
+        // A synchronized update ends.
+        let mut s = Screen::new(20, 5);
+        s.feed(b"\x1b[?2026hheld\x1b[!p");
+        assert!(s.sync_deadline().is_none(), "a synchronized update ends (synchronizedUpdates)");
+        assert!(s.all_text().contains("held"));
     }
 
     #[test]

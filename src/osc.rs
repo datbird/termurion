@@ -82,6 +82,9 @@ pub enum Osc {
     KittyDnd(Vec<u8>),
     /// OSC 7501: program status protocol report (or `?` capability query).
     ProgramStatus(String),
+    /// DECSTR (`CSI ! p`) or DECSCL (`CSI Ps " p`): the parser may have soft reset, and the
+    /// screen resets its own share (`softReset`) when it did.
+    SoftReset,
 }
 
 use alacritty_terminal::vte::{self, Params, Perform, State as VState};
@@ -166,6 +169,11 @@ impl Csi {
             _ => return None,
         };
         Some(Osc::Held(held))
+    }
+
+    /// DECSTR or DECSCL, both a soft reset in iTerm2 (`softReset`, `executeSetConformanceLevel:`).
+    fn soft_reset(&self) -> Option<Osc> {
+        (!self.ignore && self.fin == b'p' && matches!(self.inters.as_slice(), [b'!'] | [b'"'])).then_some(Osc::SoftReset)
     }
 
     /// The query this control sequence asks, if Termurion answers it.
@@ -570,7 +578,7 @@ impl Scanner {
     fn react(&mut self, before: VState, after: VState, b: u8, i: usize, began: usize, out: &mut Vec<(usize, usize, Osc)>) {
         let tap = std::mem::take(&mut self.tap);
         if let Some(csi) = &tap.csi
-            && let Some(ev) = csi.held(self.cup_armed).or_else(|| csi.query()) {
+            && let Some(ev) = csi.held(self.cup_armed).or_else(|| csi.query()).or_else(|| csi.soft_reset()) {
                 out.push((began, i + 1, ev));
             }
         if tap.enq && before == VState::Ground {

@@ -1873,6 +1873,25 @@ impl Screen {
         LeftOn { mouse, focus, paste }
     }
 
+    /// The parser's block stamps from the screen's lists: written text and line feeds.
+    pub(crate) fn stamp_blocks(&mut self) {
+        self.term.block = self.blocks.written();
+        self.term.line_block = self.blocks.current();
+    }
+
+    /// The share of a soft reset the parser does not hold, once the parser did one (DECSCL below
+    /// level 61 does none): the terminal's block list and light/dark reports (`softReset`,
+    /// `sendUnsolicitedDarkModeDSR`). A synchronized update ended before this ran.
+    fn soft_reset_screen_state(&mut self) {
+        if self.term.soft_resets == self.soft_resets_seen {
+            return;
+        }
+        self.soft_resets_seen = self.term.soft_resets;
+        self.blocks.soft_reset();
+        self.stamp_blocks();
+        self.set_color_scheme_reports(false);
+    }
+
     fn apply_osc(&mut self, osc: Osc) {
         // An initial prompt mark clears alternate scroll even from the alternate screen: "avoid
         // leaving it on when ssh dies" (`VT100Terminal.m:4944`).
@@ -1892,6 +1911,7 @@ impl Screen {
                 self.replies.extend(answer);
             }
             Osc::Sync(_) | Osc::Held(_) => {}
+            Osc::SoftReset => self.soft_reset_screen_state(),
             Osc::TabStatus(payload) => {
                 let update = crate::tabstatus::Update::parse_osc(&payload);
                 self.apply_tab_status_update(update);
@@ -2399,14 +2419,15 @@ impl Screen {
                     let alt = self.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
                     match (crate::blocks::get(&args, "id"), crate::blocks::get(&args, "attr")) {
                         (Some(id), Some("start")) if !alt => {
-                            let n = self.blocks.start(id, crate::blocks::get(&args, "type"));
-                            self.term.block = n;
+                            self.blocks.start(id, crate::blocks::get(&args, "type"));
+                            self.stamp_blocks();
                         }
                         // Neither starts nor ends on the alternate screen (`terminalBlock`).
                         (Some(id), Some("end")) if !alt => {
                             // A block that never started is not ended.
                             if let Some(n) = self.blocks.by_id.get(id).copied() {
-                                self.term.block = self.blocks.end(id);
+                                self.blocks.end(id);
+                                self.stamp_blocks();
                                 // render=1: the block's rows, through the cursor's, show rendered.
                                 if crate::blocks::get(&args, "render") == Some("1")
                                     && let Some((first, last)) = self.block_rows(id) {

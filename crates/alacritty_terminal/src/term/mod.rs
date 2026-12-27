@@ -362,9 +362,16 @@ pub struct Term<T> {
     /// Termurion patch: the time written rows are stamped with (Unix seconds).
     pub stamp: u32,
 
-    /// Termurion patch: the OSC 1337 block written rows (and rows a line feed leaves) belong
-    /// to; 0 for none.
+    /// Termurion patch: the OSC 1337 block written text stamps its row with; 0 for none. A soft
+    /// reset clears it (iTerm2's terminal `currentBlockIDList`).
     pub block: u32,
+
+    /// Termurion patch: the OSC 1337 block a line feed stamps the row it leaves with; 0 for none
+    /// (iTerm2's screen `_currentBlockIDList`, which a soft reset keeps).
+    pub line_block: u32,
+
+    /// Termurion patch: how many soft resets (DECSTR, DECSCL) the parser has done.
+    pub soft_resets: u64,
 
     /// Cursor for keyboard selection.
     pub vi_mode_cursor: ViModeCursor,
@@ -717,6 +724,8 @@ impl<T> Term<T> {
         Term {
             stamp: 0,
             block: 0,
+            line_block: 0,
+            soft_resets: 0,
             inactive_grid,
             scroll_region,
             lr_mode: false,
@@ -3177,10 +3186,11 @@ impl<T: EventListener> Handler for Term<T> {
     fn linefeed(&mut self) {
         trace!("Linefeed");
         self.grid.cursor.input_needs_wrap = false;
-        // Termurion patch: a line feed inside a block keeps the row it leaves (blank lines too).
-        if self.block != 0 {
+        // Termurion patch: a line feed inside a block keeps the row it leaves (blank lines too),
+        // with the screen's block, which a soft reset leaves (`appendLineFeed`).
+        if self.line_block != 0 {
             let line = self.grid.cursor.point.line;
-            self.grid[line].block = self.block;
+            self.grid[line].block = self.line_block;
         }
         let next = self.grid.cursor.point.line + 1;
         if next == self.scroll_region.end {
@@ -3677,8 +3687,12 @@ impl<T: EventListener> Handler for Term<T> {
         self.mark_fully_damaged();
     }
 
+    /// Termurion patch: DECSTR as iTerm2's `softReset` does it. Mouse reporting, focus reports,
+    /// bracketed paste, BDSM and DECSACE are not touched there, so they stay; of the rendition,
+    /// faint, italic, overline and the underline and dark-mode colors stay.
     #[inline]
     fn soft_reset(&mut self) {
+        self.soft_resets += 1;
         self.mode.insert(TermMode::SHOW_CURSOR | TermMode::LINE_WRAP);
         self.mode.remove(
             TermMode::APP_CURSOR
@@ -3688,13 +3702,6 @@ impl<T: EventListener> Handler for Term<T> {
                 | TermMode::LINE_FEED_NEW_LINE
                 | TermMode::META_SENDS_ESCAPE
                 | TermMode::ALTERNATE_SCROLL
-                | TermMode::MOUSE_REPORT_CLICK
-                | TermMode::MOUSE_DRAG
-                | TermMode::MOUSE_MOTION
-                | TermMode::UTF8_MOUSE
-                | TermMode::SGR_MOUSE
-                | TermMode::FOCUS_IN_OUT
-                | TermMode::BRACKETED_PASTE
                 | TermMode::SIXEL_DISPLAY_MODE,
         );
         self.cursor_style = None;
@@ -3702,12 +3709,22 @@ impl<T: EventListener> Handler for Term<T> {
         self.lr_mode = false;
         self.lr_margin = (0, self.columns().saturating_sub(1));
         self.resize_reports = false;
-        self.bidi_explicit = false;
-        self.bidi_dir = 0;
         self.active_charset = CharsetIndex::G0;
         self.grid.cursor.charsets = Default::default();
-        self.terminal_attribute(Attr::Reset);
-        self.grid.cursor.template.set_hyperlink(None);
+        let template = &mut self.grid.cursor.template;
+        template.fg = Color::Named(NamedColor::Foreground);
+        template.bg = Color::Named(NamedColor::Background);
+        template.flags.remove(
+            Flags::INVERSE
+                | Flags::BOLD
+                | Flags::BLINK
+                | Flags::HIDDEN
+                | Flags::ALL_UNDERLINES
+                | Flags::STRIKEOUT,
+        );
+        template.set_hyperlink(None);
+        // The terminal's block list goes (`currentBlockIDList = nil`); the screen's stays.
+        self.block = 0;
         self.reset_protected_mode();
         self.grid.saved_cursor = self.grid.cursor.clone();
         self.grid.saved_cursor.point = Point::default();
@@ -3717,7 +3734,6 @@ impl<T: EventListener> Handler for Term<T> {
         // Termurion patch: iTerm2's `softReset` saves the cursor after its resets.
         self.saved_modes[usize::from(self.mode.contains(TermMode::ALT_SCREEN))] =
             self.modes_to_save();
-        self.attr_stream_mode = true;
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
     }
