@@ -8923,6 +8923,18 @@ impl App {
         frame
     }
 
+    /// Draws the current window outside a RedrawRequested, with the same preparation the redraw
+    /// does first (fonts, faces, layout): a hotkey window's first frame drawn before its show.
+    pub(super) fn render_prepared(&mut self) {
+        let sig = self.font_sig.clone();
+        self.apply_fonts();
+        self.ensure_faces();
+        if sig != self.font_sig || self.pane_faces.stale() || self.laid_out.as_ref() != Some(&self.room()) {
+            self.relayout();
+        }
+        self.render();
+    }
+
     /// Draws the current window.
     fn render(&mut self) {
         // A layered fade on Windows shows the frame the window already has: nothing is presented

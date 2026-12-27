@@ -431,7 +431,7 @@ impl App {
             let size = self.gpu.as_ref().map(|g| g.window.inner_size()).map(|s| (s.width, s.height));
             let drawn = self.hotkey.as_ref().and_then(|h| h.drawn);
             if size.is_some_and(|s| hotkey_motion::needs_frame(drawn, s)) {
-                self.render();
+                self.render_prepared();
             }
         }
         let Some(g) = &self.gpu else { return };
