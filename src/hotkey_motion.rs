@@ -109,12 +109,14 @@ pub enum FadePath {
 pub const FADE_LAYERED: bool = true;
 pub const FADE_COMPOSED: bool = true;
 
-/// Whether a window must draw and present a frame before its fade starts: it has none at its
-/// current size (a new window, or one resized while hidden). Where a fade presents nothing
+/// Whether a window must draw and present a frame before its fade starts: the frame it last
+/// presented (`drawn`, at the surface's size then) is not at the window's size now (a new window,
+/// one resized while hidden, one the show moved to a monitor of another size), or its surface is
+/// not at the window's size yet. Where a fade presents nothing
 /// (`platform::hotkey::FADE_SKIPS_PRESENTS`), it would otherwise fade in an empty or stretched
 /// surface.
-pub fn needs_frame(drawn: Option<(u32, u32)>, size: (u32, u32)) -> bool {
-    drawn != Some(size)
+pub fn needs_frame(drawn: Option<(u32, u32)>, surface: (u32, u32), window: (u32, u32)) -> bool {
+    surface != window || drawn != Some(window)
 }
 
 /// How a window fades, or None to show and hide it at once. The layered path fades the whole
@@ -218,9 +220,13 @@ mod tests {
     /// NI1: a window with no frame at its size draws one before the fade.
     #[test]
     fn a_window_with_no_frame_at_its_size_draws_first() {
-        assert!(needs_frame(None, (800, 600)), "a new window");
-        assert!(needs_frame(Some((800, 600)), (1024, 600)), "resized while hidden");
-        assert!(!needs_frame(Some((800, 600)), (800, 600)), "its frame is current");
+        assert!(needs_frame(None, (800, 600), (800, 600)), "a new window");
+        assert!(needs_frame(Some((800, 600)), (1024, 600), (1024, 600)), "resized while hidden");
+        assert!(!needs_frame(Some((800, 600)), (800, 600), (800, 600)), "its frame is current");
+        // A show that moved the window to a monitor of another size: the window has its new size,
+        // the surface not yet, and the frame is of the old one.
+        assert!(needs_frame(Some((800, 600)), (800, 600), (1200, 900)), "the surface differs from the window");
+        assert!(needs_frame(Some((1200, 900)), (800, 600), (1200, 900)), "even when the drawn size matches the window");
     }
 
     /// NI2: only Windows holds presents back during a fade; X11 and macOS draw as they fade.

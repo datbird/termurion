@@ -25,7 +25,7 @@ pub(super) struct HotkeyWin {
     pub fade: f32,
     /// The thread stepping a layered fade's opacity, where the platform has one.
     pub fader: Option<crate::platform::hotkey::Fader>,
-    /// The window size of the last frame it drew (None before the first).
+    /// The surface size of the last frame it presented (None before the first).
     pub drawn: Option<(u32, u32)>,
 }
 
@@ -426,11 +426,24 @@ impl App {
             }
             self.render();
         } else if fade == Some(FadePath::Layered) && crate::platform::hotkey::FADE_SKIPS_PRESENTS {
-            // A window with no frame at its size (a new one, or resized while hidden) draws one
-            // now, while cloaked: the fade presents nothing, and would show an empty surface.
-            let size = self.gpu.as_ref().map(|g| g.window.inner_size()).map(|s| (s.width, s.height));
+            // The show may have moved the window to a monitor of another size: its Resized waits
+            // until this returns, so the surface takes the window's real size now, as that arm does.
+            let window = self.gpu.as_ref().map(|g| g.window.inner_size()).and_then(|s| super::usable_size(s.width, s.height));
+            if let (Some((w, h)), Some(g)) = (window, self.gpu.as_mut())
+                && g.win.size() != (w, h)
+            {
+                g.resize(w, h);
+                self.apply_width_pins();
+                self.relayout();
+            }
+            // A window with no frame at that size (a new one, resized while hidden, moved to
+            // another monitor) draws one now, while cloaked: the fade presents nothing, and would
+            // show an empty or stretched surface.
+            let surface = self.gpu.as_ref().map(|g| g.win.size());
             let drawn = self.hotkey.as_ref().and_then(|h| h.drawn);
-            if size.is_some_and(|s| hotkey_motion::needs_frame(drawn, s)) {
+            if let (Some(window), Some(surface)) = (window, surface)
+                && hotkey_motion::needs_frame(drawn, surface, window)
+            {
                 self.render_prepared();
             }
         }
@@ -523,9 +536,12 @@ impl App {
         }
     }
 
-    /// The window was recreated (its surface kind changed) while it faded: the fade ends and the
-    /// window is shown at once; a slide still finishes.
+    /// The window was recreated (its surface kind changed): its new surface has presented nothing
+    /// yet, and a fade running ends with the window shown at once; a slide still finishes.
     pub(super) fn end_fade_on_recreate(&mut self) {
+        if let Some(h) = self.hotkey.as_mut() {
+            h.drawn = None;
+        }
         if let Some(r) = self.hotkey.as_mut().and_then(|h| h.roll.as_mut()) {
             r.fade = None;
             r.motion.alpha = (1.0, 1.0);
@@ -673,6 +689,17 @@ impl App {
                 self.end_fade();
                 if let Some(h) = self.hotkey.as_mut() {
                     h.roll = None;
+                }
+                // Focus that went to another of Termurion's windows during the show comes back
+                // (`rollInFinished`); focus in another app stays there (focus_window would force
+                // Termurion to the front).
+                let fg = foreground();
+                if let Some(hwnd) = self.view()
+                    && hotkey::retakes_focus_after_show(ours(fg), fg == hwnd)
+                    && let Some(g) = &self.gpu
+                {
+                    g.window.focus_window();
+                    crate::platform::hotkey::take_focus(hwnd);
                 }
                 self.redraw();
             }

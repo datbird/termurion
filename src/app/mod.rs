@@ -8950,11 +8950,6 @@ impl App {
         let timing = self.globals.bool("LogDrawingPerformance");
         let started = timing.then(Instant::now);
         self.render_frame(timing);
-        // The size of the frame a hotkey window shows, so a show knows whether it must draw first.
-        let size = self.gpu.as_ref().map(|g| g.window.inner_size()).map(|s| (s.width, s.height));
-        if let Some(h) = self.hotkey.as_mut() {
-            h.drawn = size;
-        }
         if let Some(started) = started {
             self.draw_timers.stats[0].add(started.elapsed().as_secs_f64(), 1);
             if self.draw_timers.due(Instant::now(), crate::perf::DRAW_EVERY) {
@@ -9214,6 +9209,11 @@ impl App {
                     return None;
                 }
             };
+            // The size of the frame a hotkey window now shows: only a frame that was presented, at
+            // its surface's size, so a show knows whether it must draw first.
+            if let Some(hk) = self.hotkey.as_mut() {
+                hk.drawn = Some((w, h));
+            }
             // Animated effects keep the window drawing while they run, at the pace "Effects
             // animation" allows; a frame not due yet waits in the idle loop (`fx_frame_tick`).
             gpu.pace_fx(fx_now, focused_window, fx_pacing, false);
@@ -10415,7 +10415,11 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         g.layout = None;
                     }
-                if let Some(g) = self.gpu.as_mut() {
+                // A surface already at this size (a hotkey show resized it first) is not configured
+                // again: that would drop the frame the show just presented.
+                if let Some(g) = self.gpu.as_mut()
+                    && g.win.size() != (w, h)
+                {
                     g.resize(w, h);
                 }
                 // Locked split pane widths hold through the resize (`TAB:6596-6640`).
@@ -12032,8 +12036,16 @@ mod tests {
         assert_eq!(hk.matches("crate::platform::hotkey::start_fader(hwnd").count(), 2, "a show and a hide start the fade thread");
         // NI1: a show whose window has no frame at its size draws one before the uncloak.
         let roll_in = fn_body(hk, "fn roll_in(&mut self)", "    ");
-        let first = roll_in.find("hotkey_motion::needs_frame(drawn, s)").expect("the show asks whether a frame is needed");
+        let first = roll_in.find("hotkey_motion::needs_frame(drawn, surface, window)").expect("the show asks whether a frame is needed");
         assert!(first < roll_in.find("cloak(hwnd, false)").unwrap(), "and draws it while still cloaked");
+        // The surface takes the window's real size (a move to another monitor) before that frame.
+        assert!(roll_in.find("g.resize(w, h);").unwrap() < first, "the surface is resized first");
+        // Only a presented frame counts, at its surface's size.
+        assert!(src.contains("let drawn = match rendered {") && src.split("let drawn = match rendered {").nth(1).unwrap().split("// Animated effects keep the window drawing").next().unwrap().contains("hk.drawn = Some((w, h));"), "drawn is set after a present, from the surface size");
+        // R2-M2: the end of a show makes the window key only when the front window is Termurion's.
+        let tick = fn_body(hk, "fn tick_hotkeys(&mut self)", "    ");
+        let ask = tick.find("hotkey::retakes_focus_after_show(ours(fg), fg == hwnd)").expect("the show's end asks");
+        assert!(ask < tick[ask..].find("g.window.focus_window();").map(|i| ask + i).unwrap(), "before it takes focus");
         let end_fade = fn_body(hk, "fn end_fade(&mut self)", "    ");
         assert!(end_fade.find("f.finish()").unwrap() < end_fade.find("set_alpha(hwnd, 1.0)").unwrap(), "the thread ends before the style comes off");
     }
