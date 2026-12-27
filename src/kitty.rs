@@ -30,6 +30,19 @@ impl Command {
 /// is refused.
 pub const MAX_PARENT_DEPTH: usize = 9;
 
+/// Most direct placements one screen's store keeps (virtual placements have the same cap).
+/// kitty sets no number, so a program putting forever without moving would grow without end.
+pub const MAX_DIRECT_PLACEMENTS: usize = 4096;
+
+/// Most direct placements of one image.
+pub const MAX_PLACEMENTS_PER_IMAGE: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Placements read by `last_on_screen_bottom`, so a test can see a rescan per put.
+    static BOTTOM_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Kitty image data kept at most (iTerm2's cache budget); the least recently displayed goes first.
 pub const BUDGET: usize = 320 << 20;
 
@@ -350,6 +363,19 @@ pub struct Kitty {
     next_held_id: u64,
     /// Cache/transmission budget (defaults to `BUDGET`; tests may shrink it).
     pub budget: usize,
+    /// Compressed pixels from the last session save, by image uid, so a save does not compress
+    /// an unchanged image again.
+    saved_zlib: SavedZlib,
+}
+
+/// Each image's compressed save bytes by its uid (a recolor or new data gets a new uid).
+#[derive(Debug, Default)]
+struct SavedZlib(std::sync::Mutex<HashMap<u64, Vec<u8>>>);
+
+impl Clone for SavedZlib {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().map(|m| m.clone()).unwrap_or_default()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -387,6 +413,7 @@ impl Default for Kitty {
             held_placements: HashMap::new(),
             next_held_id: 0,
             budget: BUDGET,
+            saved_zlib: SavedZlib::default(),
         }
     }
 }
@@ -412,6 +439,34 @@ impl Kitty {
         if pid != 0 {
             self.by_pair.insert((img, pid, Some(alt)), ref_id);
         }
+    }
+
+    /// Past a cap, drops the oldest placements (and their children) down to three quarters of it,
+    /// so the cost is spread over many puts. Returns true when anything was dropped.
+    fn evict_over_caps(&mut self, img: u32) -> bool {
+        let keep = |cap: usize| cap * 3 / 4;
+        let mut first: Vec<u32> = Vec::new();
+        let total = self.direct_placements.len();
+        if total > MAX_DIRECT_PLACEMENTS {
+            first.extend(self.direct_placements.iter().take(total - keep(MAX_DIRECT_PLACEMENTS)).map(|p| p.ref_id));
+        } else if let Some(&n) = self.placed.get(&img)
+            && n as usize > MAX_PLACEMENTS_PER_IMAGE
+        {
+            let drop = n as usize - keep(MAX_PLACEMENTS_PER_IMAGE);
+            first.extend(self.direct_placements.iter().filter(|p| p.image_id == img).take(drop).map(|p| p.ref_id));
+        }
+        let virt = self.virtual_placements.len();
+        if virt > MAX_DIRECT_PLACEMENTS {
+            first.extend(self.virtual_placements.iter().take(virt - keep(MAX_DIRECT_PLACEMENTS)).map(|v| v.ref_id));
+        }
+        if first.is_empty() {
+            return false;
+        }
+        let mut imgs = self.remove_with_dependents(first);
+        imgs.sort_unstable();
+        imgs.dedup();
+        self.free_unplaced_idless(imgs);
+        true
     }
 
     /// Records a virtual placement of image `img`.
@@ -907,6 +962,8 @@ impl Kitty {
     /// placement, or `-1` if none.
     pub fn last_on_screen_bottom(&self, abs_base: i64) -> i64 {
         let mut max_bot = -1i64;
+        #[cfg(test)]
+        BOTTOM_SCANS.with(|c| c.set(c.get() + self.direct_placements.len()));
         for pl in &self.direct_placements {
             if pl.in_primary_history {
                 continue;
@@ -1007,7 +1064,6 @@ impl Kitty {
     /// When `history_cutoff_abs` is `Some(top)`, emits only `in_primary_history` placements clipped at `top`.
     pub fn direct_quads(
         &self,
-        _alt_screen: bool,
         first_visible_abs_line: i64,
         pane_rect: crate::layout::Rect,
         cell: (f32, f32),
@@ -1323,26 +1379,30 @@ impl Kitty {
         used_images.extend(virtual_placements.iter().map(|v| v.image_id));
 
         let mut images = Vec::new();
+        let mut cache = self.saved_zlib.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fresh: HashMap<u64, Vec<u8>> = HashMap::new();
         for (&id, &(width, height, ref rgba, _)) in &self.images {
             let Some(meta) = self.meta.get(&id) else { continue };
             let keep = used_images.contains(&id) || (keeps_unplaced_with_ids && !meta.idless);
             if !keep {
                 continue;
             }
-            let (pixels_zlib, indexed) = if let Some(idx) = self.indexed.get(&id) {
-                let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-                if enc.write_all(&idx.indices).is_err() {
-                    continue;
+            let idx = self.indexed.get(&id);
+            let z = match cache.remove(&meta.uid) {
+                Some(z) => z,
+                None => {
+                    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                    if enc.write_all(idx.map_or(&rgba[..], |i| &i.indices[..])).is_err() {
+                        continue;
+                    }
+                    let Ok(z) = enc.finish() else { continue };
+                    z
                 }
-                let Ok(z) = enc.finish() else { continue };
-                (Vec::new(), Some((z, idx.has_alpha)))
-            } else {
-                let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-                if enc.write_all(rgba).is_err() {
-                    continue;
-                }
-                let Ok(z) = enc.finish() else { continue };
-                (z, None)
+            };
+            fresh.insert(meta.uid, z.clone());
+            let (pixels_zlib, indexed) = match idx {
+                Some(i) => (Vec::new(), Some((z, i.has_alpha))),
+                None => (z, None),
             };
             images.push(SavedImage {
                 id,
@@ -1355,6 +1415,9 @@ impl Kitty {
                 indexed,
             });
         }
+        // Only what this save used stays cached.
+        *cache = fresh;
+        drop(cache);
         if images.is_empty() {
             return None;
         }
@@ -3512,7 +3575,7 @@ impl Screen {
         let z_index = cmd.signed('z').unwrap_or(0);
         let parent_image = cmd.num('P').filter(|&p| p != 0);
 
-        let (cc, cr, has_parent) = {
+        let (cc, cr, has_parent, new_bottom) = {
             let k = self.active_kitty_mut();
             k.touch(id);
             let (w, h, _, _) = k.images.get(&id).cloned().ok_or("ENOENT:No such image")?;
@@ -3561,6 +3624,9 @@ impl Screen {
                     rows_req,
                     z_index,
                 });
+                if k.evict_over_caps(id) {
+                    self.sync_kitty_term_flags();
+                }
                 let _ = self.term_mut();
                 return Ok(());
             }
@@ -3708,17 +3774,41 @@ impl Screen {
                 k.placement_parents.insert(ref_id, p_ref);
             }
             k.add_direct_placement(pl);
+            // The new bottom row, if it is the only change to the primary screen's lowest row.
+            let new_bot = cursor_abs_line + i64::from(cr.max(1)) - 1;
+            let mut bottom_known = !alt_screen && parent_ref.is_none();
             // One placement per image and placement id on this screen: the new one replaces the old, and children follow it.
             if !old_refs.is_empty() {
                 for &old_ref in &old_refs {
                     k.remap_parent(old_ref, ref_id);
+                    // A replaced placement lower than the new one may have been the lowest row.
+                    if let Some(old) = k.direct_placements.iter().find(|p| p.ref_id == old_ref)
+                        && !old.in_primary_history
+                        && old.abs_row_bounds().is_some_and(|(_, bot)| bot > new_bot)
+                    {
+                        bottom_known = false;
+                    }
                 }
                 let gone: std::collections::HashSet<u32> = old_refs.into_iter().collect();
                 k.remove_placements(&gone);
             }
-            (cc, cr, parent_ref.is_some())
+            if k.evict_over_caps(id) {
+                bottom_known = false;
+            }
+            (cc, cr, parent_ref.is_some(), bottom_known.then_some(new_bot))
         };
-        self.sync_kitty_term_flags();
+        // A put only adds a row, so the lowest row needs no rescan of every placement.
+        match new_bottom {
+            Some(bot) => {
+                use alacritty_terminal::grid::Dimensions;
+                let base = self.term.primary_grid().dropped() as i64 + self.term.primary_grid().history_size() as i64;
+                self.term.kitty_watching = true;
+                if bot >= base {
+                    self.term.kitty_primary_bottom_abs = self.term.kitty_primary_bottom_abs.max(bot);
+                }
+            }
+            None => self.sync_kitty_term_flags(),
+        }
         // Showing an image counts as drawn output, so a later cursor move above does not save into scrollback.
         self.term_mut().printed = self.term_mut().printed.wrapping_add(1);
         let move_cursor = !has_parent && cmd.num('C') != Some(1);
@@ -6512,6 +6602,86 @@ mod tests {
         assert!(s.kitty.images.is_empty());
         assert!(s.kitty.meta.is_empty());
         assert!(s.kitty.pending.is_none());
+    }
+
+    /// A session save compresses an image once: the next save reuses its bytes, and an image
+    /// with new pixels (a new uid) is compressed again.
+    #[test]
+    fn a_save_reuses_the_compressed_pixels_of_an_unchanged_image() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=T,i=1,f=32,s=2,v=1", &[1, 2, 3, 255, 4, 5, 6, 255]), "\x1b_Gi=1;OK\x1b\\");
+        let first = s.kitty.encode_store(0, true).expect("saved");
+        let uid = s.kitty.image_entry(1).unwrap().3;
+        assert_eq!(s.kitty.saved_zlib.0.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![uid]);
+        // A cached entry is what the next save writes, so a planted one shows it was not compressed again.
+        s.kitty.saved_zlib.0.lock().unwrap().insert(uid, b"cached".to_vec());
+        assert_eq!(s.kitty.encode_store(0, true).unwrap().images[0].pixels_zlib, b"cached");
+        // New data under the id: a new uid, compressed afresh, and the old entry is gone.
+        assert_eq!(send(&mut s, "a=T,i=1,f=32,s=2,v=1", &[1, 2, 3, 255, 4, 5, 6, 255]), "\x1b_Gi=1;OK\x1b\\");
+        let again = s.kitty.encode_store(0, true).unwrap();
+        assert_eq!(again.images[0].pixels_zlib, first.images[0].pixels_zlib);
+        assert!(!s.kitty.saved_zlib.0.lock().unwrap().contains_key(&uid));
+    }
+
+    /// A program can put one tiny image again and again without moving the cursor. The store
+    /// stays at its caps, the bottom row is not rescanned on every put, and a frame stays small.
+    #[test]
+    fn kitty_put_flood_stays_bounded() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        assert_eq!(send(&mut s, "a=t,i=1,f=32,s=1,v=1", &[1, 2, 3, 255]), "\x1b_Gi=1;OK\x1b\\");
+        let mut batch = Vec::new();
+        for _ in 0..100_000 {
+            batch.extend_from_slice(b"\x1b_Ga=p,i=1,C=1,q=2\x1b\\");
+        }
+        BOTTOM_SCANS.with(|c| c.set(0));
+        s.feed(&batch);
+        let held = s.kitty.direct_placements.len();
+        assert!(held <= MAX_PLACEMENTS_PER_IMAGE && held > 0, "held {held}");
+        assert_eq!(s.kitty.placements.len(), held);
+        assert_eq!(s.kitty.store_pair.len(), held);
+        assert_eq!(s.kitty.placed.get(&1).copied(), Some(held as u32));
+        let scanned = BOTTOM_SCANS.with(|c| c.get());
+        assert!(scanned < 100_000 * 16, "rescanned {scanned} placements for 100k puts");
+        let mut f = crate::scene::Frame::default();
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let look = crate::cursor_look::CursorLook::shown(false);
+        crate::scene::pane_with(&mut f, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert!(f.images_over.len() <= MAX_PLACEMENTS_PER_IMAGE);
+        // The newest put is always kept.
+        assert_eq!(s.kitty.direct_placements.last().map(|p| p.ref_id), s.kitty.store_pair.keys().max().copied());
+    }
+
+    /// Many images with many placement ids each: no image passes its cap, and the screen stays at its own.
+    #[test]
+    fn kitty_put_flood_of_many_images_stays_at_the_screen_cap() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let mut batch = Vec::new();
+        for img in 1..=8u32 {
+            assert_eq!(send(&mut s, &format!("a=t,i={img},f=32,s=1,v=1"), &[1, 2, 3, 255]), format!("\x1b_Gi={img};OK\x1b\\"));
+        }
+        for p in 1..=2_000u32 {
+            for img in 1..=8u32 {
+                batch.extend_from_slice(format!("\x1b_Ga=p,i={img},p={p},C=1,q=2\x1b\\").as_bytes());
+            }
+        }
+        s.feed(&batch);
+        assert!(s.kitty.direct_placements.len() <= MAX_DIRECT_PLACEMENTS);
+        for img in 1..=8u32 {
+            assert!(s.kitty.placed.get(&img).copied().unwrap_or(0) as usize <= MAX_PLACEMENTS_PER_IMAGE);
+        }
+        // Oldest first: the last round of puts is all still there.
+        for img in 1..=8u32 {
+            assert!(s.kitty.by_pair.contains_key(&(img, 2_000, Some(false))), "image {img} lost its newest placement");
+        }
+        let mut virt = Vec::new();
+        for p in 1..=(MAX_DIRECT_PLACEMENTS as u32 + 500) {
+            virt.extend_from_slice(format!("\x1b_Ga=p,i=1,U=1,p={p},c=1,r=1,q=2\x1b\\").as_bytes());
+        }
+        s.feed(&virt);
+        assert!(s.kitty.virtual_placements.len() <= MAX_DIRECT_PLACEMENTS);
     }
 
     #[test]

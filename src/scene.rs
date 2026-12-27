@@ -3473,7 +3473,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             frame.images_over.extend(over);
         }
         if let Some(kitty) = src.kitty {
-            let (below, under, over) = kitty.direct_quads(false, first_visible_abs_line, rect, cell, &anchors);
+            let (below, under, over) = kitty.direct_quads(first_visible_abs_line, rect, cell, &anchors);
             frame.images_below.extend(below);
             if !under.is_empty() {
                 frame.images.splice(under_end..under_end, under);
@@ -3481,7 +3481,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             frame.images_over.extend(over);
         }
     } else if let Some(alt_kitty) = src.alt_kitty {
-        let (below, under, over) = alt_kitty.direct_quads(true, first_visible_abs_line, rect, cell, &anchors);
+        let (below, under, over) = alt_kitty.direct_quads(first_visible_abs_line, rect, cell, &anchors);
         frame.images_below.extend(below);
         if !under.is_empty() {
             frame.images.splice(images_start..images_start, under);
@@ -6140,6 +6140,10 @@ pub fn cut_rows_from(frame: &mut Frame, r: Rect, line_h: f32) {
     // The box itself cuts every stroke under it, rows with text or not (a row of underlined
     // spaces pushes no text row).
     cut_quads(frame, r);
+    // And every picture under it, in each layer, as `cut_out` does.
+    cut_images(&mut frame.images, r);
+    cut_images(&mut frame.images_below, r);
+    cut_images(&mut frame.images_over, r);
     let mut bands: Vec<Rect> = Vec::new();
     let heights = &frame.face_heights;
     for row in frame.rows.iter_mut() {
@@ -14732,6 +14736,44 @@ mod row_reuse_tests {
         assert_eq!(f.images_over.len(), 2);
         assert_eq!(f.images_over[0].rect, Rect { x: 0.0, y: 0.0, w: 10.0, h: 40.0 });
         assert_eq!(f.images_over[1].rect, Rect { x: 30.0, y: 0.0, w: 10.0, h: 40.0 });
+    }
+
+    /// The find bar, the paste view and a toast clear every image layer under their box, as they clear
+    /// the text: a default (z=0) kitty picture at the pane's top right must not draw over the bar.
+    #[test]
+    fn surfaces_over_the_pane_cut_every_image_layer() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[9u8, 8, 7, 255].repeat(200 * 120));
+        s.kitty(format!("a=T,f=32,s=200,v=120,i=1,C=1,q=2;{b64}").as_bytes());
+        let pane = Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let draw = || {
+            let mut f = Frame::default();
+            pane_with(&mut f, &s, pane, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+            assert_eq!(f.images_over.len(), 1, "a z=0 picture is drawn over the text");
+            f.images.push(f.images_over[0].clone());
+            f.images_below.push(f.images_over[0].clone());
+            f
+        };
+        let covers = |f: &Frame, r: Rect| {
+            [&f.images, &f.images_below, &f.images_over]
+                .iter()
+                .flat_map(|l| l.iter())
+                .any(|q| q.rect.x < r.x + r.w && q.rect.x + q.rect.w > r.x && q.rect.y < r.y + r.h && q.rect.y + q.rect.h > r.y)
+        };
+        let mut f = draw();
+        let n = f.quads.len();
+        find_bar(&mut f, &FindBar { query: "abc", count: "2/5", mode: "Smart Case", error: false, notice: None, progress: None, selection: rgb(0, 0, 0) }, pane, (10.0, 20.0));
+        let bar = f.quads[n].rect;
+        assert!(!covers(&f, bar), "an image draws over the find bar");
+        assert!(!f.images_over.is_empty(), "the rest of the picture stays");
+        let mut f = draw();
+        let r = toast(&mut f, "Copied", pane, (10.0, 20.0), true);
+        assert!(!covers(&f, r), "an image draws over the toast");
+        let mut f = draw();
+        let r = Rect { x: 20.0, y: 0.0, w: 80.0, h: 30.0 };
+        cut_rows_from(&mut f, r, 20.0);
+        assert!(!covers(&f, r), "cut_rows_from leaves an image under the box");
     }
 
     #[test]

@@ -3622,8 +3622,9 @@ impl Screen {
     }
 
     /// iTerm2's Reset (a soft reset, DECSTR): modes, attributes, margins, and charset go back
-    /// to their defaults and the text stays. alacritty has no DECSTR, so the equivalent
-    /// sequences are fed in.
+    /// to their defaults and the text stays. It feeds its own sequences rather than `CSI ! p`:
+    /// the menu's Reset also turns off mouse reporting, bracketed paste and focus reports,
+    /// which DECSTR keeps.
     pub fn soft_reset(&mut self) {
         // The person's Reset ends a print job that is collecting; it must reach the parser.
         self.print_capture = None;

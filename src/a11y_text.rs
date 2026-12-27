@@ -459,7 +459,7 @@ impl Speech {
     }
 }
 
-/// A window with one pane (id 1) whose visible rows are "$ ls 😀x", "a b" and "$", for the
+/// A window with one pane (id 1) whose visible rows are "$ ls \u{1F600}x", "a b" and "$", for the
 /// hosts' routing tests.
 #[cfg(test)]
 pub(crate) fn sample_window() -> WindowSnapshot {
@@ -491,7 +491,7 @@ pub(crate) fn sample_requests() -> Vec<ActionRequest> {
 #[cfg(test)]
 pub(crate) fn sample_routes() -> Vec<Request> {
     vec![
-        // Characters 5 to 7 of "$ ls 😀x": the emoji is two UTF-16 units, row 1 starts at 4.
+        // Characters 5 to 7 of "$ ls \u{1F600}x": the emoji is two UTF-16 units, row 1 starts at 4.
         Request::Select { pane: 1, start: 9, end: 12 },
         Request::ScrollIntoView { pane: 1, offset: 13 },
         // The text area itself: its cursor, past the last row's text.
