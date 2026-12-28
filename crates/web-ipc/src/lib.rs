@@ -46,9 +46,23 @@ pub const HELPER_ENV: &[&str] = &[
     "XDG_SESSION_TYPE",
     // The user's theme.
     "GTK_THEME",
-    // Language and region (with every LC_ variable), and the time zone a page's clock shows.
+    // Language and region (the glibc locale categories by name: other LC_ variables, such as
+    // the ones people pass over ssh, are not locale), and the time zone a page's clock shows.
     "LANG",
     "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_COLLATE",
+    "LC_MONETARY",
+    "LC_MESSAGES",
+    "LC_PAPER",
+    "LC_NAME",
+    "LC_ADDRESS",
+    "LC_TELEPHONE",
+    "LC_MEASUREMENT",
+    "LC_IDENTIFICATION",
     "TZ",
     // The documented WebKitGTK and Mesa switches for a graphics stack that cannot render; they
     // change only how pages are drawn.
@@ -57,10 +71,10 @@ pub const HELPER_ENV: &[&str] = &[
     "LIBGL_ALWAYS_SOFTWARE",
 ];
 
-/// Whether the app passes variable `name` on to the helper (`HELPER_ENV`, and every `LC_`
-/// variable). `GDK_BACKEND` and `GDK_SCALE` are set by the app itself.
+/// Whether the app passes variable `name` on to the helper (`HELPER_ENV`). `GDK_BACKEND` and
+/// `GDK_SCALE` are set by the app itself.
 pub fn helper_keeps_env(name: &str) -> bool {
-    HELPER_ENV.contains(&name) || name.starts_with("LC_")
+    HELPER_ENV.contains(&name)
 }
 
 /// The rows of a frame this wide that fit one blob. The helper cuts a taller view to this, and the app

@@ -1442,7 +1442,9 @@ mod tests {
                 "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XAUTHLOCALHOSTNAME", "XDG_RUNTIME_DIR",
                 "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                 "XDG_CACHE_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "XDG_CURRENT_DESKTOP",
-                "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "GTK_THEME", "LANG", "LANGUAGE", "TZ",
+                "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "GTK_THEME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+                "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
+                "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION", "TZ",
                 "WEBKIT_DISABLE_DMABUF_RENDERER", "WEBKIT_DISABLE_COMPOSITING_MODE", "LIBGL_ALWAYS_SOFTWARE",
             ],
             "the helper's allow-list changed: review what the new variable can carry"
@@ -1453,11 +1455,9 @@ mod tests {
             "WEBKIT_INSPECTOR_SERVER", "WEBKIT_INSPECTOR_HTTP_SERVER", "WEBKIT_EXEC_PATH", "WEBKIT_INJECTED_BUNDLE_PATH",
             "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "SSH_AUTH_SOCK",
             "GNOME_KEYRING_CONTROL", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "PATH", "SHELL", "GDK_BACKEND", "GDK_SCALE",
-            "PULSE_COOKIE", "TERMURION_APPIMAGE",
+            "PULSE_COOKIE", "TERMURION_APPIMAGE", "LC_TERMINAL", "LC_TERMINAL_VERSION", "LC_SECRET_TOKEN",
         ];
         let mut vars: Vec<(OsString, OsString)> = termurion_web_ipc::HELPER_ENV.iter().map(|k| ((*k).into(), "v".into())).collect();
-        vars.push(("LC_ALL".into(), "C.UTF-8".into()));
-        vars.push(("LC_CTYPE".into(), "en_US.UTF-8".into()));
         vars.extend(refused.iter().map(|k| ((*k).into(), "evil".into())));
         let keys = |session| -> Vec<(String, String)> {
             let cmd = helper::build_helper_command(Path::new("/usr/bin/termurion-web-gtk"), 2, &vars, session);
@@ -1469,7 +1469,7 @@ mod tests {
             let set_by_app = matches!(k, "GDK_SCALE");
             assert!(set_by_app || !none.iter().any(|(n, _)| n == k), "{k} reached the helper");
         }
-        for k in termurion_web_ipc::HELPER_ENV.iter().chain(&["LC_ALL", "LC_CTYPE"]) {
+        for k in termurion_web_ipc::HELPER_ENV {
             assert!(none.iter().any(|(n, _)| n == k), "{k} did not reach the helper");
         }
         assert!(none.contains(&("GDK_SCALE".into(), "2".into())));
@@ -1483,21 +1483,37 @@ mod tests {
         let wl = keys(SessionKind::Wayland);
         assert!(wl.contains(&("GDK_BACKEND".into(), "wayland".into())));
         assert!(wl.iter().any(|(n, _)| n == "WAYLAND_DISPLAY"));
-        // Every start of the helper builds its command this way, with the app's window system.
+        // Review 1, M2: the helper gets nothing but the list and the two variables the app sets,
+        // whatever the window system.
+        for got in [&none, &x11, &wl] {
+            for (k, _) in got {
+                assert!(termurion_web_ipc::helper_keeps_env(k) || k == "GDK_SCALE" || k == "GDK_BACKEND", "{k} is not on the list");
+            }
+        }
+        // Every start of the helper builds its command this way, with the app's window system,
+        // and the no-display log reads the same command.
         let src = include_str!("helper.rs");
         assert_eq!(src.matches("build_helper_command(bin, ").count(), 2);
-        assert_eq!(src.matches("&current_env_pairs(), app_session())").count(), 2);
+        assert_eq!(src.matches("&current_env_pairs(), app_session())").count(), 3);
     }
 
     #[test]
     fn the_no_display_cause_names_variables_not_values() {
+        use crate::platform::unix::global_keys::SessionKind;
         let vars: Vec<(OsString, OsString)> = vec![
             ("DISPLAY".into(), ":0".into()),
-            ("WAYLAND_DISPLAY".into(), "".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
             ("XAUTHORITY".into(), "/run/user/1000/cookie".into()),
         ];
-        assert_eq!(helper::display_env_words(&vars), ["set", "unset", "set"]);
-        assert_eq!(helper::display_env_words(&[]), ["unset", "unset", "unset"]);
+        let words = |session| helper::display_env_words(&helper::build_helper_command(Path::new("h"), 1, &vars, session));
+        // Review 1, M3: the helper's own variables, not the app's: an X11 app's helper has no
+        // Wayland socket, and the backend it was given is named.
+        assert_eq!(words(SessionKind::X11), ["set", "unset", "set", "x11"]);
+        assert_eq!(words(SessionKind::Wayland), ["set", "set", "set", "wayland"]);
+        assert_eq!(words(SessionKind::None), ["set", "set", "set", "unset"]);
+        let empty = helper::build_helper_command(Path::new("h"), 1, &[], SessionKind::None);
+        assert_eq!(helper::display_env_words(&empty), ["unset", "unset", "unset", "unset"]);
+        assert!(include_str!("helper.rs").contains("let [d, w, x, b] = display_env_words(&cmd);"), "the log reads the helper's command");
     }
 
     #[test]

@@ -220,11 +220,17 @@ pub(crate) fn app_session() -> crate::platform::unix::global_keys::SessionKind {
 /// Whether the no-display cause was logged this run: a helper started again fails the same way.
 static NO_DISPLAY_LOGGED: AtomicBool = AtomicBool::new(false);
 
-/// Which display variables `vars` sets, as words (never their values): DISPLAY, WAYLAND_DISPLAY
-/// and XAUTHORITY.
-pub(crate) fn display_env_words(vars: &[(OsString, OsString)]) -> [&'static str; 3] {
-    let set = |name: &str| vars.iter().any(|(k, v)| k == name && !v.is_empty());
-    ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"].map(|n| if set(n) { "set" } else { "unset" })
+/// Which display variables the helper's own command sets, as words (never their values):
+/// DISPLAY, WAYLAND_DISPLAY and XAUTHORITY, then the `GDK_BACKEND` it was given.
+pub(crate) fn display_env_words(cmd: &Command) -> [&'static str; 4] {
+    let get = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v).filter(|v| !v.is_empty()).map(|v| v.to_os_string());
+    let set = |name: &str| if get(name).is_some() { "set" } else { "unset" };
+    let backend = match get("GDK_BACKEND").as_ref().and_then(|v| v.to_str()) {
+        Some("x11") => "x11",
+        Some("wayland") => "wayland",
+        _ => "unset",
+    };
+    [set("DISPLAY"), set("WAYLAND_DISPLAY"), set("XAUTHORITY"), backend]
 }
 
 /// A helper said, or showed by its exit code, that GTK could not open the display: the cause is
@@ -233,8 +239,10 @@ fn note_no_display() {
     if NO_DISPLAY_LOGGED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let [d, w, x] = display_env_words(&current_env_pairs());
-    crate::rlog!("webhost: the web helper could not open the display (DISPLAY {}, WAYLAND_DISPLAY {}, XAUTHORITY {})", d, w, x);
+    // The helper's environment is built the same way at every start: these are its words.
+    let cmd = build_helper_command(Path::new("termurion-web-gtk"), 1, &current_env_pairs(), app_session());
+    let [d, w, x, b] = display_env_words(&cmd);
+    crate::rlog!("webhost: the web helper could not open the display (DISPLAY {}, WAYLAND_DISPLAY {}, XAUTHORITY {}, GDK_BACKEND {})", d, w, x, b);
 }
 
 /// Logs the cause of a helper's exit when its code names one.
