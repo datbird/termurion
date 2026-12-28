@@ -265,6 +265,9 @@ pub struct HeldKey<T> {
     release_of: Option<u32>,
 }
 
+/// How many owed releases are kept.
+pub const OWED_MAX: usize = 16;
+
 /// The release still owed by a passed-on press that was dropped (`HeldKey::owed_release`): the
 /// page never got the press, so the release must not reach it either. Taken once, by the first
 /// event for that key on that pane: its release is swallowed; a new press means the release was
@@ -276,15 +279,27 @@ pub struct OwedRelease {
 }
 
 impl OwedRelease {
-    /// Whether the key event (`pane`, `vk`, press or release) is swallowed; `owed` is cleared by
-    /// the first event for its key on its pane either way.
-    pub fn take(owed: &mut Option<OwedRelease>, pane: u64, vk: u32, pressed: bool) -> bool {
-        match *owed {
-            Some(o) if o.pane == pane && o.vk == vk => {
-                *owed = None;
+    /// Whether the key event (`pane`, `vk`, press or release) is swallowed. Every dropped press
+    /// owes its own release (review 1, M4: a second drop never overwrites a first debt); each
+    /// debt is cleared by the first event for its key on its pane either way.
+    pub fn take(owed: &mut Vec<OwedRelease>, pane: u64, vk: u32, pressed: bool) -> bool {
+        match owed.iter().position(|o| o.pane == pane && o.vk == vk) {
+            Some(i) => {
+                owed.remove(i);
                 !pressed
             }
-            _ => false,
+            None => false,
+        }
+    }
+
+    /// Records the debt of a dropped hold, once per key and pane, keeping the newest
+    /// `OWED_MAX` (a debt whose key never comes again is forgotten in time).
+    pub fn owe(owed: &mut Vec<OwedRelease>, debt: Option<OwedRelease>) {
+        if let Some(d) = debt.filter(|d| !owed.contains(d)) {
+            if owed.len() >= OWED_MAX {
+                owed.remove(0);
+            }
+            owed.push(d);
         }
     }
 }
@@ -761,10 +776,10 @@ mod tests {
             let t0 = Instant::now();
             let until = t0 + std::time::Duration::from_secs(1);
             let mut page = Vec::new();
-            let mut owed: Option<OwedRelease> = None;
+            let mut owed: Vec<OwedRelease> = Vec::new();
             let mut h = Some(HeldKey::new(7, vec![Ev::Down], until, up_already, Some(75)));
             // The keyboard route (`browser_winit_key`): the owed-release check, the queue, else forwarded.
-            let mut key = |h: &mut Option<HeldKey<Ev>>, owed: &mut Option<OwedRelease>, page: &mut Vec<Ev>, pressed: bool| {
+            let mut key = |h: &mut Option<HeldKey<Ev>>, owed: &mut Vec<OwedRelease>, page: &mut Vec<Ev>, pressed: bool| {
                 if OwedRelease::take(owed, 7, 75, pressed) {
                     return;
                 }
@@ -784,7 +799,7 @@ mod tests {
             if let Some(held) = h.take() {
                 if dropped {
                     assert_eq!(held.step(until, false, false, Some(0)), HeldKeyStep::Drop);
-                    owed = held.owed_release();
+                    OwedRelease::owe(&mut owed, held.owed_release());
                 } else {
                     page.extend(held.into_items());
                 }
@@ -801,12 +816,27 @@ mod tests {
         assert_eq!(run(true, false, true, false), Vec::<Ev>::new(), "dropped at the bound with its release");
         assert_eq!(run(false, true, true, false), Vec::<Ev>::new(), "dropped, the late release is swallowed");
         // A release that never came: the next press of that key clears the debt and goes.
-        let mut owed = Some(OwedRelease { pane: 7, vk: 75 });
+        let mut owed = vec![OwedRelease { pane: 7, vk: 75 }];
         assert!(!OwedRelease::take(&mut owed, 8, 75, false), "another pane's key is not swallowed");
         assert!(!OwedRelease::take(&mut owed, 7, 76, false), "another key is not swallowed");
         assert!(!OwedRelease::take(&mut owed, 7, 75, true), "a new press goes");
-        assert_eq!(owed, None);
+        assert!(owed.is_empty());
         assert!(!OwedRelease::take(&mut owed, 7, 75, false), "and its release too");
+        // Review 1, M4: two drops in a row, the first key still held: each owes its own release.
+        let mut owed = Vec::new();
+        OwedRelease::owe(&mut owed, Some(OwedRelease { pane: 7, vk: 75 }));
+        OwedRelease::owe(&mut owed, Some(OwedRelease { pane: 7, vk: 76 }));
+        OwedRelease::owe(&mut owed, Some(OwedRelease { pane: 7, vk: 76 }));
+        OwedRelease::owe(&mut owed, None);
+        assert_eq!(owed.len(), 2, "one debt per key");
+        assert!(OwedRelease::take(&mut owed, 7, 75, false), "the first key's late release is swallowed");
+        assert!(OwedRelease::take(&mut owed, 7, 76, false), "and the second's");
+        assert!(owed.is_empty());
+        for vk in 0..OWED_MAX as u32 + 4 {
+            OwedRelease::owe(&mut owed, Some(OwedRelease { pane: 7, vk }));
+        }
+        assert_eq!(owed.len(), OWED_MAX, "bounded");
+        assert!(!owed.contains(&OwedRelease { pane: 7, vk: 0 }) && owed.contains(&OwedRelease { pane: 7, vk: OWED_MAX as u32 + 3 }), "the newest kept");
     }
 
     fn item(id: u64, title: &str, last_seen: Option<Instant>) -> SwitcherItem {

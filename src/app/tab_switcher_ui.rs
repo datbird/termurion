@@ -1258,7 +1258,7 @@ impl App {
         // An earlier held key that is ready goes first; one that is not is dropped for this one.
         self.held_page_key_tick();
         if let Some(h) = self.held_page_key.take() {
-            self.owed_release = h.owed_release();
+            tab_switcher::OwedRelease::owe(&mut self.owed_release, h.owed_release());
             crate::dlog!("tab switcher: an earlier press passed on to a page was dropped for a newer one");
         }
         // A press from Termurion's own keyboard (Linux) gets its real release in its real place,
@@ -1303,7 +1303,8 @@ impl App {
         match h.step(Instant::now(), crate::platform::browser::REPORTS_PAGE_FOCUS, reported, frames) {
             tab_switcher::HeldKeyStep::Wait => {}
             tab_switcher::HeldKeyStep::Drop => {
-                self.owed_release = self.held_page_key.take().and_then(|h| h.owed_release());
+                let debt = self.held_page_key.take().and_then(|h| h.owed_release());
+                tab_switcher::OwedRelease::owe(&mut self.owed_release, debt);
                 crate::dlog!("tab switcher: a press passed on to a page was dropped: the page did not take focus in time");
             }
             tab_switcher::HeldKeyStep::Send => {
@@ -1442,9 +1443,9 @@ mod tests {
         assert!(pass.contains("self.held_page_key = Some("));
         // Review N1: a keyboard press (Linux) holds the press only; its real release follows.
         assert!(pass.contains("Some(_) => vec![PageKeyItem::Dispatch(down)],"));
-        assert!(pass.contains("self.owed_release = h.owed_release();"), "a replaced hold owes its release");
+        assert!(pass.contains("tab_switcher::OwedRelease::owe(&mut self.owed_release, h.owed_release());"), "a replaced hold owes its release");
         let tick = body(src, "pub(super) fn held_page_key_tick", "/// Window events targeting");
-        assert!(tick.contains("self.owed_release = self.held_page_key.take().and_then(|h| h.owed_release());"), "a dropped hold owes its release");
+        assert!(tick.contains("let debt = self.held_page_key.take().and_then(|h| h.owed_release());\n                tab_switcher::OwedRelease::owe(&mut self.owed_release, debt);"), "a dropped hold owes its release");
         let queue = body(src, "pub(super) fn held_page_key_queue", "pub(super) fn held_page_key_tick");
         assert!(queue.find("OwedRelease::take(&mut self.owed_release").unwrap() < queue.find("let Some(h) = self.held_page_key").unwrap(), "an owed release is swallowed even with no hold");
         assert!(tick.contains("h.step(Instant::now(), crate::platform::browser::REPORTS_PAGE_FOCUS"), "the one decision (tested in tab_switcher)");
