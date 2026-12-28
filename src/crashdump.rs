@@ -91,7 +91,9 @@ mod win {
     pub(crate) const HELPER_WAIT_MS: u32 = 120_000;
     /// How long a crash waits for its host.log line once the dump is done.
     pub(crate) const REPORT_WAIT_MS: u32 = 10_000;
-    /// How long a crash with no helper up allows for starting one.
+    /// How long a crash with no helper up allows for starting one. A budget, not a bound: a start
+    /// slower than this eats into the helper's own wait, and the crashed thread may then return
+    /// while the fresh helper is still writing (a partial dump). Every wait still ends.
     const FRESH_START_MS: u32 = 20_000;
     /// CREATE_NO_WINDOW: a console build's helper gets no console window.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
