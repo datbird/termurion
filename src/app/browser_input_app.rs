@@ -925,6 +925,23 @@ mod tests {
         &src[..src.find("#[cfg(test)]").unwrap()]
     }
 
+    /// A page that owns the keyboard (Linux) gets every key's release: the app's key path asks
+    /// the page before the key reporting protocols, which take a release whose press went to no
+    /// program (a page's press never does), and the forwarder sends a release unless its press was
+    /// one Termurion took.
+    #[test]
+    fn a_page_gets_the_release_of_every_key_it_got() {
+        let app = include_str!("mod.rs");
+        let key = &app[app.find("    fn key(&mut self, ev: &KeyEvent, event_loop: &ActiveEventLoop) {").unwrap()..];
+        let page = key.find("if self.browser_winit_key(ev) {").expect("the page's keys");
+        let proto = key.find("if self.protocol_key_event(ev) {").expect("the protocols");
+        assert!(page < proto, "the page is asked before the protocols take its releases");
+        let keyproto = include_str!("keyproto_ui.rs");
+        assert!(keyproto.contains("let Some(pane) = self.sent_keys.release(ev.physical_key) else { return true };"), "the rule the order works around");
+        let fwd = include_str!("../platform/linux/browser/input.rs");
+        assert!(fwd.contains("} else if !pressed && vk != 0 && view.note_taken_vk(vk, false) {\n        return true;\n    }"), "only a taken press's release is held back");
+    }
+
     /// Keys act as iTerm2's browser does: the gate is a copy (no App borrow), the route is repeated,
     /// each action goes through the existing path, text never reaches a pty.
     #[test]

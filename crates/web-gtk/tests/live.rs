@@ -296,6 +296,56 @@ mod linux {
         Ok(())
     }
 
+    /// A key goes down and comes up at the page: keydown, then keyup (pages that track held keys,
+    /// games and editors, need both).
+    fn test_keys_reach_the_page_down_and_up() -> Result<(), String> {
+        let mut h = HelperProc::spawn()?;
+        h.handshake()?;
+        h.send_msg(&ToHelper::CreateEnv { env: 1, store: StoreWire::BrowserDevNull, data_dir: None, ephemeral: true, proxy: None, scale: 1 })?;
+        h.send_msg(&ToHelper::CreateView { env: 1, view: 1, setup: ViewSetupWire::default(), w: 300, h: 200 })?;
+        let html = "data:text/html,<body><script>var l=[];function n(t,e){l.push(t+e.key);document.title=l.join(' ')}addEventListener('keydown',e=>n('d:',e));addEventListener('keyup',e=>n('u:',e))</script></body>";
+        h.send_msg(&ToHelper::Call { view: 1, token: 1, op: Op::Navigate { url: html.to_string() } })?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut loaded = false;
+        while Instant::now() < deadline && !loaded {
+            let (msg, _fds) = h.recv_msg(deadline.saturating_duration_since(Instant::now()))?;
+            h.ack_frame_if_needed(&msg)?;
+            match msg {
+                FromHelper::Event { view: 1, ev: EventWire::Policy { token, .. } } => {
+                    h.send_msg(&ToHelper::Answer { view: 1, token, answer: AnswerWire::Policy { act: PolicyActWire::Use } })?;
+                }
+                FromHelper::Event { view: 1, ev: EventWire::Navigated { ok: true, .. } } => loaded = true,
+                _ => {}
+            }
+        }
+        if !loaded {
+            return Err("key page did not finish loading".to_string());
+        }
+        h.send_msg(&ToHelper::Input { view: 1, ev: InputWire::Focus { gained: true } })?;
+        for kind in [termurion_web_ipc::KeyKindWire::Down, termurion_web_ipc::KeyKindWire::Up] {
+            let text = matches!(kind, termurion_web_ipc::KeyKindWire::Down).then(|| "m".to_string());
+            h.send_msg(&ToHelper::Input {
+                view: 1,
+                ev: InputWire::Key { kind, keyval: 0x6d, keycode: 0, key: "m".into(), code: "KeyM".into(), vk: 0x4d, text, mods: 0 },
+            })?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            let (msg, _fds) = h.recv_msg(deadline.saturating_duration_since(Instant::now()))?;
+            h.ack_frame_if_needed(&msg)?;
+            if let FromHelper::Event { view: 1, ev: EventWire::Title { title } } = msg {
+                last = title;
+                if last == "d:m u:m" {
+                    h.send_msg(&ToHelper::Quit)?;
+                    let _ = h.wait_exit(Duration::from_secs(3));
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!("the page saw {last:?}, not a keydown then a keyup"))
+    }
+
     fn test_renders_a_red_page() -> Result<(), String> {
         let mut h = HelperProc::spawn()?;
         h.handshake()?;
@@ -3472,9 +3522,10 @@ if(location.search){{
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 34] = [
+        let tests: [(&str, fn() -> Result<(), String>); 35] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
             ("web_gtk::live::helper_reaches_a_display_that_needs_a_cookie", test_helper_reaches_a_display_that_needs_a_cookie),
+            ("web_gtk::live::keys_reach_the_page_down_and_up", test_keys_reach_the_page_down_and_up),
             ("web_gtk::live::cross_origin_frame_children_are_refused", test_cross_origin_frame_children_are_refused),
             ("web_gtk::live::cross_origin_frame_is_refused_and_click_runs", test_cross_origin_frame_is_refused_and_click_runs),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),

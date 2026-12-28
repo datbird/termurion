@@ -7294,10 +7294,13 @@ impl App {
         }
         // The API's key up and flags changed notifications.
         self.api_key_early(ev);
-        if self.protocol_key_event(ev) {
+        // A page that owns the keyboard (Linux) gets its keys, releases too, before the key
+        // reporting protocols: those take a release whose press went to no program, which a
+        // page's press never does, so no key up ever reached a page.
+        if self.browser_winit_key(ev) {
             return;
         }
-        if self.browser_winit_key(ev) {
+        if self.protocol_key_event(ev) {
             return;
         }
         if ev.state != ElementState::Pressed {
