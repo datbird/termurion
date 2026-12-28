@@ -1257,23 +1257,34 @@ impl App {
         let up_already = self.switcher_kept_tab && self.browser_page_may_focus(pane) && self.browser_views.get(&pane).is_some_and(|b| b.view.is_some());
         // An earlier held key that is ready goes first; one that is not is dropped for this one.
         self.held_page_key_tick();
-        if self.held_page_key.take().is_some() {
+        if let Some(h) = self.held_page_key.take() {
+            self.owed_release = h.owed_release();
             crate::dlog!("tab switcher: an earlier press passed on to a page was dropped for a newer one");
         }
-        self.held_page_key = Some(tab_switcher::HeldKey::new(pane, vec![PageKeyItem::Dispatch(down), PageKeyItem::Dispatch(up)], Instant::now() + HELD_KEY_BOUND, up_already, release_of));
+        // A press from Termurion's own keyboard (Linux) gets its real release in its real place,
+        // never a made one as well; a press a page raised has its release made here.
+        let items = match release_of {
+            Some(_) => vec![PageKeyItem::Dispatch(down)],
+            None => vec![PageKeyItem::Dispatch(down), PageKeyItem::Dispatch(up)],
+        };
+        self.held_page_key = Some(tab_switcher::HeldKey::new(pane, items, Instant::now() + HELD_KEY_BOUND, up_already, release_of));
         self.held_page_key_tick();
     }
 
     /// A key event for the focused page while a passed-on key is held for it (Linux): queued
-    /// behind the held press, so the page gets them in order. True when the hold took it.
+    /// behind the held press, so the page gets them in order. The release of a dropped passed-on
+    /// press is swallowed (`OwedRelease`). True when the hold took it.
     pub(super) fn held_page_key_queue(&mut self, pane: PaneId, ev: &KeyEvent) -> bool {
-        let Some(h) = self.held_page_key.as_mut() else { return false };
         let vk = u32::from(crate::platform::keys::vk_of(ev.physical_key));
         let pressed = ev.state == ElementState::Pressed;
+        if tab_switcher::OwedRelease::take(&mut self.owed_release, pane, vk, pressed) {
+            return true;
+        }
+        let Some(h) = self.held_page_key.as_mut() else { return false };
         let item = PageKeyItem::Winit { physical: ev.physical_key, logical: ev.logical_key.clone(), text: ev.text.as_ref().map(|t| t.to_string()), pressed, mods: self.mods };
         match h.queue(pane, vk, pressed, item) {
             tab_switcher::Queued::NotMine => false,
-            tab_switcher::Queued::Swallowed | tab_switcher::Queued::Queued => true,
+            tab_switcher::Queued::Queued => true,
             tab_switcher::Queued::Full => {
                 crate::dlog!("tab switcher: presses behind a passed-on one overflowed the hold and were dropped");
                 true
@@ -1292,7 +1303,7 @@ impl App {
         match h.step(Instant::now(), crate::platform::browser::REPORTS_PAGE_FOCUS, reported, frames) {
             tab_switcher::HeldKeyStep::Wait => {}
             tab_switcher::HeldKeyStep::Drop => {
-                self.held_page_key = None;
+                self.owed_release = self.held_page_key.take().and_then(|h| h.owed_release());
                 crate::dlog!("tab switcher: a press passed on to a page was dropped: the page did not take focus in time");
             }
             tab_switcher::HeldKeyStep::Send => {
@@ -1429,7 +1440,13 @@ mod tests {
         let pass = body(src, "fn switcher_key_to_page", "pub(super) fn held_page_key_tick");
         assert!(!pass.contains("dispatch_key"), "no key is sent where it is passed on");
         assert!(pass.contains("self.held_page_key = Some("));
+        // Review N1: a keyboard press (Linux) holds the press only; its real release follows.
+        assert!(pass.contains("Some(_) => vec![PageKeyItem::Dispatch(down)],"));
+        assert!(pass.contains("self.owed_release = h.owed_release();"), "a replaced hold owes its release");
         let tick = body(src, "pub(super) fn held_page_key_tick", "/// Window events targeting");
+        assert!(tick.contains("self.owed_release = self.held_page_key.take().and_then(|h| h.owed_release());"), "a dropped hold owes its release");
+        let queue = body(src, "pub(super) fn held_page_key_queue", "pub(super) fn held_page_key_tick");
+        assert!(queue.find("OwedRelease::take(&mut self.owed_release").unwrap() < queue.find("let Some(h) = self.held_page_key").unwrap(), "an owed release is swallowed even with no hold");
         assert!(tick.contains("h.step(Instant::now(), crate::platform::browser::REPORTS_PAGE_FOCUS"), "the one decision (tested in tab_switcher)");
         assert!(tick.contains("for item in h.into_items()"), "the held press, then the queue, on one road");
         // Linux: a key event for the held page queues behind it instead of going at once.

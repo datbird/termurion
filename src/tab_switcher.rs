@@ -234,8 +234,6 @@ pub enum HeldKeyStep {
 pub enum Queued {
     /// For another pane: not held, it goes its usual way.
     NotMine,
-    /// The release of the passed-on press itself, which is already held: dropped.
-    Swallowed,
     /// Queued behind the held press.
     Queued,
     /// The queue is full: dropped (`HELD_QUEUE_MAX`).
@@ -252,7 +250,8 @@ pub const HELD_QUEUE_MAX: usize = 64;
 pub struct HeldKey<T> {
     /// The pane whose page gets them.
     pub pane: u64,
-    /// The passed-on press and release first, then the events queued behind them.
+    /// The passed-on press (and its release, when it is made here) first, then the events queued
+    /// behind them.
     items: Vec<T>,
     until: Instant,
     /// The page was already on screen and could take focus before the switch (the switcher
@@ -260,8 +259,34 @@ pub struct HeldKey<T> {
     up_already: bool,
     /// The frames the page had drawn when a placement pass showed it.
     shown_at: Option<u64>,
-    /// The key code of the passed-on press, whose own release is swallowed once.
+    /// The key code of the passed-on press when its release is still to come from the keyboard
+    /// (the committing key on Linux): the real release goes to the page in its real place, queued
+    /// here or sent its usual way after the send, so the page sees exactly one.
     release_of: Option<u32>,
+}
+
+/// The release still owed by a passed-on press that was dropped (`HeldKey::owed_release`): the
+/// page never got the press, so the release must not reach it either. Taken once, by the first
+/// event for that key on that pane: its release is swallowed; a new press means the release was
+/// missed (the window lost the keyboard), and it clears the debt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwedRelease {
+    pub pane: u64,
+    pub vk: u32,
+}
+
+impl OwedRelease {
+    /// Whether the key event (`pane`, `vk`, press or release) is swallowed; `owed` is cleared by
+    /// the first event for its key on its pane either way.
+    pub fn take(owed: &mut Option<OwedRelease>, pane: u64, vk: u32, pressed: bool) -> bool {
+        match *owed {
+            Some(o) if o.pane == pane && o.vk == vk => {
+                *owed = None;
+                !pressed
+            }
+            _ => false,
+        }
+    }
 }
 
 impl<T> HeldKey<T> {
@@ -284,15 +309,22 @@ impl<T> HeldKey<T> {
         if pane != self.pane {
             return Queued::NotMine;
         }
-        if !pressed && self.release_of == Some(vk) {
+        // The passed-on press's own release always has a place, so its press is never left
+        // without one at the page (one past the bound at most).
+        let own_release = !pressed && self.release_of == Some(vk);
+        if own_release {
             self.release_of = None;
-            return Queued::Swallowed;
-        }
-        if self.items.len() >= HELD_QUEUE_MAX {
+        } else if self.items.len() >= HELD_QUEUE_MAX {
             return Queued::Full;
         }
         self.items.push(item);
         Queued::Queued
+    }
+
+    /// The release the page is owed nothing for when the hold is dropped: the passed-on press's,
+    /// if it has not come yet. Swallowed when it comes (`OwedRelease::take`).
+    pub fn owed_release(&self) -> Option<OwedRelease> {
+        self.release_of.map(|vk| OwedRelease { pane: self.pane, vk })
     }
 
     /// `reports_focus`: the engine tells Termurion when a page takes focus (WebView2, WKWebView);
@@ -315,7 +347,7 @@ impl<T> HeldKey<T> {
         if ready { HeldKeyStep::Send } else { HeldKeyStep::Wait }
     }
 
-    /// The held press and release, then the queued events, in order.
+    /// The held press (and release), then the queued events, in order.
     pub fn into_items(self) -> Vec<T> {
         self.items
     }
@@ -663,7 +695,7 @@ mod tests {
         use HeldKeyStep::*;
         let t0 = Instant::now();
         let until = t0 + std::time::Duration::from_secs(1);
-        let held = |up: bool| HeldKey::new(7, vec!["down", "up"], until, up, Some(75));
+        let held = |up: bool| HeldKey::new(7, vec!["down", "up"], until, up, None);
         // No report (the WebKitGTK helper): a frame drawn after the placement pass sends it.
         let mut h = held(false);
         assert_eq!(h.step(t0, false, false, Some(3)), Wait, "not shown yet");
@@ -690,24 +722,91 @@ mod tests {
         assert_eq!(h.step(until, true, true, Some(0)), Drop);
     }
 
-    /// Keys for the held page wait behind the held press, its own release once is swallowed,
-    /// another pane's keys are not held, and the queue is bounded.
+    /// Keys for the held page wait behind the held press, the press's own release takes its real
+    /// place in the queue, another pane's keys are not held, and the queue is bounded.
     #[test]
     fn keys_typed_while_a_key_is_held_wait_behind_it() {
         let until = Instant::now() + std::time::Duration::from_secs(1);
-        let mut h = HeldKey::new(7, vec!["k down", "k up"], until, false, Some(75));
+        // Linux: only the press is held; the keyboard's release comes later.
+        let mut h = HeldKey::new(7, vec!["k down"], until, false, Some(75));
         assert_eq!(h.queue(8, 76, true, "other pane"), Queued::NotMine);
         assert_eq!(h.queue(7, 76, true, "l down"), Queued::Queued, "typed before the release");
-        assert_eq!(h.queue(7, 75, false, "k up again"), Queued::Swallowed);
-        assert_eq!(h.queue(7, 75, false, "k up later"), Queued::Queued, "swallowed once only");
+        assert_eq!(h.owed_release(), Some(OwedRelease { pane: 7, vk: 75 }));
+        assert_eq!(h.queue(7, 75, false, "k up"), Queued::Queued, "the real release, in its place");
+        assert_eq!(h.owed_release(), None, "nothing owed once it came");
         assert_eq!(h.queue(7, 76, false, "l up"), Queued::Queued);
-        assert_eq!(h.into_items(), vec!["k down", "k up", "l down", "k up later", "l up"]);
-        let mut h = HeldKey::new(7, vec![0u32, 1], until, false, None);
-        for n in 2..HELD_QUEUE_MAX as u32 {
+        assert_eq!(h.into_items(), vec!["k down", "l down", "k up", "l up"]);
+        // A press whose release is made here (a page raised it): nothing is owed.
+        let h = HeldKey::new(7, vec!["k down", "k up"], until, false, None);
+        assert_eq!(h.owed_release(), None);
+        let mut h = HeldKey::new(7, vec![0u32], until, false, Some(5));
+        for n in 1..HELD_QUEUE_MAX as u32 {
             assert_eq!(h.queue(7, 1, true, n), Queued::Queued);
         }
         assert_eq!(h.queue(7, 1, true, 99), Queued::Full);
-        assert_eq!(h.into_items().len(), HELD_QUEUE_MAX);
+        assert_eq!(h.queue(7, 1, false, 98), Queued::Full, "another release is bounded too");
+        assert_eq!(h.queue(7, 5, false, 97), Queued::Queued, "the passed-on press's release always has a place");
+        assert_eq!(h.into_items().len(), HELD_QUEUE_MAX + 1);
+    }
+
+    /// Review N1: the committing key's release reaches the page exactly once in every timing on
+    /// Linux. Modeled end to end: the held press, the keyboard's release before or after the send
+    /// (or never), and the bound.
+    #[test]
+    fn the_committing_keys_release_goes_exactly_once() {
+        #[derive(Debug, PartialEq)]
+        enum Ev { Down, Up }
+        // What the page gets, given when the release comes relative to the hold's end.
+        fn run(release_while_held: bool, release_after: bool, dropped: bool, up_already: bool) -> Vec<Ev> {
+            let t0 = Instant::now();
+            let until = t0 + std::time::Duration::from_secs(1);
+            let mut page = Vec::new();
+            let mut owed: Option<OwedRelease> = None;
+            let mut h = Some(HeldKey::new(7, vec![Ev::Down], until, up_already, Some(75)));
+            // The keyboard route (`browser_winit_key`): the owed-release check, the queue, else forwarded.
+            let mut key = |h: &mut Option<HeldKey<Ev>>, owed: &mut Option<OwedRelease>, page: &mut Vec<Ev>, pressed: bool| {
+                if OwedRelease::take(owed, 7, 75, pressed) {
+                    return;
+                }
+                let ev = if pressed { Ev::Down } else { Ev::Up };
+                match h.as_mut() {
+                    Some(held) => assert_eq!(held.queue(7, 75, pressed, ev), Queued::Queued),
+                    None => page.push(ev),
+                }
+            };
+            if up_already {
+                // The same tab: sent at once, before any release.
+                assert_eq!(h.as_ref().unwrap().step(t0, false, false, Some(0)), HeldKeyStep::Send);
+                page.extend(h.take().unwrap().into_items());
+            } else if release_while_held {
+                key(&mut h, &mut owed, &mut page, false);
+            }
+            if let Some(held) = h.take() {
+                if dropped {
+                    assert_eq!(held.step(until, false, false, Some(0)), HeldKeyStep::Drop);
+                    owed = held.owed_release();
+                } else {
+                    page.extend(held.into_items());
+                }
+            }
+            if release_after {
+                key(&mut h, &mut owed, &mut page, false);
+            }
+            page
+        }
+        use Ev::*;
+        assert_eq!(run(true, false, false, false), vec![Down, Up], "the release came while held");
+        assert_eq!(run(false, true, false, false), vec![Down, Up], "the release came after the send (real typing)");
+        assert_eq!(run(false, true, false, true), vec![Down, Up], "the same tab: sent at once");
+        assert_eq!(run(true, false, true, false), Vec::<Ev>::new(), "dropped at the bound with its release");
+        assert_eq!(run(false, true, true, false), Vec::<Ev>::new(), "dropped, the late release is swallowed");
+        // A release that never came: the next press of that key clears the debt and goes.
+        let mut owed = Some(OwedRelease { pane: 7, vk: 75 });
+        assert!(!OwedRelease::take(&mut owed, 8, 75, false), "another pane's key is not swallowed");
+        assert!(!OwedRelease::take(&mut owed, 7, 76, false), "another key is not swallowed");
+        assert!(!OwedRelease::take(&mut owed, 7, 75, true), "a new press goes");
+        assert_eq!(owed, None);
+        assert!(!OwedRelease::take(&mut owed, 7, 75, false), "and its release too");
     }
 
     fn item(id: u64, title: &str, last_seen: Option<Instant>) -> SwitcherItem {
