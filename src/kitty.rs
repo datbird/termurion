@@ -1392,7 +1392,11 @@ impl Kitty {
         let mut cache = self.saved_zlib.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut fresh: HashMap<u64, Zlib> = HashMap::new();
         let mut fresh_bytes = 0usize;
-        for (&id, &(width, height, ref rgba, _)) in &self.images {
+        // In arrival order, so over the cap the same images stay cached from save to save.
+        let mut order: Vec<u32> = self.images.keys().copied().collect();
+        order.sort_by_key(|id| self.meta.get(id).map_or(u64::MAX, |m| m.seq));
+        for id in order {
+            let Some(&(width, height, ref rgba, _)) = self.images.get(&id) else { continue };
             let Some(meta) = self.meta.get(&id) else { continue };
             let keep = used_images.contains(&id) || (keeps_unplaced_with_ids && !meta.idless);
             if !keep {
@@ -6664,6 +6668,12 @@ mod tests {
         assert_eq!(capped.images.len(), 3, "every image is saved");
         let kept: usize = s.kitty.saved_zlib.0.lock().unwrap().values().map(|z| z.len()).sum();
         assert!(kept <= one, "cached {kept} bytes past the cap {one}");
+        // Over the cap the first image stays cached, save after save.
+        let first_uid = s.kitty.meta[&saved.images[0].id].uid;
+        for _ in 0..5 {
+            s.kitty.encode_store(0, true).expect("saved");
+            assert_eq!(s.kitty.saved_zlib.0.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![first_uid]);
+        }
     }
 
     /// A program can put one tiny image again and again without moving the cursor. The store
