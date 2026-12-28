@@ -11096,7 +11096,8 @@ pub(super) fn focus_actions(step: crate::webhost::FocusStep, gained: bool) -> Fo
         // key, so nothing else does (`PseudoTerminal.m:5421-5500` runs only on resignation).
         (IntoOwnChild, _) => FocusActions { mouse_cancel: true, clear_keys: true, access: true, ..FocusActions::default() },
         // The loss was never reported, so neither is this gain; only UI Automation follows.
-        (ReturnFromChild, _) => FocusActions { access: true, ..FocusActions::default() },
+        // The window is key again, so a hotkey window counts it as focus (`hotkey_focus`).
+        (ReturnFromChild, _) => FocusActions { access: true, hotkey_focus: true, ..FocusActions::default() },
         (Normal, false) => FocusActions {
             flag: Some(false),
             save: true,
@@ -11856,8 +11857,8 @@ mod tests {
         let expected = FocusActions { mouse_cancel: true, clear_keys: true, access: true, ..FocusActions::default() };
         assert_eq!(a, expected, "the pointer is elsewhere and keys go to the child; the tab flash and every window loss stay");
         assert!(!a.flash_stop, "the window stays key");
-        // The gain that follows runs nothing but UI Automation.
-        assert_eq!(focus_actions(ReturnFromChild, true), FocusActions { access: true, ..FocusActions::default() });
+        // The gain that follows runs nothing but UI Automation, and a hotkey window notes the focus.
+        assert_eq!(focus_actions(ReturnFromChild, true), FocusActions { access: true, hotkey_focus: true, ..FocusActions::default() });
     }
 
     /// Every `self.` path the arm's body uses, with the field of `FocusActions` that guards it

@@ -379,6 +379,10 @@ impl App {
             Some(h) if !h.shown && h.roll.is_none() => h.guid.clone(),
             _ => return,
         };
+        // Cleared before the show is asked for, so no gain the show brings can come before it.
+        if let Some(h) = self.hotkey.as_mut() {
+            h.had_focus = false;
+        }
         let prefs = self.store.get(&guid).map(Prefs::from_profile);
         let floats = prefs.as_ref().is_some_and(|p| p.floats);
         let animates = prefs.as_ref().is_some_and(|p| p.animates);
@@ -497,7 +501,6 @@ impl App {
         });
         if let Some(h) = self.hotkey.as_mut() {
             h.shown = true;
-            h.had_focus = false;
             h.roll = motion.map(|motion| Roll { motion, fade, start: now, hiding: false, by_key: true, held });
             h.fader = fader;
         }
@@ -998,13 +1001,15 @@ mod tests {
         assert!(!h.loss_may_hide(), "rolling");
         let g = super::super::focus_actions(crate::webhost::FocusStep::Normal, true);
         assert!(g.hotkey_focus, "a reported gain notes the focus");
-        for (step, gained) in [(crate::webhost::FocusStep::Normal, false), (crate::webhost::FocusStep::IntoOwnChild, false), (crate::webhost::FocusStep::ReturnFromChild, true)] {
+        assert!(super::super::focus_actions(crate::webhost::FocusStep::ReturnFromChild, true).hotkey_focus, "the window is key again");
+        for (step, gained) in [(crate::webhost::FocusStep::Normal, false), (crate::webhost::FocusStep::IntoOwnChild, false)] {
             assert!(!super::super::focus_actions(step, gained).hotkey_focus, "{step:?} {gained}");
         }
         // The show clears it, after any frame drawn for the show.
         let src = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
         let roll_in = &src[src.find("pub(super) fn roll_in(").unwrap()..src.find("pub(super) fn roll_out(").unwrap()];
-        assert!(roll_in.contains("h.shown = true;\n            h.had_focus = false;"));
+        let cleared = roll_in.find("h.had_focus = false;").expect("the show clears it");
+        assert!(cleared < roll_in.find("focus_window()").unwrap(), "before the show asks for focus");
     }
 
     fn held_show() -> HotkeyWin {
