@@ -925,19 +925,30 @@ mod tests {
         &src[..src.find("#[cfg(test)]").unwrap()]
     }
 
-    /// A page that owns the keyboard (Linux) gets every key's release: the app's key path asks
-    /// the page before the key reporting protocols, which take a release whose press went to no
-    /// program (a page's press never does), and the forwarder sends a release unless its press was
-    /// one Termurion took.
+    /// A page that owns the keyboard (Linux) gets every key's release, and the key reporting
+    /// step still runs first: Caps Lock is tracked whatever has the keyboard, and a program gets
+    /// the release of a press it got even when a page has the keyboard by then (review 1, I1).
     #[test]
     fn a_page_gets_the_release_of_every_key_it_got() {
+        use super::super::keyproto_ui::{release_route, ReleaseRoute};
+        // The press went to a terminal's program, then a page took the keyboard: the program.
+        assert_eq!(release_route(Some(7u64), true), ReleaseRoute::Program(7));
+        assert_eq!(release_route(Some(7u64), false), ReleaseRoute::Program(7));
+        // The press went to the page (no program): the page gets the release.
+        assert_eq!(release_route(None::<u64>, true), ReleaseRoute::Page);
+        // A Termurion shortcut's key in a terminal: nobody.
+        assert_eq!(release_route(None::<u64>, false), ReleaseRoute::Taken);
         let app = include_str!("mod.rs");
         let key = &app[app.find("    fn key(&mut self, ev: &KeyEvent, event_loop: &ActiveEventLoop) {").unwrap()..];
-        let page = key.find("if self.browser_winit_key(ev) {").expect("the page's keys");
         let proto = key.find("if self.protocol_key_event(ev) {").expect("the protocols");
-        assert!(page < proto, "the page is asked before the protocols take its releases");
-        let keyproto = include_str!("keyproto_ui.rs");
-        assert!(keyproto.contains("let Some(pane) = self.sent_keys.release(ev.physical_key) else { return true };"), "the rule the order works around");
+        let page = key.find("if self.browser_winit_key(ev) {").expect("the page's keys");
+        assert!(proto < page, "the protocols (Caps Lock, a program's release) run before the page");
+        let kp = include_str!("keyproto_ui.rs");
+        let pk = &kp[kp.find("pub(super) fn protocol_key_event(").unwrap()..];
+        let caps = pk.find("self.caps_lock.report(").expect("the Caps Lock toggle");
+        let modifier = pk.find("if let Some(which) = modifier_of(ev) {").unwrap();
+        assert!(caps < modifier && !pk[..caps].contains("browser_page_owns_key"), "Caps Lock is tracked with a page focused too");
+        assert!(pk.contains("ReleaseRoute::Page => return false,"), "a page's release passes on");
         let fwd = include_str!("../platform/linux/browser/input.rs");
         assert!(fwd.contains("} else if !pressed && vk != 0 && view.note_taken_vk(vk, false) {\n        return true;\n    }"), "only a taken press's release is held back");
     }

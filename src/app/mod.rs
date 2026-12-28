@@ -7294,13 +7294,13 @@ impl App {
         }
         // The API's key up and flags changed notifications.
         self.api_key_early(ev);
-        // A page that owns the keyboard (Linux) gets its keys, releases too, before the key
-        // reporting protocols: those take a release whose press went to no program, which a
-        // page's press never does, so no key up ever reached a page.
-        if self.browser_winit_key(ev) {
+        // The key reporting protocols first: they track Caps Lock and send a program the release
+        // of a press it got, wherever the focus is now. A release whose press went to no program
+        // passes on to a page that owns the keyboard (`release_route`).
+        if self.protocol_key_event(ev) {
             return;
         }
-        if self.protocol_key_event(ev) {
+        if self.browser_winit_key(ev) {
             return;
         }
         if ev.state != ElementState::Pressed {

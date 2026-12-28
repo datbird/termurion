@@ -241,8 +241,14 @@ impl App {
             return false;
         }
         // Only keys that went to the program report their release; a Termurion shortcut's key
-        // does not.
-        let Some(pane) = self.sent_keys.release(ev.physical_key) else { return true };
+        // does not. A release whose press went to no program is a page's while a page owns the
+        // keyboard (Linux): it goes on to the page, which got the press.
+        let page = crate::platform::browser::handles_winit_input() && self.focused_id().is_some_and(|p| self.browser_page_owns_key(p));
+        let pane = match release_route(self.sent_keys.release(ev.physical_key), page) {
+            ReleaseRoute::Program(pane) => pane,
+            ReleaseRoute::Page => return false,
+            ReleaseRoute::Taken => return true,
+        };
         let Some(kb) = self.panes.get(&pane).map(|p| p.own().keyboard()) else { return true };
         if !kb.wants_releases() {
             return true;
@@ -254,6 +260,26 @@ impl App {
             self.user_write(pane, &b, crate::broadcast::Write::KeyRelease);
         }
         true
+    }
+}
+
+/// Where a non-modifier key's release goes from the key reporting step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReleaseRoute<P> {
+    /// Its press went to this pane's program, which gets the release wherever the focus is now.
+    Program(P),
+    /// Its press went to no program and a page owns the keyboard: the page gets it.
+    Page,
+    /// Its press went to no program (a Termurion shortcut): nobody gets it.
+    Taken,
+}
+
+/// `sent_to`: the pane whose program got the press; `page`: a page owns the keyboard now.
+pub(super) fn release_route<P>(sent_to: Option<P>, page: bool) -> ReleaseRoute<P> {
+    match (sent_to, page) {
+        (Some(p), _) => ReleaseRoute::Program(p),
+        (None, true) => ReleaseRoute::Page,
+        (None, false) => ReleaseRoute::Taken,
     }
 }
 
