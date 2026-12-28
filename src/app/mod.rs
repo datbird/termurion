@@ -11062,6 +11062,8 @@ pub(super) struct FocusActions {
     pub save: bool,
     /// A hotkey window hides.
     pub hotkey_hide: bool,
+    /// A hotkey window notes it had focus, so its next loss may auto-hide it (`loss_may_hide`).
+    pub hotkey_focus: bool,
     /// The API's focus-lost event.
     pub api_lost: bool,
     /// The DECSET 1004 report sent to the focused pane.
@@ -11096,6 +11098,7 @@ pub(super) fn focus_actions(step: crate::webhost::FocusStep, gained: bool) -> Fo
             flag: Some(false),
             save: true,
             hotkey_hide: true,
+            hotkey_focus: false,
             api_lost: true,
             report: Some(false),
             clear_keys: true,
@@ -11106,7 +11109,7 @@ pub(super) fn focus_actions(step: crate::webhost::FocusStep, gained: bool) -> Fo
             gain_stamps: false,
             bell_reset: false,
         },
-        (Normal, true) => FocusActions { flag: Some(true), report: Some(true), access: true, gain_stamps: true, bell_reset: true, ..FocusActions::default() },
+        (Normal, true) => FocusActions { flag: Some(true), report: Some(true), access: true, gain_stamps: true, bell_reset: true, hotkey_focus: true, ..FocusActions::default() },
     }
 }
 
@@ -11232,6 +11235,10 @@ impl App {
         }
         if a.access {
             self.access_focus();
+        }
+        // A hotkey window that gained focus may auto-hide on its next loss (`loss_may_hide`).
+        if a.hotkey_focus && let Some(h) = self.hotkey.as_mut() {
+            h.had_focus = true;
         }
         if a.hotkey_hide && self.hotkey.is_some() {
             self.hotkey_focus_lost();
@@ -11877,6 +11884,7 @@ mod tests {
         ("self.jobs.set_fast", "flag"),
         ("self.focus_lost", "save"),
         ("self.access_focus", "access"),
+        ("self.hotkey.as_mut", "hotkey_focus"),
         ("self.hotkey.is_some", "hotkey_hide"),
         ("self.hotkey_focus_lost", "hotkey_hide"),
         ("self.last_window", "gain_stamps"),

@@ -28,6 +28,10 @@ pub(super) struct HotkeyWin {
     /// The surface size of the last frame it presented and the surface's content mark then
     /// (`gpu_window::SurfaceGen`); read through `drawn_on`.
     pub drawn: Option<((u32, u32), u64)>,
+    /// It has had focus since it was last shown. Only then does a loss of focus auto-hide it, as
+    /// iTerm2 hides it when it resigns key: a loss reported before the window manager has acted
+    /// on the show is the previous state, not a click elsewhere.
+    pub had_focus: bool,
 }
 
 pub(super) struct Roll {
@@ -43,6 +47,11 @@ pub(super) struct Roll {
 }
 
 impl HotkeyWin {
+    /// A loss of focus may auto-hide it: shown, not rolling, and focused since the show.
+    pub(super) fn loss_may_hide(&self) -> bool {
+        self.shown && self.roll.is_none() && self.had_focus
+    }
+
     /// A fade is running (a present error now stops fading).
     pub(super) fn fading(&self) -> bool {
         self.roll.as_ref().is_some_and(|r| r.fade.is_some())
@@ -66,7 +75,7 @@ impl HotkeyWin {
     }
 
     pub(super) fn new(guid: String) -> HotkeyWin {
-        HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0, fader: None, drawn: None }
+        HotkeyWin { guid, shown: false, roll: None, was_auto_hidden: false, previous: None, fade: 1.0, fader: None, drawn: None, had_focus: false }
     }
 }
 
@@ -488,6 +497,7 @@ impl App {
         });
         if let Some(h) = self.hotkey.as_mut() {
             h.shown = true;
+            h.had_focus = false;
             h.roll = motion.map(|motion| Roll { motion, fade, start: now, hiding: false, by_key: true, held });
             h.fader = fader;
         }
@@ -743,7 +753,7 @@ impl App {
     /// one of Termurion's own non-terminal windows (Settings, a dialog) or to a sibling.
     pub(super) fn hotkey_focus_lost(&mut self) {
         let guid = match &self.hotkey {
-            Some(h) if h.shown && h.roll.is_none() => h.guid.clone(),
+            Some(h) if h.loss_may_hide() => h.guid.clone(),
             _ => return,
         };
         if !self.store.get(&guid).is_some_and(|p| Prefs::from_profile(p).auto_hides) {
@@ -975,7 +985,28 @@ mod tests {
         crate::gpu_window::WindowGpu::Wgpu(crate::gpu_window::WgpuWindow::offscreen(&on, r, wgpu::TextureFormat::Bgra8UnormSrgb, size))
     }
 
-    #[cfg(not(target_os = "macos"))]
+    /// A loss of focus auto-hides the hotkey window only once it has had focus since its show:
+    /// a loss the window manager reports before it has acted on the show leaves it up.
+    #[test]
+    fn a_loss_before_the_first_focus_does_not_hide() {
+        let mut h = HotkeyWin::new("g".into());
+        h.shown = true;
+        assert!(!h.loss_may_hide(), "shown, never focused");
+        h.had_focus = true;
+        assert!(h.loss_may_hide(), "focused since the show");
+        h.roll = held_show().roll;
+        assert!(!h.loss_may_hide(), "rolling");
+        let g = super::super::focus_actions(crate::webhost::FocusStep::Normal, true);
+        assert!(g.hotkey_focus, "a reported gain notes the focus");
+        for (step, gained) in [(crate::webhost::FocusStep::Normal, false), (crate::webhost::FocusStep::IntoOwnChild, false), (crate::webhost::FocusStep::ReturnFromChild, true)] {
+            assert!(!super::super::focus_actions(step, gained).hotkey_focus, "{step:?} {gained}");
+        }
+        // The show clears it, after any frame drawn for the show.
+        let src = include_str!("hotkey_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let roll_in = &src[src.find("pub(super) fn roll_in(").unwrap()..src.find("pub(super) fn roll_out(").unwrap()];
+        assert!(roll_in.contains("h.shown = true;\n            h.had_focus = false;"));
+    }
+
     fn held_show() -> HotkeyWin {
         let mut h = HotkeyWin::new("g".into());
         h.shown = true;
