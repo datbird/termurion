@@ -175,8 +175,8 @@ fn probe_cache() -> &'static Mutex<ProbeState> {
     PROBE_CACHE.get_or_init(|| Mutex::new(ProbeState::Idle))
 }
 
-/// Builds the helper `Command` with a scrubbed environment containing only the display, locale,
-/// home, and clamped `GDK_SCALE` variables needed by GTK and WebKitGTK.
+/// Builds the helper `Command` with a scrubbed environment containing only the display (with its
+/// X cookie), locale, home, and clamped `GDK_SCALE` variables needed by GTK and WebKitGTK.
 pub(crate) fn build_helper_command(
     bin: &Path,
     gdk_scale: u32,
@@ -186,16 +186,39 @@ pub(crate) fn build_helper_command(
     cmd.env_clear();
     for (k, v) in env_vars {
         let Some(ks) = k.to_str() else { continue };
-        let keep = matches!(
-            ks,
-            "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR" | "HOME" | "LANG"
-        ) || ks.starts_with("LC_");
-        if keep {
+        if termurion_web_ipc::helper_keeps_env(ks) {
             cmd.env(k, v);
         }
     }
     cmd.env("GDK_SCALE", gdk_scale.clamp(1, 16).to_string());
     cmd
+}
+
+/// Whether the no-display cause was logged this run: a helper started again fails the same way.
+static NO_DISPLAY_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Which display variables `vars` sets, as words (never their values): DISPLAY, WAYLAND_DISPLAY
+/// and XAUTHORITY.
+pub(crate) fn display_env_words(vars: &[(OsString, OsString)]) -> [&'static str; 3] {
+    let set = |name: &str| vars.iter().any(|(k, v)| k == name && !v.is_empty());
+    ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"].map(|n| if set(n) { "set" } else { "unset" })
+}
+
+/// A helper said, or showed by its exit code, that GTK could not open the display: the cause is
+/// logged once, with which display variables it was given.
+fn note_no_display() {
+    if NO_DISPLAY_LOGGED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let [d, w, x] = display_env_words(&current_env_pairs());
+    crate::rlog!("webhost: the web helper could not open the display (DISPLAY {}, WAYLAND_DISPLAY {}, XAUTHORITY {})", d, w, x);
+}
+
+/// Logs the cause of a helper's exit when its code names one.
+fn note_exit(status: std::process::ExitStatus) {
+    if status.code() == Some(termurion_web_ipc::EXIT_NO_DISPLAY) {
+        note_no_display();
+    }
 }
 
 pub(crate) fn current_env_pairs() -> Vec<(OsString, OsString)> {
@@ -1029,7 +1052,8 @@ impl Helper {
                     }
                     let _ = child.try_wait();
                 }
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Ok(Some(status)) = child.try_wait() {
+                    note_exit(status);
                     *guard = None;
                 }
                 return;
@@ -1480,9 +1504,10 @@ pub(crate) fn web_tick_helpers() {
         h.tick_send();
         if let Ok(mut guard) = h.child.lock() {
             if let Some(child) = guard.as_mut() {
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Ok(Some(status)) = child.try_wait() {
                     *guard = None;
                     drop(guard);
+                    note_exit(status);
                     h.fail_all_views("helper exited");
                     continue;
                 }
@@ -2395,6 +2420,9 @@ pub(crate) fn process_helper_packet(
                 crate::dlog!("webhost: unexpected fd from helper");
                 helper.fail_all_views("unexpected fd");
                 return false;
+            }
+            if why == termurion_web_ipc::FATAL_NO_DISPLAY {
+                note_no_display();
             }
             helper.fail_all_views(&why);
             false

@@ -6,6 +6,22 @@ pub const MAX_FDS: usize = 1;
 pub const MAX_VIEWS: usize = 64;
 pub const MAX_BLOB: usize = 64 * 1024 * 1024;
 
+/// The helper's `Fatal` reason when GTK could not open the display, sent before it exits.
+pub const FATAL_NO_DISPLAY: &str = "no display";
+/// The helper's exit code when GTK could not open the display.
+pub const EXIT_NO_DISPLAY: i32 = 5;
+
+/// Whether the app passes variable `name` on to the helper. The rest of its environment is
+/// dropped. These are what GTK needs to reach the display (an X server that asks for a cookie
+/// is reached only with `XAUTHORITY` when the cookie is not in `~/.Xauthority`, as under GDM and
+/// GNOME's Xwayland), plus home and locale.
+pub fn helper_keeps_env(name: &str) -> bool {
+    matches!(
+        name,
+        "DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XAUTHLOCALHOSTNAME" | "XDG_RUNTIME_DIR" | "HOME" | "LANG"
+    ) || name.starts_with("LC_")
+}
+
 /// The rows of a frame this wide that fit one blob. The helper cuts a taller view to this, and the app
 /// draws such a frame at its own height.
 pub const fn max_rows(width: u32) -> u32 {

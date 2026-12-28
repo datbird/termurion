@@ -391,7 +391,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/drag.rs", 1),
     ("platform/linux/app_entry.rs", 7),
     ("platform/linux/browser/frames.rs", 10),
-    ("platform/linux/browser/helper.rs", 18),
+    ("platform/linux/browser/helper.rs", 19),
     ("platform/linux/clipboard_styled.rs", 1),
     ("platform/linux/hotkey.rs", 1),
     ("platform/linux/metrics.rs", 1),

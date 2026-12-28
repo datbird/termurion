@@ -171,12 +171,16 @@ mod linux {
             libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         }
 
-        if gtk::init().is_err() {
-            return 2;
-        }
-
         let main_loop = glib::MainLoop::new(None, false);
         let conn = Rc::new(RefCell::new(unsafe { Conn::from_raw_fd3(3) }));
+
+        // No display: the app is told why, so it can log the cause, then the helper ends.
+        if gtk::init().is_err() {
+            let why = termurion_web_ipc::FATAL_NO_DISPLAY.to_string();
+            let _ = crate::send_packet(&conn, &main_loop, &FromHelper::Fatal { why }, None);
+            let _ = conn.borrow_mut().flush();
+            return termurion_web_ipc::EXIT_NO_DISPLAY;
+        }
         let state = Rc::new(RefCell::new(AppState::new()));
 
         let webkit = webkit_version();

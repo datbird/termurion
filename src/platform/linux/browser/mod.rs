@@ -1437,6 +1437,7 @@ mod tests {
             ("DISPLAY".into(), ":0".into()),
             ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
             ("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()),
+            ("XAUTHORITY".into(), "/run/user/1000/.mutter-Xwaylandauth.ABC123".into()),
             ("HOME".into(), "/home/test".into()),
             ("LANG".into(), "en_US.UTF-8".into()),
             ("LC_ALL".into(), "C.UTF-8".into()),
@@ -1455,13 +1456,26 @@ mod tests {
         for k in &keys {
             let allowed = matches!(
                 k.as_str(),
-                "DISPLAY" | "WAYLAND_DISPLAY" | "XDG_RUNTIME_DIR" | "HOME" | "LANG" | "GDK_SCALE"
+                "DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XAUTHLOCALHOSTNAME" | "XDG_RUNTIME_DIR" | "HOME" | "LANG" | "GDK_SCALE"
             ) || k.starts_with("LC_");
             assert!(allowed, "unexpected env var in helper command: {k}");
         }
         assert!(keys.contains(&"GDK_SCALE".to_string()));
+        // The X cookie: without it GTK cannot open an X server that asks for one (GDM, GNOME's Xwayland).
+        assert!(keys.contains(&"XAUTHORITY".to_string()));
         assert!(!keys.contains(&"LD_PRELOAD".to_string()));
         assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
+    }
+
+    #[test]
+    fn the_no_display_cause_names_variables_not_values() {
+        let vars: Vec<(OsString, OsString)> = vec![
+            ("DISPLAY".into(), ":0".into()),
+            ("WAYLAND_DISPLAY".into(), "".into()),
+            ("XAUTHORITY".into(), "/run/user/1000/cookie".into()),
+        ];
+        assert_eq!(helper::display_env_words(&vars), ["set", "unset", "set"]);
+        assert_eq!(helper::display_env_words(&[]), ["unset", "unset", "unset"]);
     }
 
     #[test]

@@ -84,9 +84,20 @@ mod linux {
         }
 
         fn spawn_inner(pipe_stderr: bool, mock_capture: bool) -> Result<Self, String> {
+            Self::spawn_cmd(Command::new(HELPER_BIN), pipe_stderr, mock_capture)
+        }
+
+        /// The helper with only `vars` in its environment, as the app starts it.
+        fn spawn_with_env(vars: &[(std::ffi::OsString, std::ffi::OsString)]) -> Result<Self, String> {
+            let mut cmd = Command::new(HELPER_BIN);
+            cmd.env_clear();
+            cmd.envs(vars.iter().map(|(k, v)| (k, v)));
+            Self::spawn_cmd(cmd, true, false)
+        }
+
+        fn spawn_cmd(mut cmd: Command, pipe_stderr: bool, mock_capture: bool) -> Result<Self, String> {
             let (parent_end, child_end) = pair().map_err(|e| format!("pair: {e}"))?;
             let child_raw = child_end.as_raw_fd();
-            let mut cmd = Command::new(HELPER_BIN);
             if mock_capture {
                 cmd.env("TERMURION_WEB_GTK_MOCK_CAPTURE", "1");
             }
@@ -210,6 +221,77 @@ mod linux {
         let code = h.wait_exit(Duration::from_secs(3))?;
         if code != 0 {
             return Err(format!("expected exit 0, got {code}"));
+        }
+        Ok(())
+    }
+
+    /// The app's environment for the helper (`helper_keeps_env`), with a fresh home and runtime
+    /// folder, so the X cookie can come only from `XAUTHORITY` and no Wayland socket is found.
+    fn app_env_for_helper(keep_xauthority: bool) -> Result<(Vec<(std::ffi::OsString, std::ffi::OsString)>, tempfile_dir::Dir), String> {
+        let dir = tempfile_dir::Dir::new()?;
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).map_err(|e| format!("runtime dir: {e}"))?;
+        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| format!("chmod: {e}"))?;
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| k.to_str().is_some_and(termurion_web_ipc::helper_keeps_env))
+            .filter(|(k, _)| k != "HOME" && k != "XDG_RUNTIME_DIR" && k != "WAYLAND_DISPLAY")
+            .filter(|(k, _)| keep_xauthority || k != "XAUTHORITY")
+            .collect();
+        vars.push(("HOME".into(), dir.path().into()));
+        vars.push(("XDG_RUNTIME_DIR".into(), run.into()));
+        Ok((vars, dir))
+    }
+
+    mod tempfile_dir {
+        pub struct Dir(std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Result<Self, String> {
+                let p = std::env::temp_dir().join(format!("web-gtk-live-{}-{}", std::process::id(), super::next_dir_id()));
+                std::fs::create_dir(&p).map_err(|e| format!("temp dir: {e}"))?;
+                Ok(Self(p))
+            }
+            pub fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn next_dir_id() -> usize {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        N.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// An X server that asks for a cookie kept outside `~/.Xauthority` (GDM, GNOME's Xwayland; xvfb-run
+    /// does the same): the helper started the app's way opens it, and one started without the cookie
+    /// says why and exits with its own code.
+    fn test_helper_reaches_a_display_that_needs_a_cookie() -> Result<(), String> {
+        if std::env::var_os("XAUTHORITY").is_none_or(|v| v.is_empty()) {
+            return Err("XAUTHORITY is not set (run under xvfb-run, which serves a display that needs a cookie)".to_string());
+        }
+        let (vars, _dir) = app_env_for_helper(true)?;
+        let mut h = HelperProc::spawn_with_env(&vars)?;
+        h.handshake().map_err(|e| format!("with the cookie: {e}"))?;
+        h.send_msg(&ToHelper::Quit)?;
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != 0 {
+            return Err(format!("with the cookie: expected exit 0, got {code}"));
+        }
+
+        let (vars, _dir) = app_env_for_helper(false)?;
+        let mut h = HelperProc::spawn_with_env(&vars)?;
+        match h.recv_msg(Duration::from_secs(5)) {
+            Ok((FromHelper::Fatal { why }, _)) if why == termurion_web_ipc::FATAL_NO_DISPLAY => {}
+            Ok((other, _)) => return Err(format!("without the cookie: expected Fatal no display, got {other:?}")),
+            Err(e) => return Err(format!("without the cookie: no Fatal ({e})")),
+        }
+        let code = h.wait_exit(Duration::from_secs(3))?;
+        if code != termurion_web_ipc::EXIT_NO_DISPLAY {
+            return Err(format!("without the cookie: expected exit {}, got {code}", termurion_web_ipc::EXIT_NO_DISPLAY));
         }
         Ok(())
     }
@@ -3390,8 +3472,9 @@ if(location.search){{
             println!("FAIL web_gtk::live: {why}");
             return 1;
         }
-        let tests: [(&str, fn() -> Result<(), String>); 33] = [
+        let tests: [(&str, fn() -> Result<(), String>); 34] = [
             ("web_gtk::live::hello_and_quit", test_hello_and_quit),
+            ("web_gtk::live::helper_reaches_a_display_that_needs_a_cookie", test_helper_reaches_a_display_that_needs_a_cookie),
             ("web_gtk::live::cross_origin_frame_children_are_refused", test_cross_origin_frame_children_are_refused),
             ("web_gtk::live::cross_origin_frame_is_refused_and_click_runs", test_cross_origin_frame_is_refused_and_click_runs),
             ("web_gtk::live::renders_a_red_page", test_renders_a_red_page),
