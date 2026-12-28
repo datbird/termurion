@@ -10148,6 +10148,15 @@ impl ApplicationHandler<UserEvent> for App {
         if !matches!(event, WindowEvent::RedrawRequested) || self.gpu.as_ref().is_none_or(|g| g.window.id() != id) {
             self.fx_only.other();
         }
+        // A key already held when a window got the keyboard is replayed as a press (winit on
+        // Windows and X11). It was typed for whatever had the keyboard before: a shortcut that
+        // moved the focus (Ctrl+L from a page, a new window, the hotkey window) must not type its
+        // character into the new target. No window hears it.
+        if let WindowEvent::KeyboardInput { event: k, is_synthetic, .. } = &event
+            && replayed_press(*is_synthetic, k.state == ElementState::Pressed, labels_ui::is_modifier_key(&k.logical_key))
+        {
+            return;
+        }
         if self.quitting {
             return;
         }
@@ -10813,6 +10822,14 @@ static LOOP_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Marks the event loop ended; true when the quit backstop had already claimed the end.
 fn loop_end_claimed() -> bool {
     LOOP_ENDED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a key event is a press winit made up for a key already held when the window got the
+/// keyboard (`is_synthetic`): a non-modifier one is never a keystroke here, so it types nothing
+/// and runs nothing. Modifiers' replays still pass (they type nothing, and the held state is
+/// right), and so do made-up releases (a key let go while another window had the keyboard).
+fn replayed_press(is_synthetic: bool, pressed: bool, modifier: bool) -> bool {
+    is_synthetic && pressed && !modifier
 }
 
 /// The surface size to use, or None while the window is minimized (0 wide or high).
@@ -11699,6 +11716,25 @@ mod tests {
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);").unwrap()..];
         let ev = &ev[..ev.find("self.prompt_event(id, &event)").unwrap()];
         assert!(ev.contains("Some(AuxChord::Quit) => return self.quit(event_loop)"), "the panel path quits before any panel sees the key");
+    }
+
+    /// Round 3: a shortcut that moves the keyboard to another target (Ctrl+L from a page on
+    /// Windows, a new window, the hotkey window) never types its own character there. winit
+    /// replays keys held at a focus gain as presses (Windows, X11); a non-modifier replay is
+    /// dropped before any window hears it, while modifier replays and made-up releases pass.
+    #[test]
+    fn a_key_held_across_a_focus_move_types_nothing_in_the_new_target() {
+        assert!(replayed_press(true, true, false), "the L of Ctrl+L, replayed when the window got the keyboard back from the page");
+        assert!(!replayed_press(true, true, true), "a held Ctrl replayed: modifier state stays right");
+        assert!(!replayed_press(true, false, false), "a made-up release passes");
+        assert!(!replayed_press(false, true, false), "a real press is typing");
+        let own = include_str!("mod.rs");
+        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {").unwrap()..];
+        let drop = ev.find("&& replayed_press(*is_synthetic, k.state == ElementState::Pressed, labels_ui::is_modifier_key(&k.logical_key))").expect("the filter");
+        for later in ["if self.quitting", "aux_chord_of(", "self.prompt_event(id, &event)", "WindowEvent::KeyboardInput { event, is_synthetic, .. } => {"] {
+            assert!(drop < ev.find(later).unwrap(), "the replay is dropped before {later}");
+        }
+        assert_eq!(own.matches("\nimpl ApplicationHandler").count(), 1, "one entry for every window's events");
     }
 
     /// N1: the Wayland activation binding goes while winit's display still lives: in `exiting`
