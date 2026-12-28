@@ -62,6 +62,10 @@ impl App {
         let Some(pane) = self.focused_id().filter(|p| self.browser_page_owns_key(*p)) else {
             return false;
         };
+        // A passed-on key held for this page goes first: what is typed meanwhile waits behind it.
+        if self.held_page_key_queue(pane, ev) {
+            return true;
+        }
         let Some(view) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) else {
             return false;
         };

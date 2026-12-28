@@ -2526,6 +2526,8 @@ pub struct App {
     web_focus_view: Option<crate::webhost::ViewId>,
     /// A key the tab switcher passed on to a page, held until that page has focus (or a bound).
     held_page_key: Option<tab_switcher_ui::HeldPageKey>,
+    /// The last switcher commit stayed on the tab that was current (a passed-on key's page is up).
+    switcher_kept_tab: bool,
     /// The tool views of every window, by view id, with whether the view failed (13x Task 2).
     /// App-wide: an event names a view, not a window.
     tool_view_ids: HashMap<crate::webhost::ViewId, bool>,
@@ -3803,6 +3805,7 @@ pub fn run() {
         web_focus_held: None,
         web_focus_view: None,
         held_page_key: None,
+        switcher_kept_tab: false,
         tool_view_ids: HashMap::new(),
         tool_restarts: HashMap::new(),
         browser_views: HashMap::new(),

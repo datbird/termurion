@@ -218,25 +218,103 @@ pub fn pass_on(routed: bool, browser: bool) -> PassOn {
 /// focus: the tab switched to is shown and focused on the next placement pass, after the key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeldKeyStep {
-    /// The page has focus: the key goes now.
+    /// The page is up: the held press, then everything queued behind it, goes now.
     Send,
     /// Not yet: keep it.
     Wait,
-    /// The bound passed first: the key is dropped (logged once), never sent late.
+    /// The bound passed first: all of it is dropped (logged once), never sent late.
     Drop,
 }
 
-/// `reports_focus`: the engine tells Termurion when a page takes focus (WebView2, WKWebView);
-/// `focus_reported`: it did, for this page; `shown`: the page was shown and has drawn a frame
-/// since (the signal where the engine reports nothing, as the WebKitGTK helper: a key sent to a
-/// page that has not drawn since its show is dropped); `timed_out`: the bound passed. The bound wins, so a key never
-/// arrives long after it was typed.
-pub fn held_key_step(reports_focus: bool, focus_reported: bool, shown: bool, timed_out: bool) -> HeldKeyStep {
-    let ready = if reports_focus { focus_reported } else { shown };
-    match (timed_out, ready) {
-        (true, _) => HeldKeyStep::Drop,
-        (false, true) => HeldKeyStep::Send,
-        (false, false) => HeldKeyStep::Wait,
+/// What `HeldKey::queue` did with a key event that came while a key was held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    /// For another pane: not held, it goes its usual way.
+    NotMine,
+    /// The release of the passed-on press itself, which is already held: dropped.
+    Swallowed,
+    /// Queued behind the held press.
+    Queued,
+    /// The queue is full: dropped (`HELD_QUEUE_MAX`).
+    Full,
+}
+
+/// How many key events can wait behind a held press.
+pub const HELD_QUEUE_MAX: usize = 64;
+
+/// A key the switcher passed on to a page that is not up yet, and every key event for that page
+/// that came after it, in order. They go together when the page is up, so the page sees them in
+/// the order they were typed, or are dropped together at the bound.
+#[derive(Debug)]
+pub struct HeldKey<T> {
+    /// The pane whose page gets them.
+    pub pane: u64,
+    /// The passed-on press and release first, then the events queued behind them.
+    items: Vec<T>,
+    until: Instant,
+    /// The page was already on screen and could take focus before the switch (the switcher
+    /// went back to its own tab): nothing changes for it, so it is up now.
+    up_already: bool,
+    /// The frames the page had drawn when a placement pass showed it.
+    shown_at: Option<u64>,
+    /// The key code of the passed-on press, whose own release is swallowed once.
+    release_of: Option<u32>,
+}
+
+impl<T> HeldKey<T> {
+    pub fn new(pane: u64, press: Vec<T>, until: Instant, up_already: bool, release_of: Option<u32>) -> Self {
+        Self { pane, items: press, until, up_already, shown_at: None, release_of }
+    }
+
+    /// A placement pass showed the page, which had drawn `frames` frames by then (the first only).
+    pub fn note_shown(&mut self, frames: u64) {
+        self.shown_at.get_or_insert(frames);
+    }
+
+    /// Whether a placement pass has shown the page since the hold.
+    pub fn shown(&self) -> bool {
+        self.shown_at.is_some()
+    }
+
+    /// A key event (`vk`, press or release) for `pane` while the hold lasts.
+    pub fn queue(&mut self, pane: u64, vk: u32, pressed: bool, item: T) -> Queued {
+        if pane != self.pane {
+            return Queued::NotMine;
+        }
+        if !pressed && self.release_of == Some(vk) {
+            self.release_of = None;
+            return Queued::Swallowed;
+        }
+        if self.items.len() >= HELD_QUEUE_MAX {
+            return Queued::Full;
+        }
+        self.items.push(item);
+        Queued::Queued
+    }
+
+    /// `reports_focus`: the engine tells Termurion when a page takes focus (WebView2, WKWebView);
+    /// `focus_reported`: it did, for this page; `frames`: the frames the page has drawn now (None
+    /// with no view), the signal where the engine reports nothing (the WebKitGTK helper drops a
+    /// key sent to a page that has not drawn since its show). A page already up goes at once; a
+    /// focus report counts only once the page was shown; the bound wins over everything, so
+    /// nothing is sent long after it was typed.
+    pub fn step(&self, now: Instant, reports_focus: bool, focus_reported: bool, frames: Option<u64>) -> HeldKeyStep {
+        if now >= self.until {
+            return HeldKeyStep::Drop;
+        }
+        let ready = frames.is_some()
+            && (self.up_already
+                || if reports_focus {
+                    focus_reported && self.shown()
+                } else {
+                    matches!((self.shown_at, frames), (Some(at), Some(n)) if n > at)
+                });
+        if ready { HeldKeyStep::Send } else { HeldKeyStep::Wait }
+    }
+
+    /// The held press and release, then the queued events, in order.
+    pub fn into_items(self) -> Vec<T> {
+        self.items
     }
 }
 
@@ -575,21 +653,58 @@ mod tests {
     use super::*;
     use crate::mru::Mru;
 
-    /// A passed-on key waits for the page switched to to have focus, and never goes late.
+    /// A passed-on key waits for the page switched to to be up, keys typed after it wait behind
+    /// it, and nothing goes late.
     #[test]
-    fn a_held_key_goes_only_once_the_page_has_focus() {
+    fn a_held_key_goes_only_once_the_page_is_up() {
         use HeldKeyStep::*;
-        // The engine reports focus (WebView2, WKWebView): only the report sends it.
-        assert_eq!(held_key_step(true, false, false, false), Wait);
-        assert_eq!(held_key_step(true, false, true, false), Wait, "asked is not taken");
-        assert_eq!(held_key_step(true, true, true, false), Send);
-        // No report (the WebKitGTK helper): a frame drawn after the show sends it.
-        assert_eq!(held_key_step(false, false, false, false), Wait, "not shown and focused yet");
-        assert_eq!(held_key_step(false, false, true, false), Send);
+        let t0 = Instant::now();
+        let until = t0 + std::time::Duration::from_secs(1);
+        let held = |up: bool| HeldKey::new(7, vec!["down", "up"], until, up, Some(75));
+        // No report (the WebKitGTK helper): a frame drawn after the placement pass sends it.
+        let mut h = held(false);
+        assert_eq!(h.step(t0, false, false, Some(3)), Wait, "not shown yet");
+        h.note_shown(3);
+        h.note_shown(9);
+        assert_eq!(h.step(t0, false, false, Some(3)), Wait, "shown, not drawn since");
+        assert_eq!(h.step(t0, false, false, Some(4)), Send);
+        // The engine reports focus (WebView2, WKWebView): a report counts once the page was shown.
+        let mut h = held(false);
+        assert_eq!(h.step(t0, true, true, Some(0)), Wait, "a stale report on a page not shown yet");
+        h.note_shown(0);
+        assert_eq!(h.step(t0, true, false, Some(5)), Wait, "drawn is not focused");
+        assert_eq!(h.step(t0, true, true, Some(0)), Send);
+        // The switcher went back to the page's own tab: it is up already.
+        let h = held(true);
+        assert_eq!(h.step(t0, false, false, Some(0)), Send);
+        assert_eq!(h.step(t0, true, false, Some(0)), Send);
+        // The pane went (no view): it waits, and the bound drops it.
+        assert_eq!(h.step(t0, false, false, None), Wait);
         // The bound wins over a late focus.
-        assert_eq!(held_key_step(true, true, true, true), Drop);
-        assert_eq!(held_key_step(false, false, true, true), Drop);
-        assert_eq!(held_key_step(false, false, false, true), Drop);
+        let mut h = held(false);
+        h.note_shown(0);
+        assert_eq!(h.step(until, false, false, Some(9)), Drop);
+        assert_eq!(h.step(until, true, true, Some(0)), Drop);
+    }
+
+    /// Keys for the held page wait behind the held press, its own release once is swallowed,
+    /// another pane's keys are not held, and the queue is bounded.
+    #[test]
+    fn keys_typed_while_a_key_is_held_wait_behind_it() {
+        let until = Instant::now() + std::time::Duration::from_secs(1);
+        let mut h = HeldKey::new(7, vec!["k down", "k up"], until, false, Some(75));
+        assert_eq!(h.queue(8, 76, true, "other pane"), Queued::NotMine);
+        assert_eq!(h.queue(7, 76, true, "l down"), Queued::Queued, "typed before the release");
+        assert_eq!(h.queue(7, 75, false, "k up again"), Queued::Swallowed);
+        assert_eq!(h.queue(7, 75, false, "k up later"), Queued::Queued, "swallowed once only");
+        assert_eq!(h.queue(7, 76, false, "l up"), Queued::Queued);
+        assert_eq!(h.into_items(), vec!["k down", "k up", "l down", "k up later", "l up"]);
+        let mut h = HeldKey::new(7, vec![0u32, 1], until, false, None);
+        for n in 2..HELD_QUEUE_MAX as u32 {
+            assert_eq!(h.queue(7, 1, true, n), Queued::Queued);
+        }
+        assert_eq!(h.queue(7, 1, true, 99), Queued::Full);
+        assert_eq!(h.into_items().len(), HELD_QUEUE_MAX);
     }
 
     fn item(id: u64, title: &str, last_seen: Option<Instant>) -> SwitcherItem {

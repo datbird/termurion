@@ -23,14 +23,15 @@ use crate::tab_switcher::{
 /// How long a passed-on key waits for the page switched to to take focus.
 const HELD_KEY_BOUND: std::time::Duration = std::time::Duration::from_millis(1000);
 
-/// A key the switcher passed on to a page that has no focus yet: its down and up, the pane, the
-/// bound, and, once a placement pass has shown the page, how many frames it had drawn by then.
-pub(super) struct HeldPageKey {
-    pub(super) pane: PaneId,
-    events: [crate::webhost::KeyEvent; 2],
-    until: Instant,
-    pub(super) shown: Option<u64>,
+/// What waits for a page that is not up yet: the passed-on press and release, or a key event
+/// for that page typed after it (Linux, where Termurion hands keys to pages itself).
+pub(super) enum PageKeyItem {
+    Dispatch(crate::webhost::KeyEvent),
+    Winit { physical: winit::keyboard::PhysicalKey, logical: WKey, text: Option<String>, pressed: bool, mods: crate::mouse::Mods },
 }
+
+/// A passed-on key and what queued behind it (`tab_switcher::HeldKey`).
+pub(super) type HeldPageKey = tab_switcher::HeldKey<PageKeyItem>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiAction {
@@ -882,6 +883,8 @@ impl App {
         let was_visible = ui.switcher.is_visible();
         let chosen = ui.switcher.highlighted_id();
         drop(ui);
+        let before = self.tabs.get(self.active).map(|t| t.id);
+        self.switcher_kept_tab = chosen.is_none() || chosen == before;
         if was_visible && let Some(g) = self.gpu.as_ref() {
             g.scene.invalidate();
         }
@@ -1094,7 +1097,7 @@ impl App {
                     let vk = u32::from(crate::platform::keys::vk_of(ev.physical_key));
                     let mods = crate::browser_keys::of_mods(self.mods);
                     if let Some(chord) = crate::browser_keys::chord_of(vk, mods) {
-                        self.switcher_pass_on(&chord, vk, mods, ev.text.as_deref(), None, event_loop);
+                        self.switcher_pass_on(&chord, vk, mods, ev.text.as_deref(), None, Some(vk), event_loop);
                         return true;
                     }
                 }
@@ -1145,7 +1148,7 @@ impl App {
                 if binds {
                     self.run_chord(&chord, event_loop);
                 } else {
-                    self.switcher_pass_on(&chord, vk, mods, typed, bare, event_loop);
+                    self.switcher_pass_on(&chord, vk, mods, typed, bare, None, event_loop);
                 }
             }
             (Some(tab_switcher::PageAct::Key(key)), _) => self.run_switcher_key(key, event_loop),
@@ -1157,14 +1160,16 @@ impl App {
     /// A key the switcher passed on that the tab switched to does not bind: a global binding or a
     /// menu chord runs; otherwise a web page gets the key, and a session gets it through the
     /// terminal's key encoder (F-keys, Home and other keys that type nothing too).
-    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>, bare: Option<&str>, event_loop: &ActiveEventLoop) {
+    /// `release_of`: the key code whose release Termurion will still hear and must not pass on twice
+    /// (the committing key on Linux).
+    fn switcher_pass_on(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>, bare: Option<&str>, release_of: Option<u32>, event_loop: &ActiveEventLoop) {
         let press = crate::keyroute::press_from_chord(chord);
         let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
         let routed = !matches!(self.with_route(|ctx| keyroute::route(ctx, &press)), keyroute::Route::Terminal)
             || !matches!(keyroute::terminal_chord(&shortcuts, chord), keyroute::ChordAction::Nothing);
         match tab_switcher::pass_on(routed, self.focused_is_browser()) {
             tab_switcher::PassOn::Chord => self.run_chord(chord, event_loop),
-            tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods, typed),
+            tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods, typed, release_of),
             tab_switcher::PassOn::Terminal => {
                 // The page's own modifiers: winit reports none held while the page has the keyboard.
                 let (key, shifted, held, text) = tab_switcher::passed_on_press(chord, mods, crate::platform::keys::CMD_IS_A_KEY, typed.map(str::to_string), bare.map(str::to_string));
@@ -1180,7 +1185,7 @@ impl App {
     }
 
     /// Hands a passed-on key to the focused page, down and up.
-    fn switcher_key_to_page(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>) {
+    fn switcher_key_to_page(&mut self, chord: &crate::menus::Chord, vk: u32, mods: u8, typed: Option<&str>, release_of: Option<u32>) {
         if let Err(u) = crate::platform::browser::page_key_dispatch() {
             crate::dlog!("{} {} not available on {} yet", u.feature, u.verb(), crate::platform::OS_NAME);
             self.banners.set("window", u.to_string());
@@ -1194,33 +1199,62 @@ impl App {
         let up = crate::webhost::KeyEvent { kind: crate::webhost::KeyKind::Up, key, code, vk, text: None, mods };
         // The tab switched to is shown and its page focused on the next placement pass, after
         // this: a key sent now reaches a hidden page, which drops it. It is held until the page
-        // has focus, or (with no focus report) has drawn since it was shown (`held_page_key_tick`).
-        self.held_page_key = Some(HeldPageKey { pane, events: [down, up], until: Instant::now() + HELD_KEY_BOUND, shown: None });
+        // is up (`held_page_key_tick`), and later keys for the page wait behind it. A switch back
+        // to the page's own tab changes nothing for it, so it is up at once.
+        let up_already = self.switcher_kept_tab && self.browser_page_may_focus(pane) && self.browser_views.get(&pane).is_some_and(|b| b.view.is_some());
+        // An earlier held key that is ready goes first; one that is not is dropped for this one.
+        self.held_page_key_tick();
+        if self.held_page_key.take().is_some() {
+            crate::dlog!("tab switcher: an earlier press passed on to a page was dropped for a newer one");
+        }
+        self.held_page_key = Some(tab_switcher::HeldKey::new(pane, vec![PageKeyItem::Dispatch(down), PageKeyItem::Dispatch(up)], Instant::now() + HELD_KEY_BOUND, up_already, release_of));
         self.held_page_key_tick();
     }
 
-    /// Sends the held passed-on key once its page has focus, or drops it at the bound
-    /// (`tab_switcher::held_key_step`). Runs after each placement pass and on a page's focus event.
+    /// A key event for the focused page while a passed-on key is held for it (Linux): queued
+    /// behind the held press, so the page gets them in order. True when the hold took it.
+    pub(super) fn held_page_key_queue(&mut self, pane: PaneId, ev: &KeyEvent) -> bool {
+        let Some(h) = self.held_page_key.as_mut() else { return false };
+        let vk = u32::from(crate::platform::keys::vk_of(ev.physical_key));
+        let pressed = ev.state == ElementState::Pressed;
+        let item = PageKeyItem::Winit { physical: ev.physical_key, logical: ev.logical_key.clone(), text: ev.text.as_ref().map(|t| t.to_string()), pressed, mods: self.mods };
+        match h.queue(pane, vk, pressed, item) {
+            tab_switcher::Queued::NotMine => false,
+            tab_switcher::Queued::Swallowed | tab_switcher::Queued::Queued => true,
+            tab_switcher::Queued::Full => {
+                crate::dlog!("tab switcher: presses behind a passed-on one overflowed the hold and were dropped");
+                true
+            }
+        }
+    }
+
+    /// Sends the held passed-on key, then what queued behind it, once its page is up, or drops
+    /// them all at the bound (`HeldKey::step`). Runs after each placement pass, on a page's focus
+    /// event and on every web tick.
     pub(super) fn held_page_key_tick(&mut self) {
         let Some(h) = self.held_page_key.as_ref() else { return };
         let view = self.browser_views.get(&h.pane).filter(|b| b.view.is_some()).map(|b| b.id);
         let reported = view.is_some() && self.web_focus_view == view;
-        // Shown, and drawn since (the signal where the engine reports no focus).
-        let drawn = match (h.shown, view) {
-            (Some(at), Some(v)) => crate::platform::browser::frames_drawn(v) > at,
-            _ => false,
-        };
-        let step = tab_switcher::held_key_step(crate::platform::browser::REPORTS_PAGE_FOCUS, reported, drawn, Instant::now() >= h.until);
-        match step {
+        let frames = view.map(crate::platform::browser::frames_drawn);
+        match h.step(Instant::now(), crate::platform::browser::REPORTS_PAGE_FOCUS, reported, frames) {
             tab_switcher::HeldKeyStep::Wait => {}
             tab_switcher::HeldKeyStep::Drop => {
                 self.held_page_key = None;
                 crate::dlog!("tab switcher: a press passed on to a page was dropped: the page did not take focus in time");
             }
             tab_switcher::HeldKeyStep::Send => {
-                let Some(HeldPageKey { pane, events, .. }) = self.held_page_key.take() else { return };
-                for e in events {
-                    self.browser_engine_call(pane, &format!("dispatch_key {e:?}"), Box::new(|_, _, _| {}), move |v, t| crate::webhost::WebEngine::dispatch_key(v, &e, t));
+                let Some(h) = self.held_page_key.take() else { return };
+                let pane = h.pane;
+                // One ordered road to the page: the held press and release, then the queue.
+                for item in h.into_items() {
+                    match item {
+                        PageKeyItem::Dispatch(e) => self.browser_engine_call(pane, &format!("dispatch_key {e:?}"), Box::new(|_, _, _| {}), move |v, t| crate::webhost::WebEngine::dispatch_key(v, &e, t)),
+                        PageKeyItem::Winit { physical, logical, text, pressed, mods } => {
+                            if let Some(v) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) {
+                                let _ = crate::platform::browser::forward_winit_key(v, physical, logical, text.as_deref(), pressed, mods);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1299,9 +1333,10 @@ fn blit_rgba_scaled(dst: &mut [u8], dst_w: u32, dst_h: u32, src: (u32, u32, &[u8
 
 #[cfg(test)]
 mod tests {
-    /// A passed-on key reaches the page only after the page switched to is shown and focused:
-    /// never dispatched where it is passed on, counted before the placement pass shows the page,
-    /// and sent by the one tick that the placement pass, a page focus event and the web tick run.
+    /// The wiring of the held key (its behavior is tested on `tab_switcher::HeldKey`): never
+    /// dispatched where it is passed on, counted before the placement pass shows the page, later
+    /// keys queued behind it, and sent by the one tick that the placement pass, a page focus event
+    /// and the web tick run.
     #[test]
     fn a_passed_on_key_waits_for_the_page_focus() {
         let src = include_str!("tab_switcher_ui.rs").split("#[cfg(test)]").next().unwrap();
@@ -1314,7 +1349,17 @@ mod tests {
         assert!(!pass.contains("dispatch_key"), "no key is sent where it is passed on");
         assert!(pass.contains("self.held_page_key = Some("));
         let tick = body(src, "pub(super) fn held_page_key_tick", "/// Window events targeting");
-        assert!(tick.contains("tab_switcher::held_key_step(crate::platform::browser::REPORTS_PAGE_FOCUS"), "the one decision");
+        assert!(tick.contains("h.step(Instant::now(), crate::platform::browser::REPORTS_PAGE_FOCUS"), "the one decision (tested in tab_switcher)");
+        assert!(tick.contains("for item in h.into_items()"), "the held press, then the queue, on one road");
+        // Linux: a key event for the held page queues behind it instead of going at once.
+        let input = include_str!("browser_input_app.rs");
+        let winit_key = body(input, "pub(super) fn browser_winit_key", "pub(super) fn browser_winit_mouse_press");
+        let queued = winit_key.find("self.held_page_key_queue(pane, ev)").expect("the queue");
+        assert!(queued < winit_key.find("forward_winit_key(").unwrap(), "queued before it is forwarded");
+        // A switch back to the page's own tab: the page is up at once.
+        let commit = body(src, "pub(super) fn commit_tab_switcher", "pub(super) fn cancel_tab_switcher");
+        assert!(commit.contains("self.switcher_kept_tab = chosen.is_none() || chosen == before;"));
+        assert!(pass.contains("self.switcher_kept_tab && self.browser_page_may_focus(pane)"));
         assert_eq!(src.matches("WebEngine::dispatch_key").count(), 1, "the tick is the only sender");
         // Where Termurion forwards keys itself (Linux), the committing key takes the same road.
         let winit = body(src, "pub(super) fn tab_switcher_key(", "/// The highlighted tab");
@@ -1323,12 +1368,12 @@ mod tests {
         let app = include_str!("browser_app.rs");
         let place = body(app, "pub(super) fn place_browser_views", "fn show_browser_view");
         let count = place.find("frames_drawn(b.id)").expect("the frames drawn before the show");
-        let flag = place.find("h.shown = Some(drawn)").expect("the flag");
+        let flag = place.find("h.note_shown(drawn)").expect("the flag");
         let shown = place.find("self.show_browser_view(").unwrap();
         let focus = place.find("v.focus();\n").expect("the focus request");
         let tick_at = place.find("        self.held_page_key_tick();\n    }\n").expect("the pass ends with the tick");
         assert!(count < flag && flag < shown && shown < focus && focus < tick_at, "counted, shown and focused in the pass, then the key may go");
-        assert!(tick.contains("frames_drawn(v) > at"), "only a frame drawn after the show says the page is up");
+        assert!(tick.contains("view.map(crate::platform::browser::frames_drawn)"), "the frames drawn now go to the decision");
         let web = include_str!("webhost_app.rs");
         let route = body(web, "fn web_route", "let lifecycle");
         assert!(route.contains("if matches!(event, Event::Focus(_, true)) {\n            self.held_page_key_tick();"));
