@@ -234,11 +234,13 @@ mod linux {
         std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| format!("chmod: {e}"))?;
         let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
             .filter(|(k, _)| k.to_str().is_some_and(termurion_web_ipc::helper_keeps_env))
-            .filter(|(k, _)| k != "HOME" && k != "XDG_RUNTIME_DIR" && k != "WAYLAND_DISPLAY")
+            .filter(|(k, _)| k != "HOME" && k != "XDG_RUNTIME_DIR" && k != "WAYLAND_DISPLAY" && !k.to_str().is_some_and(|k| k.starts_with("XDG_")))
             .filter(|(k, _)| keep_xauthority || k != "XAUTHORITY")
             .collect();
         vars.push(("HOME".into(), dir.path().into()));
         vars.push(("XDG_RUNTIME_DIR".into(), run.into()));
+        // The app on this X server is an X11 app, and its helper is given the same window system.
+        vars.push(("GDK_BACKEND".into(), "x11".into()));
         Ok((vars, dir))
     }
 

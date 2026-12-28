@@ -1431,40 +1431,62 @@ mod tests {
         ));
     }
 
+    /// The helper's environment (`HELPER_ENV`): pinned here, so a variable added or removed is a
+    /// reviewed change. Every one is needed on X11, Wayland or a desktop without systemd; nothing
+    /// that loads code or may hold a secret passes.
     #[test]
     fn helper_env_is_scrubbed() {
-        let vars: Vec<(OsString, OsString)> = vec![
-            ("DISPLAY".into(), ":0".into()),
-            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
-            ("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()),
-            ("XAUTHORITY".into(), "/run/user/1000/.mutter-Xwaylandauth.ABC123".into()),
-            ("HOME".into(), "/home/test".into()),
-            ("LANG".into(), "en_US.UTF-8".into()),
-            ("LC_ALL".into(), "C.UTF-8".into()),
-            ("LC_CTYPE".into(), "en_US.UTF-8".into()),
-            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
-            ("LD_LIBRARY_PATH".into(), "/tmp/evil".into()),
-            ("GTK_MODULES".into(), "evil".into()),
-            ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
-            ("PATH".into(), "/usr/bin".into()),
+        assert_eq!(
+            termurion_web_ipc::HELPER_ENV,
+            &[
+                "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XAUTHLOCALHOSTNAME", "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "XDG_CACHE_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "GTK_THEME", "LANG", "LANGUAGE", "TZ",
+                "WEBKIT_DISABLE_DMABUF_RENDERER", "WEBKIT_DISABLE_COMPOSITING_MODE", "LIBGL_ALWAYS_SOFTWARE",
+            ],
+            "the helper's allow-list changed: review what the new variable can carry"
+        );
+        let refused = [
+            "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "GTK_MODULES", "GTK3_MODULES", "GTK_PATH", "GIO_EXTRA_MODULES",
+            "GIO_MODULE_DIR", "GST_PLUGIN_PATH", "GST_PLUGIN_SYSTEM_PATH", "GST_PLUGIN_SCANNER", "GDK_PIXBUF_MODULE_FILE",
+            "WEBKIT_INSPECTOR_SERVER", "WEBKIT_INSPECTOR_HTTP_SERVER", "WEBKIT_EXEC_PATH", "WEBKIT_INJECTED_BUNDLE_PATH",
+            "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "SSH_AUTH_SOCK",
+            "GNOME_KEYRING_CONTROL", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "PATH", "SHELL", "GDK_BACKEND", "GDK_SCALE",
+            "PULSE_COOKIE", "TERMURION_APPIMAGE",
         ];
-        let cmd = helper::build_helper_command(Path::new("/usr/bin/termurion-web-gtk"), 2, &vars);
-        let keys: Vec<String> = cmd
-            .get_envs()
-            .filter_map(|(k, v)| v.map(|_| k.to_string_lossy().into_owned()))
-            .collect();
-        for k in &keys {
-            let allowed = matches!(
-                k.as_str(),
-                "DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XAUTHLOCALHOSTNAME" | "XDG_RUNTIME_DIR" | "HOME" | "LANG" | "GDK_SCALE"
-            ) || k.starts_with("LC_");
-            assert!(allowed, "unexpected env var in helper command: {k}");
+        let mut vars: Vec<(OsString, OsString)> = termurion_web_ipc::HELPER_ENV.iter().map(|k| ((*k).into(), "v".into())).collect();
+        vars.push(("LC_ALL".into(), "C.UTF-8".into()));
+        vars.push(("LC_CTYPE".into(), "en_US.UTF-8".into()));
+        vars.extend(refused.iter().map(|k| ((*k).into(), "evil".into())));
+        let keys = |session| -> Vec<(String, String)> {
+            let cmd = helper::build_helper_command(Path::new("/usr/bin/termurion-web-gtk"), 2, &vars, session);
+            cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))).collect()
+        };
+        use crate::platform::unix::global_keys::SessionKind;
+        let none = keys(SessionKind::None);
+        for k in refused {
+            let set_by_app = matches!(k, "GDK_SCALE");
+            assert!(set_by_app || !none.iter().any(|(n, _)| n == k), "{k} reached the helper");
         }
-        assert!(keys.contains(&"GDK_SCALE".to_string()));
-        // The X cookie: without it GTK cannot open an X server that asks for one (GDM, GNOME's Xwayland).
-        assert!(keys.contains(&"XAUTHORITY".to_string()));
-        assert!(!keys.contains(&"LD_PRELOAD".to_string()));
-        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
+        for k in termurion_web_ipc::HELPER_ENV.iter().chain(&["LC_ALL", "LC_CTYPE"]) {
+            assert!(none.iter().any(|(n, _)| n == k), "{k} did not reach the helper");
+        }
+        assert!(none.contains(&("GDK_SCALE".into(), "2".into())));
+        assert!(!none.iter().any(|(n, _)| n == "GDK_BACKEND"), "before a window GTK chooses");
+        // The helper uses the app's window system: an app on X11 gets an X11 helper with no
+        // Wayland socket to reach for, one on Wayland a Wayland helper.
+        let x11 = keys(SessionKind::X11);
+        assert!(x11.contains(&("GDK_BACKEND".into(), "x11".into())));
+        assert!(!x11.iter().any(|(n, _)| n == "WAYLAND_DISPLAY"));
+        assert!(x11.iter().any(|(n, _)| n == "DISPLAY") && x11.iter().any(|(n, _)| n == "XAUTHORITY"));
+        let wl = keys(SessionKind::Wayland);
+        assert!(wl.contains(&("GDK_BACKEND".into(), "wayland".into())));
+        assert!(wl.iter().any(|(n, _)| n == "WAYLAND_DISPLAY"));
+        // Every start of the helper builds its command this way, with the app's window system.
+        let src = include_str!("helper.rs");
+        assert_eq!(src.matches("build_helper_command(bin, ").count(), 2);
+        assert_eq!(src.matches("&current_env_pairs(), app_session())").count(), 2);
     }
 
     #[test]

@@ -11,15 +11,56 @@ pub const FATAL_NO_DISPLAY: &str = "no display";
 /// The helper's exit code when GTK could not open the display.
 pub const EXIT_NO_DISPLAY: i32 = 5;
 
-/// Whether the app passes variable `name` on to the helper. The rest of its environment is
-/// dropped. These are what GTK needs to reach the display (an X server that asks for a cookie
-/// is reached only with `XAUTHORITY` when the cookie is not in `~/.Xauthority`, as under GDM and
-/// GNOME's Xwayland), plus home and locale.
+/// The variables the app passes on to the helper; the rest of its environment is dropped, so
+/// nothing that loads code (`LD_*`, `GTK_MODULES`, `GTK_PATH`, `GIO_EXTRA_MODULES`, `GST_PLUGIN_*`)
+/// and nothing that may hold a secret (proxy URLs with credentials, tokens, `SSH_AUTH_SOCK`)
+/// reaches it. Each one is something GTK or WebKitGTK reads to work on X11, on Wayland, or on a
+/// desktop without systemd:
+pub const HELPER_ENV: &[&str] = &[
+    // The display. An X server that asks for a cookie kept outside ~/.Xauthority (GDM, GNOME's
+    // Xwayland, ssh -X) is opened only with XAUTHORITY; libXau matches the cookie with
+    // XAUTHLOCALHOSTNAME after a hostname change.
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XAUTHLOCALHOSTNAME",
+    // The runtime folder: the Wayland socket, and the session bus and sound server sockets
+    // where systemd puts them.
+    "XDG_RUNTIME_DIR",
+    // The session bus where it is not in the runtime folder (dbus-launch, other inits): the
+    // portals, notifications and the accessibility bus are reached through it.
+    "DBUS_SESSION_BUS_ADDRESS",
+    // The sound server where it is not in the runtime folder (media playback).
+    "PULSE_SERVER",
+    // Home and the user's folders: settings, caches, icon themes, GSettings schemas and MIME data
+    // (XDG_DATA_DIRS is where a non-FHS system keeps them).
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
+    // The desktop, which picks GTK's settings source and the portal backend.
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_TYPE",
+    // The user's theme.
+    "GTK_THEME",
+    // Language and region (with every LC_ variable), and the time zone a page's clock shows.
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    // The documented WebKitGTK and Mesa switches for a graphics stack that cannot render; they
+    // change only how pages are drawn.
+    "WEBKIT_DISABLE_DMABUF_RENDERER",
+    "WEBKIT_DISABLE_COMPOSITING_MODE",
+    "LIBGL_ALWAYS_SOFTWARE",
+];
+
+/// Whether the app passes variable `name` on to the helper (`HELPER_ENV`, and every `LC_`
+/// variable). `GDK_BACKEND` and `GDK_SCALE` are set by the app itself.
 pub fn helper_keeps_env(name: &str) -> bool {
-    matches!(
-        name,
-        "DISPLAY" | "WAYLAND_DISPLAY" | "XAUTHORITY" | "XAUTHLOCALHOSTNAME" | "XDG_RUNTIME_DIR" | "HOME" | "LANG"
-    ) || name.starts_with("LC_")
+    HELPER_ENV.contains(&name) || name.starts_with("LC_")
 }
 
 /// The rows of a frame this wide that fit one blob. The helper cuts a taller view to this, and the app

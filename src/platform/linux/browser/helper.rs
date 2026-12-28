@@ -175,23 +175,46 @@ fn probe_cache() -> &'static Mutex<ProbeState> {
     PROBE_CACHE.get_or_init(|| Mutex::new(ProbeState::Idle))
 }
 
-/// Builds the helper `Command` with a scrubbed environment containing only the display (with its
-/// X cookie), locale, home, and clamped `GDK_SCALE` variables needed by GTK and WebKitGTK.
+/// Builds the helper `Command` with a scrubbed environment: only `HELPER_ENV` (the display and
+/// its X cookie, the session bus, home, the user's folders, locale and time zone), a clamped
+/// `GDK_SCALE`, and the app's own window system as `GDK_BACKEND`, so GTK in the helper never
+/// picks the other one (an app forced onto X11 under Wayland gets an X11 helper). `session` is
+/// None before the app has a window: GTK chooses as usual.
 pub(crate) fn build_helper_command(
     bin: &Path,
     gdk_scale: u32,
     env_vars: &[(OsString, OsString)],
+    session: crate::platform::unix::global_keys::SessionKind,
 ) -> Command {
+    use crate::platform::unix::global_keys::SessionKind;
     let mut cmd = Command::new(bin);
     cmd.env_clear();
     for (k, v) in env_vars {
         let Some(ks) = k.to_str() else { continue };
+        // On X11 the Wayland socket is not offered, so nothing in GTK or WebKit reaches for it.
+        if ks == "WAYLAND_DISPLAY" && session == SessionKind::X11 {
+            continue;
+        }
         if termurion_web_ipc::helper_keeps_env(ks) {
             cmd.env(k, v);
         }
     }
     cmd.env("GDK_SCALE", gdk_scale.clamp(1, 16).to_string());
+    match session {
+        SessionKind::X11 => {
+            cmd.env("GDK_BACKEND", "x11");
+        }
+        SessionKind::Wayland => {
+            cmd.env("GDK_BACKEND", "wayland");
+        }
+        SessionKind::None => {}
+    }
     cmd
+}
+
+/// The app's window system now (the first window's).
+pub(crate) fn app_session() -> crate::platform::unix::global_keys::SessionKind {
+    crate::platform::unix::global_keys::session_kind()
 }
 
 /// Whether the no-display cause was logged this run: a helper started again fails the same way.
@@ -320,7 +343,7 @@ impl Helper {
             pipe_nonblock_cloexec().map_err(|e| format!("wake pipe failed: {e}"))?;
         let raw_child_fd = child_fd.as_raw_fd();
 
-        let mut cmd = build_helper_command(bin, gdk_scale, &current_env_pairs());
+        let mut cmd = build_helper_command(bin, gdk_scale, &current_env_pairs(), app_session());
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -2459,7 +2482,7 @@ fn reap_child_on_exit(helper: &Helper) {
 }
 
 fn run_probe_with_deadline(bin: &Path) -> Result<String, i32> {
-    let mut cmd = build_helper_command(bin, 1, &current_env_pairs());
+    let mut cmd = build_helper_command(bin, 1, &current_env_pairs(), app_session());
     cmd.arg("--probe")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
