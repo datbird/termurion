@@ -30,6 +30,41 @@ pub(super) enum PageKeyItem {
     Winit { physical: winit::keyboard::PhysicalKey, logical: WKey, text: Option<String>, pressed: bool, mods: crate::mouse::Mods },
 }
 
+/// A passed-on key as the address field reads one: its key and the text it types (the layout's,
+/// else the chord's own character; none with Ctrl, Alt or Win, which type nothing there).
+fn field_key_of(chord: &crate::menus::Chord, typed: Option<&str>) -> (WKey, Option<String>) {
+    use crate::menus::ChordKey as K;
+    let named = |k| WKey::Named(k);
+    let logical = match chord.key {
+        K::Char(c) => WKey::Character(c.to_string().into()),
+        K::Up => named(NamedKey::ArrowUp),
+        K::Down => named(NamedKey::ArrowDown),
+        K::Left => named(NamedKey::ArrowLeft),
+        K::Right => named(NamedKey::ArrowRight),
+        K::Home => named(NamedKey::Home),
+        K::End => named(NamedKey::End),
+        K::PageUp => named(NamedKey::PageUp),
+        K::PageDown => named(NamedKey::PageDown),
+        K::Delete => named(NamedKey::Delete),
+        // The field has no F-key of its own (F6 focuses it, and it has the keyboard already).
+        K::F(_) => WKey::Unidentified(winit::keyboard::NativeKey::Unidentified),
+        K::Enter => named(NamedKey::Enter),
+        K::Tab => named(NamedKey::Tab),
+        K::Escape => named(NamedKey::Escape),
+        K::Backspace => named(NamedKey::Backspace),
+        K::Space => named(NamedKey::Space),
+    };
+    let text = if chord.ctrl || chord.alt || chord.cmd {
+        None
+    } else {
+        match chord.key {
+            K::Char(_) | K::Space => crate::browser_keys::own_char(chord, typed.filter(|t| !t.chars().any(char::is_control))),
+            _ => None,
+        }
+    };
+    (logical, text)
+}
+
 /// A passed-on key and what queued behind it (`tab_switcher::HeldKey`).
 pub(super) type HeldPageKey = tab_switcher::HeldKey<PageKeyItem>;
 
@@ -1093,12 +1128,19 @@ impl App {
                 // Where Termurion hands keys to pages itself (Linux), the page switched to is past
                 // `browser_winit_key` already, and the terminal route below never reaches a page:
                 // the key is passed on as a page-raised one is, held until the page has focus.
-                if crate::platform::browser::handles_winit_input() && self.focused_id().is_some_and(|p| self.browser_page_owns_key(p)) {
+                // A page whose address field has the keyboard gets it typed there, on every OS.
+                let field = self.focused_id().filter(|p| self.is_browser_pane(*p) && self.browser_views.get(p).is_some_and(|b| b.bar.keys));
+                if (crate::platform::browser::handles_winit_input() && self.focused_id().is_some_and(|p| self.browser_page_owns_key(p))) || field.is_some() {
                     let vk = u32::from(crate::platform::keys::vk_of(ev.physical_key));
                     let mods = crate::browser_keys::of_mods(self.mods);
                     if let Some(chord) = crate::browser_keys::chord_of(vk, mods) {
                         self.switcher_pass_on(&chord, vk, mods, ev.text.as_deref(), None, Some(vk), event_loop);
                         return true;
+                    }
+                    // A key with no chord (a character the chord table has no key for) still types.
+                    if let Some(pane) = field {
+                        let mods = self.mods;
+                        return self.browser_field_key(pane, &ev.logical_key, ev.text.as_deref(), mods);
                     }
                 }
                 false
@@ -1167,8 +1209,19 @@ impl App {
         let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
         let routed = !matches!(self.with_route(|ctx| keyroute::route(ctx, &press)), keyroute::Route::Terminal)
             || !matches!(keyroute::terminal_chord(&shortcuts, chord), keyroute::ChordAction::Nothing);
-        match tab_switcher::pass_on(routed, self.focused_is_browser()) {
+        let field = self.focused_id().is_some_and(|p| self.browser_views.get(&p).is_some_and(|b| b.bar.keys));
+        match tab_switcher::pass_on(routed, self.focused_is_browser(), field) {
             tab_switcher::PassOn::Chord => self.run_chord(chord, event_loop),
+            tab_switcher::PassOn::Field => {
+                let Some(pane) = self.focused_id() else { return };
+                // The page's modifiers, as for a session below: winit's can be stale here.
+                let held = tab_switcher::page_chord_mods(mods, crate::platform::keys::CMD_IS_A_KEY);
+                let (logical, text) = field_key_of(chord, typed);
+                let before = self.mods;
+                self.mods = held;
+                self.browser_field_key(pane, &logical, text.as_deref(), held);
+                self.mods = before;
+            }
             tab_switcher::PassOn::Page => self.switcher_key_to_page(chord, vk, mods, typed, release_of),
             tab_switcher::PassOn::Terminal => {
                 // The page's own modifiers: winit reports none held while the page has the keyboard.
@@ -1333,6 +1386,34 @@ fn blit_rgba_scaled(dst: &mut [u8], dst_w: u32, dst_h: u32, src: (u32, u32, &[u8
 
 #[cfg(test)]
 mod tests {
+    /// A key passed on to a page whose address field has the keyboard is typed into the field
+    /// (iTerm2 hands it to the first responder), on every OS.
+    #[test]
+    fn a_passed_on_key_types_into_the_address_field_that_has_the_keyboard() {
+        use crate::menus::{Chord, ChordKey};
+        use winit::keyboard::{Key as WKey, NamedKey};
+        let ch = |key, shift, ctrl| Chord { key, cmd: false, alt: false, shift, ctrl };
+        assert_eq!(super::field_key_of(&ch(ChordKey::Char('k'), false, false), Some("k")), (WKey::Character("k".into()), Some("k".to_string())));
+        assert_eq!(super::field_key_of(&ch(ChordKey::Char('k'), true, false), None), (WKey::Character("k".into()), Some("K".to_string())), "Shift types the capital");
+        assert_eq!(super::field_key_of(&ch(ChordKey::Char('1'), true, false), Some("!")).1, Some("!".to_string()), "the layout's text wins");
+        assert_eq!(super::field_key_of(&ch(ChordKey::Char('a'), false, true), None), (WKey::Character("a".into()), None), "Ctrl types nothing: the field's own Ctrl keys read the key");
+        assert_eq!(super::field_key_of(&ch(ChordKey::Space, false, false), None).1, Some(" ".to_string()));
+        assert_eq!(super::field_key_of(&ch(ChordKey::Backspace, false, false), None), (WKey::Named(NamedKey::Backspace), None));
+        assert_eq!(super::field_key_of(&ch(ChordKey::Enter, false, false), None), (WKey::Named(NamedKey::Enter), None), "Enter goes, never a typed return");
+        assert_eq!(super::field_key_of(&ch(ChordKey::Left, true, false), None).0, WKey::Named(NamedKey::ArrowLeft));
+        // The wiring: the pass-on asks whether the field has the keyboard and types there, with
+        // the page's modifiers; the Linux committing key takes the same road.
+        let src = include_str!("tab_switcher_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let pass = &src[src.find("fn switcher_pass_on").unwrap()..src.find("fn switcher_key_to_page").unwrap()];
+        assert!(pass.contains("b.bar.keys") && pass.contains("tab_switcher::PassOn::Field =>") && pass.contains("self.browser_field_key(pane, &logical, text.as_deref(), held)"));
+        let winit = &src[src.find("pub(super) fn tab_switcher_key(").unwrap()..src.find("/// The highlighted tab").unwrap()];
+        assert!(winit.contains("|| field.is_some()") && winit.contains("self.browser_field_key(pane, &ev.logical_key"));
+        let app = include_str!("browser_app.rs");
+        let key = &app[app.find("pub(super) fn browser_key(").unwrap()..app.find("pub(super) fn browser_field_key(").unwrap()];
+        assert!(key.contains("self.browser_field_key(pane, &ev.logical_key, ev.text.as_deref(), mods)"), "typed keys and passed-on keys read alike");
+        assert!(key.find("if self.tab_switcher.is_some() {\n            return false;").unwrap() < key.find("self.browser_field_key(").unwrap(), "the open switcher reads a key before the field");
+    }
+
     /// The wiring of the held key (its behavior is tested on `tab_switcher::HeldKey`): never
     /// dispatched where it is passed on, counted before the placement pass shows the page, later
     /// keys queued behind it, and sent by the one tick that the placement pass, a page focus event

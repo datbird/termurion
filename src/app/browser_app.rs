@@ -1642,6 +1642,11 @@ impl App {
         if super::toolbelt_tools_ui::is_modifier(&ev.logical_key) {
             return keys;
         }
+        // The open tab switcher has the keyboard: its keys are its own, and any other one commits
+        // it and is then typed here (`tab_switcher_key`), as iTerm2 does.
+        if self.tab_switcher.is_some() {
+            return false;
+        }
         if !keys {
             let letter = |c: &str| matches!(&ev.logical_key, WKey::Character(k) if k.as_str().eq_ignore_ascii_case(c));
             let focus = (letter("l") && mods.ctrl && !mods.alt && !mods.cmd) || (letter("d") && mods.alt && !mods.ctrl && !mods.cmd) || ev.logical_key == WKey::Named(NamedKey::F6);
@@ -1650,8 +1655,15 @@ impl App {
             }
             return focus;
         }
+        self.browser_field_key(pane, &ev.logical_key, ev.text.as_deref(), mods)
+    }
+
+    /// A key press for pane `pane`'s address field, which has the keyboard: typed, or the field's
+    /// own keys (Escape, Tab, Enter, the suggestion arrows). True when taken. A key the switcher
+    /// passed on comes here too, as it would to the first responder.
+    pub(super) fn browser_field_key(&mut self, pane: PaneId, logical: &WKey, text: Option<&str>, mods: crate::mouse::Mods) -> bool {
         let plain = !(mods.ctrl || mods.alt || mods.cmd);
-        match &ev.logical_key {
+        match logical {
             WKey::Named(NamedKey::Escape) if plain => {
                 let open = self.browser_views.get(&pane).is_some_and(|b| !b.bar.suggestions.is_empty());
                 if open {
@@ -1694,7 +1706,7 @@ impl App {
             }
             _ => {}
         }
-        let Some((key, ctrl, alt)) = super::toolbelt_more_ui::edit_key(&ev.logical_key, ev.text.as_deref(), mods) else { return plain };
+        let Some((key, ctrl, alt)) = super::toolbelt_more_ui::edit_key(logical, text, mods) else { return plain };
         if matches!(key, EditKey::Enter | EditKey::Up | EditKey::Down | EditKey::PageUp | EditKey::PageDown) || !text_edit::takes(ctrl, alt, mods.cmd, &key) {
             return false;
         }

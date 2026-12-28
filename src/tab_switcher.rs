@@ -198,6 +198,8 @@ pub fn page_switcher_act(cycles: bool, destination_binds: bool, vk: u32) -> Opti
 pub enum PassOn {
     /// A global binding or a menu chord runs, as for any key.
     Chord,
+    /// The page's address field has the keyboard: the key is typed into it.
+    Field,
     /// The page gets the key.
     Page,
     /// The session gets it through the terminal's key encoder.
@@ -205,12 +207,13 @@ pub enum PassOn {
 }
 
 /// `routed`: the key has a global binding or menu chord; `browser`: the tab switched to shows a
-/// web page.
-pub fn pass_on(routed: bool, browser: bool) -> PassOn {
-    match (routed, browser) {
-        (true, _) => PassOn::Chord,
-        (false, true) => PassOn::Page,
-        (false, false) => PassOn::Terminal,
+/// web page; `field`: that page's address field has the keyboard (the first responder there).
+pub fn pass_on(routed: bool, browser: bool, field: bool) -> PassOn {
+    match (routed, browser, field) {
+        (true, _, _) => PassOn::Chord,
+        (false, true, true) => PassOn::Field,
+        (false, true, false) => PassOn::Page,
+        (false, false, _) => PassOn::Terminal,
     }
 }
 
@@ -996,10 +999,15 @@ mod tests {
     /// Review M2: an unbound key passed on reaches the page or the session switched to.
     #[test]
     fn a_passed_on_key_reaches_the_tab_switched_to() {
-        assert_eq!(pass_on(true, true), PassOn::Chord);
-        assert_eq!(pass_on(true, false), PassOn::Chord);
-        assert_eq!(pass_on(false, true), PassOn::Page);
-        assert_eq!(pass_on(false, false), PassOn::Terminal);
+        assert_eq!(pass_on(true, true, false), PassOn::Chord);
+        assert_eq!(pass_on(true, true, true), PassOn::Chord, "a menu chord runs first, as for any key");
+        assert_eq!(pass_on(true, false, false), PassOn::Chord);
+        assert_eq!(pass_on(false, true, false), PassOn::Page);
+        // The page's address field has the keyboard: the key is typed into it (iTerm2's first
+        // responder there is the field).
+        assert_eq!(pass_on(false, true, true), PassOn::Field);
+        assert_eq!(pass_on(false, false, false), PassOn::Terminal);
+        assert_eq!(pass_on(false, false, true), PassOn::Terminal);
     }
 
     /// D7 note N2c: a copy of the switcher never keeps the page's keys once the switcher closes.
