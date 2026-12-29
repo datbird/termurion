@@ -4,6 +4,8 @@
 
 use std::collections::VecDeque;
 
+use crate::ssh_secret::Claim;
+
 /// The most hooks expected at once: an ssh that never connects never hooks.
 pub const MAX_EXPECTED: usize = 8;
 
@@ -11,8 +13,8 @@ pub const MAX_EXPECTED: usize = 8;
 pub struct HookExpectations {
     /// The lines expected after DCS 2000p, oldest first, each starting with its nonce.
     expected: VecDeque<String>,
-    /// The nonces whose it2ssh showed this computer's origin token, until their hook takes it.
-    local: VecDeque<String>,
+    /// What the origin token claimed for a nonce, until its hook takes it.
+    local: VecDeque<(String, Claim)>,
     /// Tests of the hook's mechanics, which make their own lines.
     #[cfg(test)]
     any: bool,
@@ -93,19 +95,21 @@ impl HookExpectations {
         same
     }
 
-    /// The hook that repeats `nonce` is a connection made on this computer.
-    pub fn mark_local(&mut self, nonce: &str) {
-        push_capped(&mut self.local, nonce.to_string());
+    /// What the hook that repeats `nonce` may have.
+    pub fn mark_claim(&mut self, nonce: &str, claim: Claim) {
+        if claim != Claim::Invalid {
+            push_capped(&mut self.local, (nonce.to_string(), claim));
+        }
     }
 
     fn drop_local(&mut self, nonce: &str) {
-        self.local.retain(|n| n != nonce);
+        self.local.retain(|(n, _)| n != nonce);
     }
 
-    /// Whether `nonce` was marked local; a true answer forgets it.
-    pub fn take_local(&mut self, nonce: &str) -> bool {
-        let found = self.local.iter().position(|n| n == nonce);
-        found.is_some_and(|i| self.local.remove(i).is_some())
+    /// The claim marked for `nonce`, which is forgotten; `Invalid` when there is none.
+    pub fn take_claim(&mut self, nonce: &str) -> Claim {
+        let found = self.local.iter().position(|(n, _)| n == nonce);
+        found.and_then(|i| self.local.remove(i)).map_or(Claim::Invalid, |(_, claim)| claim)
     }
 
     /// The nonce made last.
@@ -125,7 +129,7 @@ fn first_word(line: &str) -> &str {
 }
 
 /// Adds `item`, giving back what fell off.
-fn push_capped(list: &mut VecDeque<String>, item: String) -> Option<String> {
+fn push_capped<T>(list: &mut VecDeque<T>, item: T) -> Option<T> {
     list.push_back(item);
     if list.len() > MAX_EXPECTED { list.pop_front() } else { None }
 }
@@ -204,14 +208,14 @@ mod tests {
     fn hook_with_a_local_nonce_is_local_once_and_no_other_is() {
         let mut e = HookExpectations::default();
         let (a, b) = (made(&mut e, "1"), made(&mut e, "2"));
-        e.mark_local(&a);
-        assert!(!e.take_local(&b));
-        assert!(!e.take_local("none"));
-        assert!(e.take_local(&a), "control");
-        assert!(!e.take_local(&a));
+        e.mark_claim(&a, Claim::ClaimedWithBoundArguments);
+        assert!(e.take_claim(&b) == Claim::Invalid);
+        assert!(e.take_claim("none") == Claim::Invalid);
+        assert!(e.take_claim(&a) != Claim::Invalid, "control");
+        assert!(e.take_claim(&a) == Claim::Invalid);
         for _ in 0..=MAX_EXPECTED {
             let n = made(&mut e, "3");
-            e.mark_local(&n);
+            e.mark_claim(&n, Claim::ClaimedWithBoundArguments);
         }
         assert_eq!(e.local.len(), MAX_EXPECTED);
     }
@@ -221,26 +225,26 @@ mod tests {
     fn hook_with_a_mismatched_or_evicted_nonce_keeps_no_mark() {
         let mut e = HookExpectations::default();
         let (changed, kept) = (made(&mut e, "1"), made(&mut e, "2"));
-        e.mark_local(&changed);
-        e.mark_local(&kept);
+        e.mark_claim(&changed, Claim::ClaimedWithBoundArguments);
+        e.mark_claim(&kept, Claim::ClaimedWithBoundArguments);
         assert!(!e.take(&parameters(&changed, "9")));
-        assert!(!e.take_local(&changed), "mismatch");
-        assert!(e.take_local(&kept), "control");
+        assert!(e.take_claim(&changed) == Claim::Invalid, "mismatch");
+        assert!(e.take_claim(&kept) != Claim::Invalid, "control");
         let first = made(&mut e, "3");
-        e.mark_local(&first);
+        e.mark_claim(&first, Claim::ClaimedWithBoundArguments);
         for _ in 1..MAX_EXPECTED {
             made(&mut e, "4");
         }
-        assert!(e.local.contains(&first), "control: still expected");
+        assert!(e.local.iter().any(|(n, _)| *n == first), "control: still expected");
         made(&mut e, "4");
-        assert!(!e.take_local(&first), "evicted");
+        assert!(e.take_claim(&first) == Claim::Invalid, "evicted");
     }
 
     #[test]
     fn hook_with_nonces_in_debug_shows_only_the_count() {
         let mut e = HookExpectations::default();
         let nonce = made(&mut e, "777");
-        e.mark_local(&nonce);
+        e.mark_claim(&nonce, Claim::ClaimedWithBoundArguments);
         assert_eq!(format!("{e:?}"), "HookExpectations { len: 1 }");
         let secret = Secret::from("s3cr3t");
         assert_eq!(format!("{secret:?}"), "Secret(6 bytes)");

@@ -755,7 +755,9 @@ pub fn connect_owned(name: &str, wait: Duration) -> Result<Option<Pipe>, Connect
     }
 }
 
-const MAX_SUITE_SOCKET_STEM: usize = "ssh-bindkeys".len();
+/// The length every socket's suite tag allows for. It never grows: the names a running host
+/// and its clients use would change. A longer stem counts its own length (`suite_socket_path`).
+const MAX_SUITE_SOCKET_STEM: usize = "ssh-secret".len();
 
 fn sun_path_max() -> usize {
     // SAFETY: zeroed sockaddr_un read solely for sun_path capacity.
@@ -763,11 +765,15 @@ fn sun_path_max() -> usize {
     sa.sun_path.len()
 }
 
-/// Deterministic suite socket suffix for `dir`: `-suite-<name>` when `<dir>/ssh-bindkeys-suite-<name>.sock`
+/// Deterministic suite socket suffix for `dir`: `-suite-<name>` when `<dir>/ssh-secret-suite-<name>.sock`
 /// fits strictly inside `sun_path_limit`, else `-s-<16hex>` from SHA-256(`name`).
 pub fn suite_socket_tag(dir: &Path, name: &str, sun_path_limit: usize) -> String {
+    tag_for_stem(MAX_SUITE_SOCKET_STEM, dir, name, sun_path_limit)
+}
+
+fn tag_for_stem(stem_len: usize, dir: &Path, name: &str, sun_path_limit: usize) -> String {
     use sha2::Digest;
-    let needed = dir.as_os_str().as_bytes().len() + 1 + MAX_SUITE_SOCKET_STEM + 7 + name.len() + 5;
+    let needed = dir.as_os_str().as_bytes().len() + 1 + stem_len + 7 + name.len() + 5;
     if needed < sun_path_limit {
         format!("-suite-{name}")
     } else {
@@ -779,7 +785,7 @@ pub fn suite_socket_tag(dir: &Path, name: &str, sun_path_limit: usize) -> String
 
 fn suite_socket_path(dir: &Path, stem: &str) -> PathBuf {
     let filename = match crate::suite::active() {
-        Some(name) => format!("{stem}{}.sock", suite_socket_tag(dir, &name, sun_path_max())),
+        Some(name) => format!("{stem}{}.sock", tag_for_stem(stem.len().max(MAX_SUITE_SOCKET_STEM), dir, &name, sun_path_max())),
         None => format!("{stem}.sock"),
     };
     dir.join(filename)
@@ -2027,6 +2033,29 @@ mod tests {
         assert_eq!(env, vec![("ITERM2_SOCKET_PATH", dir.join("api-suite-alpha.sock").to_string_lossy().into_owned())]);
     }
 
+    /// A new socket never renames the old ones: an upgraded app must find the `host` socket
+    /// that holds the running shells.
+    #[test]
+    fn suite_socket_names_change_length_only_for_the_bind_key_socket() {
+        let mac_dir = Path::new("/var/folders/xx/0123456789abcdef0123456789abcdef0/T/termurion-501");
+        // The longest suite name the old sockets keep whole on this OS.
+        let longest = sun_path_max() - (mac_dir.as_os_str().len() + 1 + "ssh-secret".len() + 7 + 5) - 1;
+        for (len, whole) in [(longest, true), (longest + 1, false)] {
+            let name = "a".repeat(len);
+            let _g = crate::suite::SuiteGuard::new(Some(&name));
+            assert_eq!(suite_socket_tag(mac_dir, &name, sun_path_max()) == format!("-suite-{name}"), whole, "the api socket's tag at {len}");
+            for stem in ["host", "ssh-secret", "launch", "api"] {
+                assert_eq!(suite_socket_path(mac_dir, stem) == mac_dir.join(format!("{stem}-suite-{name}.sock")), whole, "{stem} at {len}");
+            }
+            assert!(suite_socket_path(mac_dir, "ssh-bindkeys").as_os_str().len() < sun_path_max(), "{len}");
+        }
+        for (len, whole) in [(longest - 2, true), (longest - 1, false)] {
+            let name = "a".repeat(len);
+            let _g = crate::suite::SuiteGuard::new(Some(&name));
+            assert_eq!(suite_socket_path(mac_dir, "ssh-bindkeys") == mac_dir.join(format!("ssh-bindkeys-suite-{name}.sock")), whole, "ssh-bindkeys at {len}");
+        }
+    }
+
     #[test]
     fn long_suite_name_stays_within_macos_sun_path_and_is_deterministic() {
         // 65-byte typical macOS $TMPDIR/termurion-501 directory + 64-char suite name.
@@ -2037,7 +2066,7 @@ mod tests {
         let tag2 = suite_socket_tag(mac_dir, &long_suite, 104);
         assert_eq!(tag1, tag2);
         assert!(tag1.starts_with("-s-") && tag1.len() == 19, "{tag1}");
-        for stem in ["ssh-secret", "host", "launch", "api"] {
+        for stem in ["ssh-secret", "ssh-bindkeys", "host", "launch", "api"] {
             let path = mac_dir.join(format!("{stem}{tag1}.sock"));
             assert!(path.as_os_str().as_bytes().len() < 104, "{}: len {}", path.display(), path.as_os_str().as_bytes().len());
         }

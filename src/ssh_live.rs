@@ -11,7 +11,8 @@
 //! reconnection takes (`ssh_jumps::safe_hops`: `-p`, `-l`, `-J` and the host; put the rest in a
 //! config file and name an ssh wrapper in `SSH`). With `TERMURION_SSH_LIVE_FORGED` set, the host
 //! is hostile (it reprints it2ssh's OSCs with its own binding and arguments), and the connection
-//! must not be local.
+//! must not be local. With `TERMURION_SSH_LIVE_UNBOUND` set, no bind key is served: the token
+//! is still ours (variables, files, recovery), and nothing may be reconnected.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,26 +42,25 @@ fn pump(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>) {
     for r in requests {
         match r {
             Request::SshWillBegin => p.ssh_will_begin(),
-            Request::SshBind(value) => {
-                log.push("bind".into());
-                crate::app::ssh_app::ssh_bind_checked(&mut secrets.lock().unwrap(), value.as_str());
+            r => {
+                match r {
+                    Request::SshBind(_) => log.push("bind".into()),
+                    Request::SshSendConductor(_) => log.push("SendConductor".into()),
+                    _ => {}
+                }
+                crate::app::ssh_app::ssh_secret_request(&mut secrets.lock().unwrap(), p, r);
             }
-            Request::SshSendConductor(h) => {
-                log.push("SendConductor".into());
-                crate::app::ssh_app::ssh_send_conductor_checked(&mut secrets.lock().unwrap(), p, &h);
-            }
-            _ => {}
         }
     }
     for out in p.take_ssh() {
         match out {
             Out::Screen(bytes) => p.feed_after_ssh(&bytes),
             Out::Ssh(Token::Init(init), depth) => {
-                let Some(local) = p.ssh_admit_hook(&init, depth) else { continue };
+                let Some(claim) = p.ssh_admit_hook(&init, depth) else { continue };
                 log.push(format!("hook accepted at depth {depth}"));
-                p.note_hook(local);
+                p.note_hook(claim);
                 let inject = p.ssh.take_inject(&init.unique_id);
-                let setup = setup_for_hook(&init, local, &[], &[], None, inject, &crate::ssh_args::NoConfig);
+                let setup = setup_for_hook(&init, claim, &[], &[], None, inject, &crate::ssh_args::NoConfig);
                 let mut c = Conductor::new(setup, p.conductor.take(), "LIVE");
                 c.start();
                 p.ssh.chain.push(crate::ssh_session::Hop { unique_id: c.setup.client_unique_id.clone(), location: "live".into() });
@@ -125,7 +125,8 @@ fn ssh_integration_connects() {
     let _suite = crate::suite::SuiteGuard::new(Some(&suite));
     let secrets: Arc<Mutex<Secrets>> = Arc::default();
     let _tokens = crate::platform::ssh_secret::start(secrets.clone()).expect("the secret pipe");
-    let _keys = crate::platform::ssh_secret::start_bind_keys(secrets.clone()).expect("the bind key pipe");
+    let unbound = std::env::var_os("TERMURION_SSH_LIVE_UNBOUND").is_some();
+    let _keys = (!unbound).then(|| crate::platform::ssh_secret::start_bind_keys(secrets.clone()).expect("the bind key pipe"));
     let env = [
         format!("{}={suite}", crate::suite::ENV_VAR),
         format!("{}={}", crate::util_it2ssh::TRANSPORT_VAR, crate::ssh_transport::label(crate::ssh_transport::CHOSEN)),
@@ -144,10 +145,18 @@ fn ssh_integration_connects() {
     until(&secrets, &mut p, &mut log, "the shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "LIVE-42"));
     // What Duplicate Session and Split Pane ask of the connection.
     let c = p.conductor.as_deref().expect("connected");
-    let (local, hops, split) = (c.setup.local_origin, c.reconnect_hops(), c.split_identity());
-    let proof = format!("local {local}, reconnect hops {:?}, split to a host {}", hops.as_ref().map(|h| h.len()), split.is_some());
+    let (local, hops, split) = (c.setup.claim.arguments_are_bound(), c.reconnect_hops(), c.split_identity());
+    let (ours, recovery) = (c.setup.claim.token_is_ours(), p.was_ssh_session());
+    let proof = format!("token ours {ours}, recovery {recovery}, arguments bound {local}, reconnect hops {:?}, split to a host {}", hops.as_ref().map(|h| h.len()), split.is_some());
     println!("LIVE {log:?}; {proof}");
     assert_eq!(log.iter().filter(|l| *l == "SendConductor").count(), 1, "LIVE");
+    // The token it2ssh fetched here, whatever was bound to it.
+    assert!(ours && recovery, "LIVE {proof}");
+    if unbound {
+        assert!(!log.iter().any(|l| l == "bind") && !local && hops.is_none() && split.is_none(), "LIVE {log:?}; {proof}");
+        p.input(b"exit\r");
+        return;
+    }
     if std::env::var_os("TERMURION_SSH_LIVE_FORGED").is_some() {
         assert!(log.iter().filter(|l| *l == "bind").count() == 3, "LIVE it2ssh's binding and the host's two: {log:?}");
         assert!(!local && hops.is_none() && split.is_none(), "LIVE {proof}");

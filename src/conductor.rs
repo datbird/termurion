@@ -576,9 +576,9 @@ pub struct Setup {
     pub initial_directory: Option<String>,
     pub inject: bool,
     pub parsed: ParsedArgs,
-    /// Whether the hook's origin token was Termurion's own (the first hop of a session Termurion
-    /// started): only such a chain's first hop is text the person typed.
-    pub local_origin: bool,
+    /// What it2ssh's origin token and binding showed for this hook (`Claim`'s two levels). Only
+    /// bound arguments are text the person typed.
+    pub claim: crate::ssh_secret::Claim,
     /// Whether `SshFlowControl` allows flow control to start (`"Pace output from remote hosts."`).
     pub flow_control_available: bool,
     /// Shared arrival/execution ledger (supplied by the pane's hook tree when live).
@@ -791,9 +791,9 @@ fn shell_line(parts: &[&str]) -> usize {
 /// A hook's setup (`PS:20118-20170`): `env` is every variable Env reported, in stored order
 /// (`Screen::exfiltrated(None)`), `env_names` the profile's Environment Variables to Copy. A
 /// variable reported twice keeps its first place and its last value, as iTerm2's dictionary
-/// (`VT100Screen.m:1941-1949`); only a local origin sends any, in the configured order
+/// (`VT100Screen.m:1941-1949`); only a claim of this computer's token sends any, in the configured order
 /// (Decision: iTerm2's dictionary order is arbitrary).
-pub fn setup_for_hook(init: &Init, local: bool, env: &[(String, String)], env_names: &[String], directory: Option<String>, inject: bool, finder: &dyn HostnameFinder) -> Setup {
+pub fn setup_for_hook(init: &Init, claim: crate::ssh_secret::Claim, env: &[(String, String)], env_names: &[String], directory: Option<String>, inject: bool, finder: &dyn HostnameFinder) -> Setup {
     let mut client_vars: Vec<(String, String)> = Vec::new();
     for (name, value) in env {
         match client_vars.iter_mut().find(|(n, _)| n == name) {
@@ -802,7 +802,7 @@ pub fn setup_for_hook(init: &Init, local: bool, env: &[(String, String)], env_na
         }
     }
     let mut vars_to_send: Vec<(String, String)> = Vec::new();
-    if local {
+    if claim.token_is_ours() {
         for name in env_names {
             if vars_to_send.iter().any(|(n, _)| n == name) {
                 continue;
@@ -822,7 +822,7 @@ pub fn setup_for_hook(init: &Init, local: bool, env: &[(String, String)], env_na
         initial_directory: directory,
         inject,
         parsed: crate::ssh_args::parse(&init.sshargs, &init.bool_args, finder),
-        local_origin: local,
+        claim,
         flow_control_available: false,
         flow_ledger: None,
     }
@@ -1128,6 +1128,15 @@ impl Conductor {
     /// `local_home`.
     pub fn add_path(&mut self, path: &str, destination: &str, local_home: &Path) {
         self.payloads.push(Payload { source: Source::Disk(expand_local_tilde(path, local_home)), destination: tweak_destination(destination) });
+    }
+
+    /// The profile's Files to Copy (`PS:20151-20156`), only for a connection it2ssh here started.
+    pub fn add_profile_files(&mut self, files: &[(String, String)], local_home: &Path) {
+        if self.setup.claim.token_is_ours() {
+            for (path, destination) in files {
+                self.add_path(path, destination, local_home);
+            }
+        }
     }
 
     /// startJumping (`CD:1613-1618`): the first hop is this conductor's own jump, the rest
@@ -2154,7 +2163,7 @@ struct Saved {
     #[serde(default = "default_inject")]
     inject: bool,
     parsed: ParsedArgs,
-    // Never `local_origin`: a state file can be edited, so a restored conductor is unvouched
+    // Never `claim`: a state file can be edited, so a restored conductor is unvouched
     // (ruling) and builds no local command. An old file's field is ignored.
     framed_pid: Option<i32>,
     home_directory: Option<String>,
@@ -3505,7 +3514,7 @@ mod tests {
         let init = crate::conductor_parser::Init { token: "t".into(), unique_id: "12345".into(), bool_args: "46AaCf".into(), sshargs: "-p 2222 example.com ".into(), dcs_id: "D1".into() };
         let env = env_pairs(&[("A", "1"), ("B", "2"), ("C", "3"), ("A", "4")]);
         let names = s(&["C", "A", "X"]);
-        let local = setup_for_hook(&init, true, &env, &names, Some("/srv".into()), true, &Hosts);
+        let local = setup_for_hook(&init, crate::ssh_secret::Claim::ClaimedWithBoundArguments, &env, &names, Some("/srv".into()), true, &Hosts);
         assert_eq!(local.vars_to_send, env_pairs(&[("C", "3"), ("A", "4")]), "configured order, missing names skipped, the last value");
         assert_eq!(local.client_vars, env_pairs(&[("A", "4"), ("B", "2"), ("C", "3")]), "first appearance, last value");
         assert_eq!(local.sshargs, "-p 2222 example.com ");
@@ -3516,12 +3525,12 @@ mod tests {
         assert!(local.inject);
         assert_eq!(local.parsed, crate::ssh_args::parse("-p 2222 example.com ", "46AaCf", &Hosts));
         assert_eq!(local.parsed.hostname, "example.com.internal");
-        let remote = setup_for_hook(&init, false, &env, &names, None, false, &Hosts);
+        let remote = setup_for_hook(&init, crate::ssh_secret::Claim::Invalid, &env, &names, None, false, &Hosts);
         assert_eq!(remote.vars_to_send, vec![], "a remote origin sends nothing (`PS:20137-20146`)");
         assert_eq!(remote.client_vars, local.client_vars);
         assert_eq!(remote.initial_directory, None);
         assert!(!remote.inject);
-        let twice = setup_for_hook(&init, true, &env, &s(&["A", "A"]), None, false, &Hosts);
+        let twice = setup_for_hook(&init, crate::ssh_secret::Claim::ClaimedWithBoundArguments, &env, &s(&["A", "A"]), None, false, &Hosts);
         assert_eq!(twice.vars_to_send, env_pairs(&[("A", "4")]), "a name listed twice is sent once, as a dictionary");
         assert_eq!(hook_banner("example.com "), "ssh example.com ");
         let long = hook_banner(&"\u{e9}".repeat(1 << 20));
@@ -3603,7 +3612,7 @@ mod tests {
     fn a_long_begin_id_fails_setup_at_once() {
         // The hook, then a begin whose id is past conductor_parser::MAX_ID: the conductor
         // fails with the reason now, not 30 seconds later, and the output after it shows.
-        let hook = |init: &Init, parent: Option<Box<Conductor>>| Conductor::new(setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig), parent, "U");
+        let hook = |init: &Init, parent: Option<Box<Conductor>>| Conductor::new(setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), parent, "U");
         let mut ssh = crate::ssh_hook::Hook::with_ids(|| "D".into());
         let mut current = None;
         let mut bytes = b"\x1bP2000pnone a YQ== - Yg==\n".to_vec();
@@ -3627,7 +3636,7 @@ mod tests {
         let env = env_pairs(&[("FOO", "bar")]);
         let hook = |init: &Init, parent: Option<Box<Conductor>>| {
             // Replay of pre-it2 fixture recorded with inject=false against /bin/sh.
-            let setup = setup_for_hook(init, true, &env, &s(&["FOO"]), Some("/tmp".into()), false, &crate::ssh_args::NoConfig);
+            let setup = setup_for_hook(init, crate::ssh_secret::Claim::ClaimedWithBoundArguments, &env, &s(&["FOO"]), Some("/tmp".into()), false, &crate::ssh_args::NoConfig);
             let mut c = Conductor::new(setup, parent, RECORDER_PREFIX);
             c.add_path(&hello_path, "~/.t", &dir);
             c
@@ -3819,7 +3828,7 @@ mod tests {
         let begin = recording.windows(8).position(|w| w == b":begin 0").unwrap();
         let cut = begin + recording[begin..].windows(2).position(|w| w == b"\x1b\\").unwrap() + 2;
         let hook = |init: &Init, parent: Option<Box<Conductor>>| {
-            let mut c = Conductor::new(setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig), parent, RECORDER_PREFIX);
+            let mut c = Conductor::new(setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), parent, RECORDER_PREFIX);
             c.fake_now = Some(t0);
             c
         };

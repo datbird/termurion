@@ -585,7 +585,7 @@ mod tests {
             sshargs: crate::util_it2ssh::requote(&argv),
             dcs_id: String::new(),
         };
-        let setup = crate::conductor::setup_for_hook(&init, false, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let setup = crate::conductor::setup_for_hook(&init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig);
         let mut c = crate::conductor::Conductor::new(setup, None, "U");
         c.exec_login_shell();
         c.in_flight().cloned().expect("the conductor writes a command")

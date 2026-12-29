@@ -42,17 +42,17 @@ const SECOND_PIPE: &str = "bind keys";
 /// SendConductor: the origin token is claimed here with `it2ssh=`'s arguments, since the hook
 /// carries this handshake's nonce in its place, and the answer goes with the nonce. Only the
 /// arguments it2ssh bound to the token here are local: the host saw the token.
-pub(crate) fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
+fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
     let claim = secrets.claim(&h.token, &h.bound_arguments());
     if claim == Claim::Claimed {
         // An older it2ssh, a binding that did not arrive, or a host that changed the arguments.
         crate::rlog!("{} {}", UNBOUND, THIS_COMPUTER);
     }
-    p.ssh_send_conductor(h, claim == Claim::ClaimedWithBoundArguments);
+    p.ssh_send_conductor(h, claim);
 }
 
 /// `it2sshBind=`: the key, the token, and the arguments, which have spaces of their own.
-pub(crate) fn ssh_bind_checked(secrets: &mut Secrets, value: &str) {
+fn ssh_bind_checked(secrets: &mut Secrets, value: &str) {
     let mut parts = value.splitn(3, ' ');
     let (Some(key), Some(token), Some(arguments)) = (parts.next(), parts.next(), parts.next()) else {
         crate::rlog!("Malformed it2ssh binding");
@@ -60,6 +60,16 @@ pub(crate) fn ssh_bind_checked(secrets: &mut Secrets, value: &str) {
     };
     if !secrets.bind(token, key, arguments) {
         crate::rlog!("{}", REFUSED);
+    }
+}
+
+/// The handshake's requests that spend origin secrets, for a pane of the app or of a test.
+/// Any other request does nothing.
+pub(crate) fn ssh_secret_request(secrets: &mut Secrets, p: &mut Pane, r: Request) {
+    match r {
+        Request::SshBind(value) => ssh_bind_checked(secrets, value.as_str()),
+        Request::SshSendConductor(h) => ssh_send_conductor_checked(secrets, p, &h),
+        _ => {}
     }
 }
 
@@ -104,8 +114,6 @@ impl App {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         match r {
             Request::SshWillBegin => p.ssh_will_begin(),
-            Request::SshBind(value) => ssh_bind_checked(&mut self.ssh_secrets.lock().unwrap(), value.as_str()),
-            Request::SshSendConductor(h) => ssh_send_conductor_checked(&mut self.ssh_secrets.lock().unwrap(), p, &h),
             // `PS:20253-20275` (`Pane::end_ssh`, which writes END_WRITE); the banner after
             // the write, as `PS:20269` then `TD:4043-4046`.
             Request::SshEnd(id) => {
@@ -117,7 +125,7 @@ impl App {
                 }
                 self.ssh_registry_drain(pane);
             }
-            _ => {}
+            r => ssh_secret_request(&mut self.ssh_secrets.lock().unwrap(), p, r),
         }
     }
 
@@ -258,8 +266,8 @@ impl App {
     /// the saved state, the reset, then a new conductor chained onto the pane's current one.
     /// Only when it takes its hook's depth there (`Pane::ssh_init_fits`); false when refused.
     fn ssh_hooked(&mut self, pane: PaneId, init: Init, depth: i32) -> bool {
-        // SendConductor checked the origin token; only the hook with its nonce gets the answer.
-        let Some(local) = self.panes.get_mut(&pane).and_then(|p| p.ssh_admit_hook(&init, depth)) else { return false };
+        // SendConductor claimed the origin token; only the hook with its nonce gets the answer.
+        let Some(claim) = self.panes.get_mut(&pane).and_then(|p| p.ssh_admit_hook(&init, depth)) else { return false };
         let cfg = match self.profile_of(pane) {
             Some(p) => crate::ssh_config::from_profile(p),
             None => Default::default(),
@@ -278,7 +286,7 @@ impl App {
         let saved = p.own().ssh_saved();
         // resetForSSH: before the conductor starts, so its replies are not held behind setup.
         p.own_mut().soft_reset();
-        p.note_hook(local);
+        p.note_hook(claim);
         // The directory and the start (`PS:20129-20169`): the SSH profile's folder, a pending
         // jump's directory, and the jumps left to make.
         let pwd = if p.ssh.profile_ssh { p.ssh.initial_directory.clone() } else { None };
@@ -289,19 +297,14 @@ impl App {
         p.note_ssh_cwd();
         let env = p.own().exfiltrated(None);
         let finder = crate::ssh_args::SshConfigs::load_files(ssh_config_files(), crate::ssh_args::LocalSystem::current());
-        let mut setup = setup_for_hook(&init, local, &env, &cfg.environment_variables_to_copy, directory, inject, &finder);
+        let mut setup = setup_for_hook(&init, claim, &env, &cfg.environment_variables_to_copy, directory, inject, &finder);
         setup.flow_control_available = flow_control_available;
         setup.flow_ledger = Some(flow_ledger);
         let prefix = uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
         let mut c = Conductor::new(setup, p.conductor.take(), &prefix);
         c.saved = Some(saved);
         c.uname_command = self.globals.string("UnameCommand");
-        if local {
-            let home = crate::platform::paths::home_dir().unwrap_or_default();
-            for (path, destination) in &cfg.files_to_copy {
-                c.add_path(path, destination, &home);
-            }
-        }
+        c.add_profile_files(&cfg.files_to_copy, &crate::platform::paths::home_dir().unwrap_or_default());
         match plan.start {
             crate::ssh_jumps::Start::Jump(jumps) => c.start_jumping(jumps),
             crate::ssh_jumps::Start::ParentJumps(jumps) => {
@@ -632,11 +635,7 @@ mod tests {
         p.own_mut().feed(output.as_bytes());
         let requests = p.own_mut().take_requests();
         for r in requests {
-            match r {
-                Request::SshBind(value) => ssh_bind_checked(secrets, value.as_str()),
-                Request::SshSendConductor(h) => ssh_send_conductor_checked(secrets, p, &h),
-                _ => {}
-            }
+            ssh_secret_request(secrets, p, r);
         }
     }
 
@@ -651,9 +650,9 @@ mod tests {
     /// The conductor the hook of the last SendConductor makes, as `ssh_hooked` sets it up.
     fn connect(p: &mut Pane, sshargs: &str) -> Conductor {
         let nonce = p.own_mut().ssh_hooks.last_nonce();
-        let local = p.own_mut().ssh_hooks.take_local(&nonce);
+        let claim = p.own_mut().ssh_hooks.take_claim(&nonce);
         let init = Init { token: nonce.as_str().into(), unique_id: "1".into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
-        let setup = setup_for_hook(&init, local, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let setup = setup_for_hook(&init, claim, &[], &[], None, false, &crate::ssh_args::NoConfig);
         let mut c = Conductor::new(setup, None, "P");
         c.start();
         c
@@ -669,7 +668,7 @@ mod tests {
         show(&mut secrets, &mut p, &output(&token, &key));
         assert!(!p.tmux_io().unwrap().take_input().is_empty(), "the conductor was typed");
         let c = connect(&mut p, "-p 22 h.example ");
-        (c.setup.local_origin, c.reconnect_hops().is_some())
+        (c.setup.claim.arguments_are_bound(), c.reconnect_hops().is_some())
     }
 
     #[test]
@@ -708,11 +707,121 @@ mod tests {
         let (t1, k1) = minted(&mut secrets);
         let t2 = secrets.mint([3; crate::ssh_secret::SECRET_BYTES]);
         show(&mut secrets, &mut p, &(bind(&k1, &t1, ARGS) + &handshake(&t2, ARGS)));
-        assert!(!connect(&mut p, "-p 22 h.example ").setup.local_origin, "another it2ssh's binding");
+        assert!(!connect(&mut p, "-p 22 h.example ").setup.claim.arguments_are_bound(), "another it2ssh's binding");
         show(&mut secrets, &mut p, &handshake(&t1, ARGS));
-        assert!(connect(&mut p, "-p 22 h.example ").setup.local_origin, "its own, late");
+        assert!(connect(&mut p, "-p 22 h.example ").setup.claim.arguments_are_bound(), "its own, late");
         show(&mut secrets, &mut p, &handshake(&t1, ARGS));
-        assert!(!connect(&mut p, "-p 22 h.example ").setup.local_origin, "once");
+        assert!(!connect(&mut p, "-p 22 h.example ").setup.claim.arguments_are_bound(), "once");
+    }
+
+    /// The `rlog!` calls in `live` that could put the bind key pipe's name in the ring.
+    fn raw_bind_key_pipe_logs(live: &str) -> Vec<String> {
+        let mut names = vec!["bind_key_pipe_name".to_string(), "ssh-bindkeys".to_string()];
+        let bound = regex::Regex::new(r"let\s+(?:mut\s+)?(\w+)\s*=[^;]*(?:bind_key_pipe_name|ssh-bindkeys)").unwrap();
+        names.extend(bound.captures_iter(live).map(|c| c[1].to_string()));
+        let named = regex::Regex::new(&format!(r"\b(?:{})\b", names.join("|"))).unwrap();
+        let mut raw = Vec::new();
+        for call in live.split("rlog!(").skip(1) {
+            // The call's arguments: split at the commas outside brackets and strings.
+            let (mut depth, mut quoted, mut escaped, mut from) = (0, false, false, 0);
+            let mut pieces = Vec::new();
+            let mut end = call.len();
+            for (i, c) in call.char_indices() {
+                match c {
+                    _ if escaped => escaped = false,
+                    '\\' if quoted => escaped = true,
+                    '"' => quoted = !quoted,
+                    _ if quoted => {}
+                    '(' | '[' | '{' => depth += 1,
+                    ')' if depth == 0 => {
+                        end = i;
+                        break;
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        pieces.push(&call[from..i]);
+                        from = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            pieces.push(&call[from..end]);
+            let private = |p: &str| p.starts_with("crate::dlog::private(") || p.starts_with("dlog::private(");
+            if pieces.iter().any(|p| named.is_match(p) && !private(p.trim())) {
+                raw.push(call[..end].to_string());
+            }
+        }
+        raw
+    }
+
+    /// What a connection made after `output` gets, consumer by consumer.
+    #[derive(Debug, PartialEq)]
+    struct Gets {
+        variables: bool,
+        files: bool,
+        recovery: bool,
+        root: bool,
+        reconnect: bool,
+        split: bool,
+        loopback: bool,
+    }
+
+    fn gets(output: impl Fn(&str, &str) -> String) -> Gets {
+        let (mut secrets, mut p) = (Secrets::default(), Pane::tmux(5, 1, 3, 120, 10));
+        let (token, key) = minted(&mut secrets);
+        show(&mut secrets, &mut p, &output(&token, &key));
+        let nonce = p.own_mut().ssh_hooks.last_nonce();
+        let sshargs = "-p 22 127.0.0.1 ";
+        let init = Init { token: nonce.as_str().into(), unique_id: "1".into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
+        let claim = p.ssh_admit_hook(&init, 0).expect("admitted");
+        p.note_hook(claim);
+        let (env, names) = (vec![("A".to_string(), "1".to_string())], vec!["A".to_string()]);
+        let mut c = Conductor::new(setup_for_hook(&init, claim, &env, &names, None, false, &crate::ssh_args::NoConfig), None, "P");
+        c.add_profile_files(&[("/f".to_string(), "~".to_string())], std::path::Path::new("/home"));
+        Gets {
+            variables: !c.setup.vars_to_send.is_empty(),
+            files: !c.payloads.is_empty(),
+            recovery: p.was_ssh_session(),
+            root: c.root_is_local(),
+            reconnect: c.reconnect_hops().is_some(),
+            split: c.split_identity().is_some(),
+            loopback: crate::tmux_handshake::is_vouched_local_loopback(&c),
+        }
+    }
+
+    const fn level(token: bool, bound: bool) -> Gets {
+        Gets { variables: token, files: token, recovery: token, root: token, reconnect: bound, split: bound, loopback: bound }
+    }
+
+    /// iTerm2 254b69486 `PTYSession.m`: `localOrigin = claim != Invalid` for what goes to the
+    /// host; `_conductor.localOrigin = claim == ClaimedWithBoundArguments` for what runs here.
+    #[test]
+    fn claim_levels_follow_iterm2() {
+        assert_eq!(gets(|t, k| bind(k, t, ARGS) + &handshake(t, ARGS)), level(true, true), "bound");
+        assert_eq!(gets(|t, _| handshake(t, ARGS)), level(true, false), "valid, not bound");
+        assert_eq!(gets(|t, k| bind(k, t, ARGS) + &handshake(t, EVIL)), level(true, false), "other arguments");
+        assert_eq!(gets(|_, _| handshake(&"0".repeat(32), ARGS)), level(false, false), "not a token of ours");
+    }
+
+    #[test]
+    fn bind_key_pipe_scan_catches_every_planted_form() {
+        for bad in [
+            "crate::rlog!(\"at {}\", bind_key_pipe_name().unwrap_or_default());",
+            "crate::rlog!(\n    \"no {}\",\n    \"ssh-bindkeys.sock\"\n);",
+            "crate::rlog!(\"no ssh-bindkeys\");",
+            "let pipe = crate::platform::ipc::bind_key_pipe_name();\ncrate::rlog!(\"at {}\", pipe);",
+            "crate::rlog!(\"at {} for {}\", bind_key_pipe_name(), crate::dlog::private(who));",
+        ] {
+            assert!(!raw_bind_key_pipe_logs(bad).is_empty(), "not caught: {bad}");
+        }
+        for good in [
+            "crate::rlog!(\"at {}\", crate::dlog::private(&bind_key_pipe_name()?));",
+            "let pipe = bind_key_pipe_name();\ncrate::rlog!(\"at {}, {}\", dlog::private(&pipe), n);",
+            "let pipe = bind_key_pipe_name();\ncrate::rlog!(\"pipes {}\", pipes);",
+            "crate::rlog!(\"Malformed it2ssh binding\");",
+        ] {
+            assert!(raw_bind_key_pipe_logs(good).is_empty(), "false alarm: {good}");
+        }
     }
 
     /// iTerm2 e9fc6f267: the bind key pipe's path never reaches the retrospective log.
@@ -731,6 +840,19 @@ mod tests {
             }
         }
         assert_eq!(naming, 1);
+        let (mut dirs, mut raw) = (vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")], Vec::new());
+        while let Some(d) = dirs.pop() {
+            for path in std::fs::read_dir(d).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let live = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                    raw.extend(raw_bind_key_pipe_logs(live).into_iter().map(|call| (path.clone(), call)));
+                }
+            }
+        }
+        assert!(raw.is_empty(), "{raw:?}");
         let _log = crate::dlog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::dlog::clear_ring();
         bind_keys_unserved("/private-home/ssh-bindkeys.sock", "could not bind /private-home/ssh-bindkeys.sock: no");
@@ -775,7 +897,7 @@ mod tests {
             ssh_bind_checked(secrets, &format!("{key} {token} 1 YQ== Yg=="));
             ssh_send_conductor_checked(secrets, p, &h);
             let nonce = p.own_mut().ssh_hooks.last_nonce();
-            p.own_mut().ssh_hooks.take_local(&nonce)
+            p.own_mut().ssh_hooks.take_claim(&nonce) == Claim::ClaimedWithBoundArguments
         };
         let unknown = "0".repeat(32);
         assert!(!send(&mut secrets, &mut p, &unknown), "unknown");

@@ -332,7 +332,8 @@ fn run_with(args: &[String], io: &mut Io) -> i32 {
         return plain_ssh(&ssh, rest, io);
     }
     let secret = (io.secret)();
-    let bind_key = secret.as_ref().and_then(|_| (io.bind_key)());
+    // Only to a terminal (stricter than iTerm2): a file would keep a live key and token.
+    let bind_key = secret.as_ref().filter(|_| io.stdout_tty).and_then(|_| (io.bind_key)());
     let token = secret.as_deref().unwrap_or(NO_TOKEN);
     let ssh_args_b64 = b64(requote(rest).as_bytes());
     let (a, b) = ((io.random)(), (io.random)());
@@ -652,7 +653,7 @@ mod tests {
         const TOKEN: &str = "0123456789abcdef0123456789abcdef";
         const KEY: &str = "fedcba9876543210fedcba9876543210";
         // What was printed before ssh ran, everything printed, ssh's arguments, keys asked for.
-        let run = |token: Option<&str>, key: Option<&str>, term: &str| {
+        let run_to = |token: Option<&str>, key: Option<&str>, term: &str, stdout_tty: bool| {
             let events = Events::default();
             let mut out = Events(events.0.clone());
             let (mut err, mut input) = (Vec::new(), std::io::empty());
@@ -678,11 +679,12 @@ mod tests {
             };
             let have = |_: &str| true;
             let env_all = Vec::new;
-            let mut io = Io { out: &mut out, err: &mut err, input: &mut input, stdin_tty: true, stdout_tty: true, tty: &mut tty, env: &env, cwd: Default::default(), random: &mut random, run: &mut run_fn, have: &have, secret: &mut secret, bind_key: &mut bind_key, env_all: &env_all };
+            let mut io = Io { out: &mut out, err: &mut err, input: &mut input, stdin_tty: true, stdout_tty, tty: &mut tty, env: &env, cwd: Default::default(), random: &mut random, run: &mut run_fn, have: &have, secret: &mut secret, bind_key: &mut bind_key, env_all: &env_all };
             assert_eq!(run_with(&strings(&["-p", "2222", "host"]), &mut io), 0);
             let all = events.0.borrow().clone();
             (String::from_utf8(before).unwrap(), String::from_utf8(all).unwrap(), argv.join(" "), asked)
         };
+        let run = |token: Option<&str>, key: Option<&str>, term: &str| run_to(token, key, term, true);
         let ba = b64(format!("{B}12").as_bytes());
         let args = b64(requote(&strings(&["-p", "2222", "host"])).as_bytes());
         let (before, all, argv, asked) = run(Some(TOKEN), Some(KEY), "xterm");
@@ -696,6 +698,9 @@ mod tests {
         assert!(before.is_empty() && !all.contains("it2sshBind") && asked == 1, "no bind key");
         let (before, all, _, asked) = run(None, Some(KEY), "xterm");
         assert!(before.is_empty() && !all.contains("it2sshBind") && asked == 0, "no token, so no key is asked for");
+        // Standard output to a file: a live key and token must not stay in it.
+        let (before, all, _, asked) = run_to(Some(TOKEN), Some(KEY), "xterm", false);
+        assert!(before.is_empty() && !all.contains("it2sshBind") && !all.contains(KEY) && asked == 0, "standard output is no terminal");
     }
 
     #[test]

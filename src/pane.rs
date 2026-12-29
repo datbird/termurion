@@ -1855,17 +1855,15 @@ impl Pane {
     }
 
     /// The conductor bootstrap for it2ssh's `SendConductor` (`PS:20290-20300`), with a new
-    /// nonce its hook must repeat; `local` says it2ssh showed this computer's token. When the hook
+    /// nonce its hook must repeat; `claim` is what it2ssh's token showed. When the hook
     /// exists: `writeTaskNoBroadcast`, so framed when it2ssh runs in a framed shell (`PS:4280-4285`),
     /// never typed into framer.py's stdin.
-    pub fn ssh_send_conductor(&mut self, h: &crate::ssh_handshake::Handshake, local: bool) {
+    pub fn ssh_send_conductor(&mut self, h: &crate::ssh_handshake::Handshake, claim: crate::ssh_secret::Claim) {
         self.ssh.record_inject(&h.unique_id, h.inject_shell_integration);
         let nonce = {
             let mut screen = self.own_mut();
             let nonce = screen.ssh_hooks.make_nonce(&h.unique_id, &h.encoded_ba, &h.ssh_args);
-            if local {
-                screen.ssh_hooks.mark_local(&nonce);
-            }
+            screen.ssh_hooks.mark_claim(&nonce, claim);
             nonce
         };
         if let Some(bytes) = crate::ssh_session::conductor_bytes(h, &nonce, crate::ssh_session::CONDUCTOR_READY) {
@@ -1873,11 +1871,11 @@ impl Pane {
         }
     }
 
-    /// Whether the hook `init` at `depth` may get its conductor, and if so whether it is local.
-    /// The local mark is taken first: a refused hook leaves none.
-    pub fn ssh_admit_hook(&mut self, init: &crate::conductor_parser::Init, depth: i32) -> Option<bool> {
-        let local = self.own_mut().ssh_hooks.take_local(&init.token);
-        self.ssh_init_fits(depth).then_some(local)
+    /// Whether the hook `init` at `depth` may get its conductor, and if so with what claim.
+    /// The claim is taken first: a refused hook leaves none.
+    pub fn ssh_admit_hook(&mut self, init: &crate::conductor_parser::Init, depth: i32) -> Option<crate::ssh_secret::Claim> {
+        let claim = self.own_mut().ssh_hooks.take_claim(&init.token);
+        self.ssh_init_fits(depth).then_some(claim)
     }
 
     /// The writes held while the conductor set up, in order.
@@ -1904,10 +1902,10 @@ impl Pane {
         self.ssh.begin(crate::ssh_session::CONDUCTOR_READY);
     }
 
-    /// A conductor hooked; `vouched` is whether its hook carried Termurion's origin token. Only
-    /// a vouched one makes the pane an ssh session (F27, ruling).
-    pub fn note_hook(&mut self, vouched: bool) {
-        if vouched {
+    /// A conductor hooked. Only one whose it2ssh showed Termurion's origin token makes the pane
+    /// an ssh session (F27, ruling).
+    pub fn note_hook(&mut self, claim: crate::ssh_secret::Claim) {
+        if claim.token_is_ours() {
             self.note_ssh_session();
         }
     }
@@ -6093,7 +6091,7 @@ mod tests {
     fn hook_child(p: &mut Pane, init: &crate::conductor_parser::Init, depth: i32) {
         use crate::conductor::{setup_for_hook, Conductor};
         assert!(p.ssh_init_fits(depth), "a conductor fits at depth {depth}");
-        let setup = setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let setup = setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig);
         let mut c = Conductor::new(setup, p.conductor.take(), "E");
         c.start();
         p.ssh.chain.push(crate::ssh_session::Hop { unique_id: c.setup.client_unique_id.clone(), location: "x".into() });
@@ -6156,14 +6154,14 @@ mod tests {
         let mut p = framing_root();
         wire(&mut p);
         let h = crate::ssh_handshake::Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: true };
-        p.ssh_send_conductor(&h, false);
+        p.ssh_send_conductor(&h, crate::ssh_secret::Claim::Invalid);
         let nonce = p.own_mut().ssh_hooks.last_nonce();
         let bytes = crate::ssh_session::conductor_bytes(&h, &nonce, true).unwrap();
         assert_eq!(wire(&mut p), sent_to(100, &bytes));
         // With no conductor it is typed as before.
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         expect_any_hook(&p);
-        p.ssh_send_conductor(&h, false);
+        p.ssh_send_conductor(&h, crate::ssh_secret::Claim::Invalid);
         let nonce = p.own_mut().ssh_hooks.last_nonce();
         let bytes = crate::ssh_session::conductor_bytes(&h, &nonce, true).unwrap();
         assert_eq!(p.tmux_io().unwrap().take_input(), bytes);
@@ -6584,7 +6582,7 @@ mod tests {
     #[test]
     fn the_recovery_right_ends_with_the_last_hop() {
         let mut p = framed_root();
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         assert!(p.state().ssh_hook.recovery_allowed());
         p.unhook_ssh();
         p.end_ssh("o");
@@ -6596,7 +6594,7 @@ mod tests {
         assert!(p.conductor.is_none());
         // An EndSSH that leaves a hop keeps the right.
         let mut p = framed_root();
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         chain(&mut p, "i", 1, Some(200));
         p.end_ssh("i");
         assert!(p.state().ssh_hook.recovery_allowed() && p.was_ssh_session());
@@ -6608,7 +6606,7 @@ mod tests {
     #[test]
     fn a_recovered_conductor_ends_with_the_hop_it_replaced() {
         let mut p = framed_root();
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         // The framer unhooks, then a root-level recovery naming a foreign id.
         p.conductor.as_mut().unwrap().handle_unhook();
         p.unhook_ssh();
@@ -6658,7 +6656,7 @@ mod tests {
                             }
                         }
                     }
-                    Out::Ssh(Token::Init(_), _) => p.note_hook(false),
+                    Out::Ssh(Token::Init(_), _) => p.note_hook(crate::ssh_secret::Claim::Invalid),
                     Out::Ssh(Token::BeginFramerRecovery(d), _) => p.begin_framer_recovery(d),
                     Out::Ssh(Token::RecoveryLine(line), _) => {
                         p.framer_recovery_line(&line);
@@ -6679,7 +6677,7 @@ mod tests {
         // A vouched hook does turn it on.
         let mut v = Pane::tmux(5, 1, 3, 120, 10);
         expect_any_hook(&v);
-        v.note_hook(true);
+        v.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         assert!(v.state().ssh_hook.recovery_allowed() && v.was_ssh_session());
         // After a restart: a conductor restored from the state file is unvouched (it may have
         // come from a hook a file printed), so it brings no right with it.
@@ -6829,7 +6827,7 @@ mod tests {
     #[test]
     fn recovery_keeps_the_it2_state() {
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         let mut old = crate::conductor::Conductor::new(crate::conductor::Setup { client_unique_id: "old".into(), ..Default::default() }, None, "U");
         old.it2_inbox = vec!["3 open".into()];
         p.ssh.chain.push(crate::ssh_session::Hop { unique_id: "old".into(), location: "h".into() });
@@ -7098,7 +7096,7 @@ mod tests {
         assert!(p.pump());
         let outs = p.take_ssh();
         let Out::Ssh(Token::Init(init), 0) = &outs[0] else { panic!("{outs:?}") };
-        let mut c = Conductor::new(setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
+        let mut c = Conductor::new(setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
         c.framed_pid = Some(100);
         p.ssh.chain.push(Hop { unique_id: init.unique_id.clone(), location: "h".into() });
         p.conductor = Some(Box::new(c));
@@ -7137,11 +7135,11 @@ mod tests {
         p.pump();
         let outs = p.take_ssh();
         let Out::Ssh(Token::Init(init), 0) = &outs[0] else { panic!("{outs:?}") };
-        let mut c = Conductor::new(setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
+        let mut c = Conductor::new(setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
         c.framed_pid = Some(100);
         p.ssh.chain.push(Hop { unique_id: init.unique_id.clone(), location: "h".into() });
         p.conductor = Some(Box::new(c));
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
 
         // User disconnects (abandons) the connection.
         p.conductor.as_mut().unwrap().quit();
@@ -7180,7 +7178,7 @@ mod tests {
         p.pump();
         let outs = p.take_ssh();
         let Out::Ssh(Token::Init(init0), 0) = &outs[0] else { panic!("{outs:?}") };
-        let mut outer = Conductor::new(setup_for_hook(init0, false, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
+        let mut outer = Conductor::new(setup_for_hook(init0, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
         outer.framed_pid = Some(100);
         p.ssh.chain.push(Hop { unique_id: "outer-cid".into(), location: "outer".into() });
         p.conductor = Some(Box::new(outer));
@@ -7191,7 +7189,7 @@ mod tests {
         p.pump();
         let outs = p.take_ssh();
         let Out::Ssh(Token::Init(init1), 1) = &outs[0] else { panic!("{outs:?}") };
-        let mut nested = Conductor::new(setup_for_hook(init1, false, &[], &[], None, false, &crate::ssh_args::NoConfig), p.conductor.take(), "Q");
+        let mut nested = Conductor::new(setup_for_hook(init1, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), p.conductor.take(), "Q");
         nested.framed_pid = Some(200);
         p.ssh.chain.push(Hop { unique_id: "nested-cid".into(), location: "nested".into() });
         p.conductor = Some(Box::new(nested));
@@ -7233,14 +7231,14 @@ mod tests {
         p.pump();
         let outs = p.take_ssh();
         let Out::Ssh(Token::Init(init), 0) = &outs[0] else { panic!("{outs:?}") };
-        let mut setup = setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let mut setup = setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig);
         setup.flow_control_available = true;
         setup.flow_ledger = Some(p.ssh.flow_ledger.clone());
         let mut c = Conductor::new(setup, None, "P");
         c.framed_pid = Some(100);
         p.ssh.chain.push(Hop { unique_id: init.unique_id.clone(), location: "h".into() });
         p.conductor = Some(Box::new(c));
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
 
         // Enter framing and activate v2 flow control.
         p.conductor.as_mut().unwrap().frame();
@@ -7284,14 +7282,14 @@ mod tests {
         p.pump();
         let outs = p.take_ssh();
         let Out::Ssh(Token::Init(init), 0) = &outs[0] else { panic!("{outs:?}") };
-        let mut setup = setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let mut setup = setup_for_hook(init, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig);
         setup.flow_control_available = true;
         setup.flow_ledger = Some(p.ssh.flow_ledger.clone());
         let mut c = Conductor::new(setup, None, "P");
         c.framed_pid = Some(100);
         p.ssh.chain.push(Hop { unique_id: init.unique_id.clone(), location: "h".into() });
         p.conductor = Some(Box::new(c));
-        p.note_hook(true);
+        p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
 
         p.conductor.as_mut().unwrap().frame();
         p.conductor.as_mut().unwrap().handle_end("1", "r", 0, 0);
@@ -7344,7 +7342,7 @@ mod tests {
             token: "Yg==".into(),
             dcs_id: "dcs-0".into(),
         };
-        let mut outer = Conductor::new(setup_for_hook(&init0, false, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
+        let mut outer = Conductor::new(setup_for_hook(&init0, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
         outer.framed_pid = Some(100);
         let init1 = crate::conductor_parser::Init {
             sshargs: "b".into(),
@@ -7353,7 +7351,7 @@ mod tests {
             token: "Yg==".into(),
             dcs_id: "dcs-1".into(),
         };
-        let mut inner = Conductor::new(setup_for_hook(&init1, false, &[], &[], None, false, &crate::ssh_args::NoConfig), Some(Box::new(outer)), "Q");
+        let mut inner = Conductor::new(setup_for_hook(&init1, crate::ssh_secret::Claim::Invalid, &[], &[], None, false, &crate::ssh_args::NoConfig), Some(Box::new(outer)), "Q");
         inner.framed_pid = Some(200);
         let json = inner.json();
 
@@ -7589,7 +7587,7 @@ mod tests {
                 for r in requests {
                     match r {
                         Request::SshWillBegin => p.ssh_will_begin(),
-                        Request::SshSendConductor(h) => p.ssh_send_conductor(&h, false),
+                        Request::SshSendConductor(h) => p.ssh_send_conductor(&h, crate::ssh_secret::Claim::Invalid),
                         _ => continue,
                     }
                     acted += 1;
@@ -7621,7 +7619,7 @@ mod tests {
     fn send_conductor(p: &mut Pane, uid: &str, local: bool) -> String {
         let h = crate::ssh_handshake::Handshake { token: "t".into(), unique_id: uid.into(), encoded_ba: "YQ==".into(), ssh_args: "Yg==".into(), inject_shell_integration: true };
         p.tmux_io().unwrap().take_input();
-        p.ssh_send_conductor(&h, local);
+        p.ssh_send_conductor(&h, if local { crate::ssh_secret::Claim::ClaimedWithBoundArguments } else { crate::ssh_secret::Claim::Invalid });
         typed_nonce(&p.tmux_io().unwrap().take_input())
     }
 
@@ -7667,11 +7665,11 @@ mod tests {
         p.own_mut().trusted = true;
         let local = send_conductor(&mut p, "1", true);
         let remote = send_conductor(&mut p, "2", false);
-        assert!(!p.own_mut().ssh_hooks.take_local(&remote));
-        assert!(!p.own_mut().ssh_hooks.take_local("none"));
+        assert!(p.own_mut().ssh_hooks.take_claim(&remote) == crate::ssh_secret::Claim::Invalid);
+        assert!(p.own_mut().ssh_hooks.take_claim("none") == crate::ssh_secret::Claim::Invalid);
         let inits = hook_outs(&mut p, format!("\x1bP2000p{local} 1 YQ== - Yg==\n").as_bytes());
         let token = inits[0].token.clone();
-        assert!(p.own_mut().ssh_hooks.take_local(&token), "control");
+        assert!(p.own_mut().ssh_hooks.take_claim(&token) != crate::ssh_secret::Claim::Invalid, "control");
     }
 
     /// The expectations are the pane's own screen's, a filtered or zoomed view or not.
@@ -7714,8 +7712,8 @@ mod tests {
         for (uid, depth, admitted) in [("1", 0, Some(true)), ("2", 3, None)] {
             let nonce = send_conductor(&mut p, uid, true);
             let inits = hook_outs(&mut p, format!("\x1bP2000p{nonce} {uid} YQ== - Yg==\n").as_bytes());
-            assert_eq!(p.ssh_admit_hook(&inits[0], depth), admitted, "depth {depth}");
-            assert!(!p.own_mut().ssh_hooks.take_local(&nonce), "depth {depth}");
+            assert_eq!(p.ssh_admit_hook(&inits[0], depth).map(|c| c.arguments_are_bound()), admitted, "depth {depth}");
+            assert!(p.own_mut().ssh_hooks.take_claim(&nonce) == crate::ssh_secret::Claim::Invalid, "depth {depth}");
             p.unhook_ssh();
         }
     }

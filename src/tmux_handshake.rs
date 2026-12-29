@@ -203,7 +203,7 @@ pub fn process_name(pid: u32) -> Option<String> {
 /// (`127.0.0.1`, `::1`, or `localhost` from the local SSH invocation / local `ssh_config`
 /// resolution, never remote-supplied hostnames and never `-J` proxy jumps).
 pub fn is_vouched_local_loopback(c: &crate::conductor::Conductor) -> bool {
-    if c.parent.is_some() || !c.setup.local_origin {
+    if c.parent.is_some() || !c.setup.claim.arguments_are_bound() {
         return false;
     }
     let words = crate::ssh_args::shell_words(&c.setup.sshargs);
@@ -582,7 +582,7 @@ mod tests {
                 sshargs: sshargs.into(),
                 bool_args: "46AaCf".into(),
                 parsed: crate::ssh_args::parse(sshargs, "46AaCf", &crate::ssh_args::NoConfig),
-                local_origin,
+                claim: if local_origin { crate::ssh_secret::Claim::ClaimedWithBoundArguments } else { crate::ssh_secret::Claim::Invalid },
                 ..crate::conductor::Setup::default()
             };
             crate::conductor::Conductor::new(setup, parent, "P")

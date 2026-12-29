@@ -21,14 +21,29 @@ const ACCEPT_WAIT: Duration = Duration::from_millis(250);
 const READ_LIMIT: usize = 64;
 
 /// What claiming a secret found (iTerm2 254b69486 `SecretClaim`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Claim {
     /// Not a secret given out here, or already claimed.
+    #[default]
     Invalid,
     /// it2ssh here asked for it, but whoever claims it may have chosen the arguments.
     Claimed,
     /// And with the arguments it2ssh here bound to it.
     ClaimedWithBoundArguments,
+}
+
+/// iTerm2's two levels (254b69486, `PTYSession.m`): every consumer of a connection's claim
+/// asks for one of them. Never read from a state file.
+impl Claim {
+    /// it2ssh here started the connection: it may have this computer's variables and files.
+    pub fn token_is_ours(self) -> bool {
+        self != Claim::Invalid
+    }
+
+    /// Its ssh arguments are the ones it2ssh bound here: they may run again on this computer.
+    pub fn arguments_are_bound(self) -> bool {
+        self == Claim::ClaimedWithBoundArguments
+    }
 }
 
 /// The secrets handed out and not yet used.

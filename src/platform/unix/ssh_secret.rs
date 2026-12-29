@@ -42,7 +42,7 @@ mod tests {
         let _g = crate::suite::SuiteGuard::new(Some("bind-key-test"));
         let name = crate::platform::ipc::bind_key_pipe_name().expect("a name");
         let path = std::path::Path::new(&name);
-        assert!(path.file_name().is_some_and(|f| f == "ssh-bindkeys-suite-bind-key-test.sock"), "{name}");
+        assert!(path.file_name().is_some_and(|f| f == "ssh-bindkeys-suite-bind-key-test.sock"), "the bind key socket's name");
         // A dead host's file: std's listener leaves it behind.
         let _ = std::fs::remove_file(path);
         drop(std::os::unix::net::UnixListener::bind(path).unwrap());

@@ -1181,7 +1181,7 @@ mod menu_event_tests {
                 sshargs: sshargs.into(),
                 bool_args: "46AaCf".into(),
                 parsed: crate::ssh_args::parse(sshargs, "46AaCf", &crate::ssh_args::NoConfig),
-                local_origin,
+                claim: if local_origin { crate::ssh_secret::Claim::ClaimedWithBoundArguments } else { crate::ssh_secret::Claim::Invalid },
                 ..crate::conductor::Setup::default()
             };
             let mut c = crate::conductor::Conductor::new(setup, None, "P");
