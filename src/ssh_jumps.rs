@@ -117,6 +117,10 @@ pub fn identity_is_safe(id: &Identity) -> bool {
     word(&id.hostname) && id.username.as_deref().is_none_or(word)
 }
 
+/// The mark a saved hop carries: it2ssh here bound its arguments (`argumentsTrusted`,
+/// 00c48fba5). Only such hops are ever saved (`Conductor::reconnect_hops`).
+const TRUSTED_KEY: &str = "argumentsTrusted";
+
 /// A jump list as a value for a saved session (`iTermSSHReconnectionInfo.serialized`).
 pub fn jumps_value(jumps: &[Reconnection]) -> toml::Value {
     let one = |j: &Reconnection| {
@@ -126,6 +130,7 @@ pub fn jumps_value(jumps: &[Reconnection]) -> toml::Value {
             t.insert("initialDirectory".into(), dir.clone().into());
         }
         t.insert("boolargs".into(), j.boolargs.clone().into());
+        t.insert(TRUSTED_KEY.into(), true.into());
         toml::Value::Table(t)
     };
     toml::Value::Array(jumps.iter().map(one).collect())
@@ -133,17 +138,26 @@ pub fn jumps_value(jumps: &[Reconnection]) -> toml::Value {
 
 /// A jump list read back. A file can be edited and a session's text came from a remote host,
 /// so a list with an entry of the wrong shape, or one `safe_hops` refuses (they reach a remote
-/// `eval`), is dropped whole: the session then starts as an ordinary one.
+/// `eval`), is dropped whole: the session then starts as an ordinary one. After the first hop,
+/// only those before the first unmarked one come back (00c48fba5): a list saved before the mark
+/// (1.1.22) may hold hops a remote named.
 pub fn jumps_from(v: &toml::Value) -> Vec<Reconnection> {
     let Some(items) = v.as_array().filter(|a| a.len() <= MAX_JUMPS) else { return Vec::new() };
     let mut out = Vec::new();
+    let mut marked = 0;
     for item in items {
         let Some(t) = item.as_table() else { return Vec::new() };
+        let trusted = t.get(TRUSTED_KEY).and_then(toml::Value::as_bool) == Some(true);
+        if out.is_empty() || (marked == out.len() && trusted) {
+            marked += 1;
+        }
         let text = |k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_string);
         let (Some(sshargs), Some(boolargs)) = (text("sshargs"), text("boolargs")) else { return Vec::new() };
         out.push(Reconnection { sshargs, initial_directory: text("initialDirectory"), boolargs });
     }
-    safe_hops(&out).unwrap_or_default()
+    let mut hops = safe_hops(&out).unwrap_or_default();
+    hops.truncate(marked);
+    hops
 }
 
 /// The ssh flags that take no value a hop may carry, alone or clustered (`-4qv`). Every other

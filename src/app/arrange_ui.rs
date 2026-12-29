@@ -1117,8 +1117,8 @@ impl App {
     }
 
     /// A pane that took its hosted session back: the conductors it saved (`PS:2284-2298`) and,
-    /// for the framing ones, the right to recover in band when it was an ssh session (F25: `attach_pane` is unchanged;
-    /// its callers apply the saved keys after it returns).
+    /// for the framing ones, the right to recover in band when it was an ssh session (F25:
+    /// `attach_pane` is unchanged; its callers apply the saved keys after it returns).
     fn restore_ssh_conductor(&mut self, id: PaneId, session: &Value) {
         let saved = saved_conductor(session);
         let flow_control_available = self.globals.bool("SshFlowControl");

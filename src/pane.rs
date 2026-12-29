@@ -1900,29 +1900,83 @@ impl Pane {
         self.publish_recovery_depths();
     }
 
-    /// Whether an OSC 134 read by the hook at `depth` may start a recovery (iTerm2 254b69486):
-    /// the pane is an ssh session, and a framer runs at that depth, or it is the next hop of a
-    /// connection being recovered from the top. Anywhere else a shell owns the tty, and would
+    /// The depths whose hooks may start a recovery from an OSC 134, bit n for depth n (iTerm2
+    /// 254b69486): the pane is an ssh session, and a framer runs there, or it is the next hop of
+    /// a connection being recovered from the top. Anywhere else a shell owns the tty, and would
     /// read the recovery request.
-    fn may_recover_at(&self, depth: i32) -> bool {
-        let Some(c) = self.conductor.as_deref().filter(|_| self.ssh.was_ssh) else { return false };
-        c.frames_or_recovers_at(depth)
-            || self.ssh.nested_recovery.is_some_and(|(target, until)| {
-                depth <= target && c.framing() && crate::conductor::child_depth(Some(c)) == depth && std::time::Instant::now() < until
-            })
+    fn recovery_depths(&self) -> u16 {
+        let Some(c) = self.conductor.as_deref().filter(|_| self.ssh.was_ssh) else { return 0 };
+        let mut depths = c.recoverable_depths();
+        if let Some((target, until)) = self.ssh.nested_recovery
+            && c.framing()
+        {
+            let next = crate::conductor::child_depth(Some(c));
+            if next <= target && next <= crate::ssh_hook::MAX_DEPTH && std::time::Instant::now() < until {
+                depths |= 1 << next;
+            }
+        }
+        depths
     }
 
-    /// Gives the hook tree the depths that may recover. Called whenever the conductors may have
-    /// changed. The parse thread reads the hook under the same lock, so it sees all or none.
+    fn may_recover_at(&self, depth: i32) -> bool {
+        (0..=crate::ssh_hook::MAX_DEPTH).contains(&depth) && self.recovery_depths() & (1 << depth) != 0
+    }
+
+    /// Gives the hook tree the depths that may recover, when they changed. Called whenever the
+    /// conductors may have. The parse thread reads the hook under the same lock, so it sees all
+    /// or none.
     fn publish_recovery_depths(&mut self) {
-        let depths: Vec<(i32, bool)> = (0..=crate::ssh_hook::MAX_DEPTH).map(|d| (d, self.may_recover_at(d))).collect();
+        let depths = self.recovery_depths();
+        if depths == self.ssh.published_depths {
+            return;
+        }
+        self.ssh.published_depths = depths;
         let st = self.state();
-        for (depth, allowed) in depths {
-            if allowed {
+        for depth in 0..=crate::ssh_hook::MAX_DEPTH {
+            if depths & (1 << depth) != 0 {
                 st.ssh_hook.allow_recovery_at(depth);
             } else {
                 st.ssh_hook.forbid_recovery_at(depth);
             }
+        }
+    }
+
+    /// The nested hop being brought back did not answer in time (`nestedFramerRecoveryAttempt:`):
+    /// the target is forgotten, what was typed meanwhile is dropped, and a shim still waiting
+    /// under a parent goes. True when it did.
+    fn expire_nested_recovery(&mut self, now: std::time::Instant) -> bool {
+        if !self.ssh.nested_recovery.is_some_and(|(_, until)| now >= until) {
+            return false;
+        }
+        self.ssh.nested_recovery = None;
+        self.ssh_held.clear();
+        if self.conductor.as_deref().is_some_and(|c| c.parent.is_some() && matches!(c.state(), crate::conductor::State::Recovery(_))) {
+            self.ssh_unhook_conductor();
+            self.state().ssh_hook.end_recovery();
+        }
+        self.publish_recovery_depths();
+        true
+    }
+
+    /// A depth of a connection recovered from the top is back and it was deeper: the next hop is
+    /// asked at once (`continueNestedFramerRecovery`).
+    fn continue_nested_recovery(&mut self) {
+        let mut pids = Vec::new();
+        let mut c = self.conductor.as_deref();
+        while let Some(conductor) = c {
+            pids.extend(conductor.framed_pid);
+            c = conductor.parent.as_deref();
+        }
+        pids.reverse();
+        let Some(depth) = self.conductor.as_ref().map(|c| c.depth()) else { return };
+        self.state().ssh_hook.await_recovery(&pids);
+        self.begin_framer_recovery(depth);
+        if !self.conductor.as_deref().is_some_and(|c| matches!(c.state(), crate::conductor::State::Recovery(_))) {
+            // Not asked: nothing more to wait for.
+            self.ssh.nested_recovery = None;
+            self.publish_recovery_depths();
+            let held = self.take_ssh_held();
+            self.send_routed(&held);
         }
     }
 
@@ -2222,8 +2276,21 @@ impl Pane {
             self.state().ssh_hook.end_recovery();
             return;
         }
-        let wrong_shim_depth = parent_depth >= 0 && crate::conductor::child_depth(self.conductor.as_deref()) != parent_depth.saturating_add(1);
-        if !parent_depth.checked_add(1).is_some_and(|depth| self.may_recover_at(depth)) || wrong_shim_depth {
+        let Some(depth) = parent_depth.checked_add(1).filter(|&depth| self.may_recover_at(depth)) else {
+            self.state().ssh_hook.end_recovery();
+            return;
+        };
+        // A hop whose parser was lost under a framing parent: it and those inside it go, and the
+        // shim sits under the parent. Never while a parser still reads that depth, nor where the
+        // conductors leave the shim no place at the hook's depth.
+        let mut lost = 0;
+        let mut under = self.conductor.as_deref();
+        while let Some(c) = under.filter(|c| parent_depth >= 0 && c.depth() > parent_depth) {
+            lost += 1;
+            under = c.parent.as_deref();
+        }
+        let no_place = parent_depth >= 0 && crate::conductor::child_depth(under) != depth;
+        if no_place || (lost > 0 && self.state().ssh_hook.owned(depth)) {
             self.state().ssh_hook.end_recovery();
             return;
         }
@@ -2242,12 +2309,26 @@ impl Pane {
         // the recovered conductor, so it2ssh's EndSSH, which names it, still ends the session
         // whatever id the remote reports (final review I2, ruling).
         self.ssh.recovery_replaces = None;
+        // What the lost hop saved of the terminal, for its EndSSH.
+        let mut saved = None;
+        if lost > 0 {
+            let target = self.ssh.nested_recovery;
+            for _ in 0..lost {
+                if let Some(c) = self.conductor.as_mut() {
+                    self.ssh.recovery_replaces = Some(c.setup.client_unique_id.clone());
+                    saved = c.saved.take().or(saved);
+                }
+                self.ssh_unhook_conductor();
+            }
+            self.ssh.nested_recovery = target;
+        }
         if parent_depth < 0 {
             self.ssh.recovery_replaces = self.ssh.chain.hops.first().map(|h| h.unique_id.clone());
             // How deep the connection was, or the depth a recovery already under way is bringing
             // it back to (iTerm2's `_framerRecoveryTargetDepth`).
             let framing = self.conductor.as_deref().and_then(|c| c.innermost_framing()).map_or(0, |c| c.depth());
-            let target = framing.max(self.ssh.nested_recovery.map_or(0, |(target, _)| target));
+            let now = std::time::Instant::now();
+            let target = framing.max(self.ssh.nested_recovery.filter(|&(_, until)| now < until).map_or(0, |(target, _)| target));
             while self.conductor.is_some() {
                 self.ssh_unhook_conductor();
             }
@@ -2257,6 +2338,7 @@ impl Pane {
         if let Some(id) = &self.ssh.recovery_replaces {
             shim.setup.client_unique_id = id.clone();
         }
+        shim.saved = saved;
         shim.it2_inbox = it2;
         shim.it2_proxy = retiring_proxy;
         shim.it2_proxy.auth_pending = false;
@@ -2292,12 +2374,12 @@ impl Pane {
             }
             return false;
         };
-        let (parent, it2, it2_proxy) = self
+        let (parent, it2, it2_proxy, saved) = self
             .conductor
             .take()
             .map(|mut shim| {
                 let proxy = std::mem::take(&mut shim.it2_proxy);
-                (shim.parent.take(), std::mem::take(&mut shim.it2_inbox), proxy)
+                (shim.parent.take(), std::mem::take(&mut shim.it2_inbox), proxy, shim.saved.take())
             })
             .unwrap_or_default();
         self.ssh.chain.pop();
@@ -2308,24 +2390,30 @@ impl Pane {
             recovered.setup.client_unique_id = id;
         }
         // The shim's it2 state goes on (`handleRecovery` reads it off the shim).
+        recovered.saved = saved;
         recovered.it2_inbox = it2;
         recovered.it2_proxy = it2_proxy;
         recovered.it2_proxy.auth_pending = false;
         // Each depth gets its own time; back as deep as it was, it is over.
+        let now = std::time::Instant::now();
         self.ssh.nested_recovery = self
             .ssh
             .nested_recovery
-            .filter(|(target, _)| recovered.depth() < *target)
-            .map(|(target, _)| (target, std::time::Instant::now() + NESTED_RECOVERY_TIMEOUT));
+            .filter(|&(target, until)| recovered.depth() < target && now < until)
+            .map(|(target, _)| (target, now + NESTED_RECOVERY_TIMEOUT));
         self.conductor = Some(Box::new(recovered));
         self.adopt_recovered(&finished.dcs_id, &finished.tree());
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERED);
+        if self.ssh.nested_recovery.is_some() {
+            self.continue_nested_recovery();
+        }
         true
     }
 
     /// The conductor just made from a recovery (already the pane's innermost) gets its hop and
     /// registry entry, the hook follows `tree` (in recovery mode), and it resynchronizes. What
-    /// was typed meanwhile goes out through it.
+    /// was typed meanwhile goes out through it, unless a nested hop is still to come back: then
+    /// it waits for the innermost (`finishNestedFramerRecovery`).
     fn adopt_recovered(&mut self, dcs_id: &str, tree: &crate::ssh_recovery::Tree) {
         let Some(c) = self.conductor.as_ref() else { return };
         let client_uid = c.setup.client_unique_id.clone();
@@ -2339,8 +2427,10 @@ impl Pane {
         }
         debug_assert!(self.ssh_chain_in_step(), "the hops follow the conductors");
         self.apply_ssh_effects();
-        let held = self.take_ssh_held();
-        self.send_routed(&held);
+        if self.ssh.nested_recovery.is_none() {
+            let held = self.take_ssh_held();
+            self.send_routed(&held);
+        }
     }
 
     /// `restore_conductor` with flow control availability from `SshFlowControl`.
@@ -2377,6 +2467,7 @@ impl Pane {
         let mut hook = crate::ssh_hook::Hook::with_state(ledger, self.ssh.recovery_refusals.clone());
         hook.start_conductor_recovery_with_clients(dcs_id, &client_ids, tree);
         self.state().ssh_hook = hook;
+        self.ssh.published_depths = 0;
         if let Some(c) = self.conductor.as_mut() {
             c.did_resynchronize();
         }
@@ -2754,11 +2845,12 @@ impl Pane {
     /// The command timer of the pane's current conductor at `now`, then its effects. True
     /// when the pane must be redrawn.
     pub fn tick_ssh(&mut self, now: std::time::Instant) -> bool {
-        let Some(c) = self.conductor.as_mut() else { return false };
+        let expired = self.expire_nested_recovery(now);
+        let Some(c) = self.conductor.as_mut() else { return expired };
         c.drain_flow_ledger();
         c.tick(now);
         c.tick_flow(now);
-        self.apply_ssh_effects()
+        self.apply_ssh_effects() || expired
     }
 
     /// The remote job and ancestors of the innermost conductor that frames, once its process
@@ -2834,11 +2926,8 @@ impl Pane {
     /// When the pane's current conductor times out or needs a flow-control tick.
     pub fn ssh_deadline(&self) -> Option<std::time::Instant> {
         let c = self.conductor.as_ref()?;
-        match (c.deadline(), c.flow_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        }
+        let nested = self.ssh.nested_recovery.map(|(_, until)| until);
+        [c.deadline(), c.flow_deadline(), nested].into_iter().flatten().min()
     }
 
     /// Whether the hop ids are the conductor chain's unique ids, outermost first.
@@ -7861,6 +7950,128 @@ mod tests {
         p.conductor.as_ref().is_some_and(|c| c.depth() == depth && matches!(c.state(), crate::conductor::State::Recovery(_)))
     }
 
+    /// Answers the framer commands of the conductor under the innermost one until the pty got
+    /// `want`. Returns everything the pty got.
+    fn answer_parent_until(p: &mut Pane, want: &[u8]) -> Vec<u8> {
+        use crate::conductor::Command;
+        let mut got = Vec::new();
+        for _ in 0..24 {
+            got.extend(wire(p));
+            if got.windows(want.len()).any(|w| w == want) {
+                break;
+            }
+            let Some(c) = p.conductor.as_mut() else { break };
+            let in_flight = match c.parent.as_ref() {
+                Some(parent) if matches!(c.state(), crate::conductor::State::Recovery(_)) => parent.in_flight().cloned(),
+                _ => c.in_flight().cloned(),
+            };
+            let Some(command) = in_flight else { break };
+            c.handle_begin("1", 0);
+            if let Command::FramerReset2(code) = command {
+                c.handle_line(&code, 0);
+            }
+            c.handle_end("1", "f", 0, 0);
+        }
+        got
+    }
+
+    fn contains(all: &[u8], part: &[u8]) -> bool {
+        all.windows(part.len()).any(|w| w == part)
+    }
+
+    /// Two framers deep, the root's parser lost and recovered. What was typed meanwhile is "k".
+    fn root_back_of_two() -> Pane {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        chain(&mut p, "i", 1, Some(200));
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        p.send_routed(b"k");
+        assert!(finish_recovery(&mut p, 0, 100));
+        p
+    }
+
+    /// The nested shim's request waits behind the root's reset: the reset's code line, printed
+    /// while the shim waits, is the root's (iTerm2 `depth < self.depth`, ad80b196b).
+    #[test]
+    fn recovery_needs_the_parents_replies_to_reach_it_under_a_shim() {
+        let mut p = root_back_of_two();
+        recover_from(&mut p, &stale_at(1));
+        assert!(recovering_at(&p, 1));
+        let got = answer_parent_until(&mut p, &sent_to(100, RECOVER_LINE));
+        assert!(contains(&got, &sent_to(100, RECOVER_LINE)), "{:?}", String::from_utf8_lossy(&got));
+    }
+
+    /// The next hop is asked at once, without waiting for it to print (`continueNestedFramerRecovery`),
+    /// and what was typed goes to it once it is back.
+    #[test]
+    fn recovery_needs_no_output_from_an_idle_nested_hop() {
+        let mut p = root_back_of_two();
+        assert!(recovering_at(&p, 1), "asked without any output of its own");
+        assert!(!p.conductor.as_ref().unwrap().pending().iter().any(|c| matches!(c, crate::conductor::Command::FramerSend { data, .. } if data == b"k")), "typed keys are held");
+        let got = answer_parent_until(&mut p, &sent_to(100, RECOVER_LINE));
+        assert!(contains(&got, &sent_to(100, RECOVER_LINE)));
+        assert!(finish_recovery(&mut p, 1, 200));
+        let c = p.conductor.as_ref().expect("both back");
+        assert_eq!((c.depth(), c.framed_pid), (1, Some(200)));
+        assert!(c.pending().iter().any(|c| matches!(c, crate::conductor::Command::FramerSend { data, pid: 200 } if data == b"k")), "{:?}", c.pending());
+    }
+
+    /// No answer in 15 s: the shim goes, the root stays, typing works and the held keys are
+    /// dropped (`nestedFramerRecoveryAttempt:didTimeOutForChildOfDepth:`).
+    #[test]
+    fn recovery_needs_an_answer_from_the_nested_hop_in_time() {
+        let mut p = root_back_of_two();
+        answer_parent_until(&mut p, &sent_to(100, RECOVER_LINE));
+        p.tick_ssh(Instant::now() + Duration::from_secs(16));
+        assert_eq!(p.conductor.as_ref().map(|c| (c.depth(), c.framed_pid)), Some((0, Some(100))), "back to the parent");
+        assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 1);
+        p.send_routed(b"z");
+        let got = answer_parent_until(&mut p, &sent_to(100, b"z"));
+        assert!(contains(&got, &sent_to(100, b"z")), "typing works again");
+        assert!(!contains(&got, &sent_to(100, b"k")), "keys for the lost hop are dropped");
+        recover_from(&mut p, &stale_at(1));
+        assert!(!recovering_at(&p, 1), "the hop is given up");
+    }
+
+    /// A target whose time ran out is gone: the next recovery from the top does not take it up
+    /// again (iTerm2 sets `_framerRecoveryTargetDepth` to 0).
+    #[test]
+    fn recovery_needs_no_expired_target() {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        p.ssh.nested_recovery = Some((1, Instant::now() - Duration::from_millis(1)));
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        assert!(finish_recovery(&mut p, 0, 100));
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(1));
+        assert!(!recovering_at(&p, 1));
+        assert!(!contains(&wire(&mut p), &sent_to(100, RECOVER_LINE)));
+    }
+
+    /// iTerm2 `testUnhookedNestedFramerOutputUnderFramingRootStillRecovers`: a nested framer
+    /// whose parser is lost is recovered under its framing parent, and keeps its hop.
+    #[test]
+    fn recovery_needs_no_parser_for_a_framing_nested_hop() {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        chain(&mut p, "i", 1, Some(200));
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(1));
+        assert!(recovering_at(&p, 1));
+        assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 2);
+        assert!(finish_recovery(&mut p, 1, 200));
+        let c = p.conductor.as_ref().expect("recovered");
+        assert_eq!((c.depth(), c.framed_pid, c.setup.client_unique_id.as_str()), (1, Some(200), "i"));
+        assert_eq!(c.parent.as_ref().and_then(|q| q.framed_pid), Some(100));
+        // A live nested parser is not torn down by framer output read beside it.
+        p.begin_framer_recovery(0);
+        assert_eq!(p.conductor.as_ref().map(|c| (c.depth(), c.framed_pid)), Some((1, Some(200))));
+    }
+
     /// A connection recovered from the top brings back each nested hop it had, and no more
     /// (iTerm2's `_framerRecoveryTargetDepth`).
     #[test]
@@ -7873,8 +8084,6 @@ mod tests {
         recover_from(&mut p, &stale_at(0));
         assert_eq!(wire(&mut p), RECOVER_LINE);
         assert!(finish_recovery(&mut p, 0, 100));
-        wire(&mut p);
-        recover_from(&mut p, &stale_at(1));
         assert!(recovering_at(&p, 1), "the hop it had");
         assert!(finish_recovery(&mut p, 1, 200));
         assert_eq!(p.conductor.as_ref().map(|c| (c.depth(), c.framed_pid)), Some((1, Some(200))));
@@ -7901,11 +8110,10 @@ mod tests {
             }
             p.unhook_ssh();
             recover_from(&mut p, &stale_at(0));
-            assert!(finish_recovery(&mut p, 0, 100));
             if late {
                 p.ssh.nested_recovery = Some((1, Instant::now() - Duration::from_millis(1)));
-                p.apply_ssh_effects();
             }
+            assert!(finish_recovery(&mut p, 0, 100));
             recover_from(&mut p, &stale_at(1));
             assert_eq!(recovering_at(&p, 1), hop && !late, "hop {hop}, late {late}");
         }
@@ -7933,8 +8141,6 @@ mod tests {
         recover_from(&mut p, &stale_at(0));
         assert_eq!(wire(&mut p), RECOVER_LINE);
         assert!(finish_recovery(&mut p, 0, 100));
-        wire(&mut p);
-        recover_from(&mut p, &stale_at(1));
         assert!(recovering_at(&p, 1), "the nested hop");
 
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
@@ -7945,6 +8151,8 @@ mod tests {
     }
 
     /// iTerm2 asks "Resume SSH Integration?" in an adopted job; Termurion refuses (stricter).
+    /// An adopted job (`App::adopt_orphans`, which needs an app) is a pane that attached to a
+    /// session with nothing saved: no flag and no conductor, as this one.
     #[test]
     fn adopted_job_without_saved_connection_never_recovers() {
         let mut p = Pane::tmux(13, 1, 3, 80, 10);

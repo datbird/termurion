@@ -409,6 +409,23 @@ impl Hook {
         (0..=MAX_DEPTH).for_each(|depth| self.allow_recovery_at(depth));
     }
 
+    /// Puts the hook that reads the output of the last of `pids` (each a framed shell, outermost
+    /// first) in recovery mode, making it if need be: its framer is about to be asked to recover,
+    /// so its OSC 134s are the answer (iTerm2's `continueNestedFramerRecovery`).
+    pub fn await_recovery(&mut self, pids: &[i32]) {
+        let Some((pid, rest)) = pids.split_first() else {
+            if self.parser.is_none() {
+                self.recovery = Recovery::Recovering;
+            }
+            return;
+        };
+        if self.make_child(*pid, -1)
+            && let Some(child) = self.children.get_mut(pid)
+        {
+            child.hook.await_recovery(rest);
+        }
+    }
+
     /// A recovery that did not finish (no login line, a refused depth): the next OSC 134 begins
     /// one again. Every hook of the tree, since the one that read the lines may be a child.
     pub fn end_recovery(&mut self) {

@@ -363,12 +363,15 @@ impl Conductor {
     }
 
     /// The host a split of this session connects to (`PS:2947-2952`), when it may go into a
-    /// local command line. Only the outermost hop, and only when it2ssh here bound its arguments
-    /// (`arguments_are_bound`): a nested hook is text the hop above printed and could name any
-    /// user, port or host (iTerm2 254b69486 splits a nested session to its outermost host;
-    /// Termurion splits it with the pane's profile). And only names `identity_is_safe` takes.
+    /// local command line. Always the outermost host (`profileForSplit`, iTerm2 254b69486): a
+    /// nested hook is text the hop above printed and could name any user, port or host. Only
+    /// when it2ssh here bound that hop's arguments (`arguments_are_bound`), and only a name
+    /// `identity_is_safe` takes.
     pub fn split_identity(&self) -> Option<crate::ssh_args::Identity> {
-        (self.parent.is_none() && self.setup.claim.arguments_are_bound()).then(|| self.identity()).filter(crate::ssh_jumps::identity_is_safe)
+        match &self.parent {
+            Some(parent) => parent.split_identity(),
+            None => self.setup.claim.arguments_are_bound().then(|| self.identity()).filter(crate::ssh_jumps::identity_is_safe),
+        }
     }
 
     /// finalizeFraming (`CD:2398-2411`): the login's answer is the shell's pid, or why there is
@@ -773,12 +776,13 @@ impl Conductor {
         self.framing() || self.parent.as_ref().is_some_and(|p| p.frames_anywhere())
     }
 
-    /// Whether this conductor or a parent at `depth` has a framer a recovery may ask: it frames,
-    /// or a recovery there is under way and may start over (`hasFramingConductorAtDepth`,
-    /// iTerm2 254b69486).
-    pub fn frames_or_recovers_at(&self, depth: i32) -> bool {
-        (self.depth() == depth && (self.framing() || matches!(self.state(), State::Recovery(_))))
-            || self.parent.as_ref().is_some_and(|p| p.frames_or_recovers_at(depth))
+    /// The depths where this conductor or a parent has a framer a recovery may ask, bit n for
+    /// depth n up to the hooks' cap: it frames, or a recovery there is under way and may start
+    /// over (`hasFramingConductorAtDepth`, iTerm2 254b69486).
+    pub fn recoverable_depths(&self) -> u16 {
+        let own = (self.framing() || matches!(self.state(), State::Recovery(_))) && (0..=crate::ssh_hook::MAX_DEPTH).contains(&self.depth());
+        let own = if own { 1 << self.depth() } else { 0 };
+        own | self.parent.as_ref().map_or(0, |p| p.recoverable_depths())
     }
 
     /// The innermost conductor that frames: a session shows its remote's values, and while its
@@ -2801,8 +2805,8 @@ mod tests {
         assert!(child(root).root_is_local(), "the chain's first hook decides");
     }
 
-    /// A split runs a LOCAL ssh to the innermost host, so only a hop Termurion's own token vouched
-    /// for names it (ruling). A hostile first hop prints a nested hook naming its own user, port
+    /// A split runs a LOCAL ssh, so it goes to the outermost host, and only when it2ssh here
+    /// bound its arguments. A hostile first hop prints a nested hook naming its own user, port
     /// and host: the split must not connect there.
     #[test]
     fn a_split_takes_only_a_vouched_identity() {
@@ -2817,7 +2821,7 @@ mod tests {
         let mut hop0 = root;
         hop0.framed_pid = Some(10);
         let fake = hook("-l evil -p 2222 attacker.example ", false, Some(Box::new(hop0)));
-        assert_eq!(fake.split_identity(), None, "a nested hook the remote printed names no local host");
+        assert_eq!(fake.split_identity().map(|i| i.hostname), Some("home.lan".to_string()), "a nested hook the remote printed names no local host");
         assert_eq!(hook("h", false, None).split_identity(), None, "an unvouched first hop either");
     }
 
@@ -3572,10 +3576,22 @@ mod tests {
         assert!(live.reconnect_hops().is_some() && live.split_identity().is_some(), "control");
         let saved = Conductor::from_json(&live.json()).expect("restored");
         assert!(saved.reconnect_hops().is_none() && saved.split_identity().is_none());
+        // Pending jumps saved with no mark (1.1.22) replay the first hop only (00c48fba5).
+        let jumps = [reconnection("me@a.lan", None), reconnection("me@b.lan", None), reconnection("me@c.lan", None)];
+        let marked = crate::ssh_jumps::jumps_value(&jumps);
+        assert_eq!(crate::ssh_jumps::jumps_from(&marked).len(), 3, "control");
+        let mut old = marked.clone();
+        for item in old.as_array_mut().unwrap() {
+            item.as_table_mut().unwrap().remove("argumentsTrusted");
+        }
+        assert_eq!(crate::ssh_jumps::jumps_from(&old), jumps[..1]);
+        // Nothing after the first untrusted one, marked or not.
+        let mut mixed = marked;
+        mixed.as_array_mut().unwrap()[1].as_table_mut().unwrap().remove("argumentsTrusted");
+        assert_eq!(crate::ssh_jumps::jumps_from(&mixed), jumps[..1]);
     }
 
-    /// iTerm2 254b69486: Split Pane goes to the outermost host only. Termurion never names a
-    /// nested one (a split of a nested connection keeps the pane's profile).
+    /// iTerm2 254b69486: Split Pane goes to the outermost host only, never a nested one.
     #[test]
     fn split_pane_reconnects_to_the_outermost_host_only() {
         use crate::ssh_secret::Claim;
@@ -3583,7 +3599,10 @@ mod tests {
         assert_eq!(root.split_identity().map(|i| i.hostname), Some("a.lan".to_string()), "control");
         for claim in [Claim::Invalid, Claim::Claimed, Claim::ClaimedWithBoundArguments] {
             let root = claimed("me@a.lan", Claim::ClaimedWithBoundArguments, None);
-            assert_eq!(claimed("evil.example", claim, Some(Box::new(root))).split_identity(), None);
+            let nested = claimed("evil.example", claim, Some(Box::new(root)));
+            assert_eq!(nested.split_identity().map(|i| i.hostname), Some("a.lan".to_string()));
         }
+        let root = claimed("me@a.lan", Claim::Claimed, None);
+        assert_eq!(claimed("me@b.lan", Claim::ClaimedWithBoundArguments, Some(Box::new(root))).split_identity(), None, "an unbound root");
     }
 }

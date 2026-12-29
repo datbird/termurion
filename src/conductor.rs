@@ -1664,7 +1664,9 @@ impl Conductor {
         if self.abandoned {
             return;
         }
-        if depth != self.depth && self.framing() {
+        // A shallower one is an ancestor's too, as in `handle_line`: it must not restart the
+        // clock of a shim that waits.
+        if (depth != self.depth && self.framing()) || depth < self.depth {
             self.via_parent(|parent| parent.handle_begin(id, depth));
             return;
         }
@@ -1678,7 +1680,9 @@ impl Conductor {
         if self.abandoned {
             return;
         }
-        if depth != self.depth && self.framing() {
+        // A shallower depth is an ancestor's even when this one does not frame yet, as while it
+        // is being recovered: the parser only goes deeper below a framing conductor (ad80b196b).
+        if (depth != self.depth && self.framing()) || depth < self.depth {
             self.via_parent(|parent| parent.handle_line(line, depth));
             return;
         }
@@ -1709,7 +1713,7 @@ impl Conductor {
             return;
         }
         let expect_framing = self.framing() || matches!(&self.state, State::Executing(c, _) if c.command.is_framer());
-        if (!expect_framing && kind == "f") || (self.framing() && depth != self.depth) {
+        if (!expect_framing && kind == "f") || (self.framing() && depth != self.depth) || depth < self.depth {
             self.via_parent(|parent| parent.handle_end(id, kind, status, depth));
             return;
         }
@@ -2845,11 +2849,17 @@ mod tests {
         assert_eq!(child.state(), &State::Ground);
         assert!(child.updates.is_empty());
 
+        // The child's own output is read one depth down (its parent frames).
         let mut child = child_under_busy_parent();
-        child.handle_end("9", "r", 0, 0);
+        child.handle_end("9", "r", 0, 1);
         let parent = child.parent.as_ref().unwrap();
         assert_eq!(parent.in_flight(), Some(&Command::FramerPoll), "a regular end stays with the child");
         assert!(parent.updates.is_empty());
+
+        // A shallower one is the parent's, framing child or not (ad80b196b).
+        let mut child = child_under_busy_parent();
+        child.handle_end("9", "r", 0, 0);
+        assert_eq!(child.parent.as_ref().unwrap().in_flight(), None);
     }
 
     #[test]
@@ -3873,7 +3883,10 @@ mod tests {
         let mut child = Conductor::new(setup("C"), Some(Box::new(parent)), "V");
         at(&mut child, t0).start();
         assert_eq!(child.deadline(), Some(t0 + SECS(30)), "its own command is timed");
-        reply(at(&mut child, t0), &["/bin/sh\n/home/u"], 1);
+        // Its replies are read one depth down, under its parent.
+        at(&mut child, t0).handle_begin("1", 1);
+        child.handle_line("/bin/sh\n/home/u", 1);
+        child.handle_end("1", "r", 1, 1);
         assert!(!child.queue_writes());
         assert_eq!(child.state(), &State::Ground);
         assert_eq!(child.deadline(), Some(t0 + SECS(30)), "nothing is held, but the pane's hook swallows output until it ends");

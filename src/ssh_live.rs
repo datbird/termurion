@@ -221,6 +221,25 @@ fn ssh_integration_connects() {
         until(&secrets, &mut p, &mut log, "the restored nested shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "AFTER-8"));
         println!("LIVE restart: rights at depth 0..3 {rights:?}");
         assert_eq!(rights, [true, true, false], "LIVE");
+        // Both parsers lost, the nested shell idle: only the root framer says something (the
+        // answer to a request of its own). Both levels come back with nothing typed.
+        let before = log.len();
+        p.unhook_ssh();
+        let root = p.conductor.as_mut().and_then(|c| c.parent.as_mut()).expect("the root");
+        root.fetch_time_offset(0.0, 0.0, None);
+        p.apply_ssh_effects();
+        let recovered = |log: &[String]| log[before..].iter().filter(|l| *l == "recovered").count();
+        let end = Instant::now() + Duration::from_secs(30);
+        while recovered(&log) < 2 {
+            assert!(Instant::now() < end, "LIVE timed out waiting for both levels' recovery; {log:?}");
+            pump(&secrets, &mut p, &mut log);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let c = p.conductor.as_deref().expect("both back");
+        assert!(c.depth() == 1 && c.framing() && c.parent.as_ref().is_some_and(|q| q.framing()), "LIVE");
+        p.input(b"echo BOTH-$((6+1))\r");
+        until(&secrets, &mut p, &mut log, "the recovered nested shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "BOTH-7"));
+        println!("LIVE both lost: {:?}", &log[before..]);
         p.input(b"exit\r");
     }
     p.input(b"exit\r");
