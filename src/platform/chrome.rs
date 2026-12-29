@@ -127,8 +127,9 @@ pub fn popup<M: PopupMenu + ?Sized>(menu: &M, view: isize, position: Option<muda
 
 static MENU_LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many pop-up menus have run. On macOS and Windows each runs its own loop inside the event
-/// callback that opened it, so the app holds a pick made there for the next pass.
+/// How many `popup` calls have returned, whether or not a menu showed (a call with no window
+/// shows none, and Linux only queues one). On macOS and Windows a menu runs its own loop inside
+/// the event callback that opened it, so the app holds a pick made in that pass for the next one.
 pub fn menu_loops() -> u64 {
     MENU_LOOPS.load(std::sync::atomic::Ordering::Relaxed)
 }

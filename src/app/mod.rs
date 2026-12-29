@@ -11800,22 +11800,33 @@ mod tests {
         let chrome = include_str!("../platform/chrome.rs");
         let popup = &chrome[chrome.find("pub fn popup<M: PopupMenu + ?Sized>").unwrap()..];
         let popup = &popup[..popup.find("\n}\n").unwrap()];
-        assert!(popup.find("imp::popup(menu, view, position)").unwrap() < popup.find("MENU_LOOPS.fetch_add(1,").expect("popup counts"));
-        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app"))];
-        let opens = ["show_context_menu_for_", "imp::popup", "status_item::pop"].map(|n| n.to_string());
+        assert!(popup.find(["imp::", "popup(menu, view, position)"].concat().as_str()).unwrap() < popup.find("MENU_LOOPS.fetch_add(1,").expect("popup counts"));
+        // Every call that opens a menu, anywhere in src (this file too: the needles are built so
+        // the test does not match itself), is one of these: the shared popup's own call, the two
+        // system popups behind it, and the WebKit page menu, whose picks come back as web view
+        // events (`ContextMenuPicked`), never as `UserEvent::Menu`.
+        let opens = [["show_context_menu", "_for_"].concat(), ["imp::", "popup("].concat(), ["status_item::", "pop("].concat(), ["popUpMenu", "PositioningItem"].concat(), ["popUpContext", "Menu"].concat(), ["TrackPopup", "Menu"].concat()];
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
         while let Some(d) = dirs.pop() {
             for e in std::fs::read_dir(&d).unwrap().flatten() {
                 let p = e.path();
                 if p.is_dir() {
                     dirs.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("src/app/mod.rs") {
+                } else if p.extension().is_some_and(|x| x == "rs") {
                     let text = std::fs::read_to_string(&p).unwrap();
                     for o in &opens {
-                        assert!(!text.contains(o.as_str()), "{}: opens a menu around chrome::popup ({o})", p.display());
+                        for _ in text.matches(o.as_str()) {
+                            let at = p.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().to_string_lossy().replace('\\', "/");
+                            found.push(format!("{at}: {o}"));
+                        }
                     }
                 }
             }
         }
+        found.sort();
+        let allowed = [("src/platform/chrome.rs", 1), ("src/platform/macos/browser/input.rs", 3), ("src/platform/macos/chrome.rs", 0), ("src/platform/macos/chrome.rs", 2), ("src/platform/windows/chrome.rs", 0)].map(|(f, o)| format!("{f}: {}", opens[o]));
+        assert_eq!(found, allowed, "a menu opened around chrome::popup");
         let own = include_str!("mod.rs");
         // Held first, before anything a pick does (the window it enters, the trace, the run), and
         // the tray trace is kept with the held pick.
@@ -11871,7 +11882,7 @@ mod tests {
         // (patch 8), set_dock with `is_winit_window`, and the two `window_of` match a content view
         // Termurion holds. A new walk, in any of these spellings, fails here until it is checked;
         // a winit update that brings one in is caught when the patches are applied again.
-        let needles = [[".win", "dows()"].concat(), ["ordered", "Windows"].concat(), ["sel!(win", "dows)"].concat(), [", win", "dows]"].concat(), ["makeWindows", "Perform"].concat()];
+        let needles = [[".win", "dows()"].concat(), ["ordered", "Windows"].concat(), ["sel!(win", "dows)"].concat(), [", win", "dows]"].concat(), ["makeWindows", "Perform"].concat(), ["enumerateWindows", "WithOptions"].concat(), ["windowNumbers", "WithOptions"].concat(), ["windowWith", "WindowNumber"].concat()];
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut found = Vec::new();
         for (tree, top) in [("src", root.join("src")), ("winit", root.join("crates/winit/src/platform_impl/macos"))] {
