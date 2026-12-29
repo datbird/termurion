@@ -6596,8 +6596,8 @@ mod tests {
 
     /// F27 (ruling): only a hook Termurion's origin token vouched for gives a pane the right to
     /// recover in band. A hostile file cat'd in a local pane, with an it2ssh OSC and a fake DCS
-    /// hook before the recovery block, makes Termurion type nothing, and the pane saves no right for after a restart; an unvouched conductor restored from a
-    /// state file gets none either.
+    /// hook before the recovery block, makes Termurion type nothing, and the pane saves no right
+    /// for after a restart; an unvouched conductor restored from a state file gets none either.
     #[test]
     fn a_hostile_file_never_turns_recovery_on() {
         use crate::conductor_parser::Token;

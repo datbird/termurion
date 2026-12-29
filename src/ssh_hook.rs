@@ -678,6 +678,19 @@ impl Hook {
                 let past_init = parser.past_init();
                 let fed = parser.feed(&data[at..]);
                 let pending = if fed.rest.is_some() { 0 } else { parser.pending_bytes() };
+                // The setting may have been turned on since the header: iTerm2 asks when the init
+                // line is complete (101705bd9).
+                if !past_init && !trusted && fed.tokens.iter().any(|t| matches!(t, Token::Init(_) | Token::InitFailed { .. })) {
+                    ignore_untrusted_hook();
+                    self.end_parser();
+                    match fed.rest {
+                        None => break,
+                        Some(rest) => {
+                            (data, at) = (Cow::Owned(rest), 0);
+                            continue;
+                        }
+                    }
+                }
                 let init_uid = if !past_init {
                     fed.tokens.iter().find_map(|t| if let Token::Init(init) = t { Some(init.unique_id.as_str()) } else { None })
                 } else {
@@ -776,7 +789,7 @@ impl Hook {
                     // Refused: the header alone goes, so what follows is output (the screen
                     // would swallow it all as a DCS string if it saw the header).
                     if !trusted {
-                        crate::rlog!("Ignore an SSH hook because the terminal is not trusted");
+                        ignore_untrusted_hook();
                         continue;
                     }
                     let id = self.ids.map_or_else(new_dcs_id, |next| next());
@@ -843,6 +856,10 @@ impl Hook {
         }
         out
     }
+}
+
+fn ignore_untrusted_hook() {
+    crate::rlog!("Ignore an SSH hook because the terminal is not trusted");
 }
 
 /// What the app keeps while it runs one batch of a pane's hook output: after it refused a
@@ -2250,5 +2267,49 @@ mod tests {
         assert!(child_init(&hooked().feed(&block, true)), "control");
         assert!(!child_init(&hooked().feed(&block, false)));
         assert!(!child_init(&hooked().feed_vec(block, false)));
+    }
+
+    /// Both forms of an init line, and whether `out` holds the token it makes at `depth`.
+    const INIT_LINES: [&[u8]; 2] = [b"none 1 YQ== - Yg==\n", b"none 1 YQ== - %%%\n"];
+
+    fn hooks_at(out: &[Out], depth: i32) -> bool {
+        out.iter().any(|o| matches!(o, Out::Ssh(Token::Init(_) | Token::InitFailed { .. }, d) if *d == depth))
+    }
+
+    /// iTerm2 101705bd9 asks for trust when the init line is complete: a hook begun while
+    /// trusted starts nothing once trust is gone.
+    #[test]
+    fn untrusted_init_line_of_a_begun_hook_is_refused() {
+        for line in INIT_LINES {
+            for cut in [0, 9] {
+                let head = [START, &line[..cut]].concat();
+                let tail = &line[cut..];
+                for (depth, nested) in [(0, false), (1, true)] {
+                    let block = |data: &[u8]| if nested { crate::ssh_fixtures::output("a", 7, -1, 0, data) } else { data.to_vec() };
+                    let start = || if nested { hooked() } else { hook() };
+                    let what = format!("{:?} cut {cut} depth {depth}", String::from_utf8_lossy(line));
+                    let mut h = start();
+                    assert!(!hooks_at(&h.feed(&block(&head), true), depth), "{what}");
+                    assert!(hooks_at(&h.feed(&block(tail), true), depth), "control {what}");
+                    let mut h = start();
+                    h.feed(&block(&head), true);
+                    let mut out = h.feed(&block(tail), false);
+                    assert!(!hooks_at(&out, depth), "{what}: {out:?}");
+                    out.extend(h.feed(&block(b"after\r\n"), false));
+                    assert!(shown(&out).contains("after"), "{what}: {out:?}");
+                }
+            }
+        }
+    }
+
+    /// As iTerm2: a conductor past its init line goes on when trust is withdrawn.
+    #[test]
+    fn untrusted_keeps_a_conductor_already_hooked() {
+        assert_eq!(hooked().feed(b"\x1b]135;:begin 1\x1b\\", false), vec![begin("1")]);
+        let mut h = hooked();
+        let child = |data: &[u8]| crate::ssh_fixtures::output("a", 7, -1, 0, data);
+        assert!(hooks_at(&h.feed(&child(INIT), true), 1));
+        let out = h.feed(&child(b"\x1b]135;:begin 1\x1b\\"), false);
+        assert!(out.contains(&Out::Ssh(Token::Begin("1".into()), 1)), "{out:?}");
     }
 }
