@@ -36,4 +36,11 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
    text was up at key down, and never skips the input context then (iTerm2's
    `shouldSendEventToController` with `_hadMarkedTextBeforeHandlingKeypressEvent`).
 
+8. The exit closes only winit's windows on macOS. Stock `notify_windows_of_exit`
+   (`platform_impl/macos/event_loop.rs`) sends `-close` to every window in `NSApp.windows`,
+   AppKit's own too (a menu's window, the status bar's). Quit picked from the menu bar icon's menu
+   ends the loop in the pass that ran that menu, and on macOS 27 the close over-released the menu's
+   window, which crashed when the pass's autorelease pool drained. It skips any window that is not
+   a `WinitWindow`, and `window_activation_hack` (`app_state.rs`) skips them the same way.
+
 To update winit, copy the new version here and apply these changes again.

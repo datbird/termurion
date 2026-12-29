@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
             [ $# -gt 0 ] || { echo "$usage" >&2; exit 2; }
             probe="$1"
             case "$probe" in
-                webkit|webkitgtk) ;;
+                webkit|webkitgtk|trayquit) ;;
                 *) echo "unknown probe: $probe" >&2; exit 2 ;;
             esac
             ;;
@@ -307,6 +307,9 @@ if [ "$do_mac" = 1 ]; then
     if [ "$probe" = webkit ]; then
         heal_disk macos "$host" "$rdir/target"
         probe_report macos ssh "$host" "launchctl asuser \"\$(id -u)\" /bin/zsh -lc \"cd '$rdir' && ~/.cargo/bin/cargo test --test webkit_probe\""
+    elif [ "$probe" = trayquit ]; then
+        heal_disk macos "$host" "$rdir/target"
+        probe_report macos ssh "$host" "launchctl asuser \"\$(id -u)\" /bin/zsh -lc \"cd '$rdir' && ~/.cargo/bin/cargo test --test tray_quit_probe\""
     elif [ "$do_test" = 1 ]; then
         # TERMURION_RECORD_METAL=1 records the Metal tests' frame hashes there and brings them back.
         record=""; [ "${TERMURION_RECORD_METAL:-}" = 1 ] && record="TERMURION_RECORD_METAL=1 "

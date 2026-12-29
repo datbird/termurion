@@ -411,6 +411,8 @@ impl App {
         let picked = crate::platform::chrome::popup(&menu, hwnd, None);
         crate::host_base::log(&format!("tray: menu on {hwnd:#x} (notification window {}), picked {picked}", Some(hwnd) == crate::platform::notify::window_handle()));
         self.tray_pick = picked;
+        // Its pick (posted while the menu ran) runs in the next pass (`menu_pick_waits`).
+        self.tray_menu_pass = Some(self.waits);
         // The pick arrives after the menu closes, so the menu lives until the next one.
         self.popup_menu = Some(menu);
     }

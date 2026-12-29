@@ -25,6 +25,7 @@ use super::app_state::{ApplicationDelegate, HandlePendingUserEvents};
 use super::event::dummy_event;
 use super::monitor::{self, MonitorHandle};
 use super::observer::setup_control_flow_observers;
+use super::window::WinitWindow;
 use crate::error::EventLoopError;
 use crate::event::Event;
 use crate::event_loop::{
@@ -428,8 +429,14 @@ pub(super) fn stop_app_immediately(app: &NSApplication) {
 /// This ensures that no windows linger on after the event loop has exited,
 /// see <https://github.com/rust-windowing/winit/issues/4135>.
 pub(super) fn notify_windows_of_exit(app: &NSApplication) {
+    // Termurion patch: only winit's own windows. `NSApp.windows` also holds AppKit's (a menu's
+    // window, the status bar's, tool tips), and a `-close` from here on one AppKit is still
+    // tearing down over-releases it: Quit picked from a status item menu crashed in the pool
+    // drain on macOS 27.
     for window in app.windows() {
-        window.close();
+        if window.is_kind_of::<WinitWindow>() {
+            window.close();
+        }
     }
 }
 

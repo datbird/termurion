@@ -140,6 +140,11 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 name = "webkit_probe"
 harness = false
 
+# The tray Quit crash (macOS): needs the main thread and the GUI session (check-unix --probe trayquit).
+[[test]]
+name = "tray_quit_probe"
+harness = false
+
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 muda = "0.20"
 

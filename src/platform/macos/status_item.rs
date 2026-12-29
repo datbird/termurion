@@ -291,8 +291,16 @@ pub fn set_dock(on: bool) {
     if on {
         app.activateIgnoringOtherApps(true);
         let windows = app.windows();
-        if let Some(w) = windows.iter().find(|w| w.isVisible() && w.canBecomeKeyWindow()) {
+        // Only a window of ours: `NSApp.windows` also lists AppKit's (a menu's, the color panel).
+        if let Some(w) = windows.iter().find(|w| is_winit_window(w) && w.isVisible() && w.canBecomeKeyWindow()) {
             w.makeKeyAndOrderFront(None);
         }
     }
+}
+
+/// Whether `w` is one of winit's windows (every terminal, settings and panel window is), not one
+/// AppKit made for itself.
+pub fn is_winit_window(w: &objc2_app_kit::NSWindow) -> bool {
+    use objc2::runtime::{AnyClass, NSObjectProtocol};
+    AnyClass::get(c"WinitWindow").is_some_and(|cls| w.isKindOfClass(cls))
 }

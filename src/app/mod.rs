@@ -1037,6 +1037,12 @@ pub struct App {
     popup_menu: Option<muda::Menu>,
     /// The last tray menu closed on a pick: the next menu event is that pick (logged to host.log).
     tray_pick: bool,
+    /// The pass (`waits`) whose user events ran the tray menu. Menu picks that arrive in that pass
+    /// wait in `menu_later` for the next one: the menu ran its own loop inside the event loop's
+    /// callback, and AppKit frees the menu's window when that callback ends (a Quit there crashed).
+    tray_menu_pass: Option<u64>,
+    /// Menu picks held for the pass after the tray menu's, in order.
+    menu_later: Vec<String>,
     /// Wayland cannot hide a window, so the resident one is destroyed: the id its slot still has,
     /// until the wake makes a new window there (`remake_resident_window`).
     resident_window_gone: Option<WindowId>,
@@ -3081,6 +3087,8 @@ pub fn run() {
         command_info: None,
         popup_menu: None,
         tray_pick: false,
+        tray_menu_pass: None,
+        menu_later: Vec::new(),
         resident_window_gone: None,
         rescue_tried: None,
         remake_tried: None,
@@ -9743,6 +9751,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_option_sides();
         // The next paint is outside a drag: it only draws.
         self.waits += 1;
+        // Picks held from the tray menu's pass, now that its callback has ended.
+        if held_picks_due(self.tray_menu_pass, self.waits) {
+            self.tray_menu_pass = None;
+            for id in std::mem::take(&mut self.menu_later) {
+                self.user_event(event_loop, UserEvent::Menu(id));
+            }
+        }
         if self.fx_wake_pass(event_loop) {
             return;
         }
@@ -10045,7 +10060,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // After the output above: the offer that starts a drag arrives in it.
         let kdnd_due = self.kdnd_pump();
-        let other_dues = [path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let held_picks_due = (!self.menu_later.is_empty()).then(Instant::now);
+        let other_dues = [held_picks_due, path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -10066,6 +10082,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Uia(r) => self.uia_request(r),
             UserEvent::MacInput(view, input) => self.mac_input(view, input, event_loop),
             UserEvent::Menu(id) => {
+                // A pick from the tray menu runs in the next pass, out of the callback that ran
+                // the menu (and anything after it, so the order holds).
+                if menu_pick_waits(self.tray_menu_pass, self.waits, !self.menu_later.is_empty()) {
+                    self.menu_later.push(id);
+                    return;
+                }
                 // A pick from the panel's menu while Wayland's window is gone: it is made again
                 // first, so every command finds the window it would find on Windows (hidden there).
                 // A person's pick tries now, whatever an earlier failure's wait says.
@@ -10831,6 +10853,18 @@ fn loop_end_claimed() -> bool {
 /// each key still held then).
 fn replayed_press(is_synthetic: bool, pressed: bool, modifier: bool) -> bool {
     is_synthetic && pressed && !modifier
+}
+
+/// Whether a menu pick waits for the next pass: it arrived in the pass whose user events ran the
+/// tray menu (`menu_pass`, at `waits`), or earlier picks are already waiting.
+fn menu_pick_waits(menu_pass: Option<u64>, waits: u64, held: bool) -> bool {
+    held || menu_pass == Some(waits)
+}
+
+/// Whether the held picks run now: `about_to_wait` of the tray menu's own pass counts `waits` to
+/// `menu_pass + 1`, so the next pass's is the first after that callback.
+fn held_picks_due(menu_pass: Option<u64>, waits: u64) -> bool {
+    menu_pass.is_some_and(|p| waits > p + 1)
 }
 
 /// The surface size to use, or None while the window is minimized (0 wide or high).
@@ -11717,6 +11751,93 @@ mod tests {
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);").unwrap()..];
         let ev = &ev[..ev.find("self.prompt_event(id, &event)").unwrap()];
         assert!(ev.contains("Some(AuxChord::Quit) => return self.quit(event_loop)"), "the panel path quits before any panel sees the key");
+    }
+
+    /// A pick from the tray menu (Quit above all) runs in the pass after the one that ran the
+    /// menu, never inside the callback the menu's own loop ran in: on macOS that callback's pool
+    /// frees AppKit's menu window, and a Quit ended there crashed (1.1.21).
+    #[test]
+    fn a_tray_menu_pick_runs_in_the_next_pass() {
+        // The menu ran in the user events of the pass whose `about_to_wait` counts 6.
+        let menu = Some(5);
+        assert!(menu_pick_waits(menu, 5, false), "the pick posted while the menu ran waits");
+        assert!(menu_pick_waits(menu, 6, true), "a pick after a held one waits behind it");
+        assert!(!menu_pick_waits(menu, 6, false), "a pick in a later pass runs at once");
+        assert!(!menu_pick_waits(None, 5, false), "no tray menu: picks run at once");
+        assert!(!held_picks_due(menu, 6), "not in the menu's own pass");
+        assert!(held_picks_due(menu, 7), "the next pass runs them");
+        assert!(!held_picks_due(None, 7));
+        let own = include_str!("mod.rs");
+        // Held first, before anything a pick does (the tray trace, the window it enters, the run).
+        let arm = &own[own.find("            UserEvent::Menu(id) => {").unwrap()..];
+        let held = arm.find("if menu_pick_waits(self.tray_menu_pass, self.waits, !self.menu_later.is_empty()) {").expect("the Menu arm holds tray picks");
+        for later in ["self.remake_if_gone(event_loop)", "std::mem::take(&mut self.tray_pick)", "self.run_menu_id(&id, event_loop)"] {
+            assert!(held < arm.find(later).unwrap(), "held before {later}");
+        }
+        // Run from the next pass's `about_to_wait`, before the fast pass can return early, and
+        // the loop wakes for them.
+        let wait = &own[own.find("    fn about_to_wait(&mut self").unwrap()..];
+        let run = wait.find("if held_picks_due(self.tray_menu_pass, self.waits) {").expect("about_to_wait runs held picks");
+        assert!(wait.find("self.waits += 1;").unwrap() < run && run < wait.find("if self.fx_wake_pass(event_loop)").unwrap());
+        assert!(wait.contains("let held_picks_due = (!self.menu_later.is_empty()).then(Instant::now);") && wait.contains("let other_dues = [held_picks_due,"));
+        let tray = include_str!("presence_ui.rs");
+        let show = &tray[tray.find("    fn show_tray_menu(&mut self) {").unwrap()..];
+        assert!(show.find("crate::platform::chrome::popup(&menu, hwnd, None)").unwrap() < show.find("self.tray_menu_pass = Some(self.waits);").expect("the menu's pass is kept"));
+    }
+
+    /// The fix for the same crash at its root, and the other walks of every window: winit's
+    /// exit closes only winit's windows (Termurion patch 8), and nothing that walks
+    /// `NSApp.windows` touches a window AppKit made for itself.
+    #[test]
+    fn walks_of_every_macos_window_touch_only_winit_windows() {
+        fn body<'a>(src: &'a str, head: &str) -> &'a str {
+            let b = &src[src.find(head).unwrap_or_else(|| panic!("{head}"))..];
+            &b[..b.find("\n}\n").unwrap()]
+        }
+        let event_loop = include_str!("../../crates/winit/src/platform_impl/macos/event_loop.rs");
+        let exit = body(event_loop, "pub(super) fn notify_windows_of_exit(app: &NSApplication) {");
+        let check = exit.find("if window.is_kind_of::<WinitWindow>() {").expect("the exit checks the class");
+        assert_eq!(exit.matches(".close()").count(), 1, "one close");
+        assert!(check < exit.find("window.close();").unwrap(), "only a WinitWindow is closed");
+        let app_state = include_str!("../../crates/winit/src/platform_impl/macos/app_state.rs");
+        let hack = body(app_state, "fn window_activation_hack(app: &NSApplication) {");
+        let skip = hack.find("if !window.is_kind_of::<super::window::WinitWindow>() {").expect("the launch hack checks the class");
+        assert!(skip < hack.find("window.makeKeyAndOrderFront(None);").unwrap());
+        let patches = include_str!("../../crates/winit/TERMURION-PATCHES.md");
+        assert!(patches.contains("8. The exit closes only winit's windows on macOS.") && patches.contains("`notify_windows_of_exit`") && patches.contains("`window_activation_hack`"));
+        assert_eq!(event_loop.matches("Termurion patch: only winit's own windows.").count(), 1);
+        assert_eq!(app_state.matches("Termurion patch: winit's own windows only").count(), 1);
+        let item = include_str!("../platform/macos/status_item.rs");
+        let dock = body(item, "pub fn set_dock(on: bool) {");
+        assert!(dock.contains(".find(|w| is_winit_window(w) && w.isVisible() && w.canBecomeKeyWindow())"), "the Dock's return makes only our window key");
+        assert!(item.contains("AnyClass::get(c\"WinitWindow\").is_some_and(|cls| w.isKindOfClass(cls))"));
+        // Every walk of `NSApp.windows` in Termurion is one of these, each checked: set_dock
+        // filters with `is_winit_window`, and the other two match a content view Termurion holds.
+        // A new walk fails here until it is checked the same way.
+        let needle = [".win", "dows()"].concat();
+        let mut found = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let n = text.matches(needle.as_str()).count();
+                    if n > 0 {
+                        found.push((p.file_name().unwrap().to_string_lossy().into_owned(), n));
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(found, [("desktops.rs".to_string(), 1), ("hotkey.rs".to_string(), 1), ("status_item.rs".to_string(), 1)], "a walk of every window that is not checked");
+        for (name, src) in [("desktops.rs", include_str!("../platform/macos/desktops.rs")), ("hotkey.rs", include_str!("../platform/macos/hotkey.rs"))] {
+            let at = src.find(needle.as_str()).unwrap();
+            let walk = &src[at..at + src[at..].find(';').unwrap_or(src.len() - at)];
+            assert!(walk.contains("Retained::as_ptr(&v) as isize == view") || walk.contains("== view"), "{name} matches a view Termurion holds: {walk}");
+        }
     }
 
     /// Round 3: a shortcut that moves the keyboard to another target (Ctrl+L from a page on

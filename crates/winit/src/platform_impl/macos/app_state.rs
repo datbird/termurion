@@ -436,7 +436,10 @@ fn window_activation_hack(app: &NSApplication) {
         // Call `makeKeyAndOrderFront` if it was called on the window in `WinitWindow::new`
         // This way we preserve the user's desired initial visibility status
         // TODO: Also filter on the type/"level" of the window, and maybe other things?
-        if window.isVisible() {
+        // Termurion patch: winit's own windows only, as in `notify_windows_of_exit`.
+        if !window.is_kind_of::<super::window::WinitWindow>() {
+            tracing::trace!("Skipping a window winit did not make");
+        } else if window.isVisible() {
             tracing::trace!("Activating visible window");
             window.makeKeyAndOrderFront(None);
         } else {
