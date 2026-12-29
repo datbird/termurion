@@ -10827,7 +10827,8 @@ fn loop_end_claimed() -> bool {
 /// Whether a key event is a press winit made up for a key already held when the window got the
 /// keyboard (`is_synthetic`): a non-modifier one is never a keystroke here, so it types nothing
 /// and runs nothing. Modifiers' replays still pass (they type nothing, and the held state is
-/// right), and so do made-up releases (a key let go while another window had the keyboard).
+/// right), and so do made-up releases (winit makes one, as the window loses the keyboard, for
+/// each key still held then).
 fn replayed_press(is_synthetic: bool, pressed: bool, modifier: bool) -> bool {
     is_synthetic && pressed && !modifier
 }
