@@ -120,7 +120,17 @@ pub use imp::Lift;
 /// True when an item was picked, false when it was dismissed. The handle is a live window of this
 /// thread, as the app gets it from `window::view_of`.
 pub fn popup<M: PopupMenu + ?Sized>(menu: &M, view: isize, position: Option<muda::dpi::Position>) -> bool {
-    imp::popup(menu, view, position)
+    let picked = imp::popup(menu, view, position);
+    MENU_LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    picked
+}
+
+static MENU_LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many pop-up menus have run. On macOS and Windows each runs its own loop inside the event
+/// callback that opened it, so the app holds a pick made there for the next pass.
+pub fn menu_loops() -> u64 {
+    MENU_LOOPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Tells the in-window bar which window to ask for a frame when a pop-up is queued (Linux).

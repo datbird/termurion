@@ -42,5 +42,7 @@ dev-dependencies are left out. Each changed site carries a `// Termurion patch:`
    ends the loop in the pass that ran that menu, and on macOS 27 the close over-released the menu's
    window, which crashed when the pass's autorelease pool drained. It skips any window that is not
    a `WinitWindow`, and `window_activation_hack` (`app_state.rs`) skips them the same way.
+   Termurion's test `walks_of_every_macos_window_touch_only_winit_windows` (src/app/mod.rs) fails
+   if either check is missing or a new walk of the app's windows appears in this folder.
 
 To update winit, copy the new version here and apply these changes again.

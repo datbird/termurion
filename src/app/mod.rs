@@ -1037,12 +1037,15 @@ pub struct App {
     popup_menu: Option<muda::Menu>,
     /// The last tray menu closed on a pick: the next menu event is that pick (logged to host.log).
     tray_pick: bool,
-    /// The pass (`waits`) whose user events ran the tray menu. Menu picks that arrive in that pass
-    /// wait in `menu_later` for the next one: the menu ran its own loop inside the event loop's
-    /// callback, and AppKit frees the menu's window when that callback ends (a Quit there crashed).
-    tray_menu_pass: Option<u64>,
-    /// Menu picks held for the pass after the tray menu's, in order.
-    menu_later: Vec<String>,
+    /// The last pass (`waits`) that ran a pop-up menu (the tray's or a context menu). Menu picks
+    /// that arrive in that pass wait in `menu_later` for the next one: the menu ran its own loop
+    /// inside the event loop's callback, and AppKit frees the menu's window when that callback
+    /// ends (a Quit there crashed).
+    menu_loop_pass: Option<u64>,
+    /// `chrome::menu_loops()` when last looked at.
+    menu_loops_seen: u64,
+    /// Menu picks held for the pass after the menu's, in order, each with its tray trace flag.
+    menu_later: Vec<(String, bool)>,
     /// Wayland cannot hide a window, so the resident one is destroyed: the id its slot still has,
     /// until the wake makes a new window there (`remake_resident_window`).
     resident_window_gone: Option<WindowId>,
@@ -3087,7 +3090,8 @@ pub fn run() {
         command_info: None,
         popup_menu: None,
         tray_pick: false,
-        tray_menu_pass: None,
+        menu_loop_pass: None,
+        menu_loops_seen: 0,
         menu_later: Vec::new(),
         resident_window_gone: None,
         rescue_tried: None,
@@ -9402,6 +9406,11 @@ impl App {
     /// An `about_to_wait` for a wake that only moved the effect: its frame timer, the GPU
     /// recovery and the cursor blink still run; the rest of the upkeep has nothing new to see.
     /// False when this wake needs the full pass.
+    /// A pop-up menu ran since the last look: it ran in this pass (`menu_pick_waits`).
+    fn note_menu_loops(&mut self) {
+        (self.menu_loops_seen, self.menu_loop_pass) = menu_loop_noted(self.menu_loops_seen, crate::platform::chrome::menu_loops(), self.waits, self.menu_loop_pass);
+    }
+
     fn fx_wake_pass(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if !self.fx_only.take() {
             return false;
@@ -9749,12 +9758,15 @@ impl ApplicationHandler<UserEvent> for App {
         self.services_follow_focus();
         // The macOS key bypass follows the focused session's Option sides (N4).
         self.sync_option_sides();
+        // A menu that ran in this pass's events belongs to this pass, even with no pick.
+        self.note_menu_loops();
         // The next paint is outside a drag: it only draws.
         self.waits += 1;
-        // Picks held from the tray menu's pass, now that its callback has ended.
-        if held_picks_due(self.tray_menu_pass, self.waits) {
-            self.tray_menu_pass = None;
-            for id in std::mem::take(&mut self.menu_later) {
+        // Picks held from a menu's pass, now that its callback has ended.
+        if held_picks_due(self.menu_loop_pass, self.waits) {
+            self.menu_loop_pass = None;
+            for (id, traced) in std::mem::take(&mut self.menu_later) {
+                self.tray_pick = traced;
                 self.user_event(event_loop, UserEvent::Menu(id));
             }
         }
@@ -10082,10 +10094,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Uia(r) => self.uia_request(r),
             UserEvent::MacInput(view, input) => self.mac_input(view, input, event_loop),
             UserEvent::Menu(id) => {
-                // A pick from the tray menu runs in the next pass, out of the callback that ran
-                // the menu (and anything after it, so the order holds).
-                if menu_pick_waits(self.tray_menu_pass, self.waits, !self.menu_later.is_empty()) {
-                    self.menu_later.push(id);
+                // A pick from a pop-up menu runs in the next pass, out of the callback that ran
+                // the menu (and anything after it, so the order holds). Its tray trace goes with it.
+                self.note_menu_loops();
+                if menu_pick_waits(self.menu_loop_pass, self.waits, !self.menu_later.is_empty()) {
+                    let traced = std::mem::take(&mut self.tray_pick);
+                    self.menu_later.push((id, traced));
                     return;
                 }
                 // A pick from the panel's menu while Wayland's window is gone: it is made again
@@ -10855,13 +10869,19 @@ fn replayed_press(is_synthetic: bool, pressed: bool, modifier: bool) -> bool {
     is_synthetic && pressed && !modifier
 }
 
-/// Whether a menu pick waits for the next pass: it arrived in the pass whose user events ran the
-/// tray menu (`menu_pass`, at `waits`), or earlier picks are already waiting.
+/// The menu count seen and the menu's pass after a look at `chrome::menu_loops()` (`now`) in the
+/// pass at `waits`: a count that moved means a pop-up ran in this pass.
+fn menu_loop_noted(seen: u64, now: u64, waits: u64, pass: Option<u64>) -> (u64, Option<u64>) {
+    if now == seen { (seen, pass) } else { (now, Some(waits)) }
+}
+
+/// Whether a menu pick waits for the next pass: it arrived in the pass whose user events ran a
+/// pop-up menu (`menu_pass`, at `waits`), or earlier picks are already waiting.
 fn menu_pick_waits(menu_pass: Option<u64>, waits: u64, held: bool) -> bool {
     held || menu_pass == Some(waits)
 }
 
-/// Whether the held picks run now: `about_to_wait` of the tray menu's own pass counts `waits` to
+/// Whether the held picks run now: `about_to_wait` of the menu's own pass counts `waits` to
 /// `menu_pass + 1`, so the next pass's is the first after that callback.
 fn held_picks_due(menu_pass: Option<u64>, waits: u64) -> bool {
     menu_pass.is_some_and(|p| waits > p + 1)
@@ -11753,36 +11773,71 @@ mod tests {
         assert!(ev.contains("Some(AuxChord::Quit) => return self.quit(event_loop)"), "the panel path quits before any panel sees the key");
     }
 
-    /// A pick from the tray menu (Quit above all) runs in the pass after the one that ran the
-    /// menu, never inside the callback the menu's own loop ran in: on macOS that callback's pool
-    /// frees AppKit's menu window, and a Quit ended there crashed (1.1.21).
+    /// A pick from a pop-up menu (the tray's Quit above all, or a context menu's Close) runs in
+    /// the pass after the one that ran the menu, never inside the callback the menu's own loop ran
+    /// in: on macOS that callback's pool frees AppKit's menu window, and a Quit ended there crashed
+    /// (1.1.21).
     #[test]
-    fn a_tray_menu_pick_runs_in_the_next_pass() {
-        // The menu ran in the user events of the pass whose `about_to_wait` counts 6.
-        let menu = Some(5);
-        assert!(menu_pick_waits(menu, 5, false), "the pick posted while the menu ran waits");
-        assert!(menu_pick_waits(menu, 6, true), "a pick after a held one waits behind it");
-        assert!(!menu_pick_waits(menu, 6, false), "a pick in a later pass runs at once");
-        assert!(!menu_pick_waits(None, 5, false), "no tray menu: picks run at once");
-        assert!(!held_picks_due(menu, 6), "not in the menu's own pass");
-        assert!(held_picks_due(menu, 7), "the next pass runs them");
+    fn a_menu_pick_runs_in_the_pass_after_its_menu() {
+        // A context menu runs in the user events of pass 5 (its `about_to_wait` counts 6): the
+        // count moves, so the pass is 5, and its pick, which arrives in the same drain, waits.
+        let (seen, pass) = menu_loop_noted(3, 4, 5, None);
+        assert_eq!((seen, pass), (4, Some(5)));
+        assert!(menu_pick_waits(pass, 5, false), "the pick posted while the menu ran waits");
+        assert_eq!(menu_loop_noted(seen, 4, 5, pass), (4, Some(5)), "no new menu: nothing moves");
+        assert!(menu_pick_waits(pass, 6, true), "a pick after a held one waits behind it");
+        assert!(!menu_pick_waits(pass, 6, false), "a pick in a later pass runs at once");
+        assert!(!menu_pick_waits(None, 5, false), "no menu: picks run at once");
+        assert!(!held_picks_due(pass, 6), "not in the menu's own pass");
+        assert!(held_picks_due(pass, 7), "the next pass runs them");
         assert!(!held_picks_due(None, 7));
+        // A dismissed menu in pass 5, seen by that pass's `about_to_wait`, holds nothing later.
+        let (seen, pass) = menu_loop_noted(seen, 5, 5, None);
+        assert!(!menu_pick_waits(pass, 6, false) && !menu_pick_waits(pass, 7, false));
+        assert_eq!(menu_loop_noted(seen, 6, 9, pass), (6, Some(9)), "a later menu moves the pass");
+        // Every pop-up counts: the one entry for all of them bumps the count after its menu ran,
+        // and no app code opens a menu around it.
+        let chrome = include_str!("../platform/chrome.rs");
+        let popup = &chrome[chrome.find("pub fn popup<M: PopupMenu + ?Sized>").unwrap()..];
+        let popup = &popup[..popup.find("\n}\n").unwrap()];
+        assert!(popup.find("imp::popup(menu, view, position)").unwrap() < popup.find("MENU_LOOPS.fetch_add(1,").expect("popup counts"));
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app"))];
+        let opens = ["show_context_menu_for_", "imp::popup", "status_item::pop"].map(|n| n.to_string());
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("src/app/mod.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    for o in &opens {
+                        assert!(!text.contains(o.as_str()), "{}: opens a menu around chrome::popup ({o})", p.display());
+                    }
+                }
+            }
+        }
         let own = include_str!("mod.rs");
-        // Held first, before anything a pick does (the tray trace, the window it enters, the run).
+        // Held first, before anything a pick does (the window it enters, the trace, the run), and
+        // the tray trace is kept with the held pick.
         let arm = &own[own.find("            UserEvent::Menu(id) => {").unwrap()..];
-        let held = arm.find("if menu_pick_waits(self.tray_menu_pass, self.waits, !self.menu_later.is_empty()) {").expect("the Menu arm holds tray picks");
-        for later in ["self.remake_if_gone(event_loop)", "std::mem::take(&mut self.tray_pick)", "self.run_menu_id(&id, event_loop)"] {
+        let note = arm.find("self.note_menu_loops();").expect("the Menu arm looks at the menu count");
+        let held = arm.find("if menu_pick_waits(self.menu_loop_pass, self.waits, !self.menu_later.is_empty()) {").expect("the Menu arm holds picks");
+        assert!(note < held && arm[held..].starts_with("if menu_pick_waits(self.menu_loop_pass, self.waits, !self.menu_later.is_empty()) {\n                    let traced = std::mem::take(&mut self.tray_pick);\n                    self.menu_later.push((id, traced));"));
+        for later in ["self.remake_if_gone(event_loop)", "let traced = std::mem::take(&mut self.tray_pick);\n                if traced {", "self.run_menu_id(&id, event_loop)"] {
             assert!(held < arm.find(later).unwrap(), "held before {later}");
         }
-        // Run from the next pass's `about_to_wait`, before the fast pass can return early, and
-        // the loop wakes for them.
+        // Run from the next pass's `about_to_wait`, before the fast pass can return early, with
+        // their traces, and the loop wakes for them. A menu with no pick is counted to its pass.
         let wait = &own[own.find("    fn about_to_wait(&mut self").unwrap()..];
-        let run = wait.find("if held_picks_due(self.tray_menu_pass, self.waits) {").expect("about_to_wait runs held picks");
-        assert!(wait.find("self.waits += 1;").unwrap() < run && run < wait.find("if self.fx_wake_pass(event_loop)").unwrap());
+        let count = wait.find("self.waits += 1;").unwrap();
+        assert!(wait.find("self.note_menu_loops();").unwrap() < count);
+        let run = wait.find("if held_picks_due(self.menu_loop_pass, self.waits) {").expect("about_to_wait runs held picks");
+        assert!(count < run && run < wait.find("if self.fx_wake_pass(event_loop)").unwrap());
+        assert!(wait[run..].contains("for (id, traced) in std::mem::take(&mut self.menu_later) {\n                self.tray_pick = traced;"));
         assert!(wait.contains("let held_picks_due = (!self.menu_later.is_empty()).then(Instant::now);") && wait.contains("let other_dues = [held_picks_due,"));
         let tray = include_str!("presence_ui.rs");
         let show = &tray[tray.find("    fn show_tray_menu(&mut self) {").unwrap()..];
-        assert!(show.find("crate::platform::chrome::popup(&menu, hwnd, None)").unwrap() < show.find("self.tray_menu_pass = Some(self.waits);").expect("the menu's pass is kept"));
+        assert!(show.contains("crate::platform::chrome::popup(&menu, hwnd, None)"), "the tray menu is counted like any pop-up");
     }
 
     /// The fix for the same crash at its root, and the other walks of every window: winit's
@@ -11811,32 +11866,37 @@ mod tests {
         let dock = body(item, "pub fn set_dock(on: bool) {");
         assert!(dock.contains(".find(|w| is_winit_window(w) && w.isVisible() && w.canBecomeKeyWindow())"), "the Dock's return makes only our window key");
         assert!(item.contains("AnyClass::get(c\"WinitWindow\").is_some_and(|cls| w.isKindOfClass(cls))"));
-        // Every walk of `NSApp.windows` in Termurion is one of these, each checked: set_dock
-        // filters with `is_winit_window`, and the other two match a content view Termurion holds.
-        // A new walk fails here until it is checked the same way.
-        let needle = [".win", "dows()"].concat();
+        // Every walk of the app's windows, in Termurion and in the vendored winit (where this bug
+        // was), is one of these, each checked: winit's two closes and fronts filter with the class
+        // (patch 8), set_dock with `is_winit_window`, and the two `window_of` match a content view
+        // Termurion holds. A new walk, in any of these spellings, fails here until it is checked;
+        // a winit update that brings one in is caught when the patches are applied again.
+        let needles = [[".win", "dows()"].concat(), ["ordered", "Windows"].concat(), ["sel!(win", "dows)"].concat(), [", win", "dows]"].concat(), ["makeWindows", "Perform"].concat()];
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut found = Vec::new();
-        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
-        while let Some(d) = dirs.pop() {
-            for e in std::fs::read_dir(&d).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    dirs.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&p).unwrap();
-                    let n = text.matches(needle.as_str()).count();
-                    if n > 0 {
-                        found.push((p.file_name().unwrap().to_string_lossy().into_owned(), n));
+        for (tree, top) in [("src", root.join("src")), ("winit", root.join("crates/winit/src/platform_impl/macos"))] {
+            let mut dirs = vec![top];
+            while let Some(d) = dirs.pop() {
+                for e in std::fs::read_dir(&d).unwrap().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        dirs.push(p);
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        let text = std::fs::read_to_string(&p).unwrap();
+                        let n: usize = needles.iter().map(|w| text.matches(w.as_str()).count()).sum();
+                        if n > 0 {
+                            found.push(format!("{tree}/{}: {n}", p.file_name().unwrap().to_string_lossy()));
+                        }
                     }
                 }
             }
         }
         found.sort();
-        assert_eq!(found, [("desktops.rs".to_string(), 1), ("hotkey.rs".to_string(), 1), ("status_item.rs".to_string(), 1)], "a walk of every window that is not checked");
+        assert_eq!(found, ["src/desktops.rs: 1", "src/hotkey.rs: 1", "src/status_item.rs: 1", "winit/app_state.rs: 1", "winit/event_loop.rs: 1"], "a walk of every window that is not checked");
         for (name, src) in [("desktops.rs", include_str!("../platform/macos/desktops.rs")), ("hotkey.rs", include_str!("../platform/macos/hotkey.rs"))] {
-            let at = src.find(needle.as_str()).unwrap();
+            let at = src.find(needles[0].as_str()).unwrap();
             let walk = &src[at..at + src[at..].find(';').unwrap_or(src.len() - at)];
-            assert!(walk.contains("Retained::as_ptr(&v) as isize == view") || walk.contains("== view"), "{name} matches a view Termurion holds: {walk}");
+            assert!(walk.contains(".find(|w| w.contentView().is_some_and(|v| Retained::as_ptr(&v) as isize == view))"), "{name} matches a view Termurion holds: {walk}");
         }
     }
 

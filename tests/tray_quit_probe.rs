@@ -24,7 +24,8 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use core_foundation_sys::date::CFAbsoluteTimeGetCurrent;
-    use core_foundation_sys::runloop::{CFRunLoopAddTimer, CFRunLoopGetMain, CFRunLoopTimerCreate, CFRunLoopTimerRef, kCFRunLoopCommonModes};
+    use core_foundation_sys::base::CFRelease;
+    use core_foundation_sys::runloop::{CFRunLoopAddTimer, CFRunLoopGetMain, CFRunLoopTimerCreate, CFRunLoopTimerInvalidate, CFRunLoopTimerRef, kCFRunLoopCommonModes};
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSApplication, NSBackingStoreType, NSMenu, NSWindow, NSWindowStyleMask};
@@ -75,6 +76,8 @@ mod macos {
         menu: Option<muda::Menu>,
         started: Instant,
         clicked: bool,
+        /// From the menu's `pop` until this pass's `about_to_wait`: the drain that ran the menu.
+        menu_drain: bool,
         picked: bool,
         quit_in_pop: bool,
         destroyed: bool,
@@ -124,25 +127,32 @@ mod macos {
                     let ns = muda::ContextMenu::ns_menu(&menu);
                     OPEN_MENU.set(ns as *const NSMenu);
                     // SAFETY: a one-shot timer on the main run loop in the common modes, which
-                    // include the menu's tracking mode.
-                    unsafe {
+                    // include the menu's tracking mode. Invalidated and released after `pop`.
+                    let timer = unsafe {
                         let t = CFRunLoopTimerCreate(std::ptr::null(), CFAbsoluteTimeGetCurrent() + 0.6, 0.0, 0, 0, pick, std::ptr::null_mut());
                         CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
-                    }
+                        t
+                    };
                     let Some(view) = status_item::button_view() else {
                         println!("FAIL the status item has no button");
                         self.fails += 1;
                         return event_loop.exit();
                     };
+                    self.menu_drain = true;
                     self.picked = status_item::pop(view, ns);
                     OPEN_MENU.set(std::ptr::null());
+                    // SAFETY: the timer made above; invalidating a fired one-shot timer is a no-op.
+                    unsafe {
+                        CFRunLoopTimerInvalidate(timer);
+                        CFRelease(timer as *const c_void);
+                    }
                     println!("windows after the menu closed: {}", windows());
                     // As the pick handler kept it (`popup_menu`) until the pick arrives.
                     self.menu = Some(menu);
                 }
                 Ev::Quit => {
                     // The pre-fix path: the Quit runs in the drain that ran the menu.
-                    self.quit_in_pop = self.clicked;
+                    self.quit_in_pop = self.menu_drain;
                     // As `quit_write_out` does: the status item goes, then the loop ends.
                     let _ = status_item::set(false);
                     event_loop.exit();
@@ -157,12 +167,16 @@ mod macos {
         }
 
         fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            // The drain that ran the menu is over.
+            self.menu_drain = false;
             // The status item needs a moment in the menu bar before its button can be clicked.
             if !self.clicked && self.started.elapsed() > Duration::from_millis(1500) {
                 let _ = self.proxy.send_event(Ev::Tray);
             }
+            // No pick at all. A menu that never closes keeps this from running; check-unix's stall
+            // guard is the backstop for that hang.
             if self.started.elapsed() > Duration::from_secs(20) {
-                println!("FAIL the menu never closed on a pick");
+                println!("FAIL no pick ended the loop");
                 self.fails += 1;
                 event_loop.exit();
             }
@@ -177,7 +191,7 @@ mod macos {
         muda::MenuEvent::set_event_handler(Some(move |_e: muda::MenuEvent| {
             let _ = picks.send_event(Ev::Quit);
         }));
-        let mut probe = Probe { proxy, window: None, foreign: None, menu: None, started: Instant::now(), clicked: false, picked: false, quit_in_pop: false, destroyed: false, fails: 0 };
+        let mut probe = Probe { proxy, window: None, foreign: None, menu: None, started: Instant::now(), clicked: false, menu_drain: false, picked: false, quit_in_pop: false, destroyed: false, fails: 0 };
         let ran = event_loop.run_app_on_demand(&mut probe);
         // Reaching here at all means the pool of the callback that ran the menu drained cleanly.
         probe.check(ran.is_ok(), "the loop ended without an error");
