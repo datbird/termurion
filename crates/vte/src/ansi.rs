@@ -1919,7 +1919,7 @@ where
             },
             ('T', []) => handler.scroll_down(explicit_or(params, &mut params_iter, 1)),
             ('t', []) => match next_param_or(1) as usize {
-                14 => handler.text_area_size_pixels(),
+                // Termurion patch 13: CSI 14 t is Termurion's screen's, which asks for trust.
                 18 => handler.text_area_size_chars(),
                 22 => handler.push_title(),
                 23 => handler.pop_title(),

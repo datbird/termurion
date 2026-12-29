@@ -163,6 +163,7 @@ impl Csi {
                 Held::AltScreen { params: vals.to_vec(), set: self.fin == b'h' }
             }
             ([], b't') if matches!(first, 20 | 21) => Held::TitleReport(first as u8),
+            ([], b't') if first == 14 => Held::WinPixelSize,
             ([], b'i') => Held::Print(first),
             ([], b'H' | b'f') if cup_armed => Held::Cup { params: vals.to_vec(), fin: self.fin },
             ([b'*'], b'y') => Held::Decrqcra(vals.to_vec()),

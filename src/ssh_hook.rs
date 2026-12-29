@@ -552,7 +552,7 @@ impl Hook {
         self.charge.tree.ledger.record_arrived(self.depth, IT2_FLOW, send_ms, bytes, flags, carrier_ms);
     }
 
-    fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp>, out: &mut Vec<Out>) -> bool {
+    fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp>, trusted: bool, out: &mut Vec<Out>) -> bool {
         if self.owner.is_some()
             && let Some(stamp) = flow
             && self.charge.tree.ledger.is_active(self.depth)
@@ -570,7 +570,7 @@ impl Hook {
         let Some(child) = self.children.get_mut(&pid) else { return true };
         let carrier = if channel == -1 { flow.map(|s| s.send_ms) } else { None };
         let mut pieces = Vec::new();
-        for o in child.hook.feed_with_carrier(&data, carrier) {
+        for o in child.hook.feed_with_carrier(&data, carrier, trusted) {
             match o {
                 Out::Screen(bytes) if channel == -1 => screen(out, &bytes),
                 Out::Screen(bytes) => pieces.extend(child.reducer.feed(&bytes)),
@@ -627,11 +627,13 @@ impl Hook {
         true
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Out> {
-        self.feed_with_carrier(bytes, None)
+    /// `trusted` is the pane's screen's now: untrusted output starts no conductor and no
+    /// recovery, here or in a hook under this one (iTerm2 101705bd9, c95a6f23f).
+    pub fn feed(&mut self, bytes: &[u8], trusted: bool) -> Vec<Out> {
+        self.feed_with_carrier(bytes, None, trusted)
     }
 
-    pub fn feed_with_carrier(&mut self, bytes: &[u8], carrier_ms: Option<i64>) -> Vec<Out> {
+    pub fn feed_with_carrier(&mut self, bytes: &[u8], carrier_ms: Option<i64>, trusted: bool) -> Vec<Out> {
         let prev = self.parser.as_ref().and_then(|p| p.carrier_send_ms);
         if let Some(parser) = &mut self.parser
             && carrier_ms.is_some()
@@ -639,11 +641,11 @@ impl Hook {
             parser.carrier_send_ms = carrier_ms;
         }
         let res = if self.held.is_empty() {
-            self.feed_data(Cow::Borrowed(bytes), carrier_ms)
+            self.feed_data(Cow::Borrowed(bytes), carrier_ms, trusted)
         } else {
             let mut data = std::mem::take(&mut self.held);
             data.extend_from_slice(bytes);
-            self.feed_data(Cow::Owned(data), carrier_ms)
+            self.feed_data(Cow::Owned(data), carrier_ms, trusted)
         };
         if let Some(parser) = &mut self.parser {
             parser.carrier_send_ms = prev;
@@ -653,17 +655,17 @@ impl Hook {
 
     /// `feed` for a read the caller hands over: plain output comes back as the same allocation,
     /// not a copy.
-    pub fn feed_vec(&mut self, bytes: Vec<u8>) -> Vec<Out> {
+    pub fn feed_vec(&mut self, bytes: Vec<u8>, trusted: bool) -> Vec<Out> {
         let mut data = std::mem::take(&mut self.held);
         if data.is_empty() {
             data = bytes;
         } else {
             data.extend_from_slice(&bytes);
         }
-        self.feed_data(Cow::Owned(data), None)
+        self.feed_data(Cow::Owned(data), None, trusted)
     }
 
-    fn feed_data(&mut self, mut data: Cow<[u8]>, carrier_ms: Option<i64>) -> Vec<Out> {
+    fn feed_data(&mut self, mut data: Cow<[u8]>, carrier_ms: Option<i64>, trusted: bool) -> Vec<Out> {
         // Where the unread bytes begin: the start and the recovery lines are skipped over, not
         // drained out of the front.
         let mut at = 0;
@@ -705,7 +707,7 @@ impl Hook {
                 for token in fed.tokens {
                     match token {
                         Token::Output { pid, channel, data, flow } => {
-                            if !self.output(pid, channel, data, flow, &mut out) {
+                            if !self.output(pid, channel, data, flow, trusted, &mut out) {
                                 capped = true;
                                 break;
                             }
@@ -770,9 +772,15 @@ impl Hook {
             match (start, osc) {
                 (Some(k), osc) if osc.is_none_or(|j| k < j) => {
                     screen(&mut out, &data[at..at + k]);
+                    at += k + START.len();
+                    // Refused: the header alone goes, so what follows is output (the screen
+                    // would swallow it all as a DCS string if it saw the header).
+                    if !trusted {
+                        crate::rlog!("Ignore an SSH hook because the terminal is not trusted");
+                        continue;
+                    }
                     let id = self.ids.map_or_else(new_dcs_id, |next| next());
                     self.parser = Some(Parser::new(&id));
-                    at += k + START.len();
                 }
                 (_, Some(k)) => {
                     screen(&mut out, &data[at..at + k]);
@@ -787,7 +795,10 @@ impl Hook {
                         }
                         Found::Line(text, n) => {
                             at += k + n;
-                            if self.recovery == Recovery::None {
+                            if self.recovery == Recovery::None && !trusted {
+                                // Recovery types a request into the shell.
+                                crate::rlog!("Ignore framer output because the terminal is not trusted");
+                            } else if self.recovery == Recovery::None {
                                 // The stale block's own OSC is only the sign of it (`T:2743-2745`).
                                 out.push(Out::Ssh(Token::BeginFramerRecovery(self.depth - 1), self.depth));
                                 self.recovery = Recovery::Recovering;
@@ -996,7 +1007,7 @@ mod tests {
                     for token in fed.tokens {
                         match token {
                             Token::Output { pid, channel, data, flow } => {
-                                if !self.output(pid, channel, data, flow, &mut out) {
+                                if !self.output(pid, channel, data, flow, true, &mut out) {
                                     capped = true;
                                     break;
                                 }
@@ -1155,25 +1166,25 @@ mod tests {
     /// A hook past its init line, in ground.
     fn hooked() -> Hook {
         let mut h = hook();
-        assert_eq!(h.feed(INIT), vec![init("none", "1", "a", "b")]);
+        assert_eq!(h.feed(INIT, true), vec![init("none", "1", "a", "b")]);
         h
     }
 
     /// A hook inside the reply to command 1.
     fn in_body() -> Hook {
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]135;:begin 1\x1b\\"), vec![begin("1")]);
+        assert_eq!(h.feed(b"\x1b]135;:begin 1\x1b\\", true), vec![begin("1")]);
         h
     }
 
     #[test]
     fn hook_finds_the_start_follows_iterm2() {
         let mut h = hook();
-        let out = h.feed(b"hi\x1bP2000pnone 12345 YmE= - c3NoIGFyZ3M=\n");
+        let out = h.feed(b"hi\x1bP2000pnone 12345 YmE= - c3NoIGFyZ3M=\n", true);
         assert_eq!(out, vec![s(b"hi"), init("none", "12345", "ba", "ssh args")]);
         assert!(h.active());
-        assert_eq!(hook().feed(b"x\x1bP1000py"), vec![s(b"x\x1bP1000py")], "tmux's DCS is output here");
-        assert_eq!(hook().feed(b"\x1bP2001p"), vec![s(b"\x1bP2001p")], "another DCS is output");
+        assert_eq!(hook().feed(b"x\x1bP1000py", true), vec![s(b"x\x1bP1000py")], "tmux's DCS is output here");
+        assert_eq!(hook().feed(b"\x1bP2001p", true), vec![s(b"\x1bP2001p")], "another DCS is output");
         assert_eq!(HOOK_DESCRIPTION, "[SSH CONDUCTOR]");
         let id = new_dcs_id();
         assert_eq!((id.len(), id.to_uppercase()), (36, id.clone()));
@@ -1183,24 +1194,24 @@ mod tests {
     #[test]
     fn hook_survives_chunk_splits() {
         let mut h = hook();
-        assert_eq!(h.feed(b"ab\x1bP20"), vec![s(b"ab")], "a possible start waits");
-        assert_eq!(h.feed(b"00pnone 1 YQ== - Yg==\n"), vec![init("none", "1", "a", "b")]);
+        assert_eq!(h.feed(b"ab\x1bP20", true), vec![s(b"ab")], "a possible start waits");
+        assert_eq!(h.feed(b"00pnone 1 YQ== - Yg==\n", true), vec![init("none", "1", "a", "b")]);
         let mut h = hook();
-        assert_eq!(h.feed(b"\x1bP2"), vec![]);
-        assert_eq!(h.feed(b"x"), vec![s(b"\x1bP2x")], "a false start goes to the screen whole");
+        assert_eq!(h.feed(b"\x1bP2", true), vec![]);
+        assert_eq!(h.feed(b"x", true), vec![s(b"\x1bP2x")], "a false start goes to the screen whole");
         let mut h = hook();
-        assert_eq!(h.feed(b"\x1bP2000pnone 1 YQ=="), vec![]);
-        assert_eq!(h.feed(b" - Yg=="), vec![], "the init line waits for its newline");
-        assert_eq!(h.feed(b"\n"), vec![init("none", "1", "a", "b")]);
-        assert_eq!(h.feed(b"\x1b]135;:begin 1\x1b"), vec![]);
-        assert_eq!(h.feed(b"\\"), vec![begin("1")]);
-        assert_eq!(h.feed(b"\x1b]135;:first\nsec"), vec![]);
-        assert_eq!(h.feed(b"ond\x1b"), vec![]);
-        assert_eq!(h.feed(b"\\"), vec![line("first\nsecond")]);
-        assert_eq!(h.feed(b"\x1b]135;:end 1 0 r\x1b\\\x1b]135;:unh"), vec![end("1", 0, "r")]);
-        assert_eq!(h.feed(b"ook\x1b\\\x1bP20"), vec![ssh(Token::Unhook("D".into()))]);
-        assert_eq!(h.feed(b"0"), vec![]);
-        assert_eq!(h.feed(b"1"), vec![s(b"\x1bP2001")], "after the unhook the finder runs again");
+        assert_eq!(h.feed(b"\x1bP2000pnone 1 YQ==", true), vec![]);
+        assert_eq!(h.feed(b" - Yg==", true), vec![], "the init line waits for its newline");
+        assert_eq!(h.feed(b"\n", true), vec![init("none", "1", "a", "b")]);
+        assert_eq!(h.feed(b"\x1b]135;:begin 1\x1b", true), vec![]);
+        assert_eq!(h.feed(b"\\", true), vec![begin("1")]);
+        assert_eq!(h.feed(b"\x1b]135;:first\nsec", true), vec![]);
+        assert_eq!(h.feed(b"ond\x1b", true), vec![]);
+        assert_eq!(h.feed(b"\\", true), vec![line("first\nsecond")]);
+        assert_eq!(h.feed(b"\x1b]135;:end 1 0 r\x1b\\\x1b]135;:unh", true), vec![end("1", 0, "r")]);
+        assert_eq!(h.feed(b"ook\x1b\\\x1bP20", true), vec![ssh(Token::Unhook("D".into()))]);
+        assert_eq!(h.feed(b"0", true), vec![]);
+        assert_eq!(h.feed(b"1", true), vec![s(b"\x1bP2001")], "after the unhook the finder runs again");
     }
 
     #[test]
@@ -1214,39 +1225,39 @@ mod tests {
         assert_eq!(parse_init("t u YmE= -", "D").unwrap().sshargs, "", "the id counts as a word");
         assert_eq!(parse_init("none 1 YmE= - c3M=", "D").unwrap().token, "none");
         let mut h = hook();
-        assert_eq!(h.feed(b"\x1bP2000p\xff\xfe - Yg==\nls"), vec![s(b"\nls")], "a non-UTF-8 line is dropped, silently");
+        assert_eq!(h.feed(b"\x1bP2000p\xff\xfe - Yg==\nls", true), vec![s(b"\nls")], "a non-UTF-8 line is dropped, silently");
         assert!(!h.active());
         let mut h = hook();
-        assert_eq!(h.feed(b"\x1bP2000pbad\nls\r\n"), vec![s(b"\nls\r\n")], "a rejected line unhooks, silently");
+        assert_eq!(h.feed(b"\x1bP2000pbad\nls\r\n", true), vec![s(b"\nls\r\n")], "a rejected line unhooks, silently");
         assert!(!h.active());
     }
 
     #[test]
     fn osc_reader_follows_iterm2() {
-        assert_eq!(hooked().feed(b"\x1b]135;:begin 7\x1b\\"), vec![begin("7")]);
-        assert_eq!(hooked().feed(b"\x1b]135;junk:begin 7\x1b\\"), vec![begin("7")], "text before the colon is ignored");
+        assert_eq!(hooked().feed(b"\x1b]135;:begin 7\x1b\\", true), vec![begin("7")]);
+        assert_eq!(hooked().feed(b"\x1b]135;junk:begin 7\x1b\\", true), vec![begin("7")], "text before the colon is ignored");
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]135;begin 7\x1b\\"), vec![lost()], "no colon: an empty payload unhooks");
+        assert_eq!(h.feed(b"\x1b]135;begin 7\x1b\\", true), vec![lost()], "no colon: an empty payload unhooks");
         assert!(!h.active());
-        assert_eq!(hooked().feed(b"\x1b]135;:begin 7\x07\x1b\\"), vec![begin("7\u{7}")], "BEL does not end an OSC");
-        assert_eq!(hooked().feed(b"\x1b]135;:beg\x1b]135;:begin 9\x1b\\"), vec![begin("9")], "an interrupted OSC restarts");
+        assert_eq!(hooked().feed(b"\x1b]135;:begin 7\x07\x1b\\", true), vec![begin("7\u{7}")], "BEL does not end an OSC");
+        assert_eq!(hooked().feed(b"\x1b]135;:beg\x1b]135;:begin 9\x1b\\", true), vec![begin("9")], "an interrupted OSC restarts");
         let mut h = hooked();
-        assert_eq!(h.feed(b"\n\x1b[31mjunk\x1b]7;:x\x1b\\\x1b]135;:begin 1\x1b\\"), vec![begin("1")], "ground drops garbage");
+        assert_eq!(h.feed(b"\n\x1b[31mjunk\x1b]7;:x\x1b\\\x1b]135;:begin 1\x1b\\", true), vec![begin("1")], "ground drops garbage");
         assert!(h.active());
     }
 
     #[test]
     fn body_follows_iterm2() {
         let mut h = in_body();
-        assert_eq!(h.feed(b"\x1b]135;:a\nb\x1b\\"), vec![line("a\nb")]);
-        assert_eq!(h.feed(b"\x1b]135;:end 2 0 r\x1b\\"), vec![line("end 2 0 r")], "another id is a line");
-        assert_eq!(h.feed(b"\x1b]134;:end 1 0 r\x1b\\"), vec![end("1", 0, "r")]);
-        assert_eq!(h.feed(b"\x1b]135;:begin 2\x1b\\"), vec![begin("2")], "ground again");
+        assert_eq!(h.feed(b"\x1b]135;:a\nb\x1b\\", true), vec![line("a\nb")]);
+        assert_eq!(h.feed(b"\x1b]135;:end 2 0 r\x1b\\", true), vec![line("end 2 0 r")], "another id is a line");
+        assert_eq!(h.feed(b"\x1b]134;:end 1 0 r\x1b\\", true), vec![end("1", 0, "r")]);
+        assert_eq!(h.feed(b"\x1b]135;:begin 2\x1b\\", true), vec![begin("2")], "ground again");
         let mut h = in_body();
-        assert_eq!(h.feed(b"oops"), vec![lost(), s(b"oops")]);
+        assert_eq!(h.feed(b"oops", true), vec![lost(), s(b"oops")]);
         assert!(!h.active());
         let mut h = in_body();
-        assert_eq!(h.feed(b"\x1b]7;:x\x1b\\"), vec![lost(), s(b"\x1b]7;:x\x1b\\")], "another OSC is output");
+        assert_eq!(h.feed(b"\x1b]7;:x\x1b\\", true), vec![lost(), s(b"\x1b]7;:x\x1b\\")], "another OSC is output");
         assert!(!h.active());
     }
 
@@ -1260,54 +1271,54 @@ mod tests {
         assert_eq!(parse_end("1 99999999999999999999999 r"), None);
         assert_eq!(parse_end("1 0"), None);
         let mut h = in_body();
-        assert_eq!(h.feed(b"\x1b]135;:end 1 256 r\x1b\\"), vec![]);
-        assert_eq!(h.feed(b"\x1b]135;:begin 2\x1b\\"), vec![begin("2")], "a dropped end still returns to ground");
+        assert_eq!(h.feed(b"\x1b]135;:end 1 256 r\x1b\\", true), vec![]);
+        assert_eq!(h.feed(b"\x1b]135;:begin 2\x1b\\", true), vec![begin("2")], "a dropped end still returns to ground");
     }
 
     #[test]
     fn unhook_follows_iterm2() {
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]135;:unhook\x1b\\$ "), vec![ssh(Token::Unhook("D".into())), s(b"$ ")]);
+        assert_eq!(h.feed(b"\x1b]135;:unhook\x1b\\$ ", true), vec![ssh(Token::Unhook("D".into())), s(b"$ ")]);
         assert!(!h.active());
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]135;:what\x1b\\x"), vec![lost(), s(b"x")], "an unknown word unhooks");
+        assert_eq!(h.feed(b"\x1b]135;:what\x1b\\x", true), vec![lost(), s(b"x")], "an unknown word unhooks");
         assert!(!h.active());
         let mut h = hooked();
-        let out = h.feed(b"\x1b]135;:unhook\x1b\\x\x1bP2000pnone 1 YQ== - Yg==\n");
+        let out = h.feed(b"\x1b]135;:unhook\x1b\\x\x1bP2000pnone 1 YQ== - Yg==\n", true);
         assert_eq!(out, vec![ssh(Token::Unhook("D".into())), s(b"x"), init("none", "1", "a", "b")]);
         assert!(h.active());
         let mut h = in_body();
         h.unhook();
         assert!(!h.active());
-        assert_eq!(h.feed(b"\x1b]135;:end 1 0 r\x1b\\$ "), vec![s(b"\x1b]135;:end 1 0 r\x1b\\$ ")]);
+        assert_eq!(h.feed(b"\x1b]135;:end 1 0 r\x1b\\$ ", true), vec![s(b"\x1b]135;:end 1 0 r\x1b\\$ ")]);
     }
 
     #[test]
     fn framer_ground_follows_iterm2() {
-        assert_eq!(hooked().feed(b"\x1b]134;:begin 5\x1b\\"), vec![begin("5")]);
+        assert_eq!(hooked().feed(b"\x1b]134;:begin 5\x1b\\", true), vec![begin("5")]);
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]134;:%ping\x1b\\"), vec![]);
+        assert_eq!(h.feed(b"\x1b]134;:%ping\x1b\\", true), vec![]);
         assert!(h.active(), "an unknown notification is ignored");
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]134;:nonsense\x1b\\z"), vec![lost(), s(b"z")]);
+        assert_eq!(h.feed(b"\x1b]134;:nonsense\x1b\\z", true), vec![lost(), s(b"z")]);
         assert!(!h.active());
     }
 
     #[test]
     fn payloads_decode_as_utf8() {
-        assert_eq!(in_body().feed(b"\x1b]135;:caf\xc3\xa9\x1b\\"), vec![line("caf\u{e9}")]);
-        assert_eq!(in_body().feed(b"\x1b]135;:caf\xff\x1b\\"), vec![line("caf\u{fffd}")]);
+        assert_eq!(in_body().feed(b"\x1b]135;:caf\xc3\xa9\x1b\\", true), vec![line("caf\u{e9}")]);
+        assert_eq!(in_body().feed(b"\x1b]135;:caf\xff\x1b\\", true), vec![line("caf\u{fffd}")]);
         // A character split across reads is whole.
         let mut h = in_body();
-        assert_eq!(h.feed(b"\x1b]135;:caf\xc3"), vec![]);
-        assert_eq!(h.feed(b"\xa9\x1b\\"), vec![line("caf\u{e9}")]);
+        assert_eq!(h.feed(b"\x1b]135;:caf\xc3", true), vec![]);
+        assert_eq!(h.feed(b"\xa9\x1b\\", true), vec![line("caf\u{e9}")]);
     }
 
     /// Feeds `bytes` in chunks of `size` and returns what came out, screen output joined.
     fn trickle(h: &mut Hook, bytes: &[u8], size: usize) -> Vec<Out> {
         let mut out = Vec::new();
         for chunk in bytes.chunks(size) {
-            for o in h.feed(chunk) {
+            for o in h.feed(chunk, true) {
                 match o {
                     Out::Screen(b) => screen(&mut out, &b),
                     o => out.push(o),
@@ -1323,20 +1334,20 @@ mod tests {
         let flood = vec![b'a'; MAX_HELD];
         // An init line that never ends: everything after the start comes back as output.
         let mut h = hook();
-        assert_eq!(h.feed(START), vec![]);
+        assert_eq!(h.feed(START, true), vec![]);
         assert_eq!(trickle(&mut h, &flood, 4096), vec![], "up to the cap it waits");
         assert!(h.active());
-        assert_eq!(h.feed(b"a"), vec![s(&vec![b'a'; MAX_HELD + 1])], "an init line over the cap is not a protocol error");
+        assert_eq!(h.feed(b"a", true), vec![s(&vec![b'a'; MAX_HELD + 1])], "an init line over the cap is not a protocol error");
         assert!(!h.active());
         let mut h = hook();
-        assert_eq!(h.feed(b"\x1bP2000p"), vec![]);
+        assert_eq!(h.feed(b"\x1bP2000p", true), vec![]);
         let out = trickle(&mut h, &[&flood[..], b"a"].concat(), 4095);
         assert_eq!(out, vec![s(&[&flood[..], b"a"].concat())]);
         assert!(!h.active());
-        assert_eq!(h.feed(b"\nls"), vec![s(b"\nls")], "the newline after it is output too");
+        assert_eq!(h.feed(b"\nls", true), vec![s(b"\nls")], "the newline after it is output too");
         // A line that ends inside the read that passes the cap is a line (here a rejected one).
         let mut h = hook();
-        assert_eq!(h.feed(START), vec![]);
+        assert_eq!(h.feed(START, true), vec![]);
         assert_eq!(trickle(&mut h, &[&flood[..], b"a\nls"].concat(), MAX_HELD), vec![s(b"\nls")]);
         // An OSC that never ends, in ground and in a reply.
         for mut h in [hooked(), in_body()] {
@@ -1344,12 +1355,12 @@ mod tests {
             let out = trickle(&mut h, &osc, 4096);
             assert_eq!(out, vec![lost(), s(&osc)]);
             assert!(!h.active());
-            assert_eq!(h.feed(b"$ "), vec![s(b"$ ")]);
+            assert_eq!(h.feed(b"$ ", true), vec![s(b"$ ")]);
         }
         // A whole stream bigger than the cap in one read is parsed, not cut.
         let big = [&b"\x1b]135;:"[..], &flood[..], b"b\x1b\\"].concat();
         let mut h = in_body();
-        assert_eq!(h.feed(&big), vec![line(&format!("{}b", "a".repeat(MAX_HELD)))]);
+        assert_eq!(h.feed(&big, true), vec![line(&format!("{}b", "a".repeat(MAX_HELD)))]);
         assert!(h.active());
     }
 
@@ -1379,7 +1390,7 @@ mod tests {
         let mut h = hook();
         let mut out = Vec::new();
         for chunk in bytes.chunks(size) {
-            for o in h.feed(chunk) {
+            for o in h.feed(chunk, true) {
                 match o {
                     Out::Screen(b) => screen(&mut out, &b),
                     o => out.push(o),
@@ -1462,10 +1473,10 @@ mod tests {
         use crate::conductor_parser::MAX_HELD;
         // Garbage in ground, and an unknown OSC 134 word.
         let mut h = hooked();
-        assert_eq!(h.feed(&[osc134("nonsense"), b"z".to_vec()].concat()), vec![lost(), s(b"z")]);
+        assert_eq!(h.feed(&[osc134("nonsense"), b"z".to_vec()].concat(), true), vec![lost(), s(b"z")]);
         assert!(!h.active());
         let mut h = hooked();
-        assert_eq!(h.feed(&[osc134("%output 1 x -1 0"), b"z".to_vec()].concat()), vec![lost(), s(b"z")]);
+        assert_eq!(h.feed(&[osc134("%output 1 x -1 0"), b"z".to_vec()].concat(), true), vec![lost(), s(b"z")]);
         // The 1 MiB cap.
         let mut h = hooked();
         let osc = [&b"\x1b]134;:"[..], &vec![b'a'; MAX_HELD][..]].concat();
@@ -1474,14 +1485,14 @@ mod tests {
         assert!(!h.active());
         // A reply cut short by output that is not an OSC.
         let mut h = in_body();
-        assert_eq!(h.feed(b"oops"), vec![lost(), s(b"oops")]);
+        assert_eq!(h.feed(b"oops", true), vec![lost(), s(b"oops")]);
         // A rejected init line has no conductor of its own to fail (see
         // `a_bad_init_leaves_the_conductor_alone`).
-        assert_eq!(hook().feed(b"\x1bP2000pbad\nls"), vec![s(b"\nls")]);
+        assert_eq!(hook().feed(b"\x1bP2000pbad\nls", true), vec![s(b"\nls")]);
         // A real unhook, and a parser error that already says why, add nothing.
-        assert_eq!(hooked().feed(&[osc135("unhook"), b"$ ".to_vec()].concat()), vec![ssh(Token::Unhook("D".into())), s(b"$ ")]);
+        assert_eq!(hooked().feed(&[osc135("unhook"), b"$ ".to_vec()].concat(), true), vec![ssh(Token::Unhook("D".into())), s(b"$ ")]);
         let long = "7".repeat(crate::conductor_parser::MAX_ID + 1);
-        let out = hooked().feed(&osc134(&format!("begin {long}")));
+        let out = hooked().feed(&osc134(&format!("begin {long}")), true);
         assert_eq!(out, vec![ssh(Token::Error(crate::conductor_parser::ID_TOO_LONG.into()))]);
         // Byte by byte, once.
         let mut h = hooked();
@@ -1498,13 +1509,13 @@ mod tests {
         for bytes in silent_bad {
             // After a level 1 conductor let go, and while a nested hook is being read.
             let mut h = hooked();
-            assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook("D".into()))]);
-            let out = h.feed(bytes);
+            assert_eq!(h.feed(&osc135("unhook"), true), vec![ssh(Token::Unhook("D".into()))]);
+            let out = h.feed(bytes, true);
             assert!(out.iter().all(|o| matches!(o, Out::Screen(_))), "{out:?}");
             assert!(!h.active());
             let mut h = hooked();
             let nested = crate::ssh_fixtures::output("1", 9, -1, 0, bytes);
-            let out = h.feed(&nested);
+            let out = h.feed(&nested, true);
             assert!(out.iter().all(|o| !matches!(o, Out::Ssh(Token::Error(_), _))), "{out:?}");
             assert!(h.active(), "the parent stays hooked");
             // Split at every byte, the same.
@@ -1515,13 +1526,13 @@ mod tests {
         // Valid-shape hook with undecodable args emits InitFailed without failing any parent (`e6e13ee0b`).
         let bad_args = b"\x1bP2000pnone 1 Y*== - Yg==\nls";
         let mut h = hook();
-        let out = h.feed(bad_args);
+        let out = h.feed(bad_args, true);
         assert!(out.iter().any(|o| matches!(o, Out::Ssh(Token::InitFailed { unique_id, .. }, 0) if unique_id == "1")));
         assert!(out.iter().all(|o| !matches!(o, Out::Ssh(Token::Error(_), _))));
         assert!(!h.active());
         // A parser that got past its init line still says so.
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]135;:what\x1b\\"), vec![lost()]);
+        assert_eq!(h.feed(b"\x1b]135;:what\x1b\\", true), vec![lost()]);
     }
 
     fn osc135(p: &str) -> Vec<u8> {
@@ -1541,13 +1552,13 @@ mod tests {
         use crate::ssh_fixtures::{autopoll, dcs_hook, notif, output, pre_reply, terminate};
         let mut h = hooked();
         // Depth 0 channel -1: the screen, and the same bytes for the coprocess.
-        assert_eq!(h.feed(&output("1", 4242, -1, 0, b"hi\r\n")), vec![s(b"hi\r\n"), raw(b"hi\r\n")]);
+        assert_eq!(h.feed(&output("1", 4242, -1, 0, b"hi\r\n"), true), vec![s(b"hi\r\n"), raw(b"hi\r\n")]);
         // A side channel never reaches the screen or the coprocess.
-        assert_eq!(h.feed(&output("2", 4242, 1, 0, b"x\n")), vec![side("x\n", 4242, 1, 0)], "a job's pieces of one read are one");
+        assert_eq!(h.feed(&output("2", 4242, 1, 0, b"x\n"), true), vec![side("x\n", 4242, 1, 0)], "a job's pieces of one read are one");
         // A second ssh inside: the child's meta tokens carry the child's depth.
         let mut h = hooked();
         let inner = [dcs_hook("", "u", "YQ==", "Yg=="), pre_reply("1.1", &["zsh"])].concat();
-        let got = h.feed(&output("3", 4242, -1, 0, &inner));
+        let got = h.feed(&output("3", 4242, -1, 0, &inner), true);
         let up = |t: Token| Out::Ssh(t, 1);
         assert_eq!(
             got,
@@ -1561,40 +1572,40 @@ mod tests {
         );
         assert_eq!(h.child_pids(), [4242]);
         // %terminate drops that pid's parser: what follows starts clean.
-        assert_eq!(h.feed(&terminate(4242, 0)), vec![ssh(Token::Terminate { pid: 4242, rc: 0 })]);
+        assert_eq!(h.feed(&terminate(4242, 0), true), vec![ssh(Token::Terminate { pid: 4242, rc: 0 })]);
         assert_eq!(h.child_pids(), Vec::<i32>::new());
-        assert_eq!(h.feed(&output("4", 4242, -1, 0, b"z")), vec![s(b"z"), raw(b"z")], "a fresh child, not the hooked one");
+        assert_eq!(h.feed(&output("4", 4242, -1, 0, b"z"), true), vec![s(b"z"), raw(b"z")], "a fresh child, not the hooked one");
         // A side channel reduces per pid, with state across reads.
         let mut h = hooked();
-        assert_eq!(h.feed(&output("5", 7, 1, 0, b"a\x1b[")), vec![side("a", 7, 1, 0)]);
-        assert_eq!(h.feed(&output("6", 7, 1, 0, b"1mb")), vec![side("b", 7, 1, 0)]);
+        assert_eq!(h.feed(&output("5", 7, 1, 0, b"a\x1b["), true), vec![side("a", 7, 1, 0)]);
+        assert_eq!(h.feed(&output("6", 7, 1, 0, b"1mb"), true), vec![side("b", 7, 1, 0)]);
         // A job's channel 1 comes as one piece per read, not one per newline; autopoll and notif
         // keep every piece (autopoll ends only on a piece that is exactly "EOF").
         let mut h = hooked();
-        assert_eq!(h.feed(&output("5a", 8, 1, 0, b"a\r\nb\nc\n\n")), vec![side("a\r\nb\nc\n\n", 8, 1, 0)]);
-        assert_eq!(h.feed(&output("5b", 8, 2, 0, b"e\nf")), vec![side("e", 8, 2, 0), side("\n", 8, 2, 0), side("f", 8, 2, 0)], "stderr completes a job per piece");
+        assert_eq!(h.feed(&output("5a", 8, 1, 0, b"a\r\nb\nc\n\n"), true), vec![side("a\r\nb\nc\n\n", 8, 1, 0)]);
+        assert_eq!(h.feed(&output("5b", 8, 2, 0, b"e\nf"), true), vec![side("e", 8, 2, 0), side("\n", 8, 2, 0), side("f", 8, 2, 0)], "stderr completes a job per piece");
         let mut h = hooked();
         // A child's screen bytes of a side channel are reduced, its tokens dropped.
-        assert_eq!(h.feed(&output("7", 7, 1, 0, &pre_reply("9", &["q"]))), vec![]);
+        assert_eq!(h.feed(&output("7", 7, 1, 0, &pre_reply("9", &["q"])), true), vec![]);
         // Autopoll and notif leave no child and keep no state.
         let mut h = hooked();
-        let got = h.feed(&autopoll("8", "r\n"));
+        let got = h.feed(&autopoll("8", "r\n"), true);
         let text: String = got.iter().map(|o| if let Out::Side { text, pid, channel, depth } = o { assert_eq!((*pid, *channel, *depth), (crate::conductor_parser::AUTOPOLL_PID, 1, 0)); text.as_str() } else { panic!("{o:?}") }).collect();
         assert_eq!(text, "r\n\nEOF\n");
         assert_eq!(got.iter().filter(|o| matches!(o, Out::Side { text, .. } if text == "EOF")).count(), 1, "EOF is a piece of its own");
         assert_eq!(h.child_pids(), Vec::<i32>::new());
-        let got = h.feed(&notif("%notif tty -echo"));
+        let got = h.feed(&notif("%notif tty -echo"), true);
         assert!(got.iter().all(|o| matches!(o, Out::Side { pid, channel: 1, depth: 0, .. } if *pid == crate::conductor_parser::NOTIF_PID)), "{got:?}");
         assert_eq!(h.child_pids(), Vec::<i32>::new());
         // The unhook at depth 0 drops every child.
         let mut h = hooked();
-        h.feed(&output("9", 1, -1, 0, b"a"));
-        h.feed(&output("10", 2, 1, 0, b"b"));
+        h.feed(&output("9", 1, -1, 0, b"a"), true);
+        h.feed(&output("10", 2, 1, 0, b"b"), true);
         assert_eq!(h.child_pids(), [1, 2]);
-        assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook("D".into()))]);
+        assert_eq!(h.feed(&osc135("unhook"), true), vec![ssh(Token::Unhook("D".into()))]);
         assert_eq!(h.child_pids(), Vec::<i32>::new());
         let mut h = hooked();
-        h.feed(&output("11", 3, -1, 0, b"a"));
+        h.feed(&output("11", 3, -1, 0, b"a"), true);
         h.unhook();
         assert_eq!(h.child_pids(), Vec::<i32>::new(), "a forced unhook too");
     }
@@ -1605,7 +1616,7 @@ mod tests {
         let mut h = hooked();
         let innermost = [dcs_hook("", "v", "YQ==", "Yg=="), pre_reply("2.1", &["sh"])].concat();
         let middle = [dcs_hook("", "u", "YQ==", "Yg=="), output("3", 9, -1, 1, &innermost)].concat();
-        let got = h.feed(&output("4", 8, -1, 0, &middle));
+        let got = h.feed(&output("4", 8, -1, 0, &middle), true);
         let depths: Vec<i32> = got.iter().filter_map(|o| if let Out::Ssh(_, d) = o { Some(*d) } else { None }).collect();
         assert_eq!(depths, [1, 2, 2, 2, 2], "each level's meta tokens carry its own depth");
     }
@@ -1616,7 +1627,7 @@ mod tests {
         let mut h = hooked();
         let mut errors = 0;
         for pid in 1..=300 {
-            for o in h.feed(&output(&pid.to_string(), pid, -1, 0, b"x")) {
+            for o in h.feed(&output(&pid.to_string(), pid, -1, 0, b"x"), true) {
                 if o == ssh(Token::Error(TOO_MANY_PROCESSES.into())) {
                     errors += 1;
                     assert_eq!(pid, MAX_CHILDREN as i32 + 1, "the first pid past the cap");
@@ -1632,13 +1643,13 @@ mod tests {
         // Pids that come and go never reach it.
         let mut h = hooked();
         for pid in 1..=1000 {
-            h.feed(&output("1", pid, -1, 0, b"x"));
-            h.feed(&crate::ssh_fixtures::terminate(pid, 0));
+            h.feed(&output("1", pid, -1, 0, b"x"), true);
+            h.feed(&crate::ssh_fixtures::terminate(pid, 0), true);
         }
         assert!(h.active());
         // Autopoll blocks make no children either.
         for _ in 0..1000 {
-            h.feed(&crate::ssh_fixtures::autopoll("2", "r\n"));
+            h.feed(&crate::ssh_fixtures::autopoll("2", "r\n"), true);
         }
         assert_eq!(h.child_pids(), Vec::<i32>::new());
     }
@@ -1661,18 +1672,18 @@ mod tests {
         for i in 0..19 {
             inner = [dcs_hook("", "v", "YQ==", "Yg=="), output(&i.to_string(), 5, -1, 0, &inner)].concat();
         }
-        let got = h.feed(&output("o", 5, -1, 0, &inner));
+        let got = h.feed(&output("o", 5, -1, 0, &inner), true);
         let d = depths(&got);
         assert!(!d.is_empty() && d.iter().all(|d| *d <= MAX_DEPTH), "{d:?}");
         assert_eq!(got.iter().filter(|o| matches!(o, Out::Ssh(Token::Init(_), _))).count(), MAX_DEPTH as usize, "one conductor per allowed level");
         // What is past the cap is plain output, and the depth 0 parser keeps working.
         assert!(got.iter().any(|o| matches!(o, Out::Screen(_))));
         assert!(h.active());
-        assert_eq!(h.feed(&output("z", 4242, -1, 0, b"ok")), vec![s(b"ok"), raw(b"ok")]);
+        assert_eq!(h.feed(&output("z", 4242, -1, 0, b"ok"), true), vec![s(b"ok"), raw(b"ok")]);
         // A hook past the cap does not even hold the start of a DCS 2000p back.
         let mut deep = Hook::with_depth(MAX_DEPTH + 1);
-        assert_eq!(deep.feed(b"a\x1bP20"), vec![s(b"a\x1bP20")]);
-        assert_eq!(deep.feed(b"00pnone u YQ== - Yg==\n"), vec![s(b"00pnone u YQ== - Yg==\n")]);
+        assert_eq!(deep.feed(b"a\x1bP20", true), vec![s(b"a\x1bP20")]);
+        assert_eq!(deep.feed(b"00pnone u YQ== - Yg==\n", true), vec![s(b"00pnone u YQ== - Yg==\n")]);
         assert!(!deep.active());
     }
 
@@ -1681,9 +1692,9 @@ mod tests {
         use crate::ssh_fixtures::{dcs_hook, output};
         // Pid 5's parser (depth 1) is sent 300 processes of its own.
         let mut h = hooked();
-        let mut errors = error_depths(&h.feed(&output("r", 5, -1, 0, &dcs_hook("", "v", "YQ==", "Yg=="))));
+        let mut errors = error_depths(&h.feed(&output("r", 5, -1, 0, &dcs_hook("", "v", "YQ==", "Yg==")), true));
         for q in 1..=300 {
-            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, b"x")))));
+            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, b"x")), true)));
             assert!(h.children_at(1) <= MAX_CHILDREN, "{}", h.children_at(1));
         }
         assert_eq!(errors, [1], "the depth 1 parser, at its 257th process");
@@ -1692,7 +1703,7 @@ mod tests {
         // Children given back leave room again.
         let mut h = hooked();
         for pid in 1..=200 {
-            h.feed(&output("1", pid, -1, 0, b"x"));
+            h.feed(&output("1", pid, -1, 0, b"x"), true);
         }
         assert_eq!(h.tree_children(), 200);
         h.unhook();
@@ -1704,10 +1715,10 @@ mod tests {
         use crate::ssh_fixtures::{dcs_hook, osc134, output};
         // Twenty children of pid 5's parser each hold 900,000 bytes of an unfinished init line.
         let mut h = hooked();
-        let mut errors = error_depths(&h.feed(&output("r", 5, -1, 0, &dcs_hook("", "v", "YQ==", "Yg=="))));
+        let mut errors = error_depths(&h.feed(&output("r", 5, -1, 0, &dcs_hook("", "v", "YQ==", "Yg==")), true));
         let long = [START, &vec![b'a'; 900_000][..]].concat();
         for q in 1..=20 {
-            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, &long)))));
+            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, &long)), true)));
             assert!(h.pending_at(2) <= MAX_PENDING, "{}", h.pending_at(2));
         }
         assert_eq!(errors, Vec::<i32>::new(), "they own no conductor: refused without a word");
@@ -1716,7 +1727,7 @@ mod tests {
         let mut inner = dcs_hook("", "w", "YQ==", "Yg==");
         inner.extend(osc134("%output x 9 1 2"));
         inner.extend(vec![b'b'; 900_000]);
-        let got = h.feed(&output("r", 5, -1, 0, &output("q", 30, -1, 1, &inner)));
+        let got = h.feed(&output("r", 5, -1, 0, &output("q", 30, -1, 1, &inner)), true);
         assert_eq!(error_depths(&got), [2]);
         assert!(!h.owned(2) && h.owned(1) && h.active());
         h.unhook();
@@ -1729,7 +1740,7 @@ mod tests {
         let build = || {
             let mut h = hooked();
             let middle = [dcs_hook("", "u", "YQ==", "Yg=="), output("3", 9, -1, 1, &init_and_reply())].concat();
-            assert_eq!(depths(&h.feed(&output("4", 8, -1, 0, &middle))), [1, 2, 2, 2, 2]);
+            assert_eq!(depths(&h.feed(&output("4", 8, -1, 0, &middle), true)), [1, 2, 2, 2, 2]);
             h
         };
         // Depth 2 goes: the depth 1 parser still reads its %output, into a fresh child that
@@ -1739,12 +1750,12 @@ mod tests {
         assert!(!h.let_go_owner(3), "nothing owns depth 3");
         assert!(h.let_go_owner(2));
         assert_eq!((h.tree_children(), h.child_pids(), h.active(), h.owned(2)), (2, vec![8], true, false));
-        let got = h.feed(&output("5", 8, -1, 0, &output("6", 9, -1, 1, b"zz")));
+        let got = h.feed(&output("5", 8, -1, 0, &output("6", 9, -1, 1, b"zz")), true);
         assert_eq!(got, vec![s(b"zz"), raw(&output("6", 9, -1, 1, b"zz"))], "depth 1 still parses, its child shows plain output");
-        assert_eq!(depths(&h.feed(&output("7", 8, -1, 0, &output("8", 9, -1, 1, &init_and_reply())))), [2, 2, 2, 2]);
+        assert_eq!(depths(&h.feed(&output("7", 8, -1, 0, &output("8", 9, -1, 1, &init_and_reply())), true)), [2, 2, 2, 2]);
         // Depth 1 goes: the depth 0 parser reads on, and the other processes stay.
         let mut h = build();
-        h.feed(&output("9", 12, 1, 0, b"side"));
+        h.feed(&output("9", 12, 1, 0, b"side"), true);
         assert!(h.let_go_owner(1));
         assert_eq!((h.tree_children(), h.child_pids(), h.active(), h.owned(1), h.owned(2)), (2, vec![8, 12], true, false, false));
         // Depth 0 is the whole hook.
@@ -1786,22 +1797,22 @@ mod tests {
         for q in 1..=255 {
             block.extend(output("q", q, -1, 1, b"x"));
         }
-        assert_eq!(error_depths(&h.feed(&output("r", 5, -1, 0, &block))), Vec::<i32>::new());
+        assert_eq!(error_depths(&h.feed(&output("r", 5, -1, 0, &block), true)), Vec::<i32>::new());
         // The root still makes its autopoll child each second, and a child for a new pid.
         for i in 0..3 {
-            assert_eq!(error_depths(&h.feed(&autopoll("a", "r\n"))), Vec::<i32>::new(), "autopoll {i}");
-            assert_eq!(error_depths(&h.feed(&output("n", 1000 + i, -1, 0, b"z"))), Vec::<i32>::new(), "pid {i}");
+            assert_eq!(error_depths(&h.feed(&autopoll("a", "r\n"), true)), Vec::<i32>::new(), "autopoll {i}");
+            assert_eq!(error_depths(&h.feed(&output("n", 1000 + i, -1, 0, b"z"), true)), Vec::<i32>::new(), "pid {i}");
         }
         assert!(h.active(), "depth 0 keeps framing");
         // Pid 5's parser asks for more than its depth holds: it alone is refused, once.
         let mut errors = Vec::new();
         for q in 256..=300 {
-            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, b"x")))));
+            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, b"x")), true)));
         }
         assert_eq!(errors, [1], "the depth 1 hook that asked");
         assert!(h.active());
-        assert_eq!(error_depths(&h.feed(&autopoll("a", "r\n"))), Vec::<i32>::new());
-        assert_eq!(h.feed(&output("z", 4242, -1, 0, b"ok")), vec![s(b"ok"), raw(b"ok")], "the root still parses");
+        assert_eq!(error_depths(&h.feed(&autopoll("a", "r\n"), true)), Vec::<i32>::new());
+        assert_eq!(h.feed(&output("z", 4242, -1, 0, b"ok"), true), vec![s(b"ok"), raw(b"ok")], "the root still parses");
     }
 
     #[test]
@@ -1810,26 +1821,26 @@ mod tests {
         // Pid 5's parser (depth 1) has 16 children, each holding 1,000,000 bytes of an
         // unfinished init line (under the parser's own 1 MiB cap): 16,000,000 at depth 2.
         let mut h = hooked();
-        let mut errors = error_depths(&h.feed(&output("r", 5, -1, 0, &dcs_hook("", "v", "YQ==", "Yg=="))));
+        let mut errors = error_depths(&h.feed(&output("r", 5, -1, 0, &dcs_hook("", "v", "YQ==", "Yg==")), true));
         let long = [START, &vec![b'a'; 1_000_000][..]].concat();
         for q in 1..=16 {
-            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, &long)))));
+            errors.extend(error_depths(&h.feed(&output("r", 5, -1, 0, &output("q", q, -1, 1, &long)), true)));
         }
         assert_eq!(errors, Vec::<i32>::new());
         // The root holds a block of its own unfinished: it is not refused, and finishes it.
         let mut open = osc134("%output x 9 -1 0");
         open.extend(vec![b'b'; 900_000]);
-        assert_eq!(error_depths(&h.feed(&open)), Vec::<i32>::new(), "depth 0 is not refused");
+        assert_eq!(error_depths(&h.feed(&open, true)), Vec::<i32>::new(), "depth 0 is not refused");
         assert!(h.active(), "depth 0 keeps framing");
-        let got = h.feed(&osc134("%end x"));
+        let got = h.feed(&osc134("%end x"), true);
         assert_eq!(got.first(), Some(&s(&vec![b'b'; 900_000])));
         // Pid 5's parser holds a block unfinished too: depth 2 being full does not refuse it.
         let mut inner = osc134("%output w 8 1 1");
         inner.extend(vec![b'c'; 500_000]);
-        assert_eq!(error_depths(&h.feed(&output("y", 5, -1, 0, &inner))), Vec::<i32>::new(), "depth 1 is not refused");
-        assert_eq!(error_depths(&h.feed(&output("y", 5, -1, 0, &osc134("%end w")))), Vec::<i32>::new());
+        assert_eq!(error_depths(&h.feed(&output("y", 5, -1, 0, &inner), true)), Vec::<i32>::new(), "depth 1 is not refused");
+        assert_eq!(error_depths(&h.feed(&output("y", 5, -1, 0, &osc134("%end w")), true)), Vec::<i32>::new());
         // A 17th unfinished init line at depth 2 is refused; it owns no conductor, so no error.
-        let got = h.feed(&output("r", 5, -1, 0, &output("q", 17, -1, 1, &long)));
+        let got = h.feed(&output("r", 5, -1, 0, &output("q", 17, -1, 1, &long)), true);
         assert_eq!(error_depths(&got), Vec::<i32>::new());
         assert!(h.tree_pending() <= 2 * MAX_PENDING, "{}", h.tree_pending());
         assert!(h.active());
@@ -1839,30 +1850,30 @@ mod tests {
     fn one_hook_per_depth_owns_a_conductor() {
         use crate::ssh_fixtures::output;
         let mut h = hooked();
-        assert_eq!(depths(&h.feed(&output("a", 5, -1, 0, &init_and_reply()))), [1, 1, 1, 1]);
+        assert_eq!(depths(&h.feed(&output("a", 5, -1, 0, &init_and_reply()), true)), [1, 1, 1, 1]);
         // Another process's DCS 2000p at the same depth hooks nothing and says nothing.
-        let got = h.feed(&output("b", 6, -1, 0, &init_and_reply()));
+        let got = h.feed(&output("b", 6, -1, 0, &init_and_reply()), true);
         assert_eq!(got, vec![raw(&init_and_reply())], "only the coprocess copy");
         // Nor when it tries again.
-        assert_eq!(depths(&h.feed(&output("c", 6, -1, 0, &init_and_reply()))), Vec::<i32>::new());
+        assert_eq!(depths(&h.feed(&output("c", 6, -1, 0, &init_and_reply()), true)), Vec::<i32>::new());
         // Once pid 5 unhooks, the depth is free.
-        assert_eq!(h.feed(&output("d", 5, -1, 0, &osc135("unhook"))), vec![Out::Ssh(Token::Unhook("D".into()), 1), raw(&osc135("unhook"))]);
-        assert_eq!(depths(&h.feed(&output("e", 6, -1, 0, &init_and_reply()))), [1, 1, 1, 1]);
+        assert_eq!(h.feed(&output("d", 5, -1, 0, &osc135("unhook")), true), vec![Out::Ssh(Token::Unhook("D".into()), 1), raw(&osc135("unhook"))]);
+        assert_eq!(depths(&h.feed(&output("e", 6, -1, 0, &init_and_reply()), true)), [1, 1, 1, 1]);
         // A side channel's hook never takes a depth from the one that frames.
         let mut h = hooked();
-        assert_eq!(h.feed(&output("f", 7, 1, 0, &init_and_reply())), vec![]);
-        assert_eq!(depths(&h.feed(&output("g", 5, -1, 0, &init_and_reply()))), [1, 1, 1, 1]);
+        assert_eq!(h.feed(&output("f", 7, 1, 0, &init_and_reply()), true), vec![]);
+        assert_eq!(depths(&h.feed(&output("g", 5, -1, 0, &init_and_reply()), true)), [1, 1, 1, 1]);
     }
 
     #[test]
     fn a_parser_that_ends_takes_its_children() {
         use crate::ssh_fixtures::{osc134, output};
         let mut h = hooked();
-        h.feed(&output("a", 5, -1, 0, &init_and_reply()));
+        h.feed(&output("a", 5, -1, 0, &init_and_reply()), true);
         assert_eq!(h.child_pids(), [5]);
         // The root's parser ends with an error of its own: pid 5's hook goes with it.
         let long = "7".repeat(crate::conductor_parser::MAX_ID + 1);
-        assert_eq!(error_depths(&h.feed(&osc134(&format!("begin {long}")))), [0]);
+        assert_eq!(error_depths(&h.feed(&osc134(&format!("begin {long}")), true)), [0]);
         assert!(!h.active());
         assert_eq!(h.child_pids(), Vec::<i32>::new());
         assert_eq!(h.tree_children(), 0);
@@ -1882,9 +1893,9 @@ mod tests {
         let mut h = Hook::recovering("D1", &plain, 0);
         assert!(h.active() && h.owned(0));
         assert_eq!(h.child_pids(), [100]);
-        assert_eq!(h.feed(&[b"xx".to_vec(), osc134("junk")].concat()), vec![], "recovery mode skips what it does not know");
+        assert_eq!(h.feed(&[b"xx".to_vec(), osc134("junk")].concat(), true), vec![], "recovery mode skips what it does not know");
         assert!(h.active());
-        assert_eq!(h.feed(&output("1", 100, -1, 0, b"x")), vec![s(b"x"), raw(b"x")], "child 100 is plain");
+        assert_eq!(h.feed(&output("1", 100, -1, 0, b"x"), true), vec![s(b"x"), raw(b"x")], "child 100 is plain");
         assert!(!h.owned(1));
         // Key 0 needs no special parsing at this node (`VP:501-508`): the node below it is
         // hooked in its place, at the same depth, with the child tree.
@@ -1898,13 +1909,13 @@ mod tests {
         let mut h = Hook::recovering("D2", &nested, 0);
         assert!(h.owned(0) && h.owned(1) && !h.owned(2));
         let inner = output("3", 200, -1, 1, b"z");
-        assert_eq!(h.feed(&output("2", 100, -1, 0, &inner)), vec![s(b"z"), raw(&inner)]);
+        assert_eq!(h.feed(&output("2", 100, -1, 0, &inner), true), vec![s(b"z"), raw(&inner)]);
         // An empty tree leaves the hook as it was.
         let h = Hook::recovering("D", &Tree::default(), 0);
         assert!(!h.active() && h.child_pids().is_empty());
         // Beginning recovery drops the children first, then follows the new tree.
         let mut h = hooked();
-        h.feed(&output("a", 7, -1, 0, b"q"));
+        h.feed(&output("a", 7, -1, 0, b"q"), true);
         assert_eq!(h.child_pids(), [7]);
         h.start_conductor_recovery("D3", &plain);
         assert!(h.active());
@@ -1927,35 +1938,35 @@ mod tests {
         // output still renders (`T:2742-2759`).
         let mut h = hook();
         h.allow_recovery();
-        let got = h.feed(&[b"a".to_vec(), osc134("%output 1 2 -1 0"), b"b".to_vec()].concat());
+        let got = h.feed(&[b"a".to_vec(), osc134("%output 1 2 -1 0"), b"b".to_vec()].concat(), true);
         assert_eq!(got, vec![s(b"a"), ssh(Token::BeginFramerRecovery(-1)), s(b"b")]);
         // The rest come whole, the leading colon kept (the string after "134;", F14).
-        assert_eq!(h.feed(&osc134("begin-recovery")), vec![ssh(Token::RecoveryLine(":begin-recovery".into()))]);
-        assert_eq!(h.feed(&osc134("recovery: login 5")), vec![ssh(Token::RecoveryLine(":recovery: login 5".into()))]);
-        assert_eq!(h.feed(b"plain"), vec![s(b"plain")], "other output still renders while recovering");
+        assert_eq!(h.feed(&osc134("begin-recovery"), true), vec![ssh(Token::RecoveryLine(":begin-recovery".into()))]);
+        assert_eq!(h.feed(&osc134("recovery: login 5"), true), vec![ssh(Token::RecoveryLine(":recovery: login 5".into()))]);
+        assert_eq!(h.feed(b"plain", true), vec![s(b"plain")], "other output still renders while recovering");
         // After the end line the rest of that read is dropped, and so is every read until the
         // recovery starts (Syncing).
-        let got = h.feed(&[osc134("end-recovery"), b"dropped".to_vec()].concat());
+        let got = h.feed(&[osc134("end-recovery"), b"dropped".to_vec()].concat(), true);
         assert_eq!(got, vec![ssh(Token::RecoveryLine(":end-recovery".into()))]);
-        assert_eq!(h.feed(b"more"), vec![]);
+        assert_eq!(h.feed(b"more", true), vec![]);
         let tree = tree_of(vec![(5, "D0", crate::ssh_recovery::Tree::default())]);
         h.start_conductor_recovery("D0", &tree);
-        assert_eq!(h.feed(&output("1", 5, -1, 0, b"q")), vec![s(b"q"), raw(b"q")]);
+        assert_eq!(h.feed(&output("1", 5, -1, 0, b"q"), true), vec![s(b"q"), raw(b"q")]);
         // A child hook at depth 2 reports its parent's depth.
         let mut c = Hook::with_depth(2);
         c.allow_recovery();
-        assert_eq!(c.feed(&osc134("x")), vec![Out::Ssh(Token::BeginFramerRecovery(1), 2)]);
+        assert_eq!(c.feed(&osc134("x"), true), vec![Out::Ssh(Token::BeginFramerRecovery(1), 2)]);
         // Split across reads at any byte, and a BEL terminator.
         let mut h = hook();
         h.allow_recovery();
-        assert_eq!(h.feed(b"a\x1b]134;:%out"), vec![s(b"a")]);
-        assert_eq!(h.feed(b"put x\x1b"), vec![]);
-        assert_eq!(h.feed(b"\\"), vec![ssh(Token::BeginFramerRecovery(-1))]);
-        assert_eq!(h.feed(b"\x1b]13"), vec![]);
-        assert_eq!(h.feed(b"4;:end\x07"), vec![ssh(Token::RecoveryLine(":end".into()))]);
+        assert_eq!(h.feed(b"a\x1b]134;:%out", true), vec![s(b"a")]);
+        assert_eq!(h.feed(b"put x\x1b", true), vec![]);
+        assert_eq!(h.feed(b"\\", true), vec![ssh(Token::BeginFramerRecovery(-1))]);
+        assert_eq!(h.feed(b"\x1b]13", true), vec![]);
+        assert_eq!(h.feed(b"4;:end\x07", true), vec![ssh(Token::RecoveryLine(":end".into()))]);
         // A recovery that failed ends its mode: the next OSC 134 begins one again.
         h.end_recovery();
-        assert_eq!(h.feed(&osc134("y")), vec![ssh(Token::BeginFramerRecovery(-1))]);
+        assert_eq!(h.feed(&osc134("y"), true), vec![ssh(Token::BeginFramerRecovery(-1))]);
     }
 
     #[test]
@@ -1965,17 +1976,17 @@ mod tests {
         // hostile file cannot make Termurion type into the local shell.
         let mut h = hook();
         let bytes = osc134("%output 1 2 -1 0");
-        assert_eq!(h.feed(&bytes), vec![s(&bytes)]);
-        assert_eq!(h.feed(b"\x1b]134;:begin-rec"), vec![s(b"\x1b]134;:begin-rec")], "no tail is kept for it either");
+        assert_eq!(h.feed(&bytes, true), vec![s(&bytes)]);
+        assert_eq!(h.feed(b"\x1b]134;:begin-rec", true), vec![s(b"\x1b]134;:begin-rec")], "no tail is kept for it either");
         // An OSC that never ends is shown, not kept without limit.
         let mut h = hook();
         h.allow_recovery();
         let long = [b"\x1b]134;".to_vec(), vec![b'a'; 30_000]].concat();
-        assert_eq!(h.feed(&long), vec![s(&long)]);
+        assert_eq!(h.feed(&long, true), vec![s(&long)]);
         // A tree shares the permission: a child hook made later has it.
         let mut h = hooked();
         h.allow_recovery();
-        h.feed(&crate::ssh_fixtures::output("a", 7, -1, 0, b"x"));
+        h.feed(&crate::ssh_fixtures::output("a", 7, -1, 0, b"x"), true);
         assert_eq!(h.child_pids(), [7]);
     }
 
@@ -2021,7 +2032,7 @@ mod tests {
                 let mut screen = Vec::new();
                 let mut other = Vec::new();
                 for piece in pieces {
-                    for o in h.feed(piece) {
+                    for o in h.feed(piece, true) {
                         match o {
                             Out::Screen(b) => screen.extend(b),
                             o => other.push(o),
@@ -2057,8 +2068,8 @@ mod tests {
             for piece in pieces {
                 all.extend(match (hook_walk, mode) {
                     (true, _) => h.feed_walk(piece),
-                    (false, 0) => h.feed(piece),
-                    _ => h.feed_vec(piece.to_vec()),
+                    (false, 0) => h.feed(piece, true),
+                    _ => h.feed_vec(piece.to_vec(), true),
                 });
             }
             (all, h.take_held())
@@ -2084,14 +2095,14 @@ mod tests {
         let mut h = hook();
         let plain = vec![b'x'; 5000];
         let at = plain.as_ptr();
-        match &h.feed_vec(plain)[..] {
+        match &h.feed_vec(plain, true)[..] {
             [Out::Screen(bytes)] => assert_eq!((bytes.as_ptr(), bytes.len()), (at, 5000)),
             other => panic!("{other:?}"),
         }
         // A tail that may begin the start is held, and the next read joins it.
         let mut h = hook();
-        assert_eq!(h.feed_vec(b"abc\x1bP20".to_vec()), vec![s(b"abc")]);
-        assert_eq!(h.feed_vec(b"zz".to_vec()), vec![s(b"\x1bP20zz")]);
+        assert_eq!(h.feed_vec(b"abc\x1bP20".to_vec(), true), vec![s(b"abc")]);
+        assert_eq!(h.feed_vec(b"zz".to_vec(), true), vec![s(b"\x1bP20zz")]);
     }
 
     #[test]
@@ -2103,14 +2114,14 @@ mod tests {
         let mut frame = osc134("%output f1 10 -1 0 500 1");
         frame.extend_from_slice(b"hello");
         frame.extend(osc134("%end f1"));
-        let out = h.feed(&frame);
+        let out = h.feed(&frame, true);
         assert_eq!(out, vec![s(b"hello"), raw(b"hello"), Out::FlowExecuted { depth: 0, bytes: 5 }]);
         let events = h.ledger().take_events(0);
         assert!(matches!(
             &events[..],
             [LedgerEvent::Arrived { flow_code: 0, send_ms: 500, bytes: 5, flags: 1, carrier_ms: None, .. }]
         ));
-        h.feed(&osc134("%it2 1 data aGk= 600 2"));
+        h.feed(&osc134("%it2 1 data aGk= 600 2"), true);
         let events = h.ledger().take_events(0);
         assert!(matches!(
             &events[..],
@@ -2121,11 +2132,11 @@ mod tests {
         let mut h = hook();
         h.allow_recovery();
         h.refuse_recovery(-1, &["abandoned-1".into()]);
-        assert_eq!(h.feed(&osc134("%output x 1 -1 0")), vec![s(&osc134("%output x 1 -1 0"))]);
+        assert_eq!(h.feed(&osc134("%output x 1 -1 0"), true), vec![s(&osc134("%output x 1 -1 0"))]);
         // Stale hook carrying abandoned clientUniqueID is refused; a fresh one lifts the refusal.
-        assert_eq!(h.feed(b"\x1bP2000pnone abandoned-1 YQ== - Yg==\n\x1b]134;:%output 1 2 -1 0\x1b\\"), vec![]);
+        assert_eq!(h.feed(b"\x1bP2000pnone abandoned-1 YQ== - Yg==\n\x1b]134;:%output 1 2 -1 0\x1b\\", true), vec![]);
         assert!(!h.active());
-        assert_eq!(h.feed(b"\x1bP2000pnone fresh-2 YQ== - Yg==\n"), vec![init("none", "fresh-2", "a", "b")]);
+        assert_eq!(h.feed(b"\x1bP2000pnone fresh-2 YQ== - Yg==\n", true), vec![init("none", "fresh-2", "a", "b")]);
         assert!(h.active());
     }
 
@@ -2143,7 +2154,7 @@ mod tests {
         // Side-channel hook (channel 1, !may_own) must not clear refusals.
         let mut h2 = hooked();
         h2.refuse_recovery(0, &["abandoned-child".into()]);
-        h2.feed(&output("s", 7, 1, 0, b"\x1bP2000pnone fresh-side YQ== - Yg==\n"));
+        h2.feed(&output("s", 7, 1, 0, b"\x1bP2000pnone fresh-side YQ== - Yg==\n"), true);
         assert!(h2.refusals().lock().unwrap().has_refusal());
     }
 
@@ -2165,10 +2176,10 @@ mod tests {
         );
         // EndSSH for inner hop ignores skipped non-framing cid-1-nonframe; depth 1 expects cid-2.
         let inner_wrong = output("o1", 100, -1, 0, b"\x1b]1337;EndSSH=cid-1-nonframe\x07");
-        let out_wrong = h.feed(&inner_wrong);
+        let out_wrong = h.feed(&inner_wrong, true);
         assert!(!out_wrong.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(_), 1))));
         let inner_right = output("o2", 100, -1, 0, b"\x1b]1337;EndSSH=cid-2\x07after");
-        let out_right = h.feed(&inner_right);
+        let out_right = h.feed(&inner_right, true);
         assert!(out_right.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(id), 1) if id == "D1-nonframe")), "{out_right:?}");
         assert!(h.active(), "outer depth-0 hook stays active when inner depth-1 unhooks");
     }
@@ -2179,7 +2190,7 @@ mod tests {
         let mut h = hooked();
         // Establish real nested conductor at depth 1 and activate its flow ledger.
         let nested_init = output("m", 100, -1, 0, &dcs_hook("", "v1", "YQ==", "Yg=="));
-        assert!(h.feed(&nested_init).iter().any(|o| matches!(o, Out::Ssh(Token::Init(_), 1))));
+        assert!(h.feed(&nested_init, true).iter().any(|o| matches!(o, Out::Ssh(Token::Init(_), 1))));
         h.ledger().activate(1, 77);
 
         // Side-channel hook (channel 1, !may_own) at depth 1 tries to spoof DCS + stamped %output + %it2 data.
@@ -2189,14 +2200,55 @@ mod tests {
         stamped.extend_from_slice(&osc134("%end f"));
         spoof.extend_from_slice(&output("s", 7, 1, 0, &stamped));
         spoof.extend_from_slice(&output("s", 7, 1, 0, &osc134("%it2 c data dGVzdA== 1000 1")));
-        let outs = h.feed(&spoof);
+        let outs = h.feed(&spoof, true);
 
         assert!(h.ledger().take_events(1).is_empty(), "side-channel hook must not record into active depth-1 ledger");
         assert!(!outs.iter().any(|o| matches!(o, Out::FlowExecuted { depth: 1, .. })), "side-channel must not emit FlowExecuted: {outs:?}");
         assert!(!outs.iter().any(|o| matches!(o, Out::Ssh(Token::It2(_), _))), "side-channel must not inject %it2 into a live conductor: {outs:?}");
 
         // Owning depth-0 hook DOES forward %it2.
-        let own_outs = h.feed(&osc134("%it2 c open"));
+        let own_outs = h.feed(&osc134("%it2 c open"), true);
         assert!(own_outs.iter().any(|o| matches!(o, Out::Ssh(Token::It2(p), 0) if p == "c open")), "{own_outs:?}");
+    }
+
+    /// What a screen shows of the hook's plain output.
+    fn shown(out: &[Out]) -> String {
+        let mut s = crate::screen::Screen::new(80, 24);
+        for o in out {
+            if let Out::Screen(b) = o {
+                s.feed(b);
+            }
+        }
+        s.all_text()
+    }
+
+    /// iTerm2 101705bd9: untrusted output starts no conductor, and what follows is drawn.
+    #[test]
+    fn untrusted_hook_is_refused_and_unhooked() {
+        let bytes = [INIT, b"hi".as_slice()].concat();
+        let mut h = hook();
+        assert_eq!(h.feed(&bytes, true)[0], init("none", "1", "a", "b"), "control");
+        assert!(h.active());
+        for split in 1..bytes.len() {
+            let mut h = hook();
+            let mut out = h.feed(&bytes[..split], false);
+            out.extend(h.feed(&bytes[split..], false));
+            assert!(out.iter().all(|o| matches!(o, Out::Screen(_))), "split {split}: {out:?}");
+            assert!(!h.active());
+            assert!(shown(&out).contains("hi"), "split {split}: {}", shown(&out));
+        }
+        let mut h = hook();
+        assert!(shown(&h.feed_vec(bytes, false)).contains("hi"));
+        assert!(!h.active());
+    }
+
+    /// Trust reaches the hooks under a conductor already running.
+    #[test]
+    fn untrusted_nested_hook_is_refused() {
+        let block = crate::ssh_fixtures::output("a", 7, -1, 0, INIT);
+        let child_init = |out: &[Out]| out.iter().any(|o| matches!(o, Out::Ssh(Token::Init(_), 1)));
+        assert!(child_init(&hooked().feed(&block, true)), "control");
+        assert!(!child_init(&hooked().feed(&block, false)));
+        assert!(!child_init(&hooked().feed_vec(block, false)));
     }
 }

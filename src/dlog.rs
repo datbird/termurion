@@ -422,6 +422,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/unix/shell_open.rs", 2),
     ("platform/windows/pty.rs", 1),
     ("settings_keys.rs", 2),
+    // Refusals of an untrusted terminal: fixed sentences.
+    ("ssh_hook.rs", 2),
     ("tmux_controller.rs", 3),
     ("trigger_eval.rs", 1),
     ("view_source.rs", 1),

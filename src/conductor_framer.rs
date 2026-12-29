@@ -1955,8 +1955,8 @@ mod tests {
     /// `handle_side` piece by piece.
     fn poll_pieces(body: &str) -> Vec<(String, i32)> {
         let mut h = crate::ssh_hook::Hook::default();
-        h.feed(&crate::ssh_fixtures::dcs_hook("", "A", "YQ==", "Yg=="));
-        h.feed(&crate::ssh_fixtures::autopoll("9", body)).into_iter().map(|o| match o {
+        h.feed(&crate::ssh_fixtures::dcs_hook("", "A", "YQ==", "Yg=="), true);
+        h.feed(&crate::ssh_fixtures::autopoll("9", body), true).into_iter().map(|o| match o {
             crate::ssh_hook::Out::Side { text, pid, .. } => (text, pid),
             other => panic!("{other:?}"),
         }).collect()

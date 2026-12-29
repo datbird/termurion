@@ -746,7 +746,6 @@ mod tests {
     fn handshake_requests_follow_iterm2() {
         use crate::ssh_handshake::{Handshake, FUTURE, OUT_OF_DATE};
         let mut s = Screen::new(80, 24);
-        s.trusted = false;
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
         assert_eq!(s.take_requests(), vec![Request::SshWillBegin]);
         s.feed(b"\x1b]1337;SendConductor=v=3\x07");

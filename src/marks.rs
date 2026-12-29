@@ -2310,7 +2310,7 @@ impl Screen {
                 "StealFocus" if self.trusted => self.requests.push(Request::StealFocus),
                 "Disinter" => self.requests.push(Request::Disinter),
                 "ReportCellSize" => self.requests.push(Request::ReportCellSize),
-                "ReportWindowFrame" => self.requests.push(Request::ReportWindowFrame),
+                "ReportWindowFrame" if self.trusted => self.requests.push(Request::ReportWindowFrame),
                 "ReportScreenFrames" if self.trusted => self.requests.push(Request::ReportScreenFrames),
                 "SetWindowFrame" => {
                     // Four finite numbers or nothing (`SetWindowFrameRequest.parse`).
@@ -2377,14 +2377,15 @@ impl Screen {
                         self.env = v;
                     }
                 }
-                // Not trust-gated (`T:4524-4527`).
-                "it2ssh" => {
+                // Both need trust (iTerm2 c95a6f23f): it2ssh holds the user's keys until the
+                // conductor runs, and SendConductor types it into the shell.
+                "it2ssh" if self.trusted => {
                     if let Some(flags) = crate::ssh_handshake::parse_it2ssh(&value) {
                         self.requests.push(Request::SshWillBegin);
                         self.ssh_flags = Some(flags);
                     }
                 }
-                "SendConductor" => match crate::ssh_handshake::send_conductor(&value, self.ssh_flags.take()) {
+                "SendConductor" if self.trusted => match crate::ssh_handshake::send_conductor(&value, self.ssh_flags.take()) {
                     crate::ssh_handshake::SendConductor::Ignore => {}
                     crate::ssh_handshake::SendConductor::Banner(text) => self.append_banner(text),
                     crate::ssh_handshake::SendConductor::Send(h) => self.requests.push(Request::SshSendConductor(h)),
@@ -4415,5 +4416,51 @@ mod tests {
         assert_eq!(s.term().grid().cursor.point, Point::new(Line(5), Column(2)));
         assert_eq!(s.term().primary_grid().history_size(), 6);
         assert_eq!(s.marks_in_order().iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![-1]);
+    }
+
+    /// iTerm2 c95a6f23f: it2ssh holds the user's keys, and SendConductor types into the shell.
+    #[test]
+    fn untrusted_it2ssh_holds_no_keys() {
+        let mut s = crate::screen::Screen::new(80, 24);
+        s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
+        assert_eq!(s.take_requests(), vec![crate::screen::Request::SshWillBegin], "control");
+        s.trusted = false;
+        s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
+        assert_eq!(s.take_requests(), vec![]);
+    }
+
+    /// iTerm2 101705bd9: it2ssh ran while trusted, so this is SendConductor's own gate.
+    #[test]
+    fn untrusted_send_conductor_types_nothing() {
+        use crate::screen::Request;
+        let mut s = crate::screen::Screen::new(80, 24);
+        s.feed(b"\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=3\x07");
+        assert!(matches!(&s.take_requests()[..], [Request::SshWillBegin, Request::SshSendConductor(_)]), "control");
+        s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
+        s.take_requests();
+        s.trusted = false;
+        s.feed(b"\x1b]1337;SendConductor=v=3\x07");
+        assert_eq!(s.take_requests(), vec![]);
+    }
+
+    #[test]
+    fn untrusted_report_window_frame_answers_nothing() {
+        let mut s = crate::screen::Screen::new(80, 24);
+        s.feed(b"\x1b]1337;ReportWindowFrame\x07");
+        assert_eq!(s.take_requests(), vec![crate::screen::Request::ReportWindowFrame], "control");
+        s.trusted = false;
+        assert!(s.feed(b"\x1b]1337;ReportWindowFrame\x07").is_empty());
+        assert_eq!(s.take_requests(), vec![]);
+    }
+
+    /// Pins the gate ReportScreenFrames already had.
+    #[test]
+    fn report_screen_frames_stays_refused() {
+        let mut s = crate::screen::Screen::new(80, 24);
+        s.feed(b"\x1b]1337;ReportScreenFrames\x07");
+        assert_eq!(s.take_requests(), vec![crate::screen::Request::ReportScreenFrames], "control");
+        s.trusted = false;
+        s.feed(b"\x1b]1337;ReportScreenFrames\x07");
+        assert_eq!(s.take_requests(), vec![]);
     }
 }

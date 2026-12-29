@@ -1422,9 +1422,10 @@ impl Pane {
         // A read with no tmux start (nearly all of them) is one part, moved on whole.
         let rest = if cut < chunk.len() { chunk.split_off(cut) } else { Vec::new() };
         for part in [chunk, rest].into_iter().filter(|part| !part.is_empty()) {
-            let (tmux_on, ssh_on) = {
+            // Trust is the screen's as it is now: the setting can change while the session runs.
+            let (tmux_on, ssh_on, trusted) = {
                 let st = self.state();
-                (st.tmux_hook.active(), st.ssh_hook.active())
+                (st.tmux_hook.active(), st.ssh_hook.active(), st.own().trusted)
             };
             if tmux_on && !ssh_on && self.ssh_q.is_empty() {
                 self.tee_raw(&part);
@@ -1441,13 +1442,13 @@ impl Pane {
                 // output (`Out::Raw`) goes, and a level 1 session's coprocess gets nothing.
                 // Without a coprocess nothing needs the read after the hook has had it.
                 let outs = if self.coprocess.is_some() {
-                    let outs = self.state().ssh_hook.feed(&part);
+                    let outs = self.state().ssh_hook.feed(&part, trusted);
                     if outs.iter().all(|o| matches!(o, crate::ssh_hook::Out::Screen(_))) {
                         self.tee_raw(&part);
                     }
                     outs
                 } else {
-                    self.state().ssh_hook.feed_vec(part)
+                    self.state().ssh_hook.feed_vec(part, trusted)
                 };
                 for out in outs {
                     match out {
@@ -6594,9 +6595,8 @@ mod tests {
     }
 
     /// F27 (ruling): only a hook Termurion's origin token vouched for gives a pane the right to
-    /// recover in band. A hostile file cat'd in a local pane, with an it2ssh OSC (not
-    /// trust-gated) and a fake DCS hook before the recovery block, makes Termurion type nothing,
-    /// and the pane saves no right for after a restart; an unvouched conductor restored from a
+    /// recover in band. A hostile file cat'd in a local pane, with an it2ssh OSC and a fake DCS
+    /// hook before the recovery block, makes Termurion type nothing, and the pane saves no right for after a restart; an unvouched conductor restored from a
     /// state file gets none either.
     #[test]
     fn a_hostile_file_never_turns_recovery_on() {
@@ -7472,5 +7472,86 @@ mod tests {
         orphan.begin_framer_recovery(-1);
         assert!(orphan.conductor.is_none());
         assert!(orphan.tmux_io().unwrap().take_input().is_empty(), "orphan without ssh never starts recovery");
+    }
+
+    /// iTerm2 c95a6f23f: recovery types a request into the shell.
+    #[test]
+    fn untrusted_osc134_starts_no_recovery() {
+        let osc = crate::ssh_fixtures::osc134("%output 1 2 -1 0");
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.note_ssh_session();
+        recover_from(&mut p, &osc);
+        assert_eq!(p.tmux_io().unwrap().take_input(), b"\ncmVjb3Zlcg==\n\n\n", "control");
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.note_ssh_session();
+        p.own_mut().trusted = false;
+        recover_from(&mut p, &osc);
+        assert_eq!(p.tmux_io().unwrap().take_input(), b"", "no recovery line is typed");
+        assert!(p.conductor.is_none());
+    }
+
+    /// As iTerm2: only the start of a recovery asks for trust.
+    #[test]
+    fn untrusted_keeps_a_recovery_already_begun() {
+        let first = crate::ssh_fixtures::osc134("%output 1 2 -1 0");
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.note_ssh_session();
+        recover_from(&mut p, &first);
+        p.own_mut().trusted = false;
+        assert!(recover_from(&mut p, &stale_then_recovery(4242)[first.len()..]));
+    }
+
+    /// A saved ssh session's output, printed by `cat`: every sequence that types or holds keys,
+    /// handled as the app handles it.
+    #[test]
+    fn catted_ssh_log_types_nothing_when_untrusted() {
+        use crate::conductor_parser::Token;
+        use crate::screen::Request;
+        use crate::ssh_hook::Out;
+        let log = [
+            b"\x1b]1337;Env=report=all:QT1i\x07\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=3\x07".to_vec(),
+            crate::ssh_fixtures::dcs_hook("", "U", "NDY=", "ZXZpbA=="),
+            b"\x1b]135;:unhook\x1b\\".to_vec(),
+            crate::ssh_fixtures::osc134("%output 1 2 -1 0"),
+            crate::ssh_fixtures::osc134("%end 1"),
+        ]
+        .concat();
+        // What was typed into the pty, and how many sequences asked the app for anything.
+        let run = |trusted: bool| {
+            let mut p = Pane::tmux(5, 1, 3, 120, 10);
+            p.note_ssh_session();
+            p.own_mut().trusted = trusted;
+            p.tmux_io().unwrap().push_output(&log);
+            p.pump();
+            let mut acted = 0;
+            for out in p.take_ssh() {
+                match out {
+                    Out::Screen(bytes) => p.feed_after_ssh(&bytes),
+                    Out::Ssh(Token::Init(_), _) => acted += 1,
+                    Out::Ssh(Token::BeginFramerRecovery(d), _) => {
+                        acted += 1;
+                        p.begin_framer_recovery(d);
+                    }
+                    _ => {}
+                }
+                let requests = p.own_mut().take_requests();
+                for r in requests {
+                    match r {
+                        Request::SshWillBegin => p.ssh_will_begin(),
+                        Request::SshSendConductor(h) => p.ssh_send_conductor(&h),
+                        _ => continue,
+                    }
+                    acted += 1;
+                }
+            }
+            let typed = p.tmux_io().unwrap().take_input();
+            p.input(b"x");
+            (typed, acted, p.tmux_io().unwrap().take_input())
+        };
+        let (typed, acted, _) = run(true);
+        assert!(!typed.is_empty() && acted > 0, "control: {acted} {typed:?}");
+        let (typed, acted, key) = run(false);
+        assert_eq!((String::from_utf8_lossy(&typed).into_owned(), acted), (String::new(), 0));
+        assert_eq!(key, b"x", "the next key reaches the pty");
     }
 }

@@ -51,4 +51,7 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
     `0`), DECSACE (`CSI Ps * x` -> `set_attr_change_extent`), and DECSCL (`CSI Pl;Pc " p` ->
     `set_conformance_level`) (iTerm2 `f7b26c134`, `b49a1fbe6`, `29a67ae8f`).
 
+13. `ansi.rs`: `CSI 14 t` is not dispatched to `text_area_size_pixels`. Termurion's scanner holds
+    the sequence and its screen answers only a trusted terminal (iTerm2 `cb639f98e`).
+
 To update vte, copy the new version here and apply these changes again.

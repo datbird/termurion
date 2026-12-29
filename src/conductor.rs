@@ -3593,7 +3593,7 @@ mod tests {
         let mut current = None;
         let mut bytes = b"\x1bP2000pnone a YQ== - Yg==\n".to_vec();
         bytes.extend_from_slice(format!("\x1b]135;:begin {}\x1b\\$ ", "1".repeat(1 << 16)).as_bytes());
-        let outs = ssh.feed(&bytes);
+        let outs = ssh.feed(&bytes, true);
         assert!(matches!(outs.last(), Some(crate::ssh_hook::Out::Screen(b)) if b == b"$ "), "output again");
         let effects = dispatch(&mut current, outs, &hook);
         assert_eq!(effects.last(), Some(&Effect::Abort(crate::conductor_parser::ID_TOO_LONG.into())));
@@ -3620,7 +3620,7 @@ mod tests {
         let recording = std::fs::read("tests/fixtures/ssh/level1-nopython.bin").unwrap();
         let mut ssh = crate::ssh_hook::Hook::with_ids(|| "D".into());
         let mut current = None;
-        let effects = dispatch(&mut current, ssh.feed(&recording), &hook);
+        let effects = dispatch(&mut current, ssh.feed(&recording, true), &hook);
         let c = current.as_deref().unwrap();
 
         // The commands, decoded.
@@ -3808,7 +3808,7 @@ mod tests {
         };
         let mut ssh = crate::ssh_hook::Hook::with_ids(|| "D".into());
         let mut current = None;
-        dispatch(&mut current, ssh.feed(&recording[..cut]), &hook);
+        dispatch(&mut current, ssh.feed(&recording[..cut], true), &hook);
         let c = current.as_deref_mut().unwrap();
         assert_eq!(c.in_flight(), Some(&Command::GetShell), "its begin came, nothing more");
         assert_eq!(c.deadline(), Some(t0 + SECS(30)));

@@ -187,6 +187,8 @@ pub enum Held {
     AltScreen { params: Vec<u16>, set: bool },
     /// `CSI 20 t` or `CSI 21 t`.
     TitleReport(u8),
+    /// `CSI 14 t`: the text area's size in pixels.
+    WinPixelSize,
     /// `CSI Pi;Pg;Pt;Pl;Pb;Pr * y`.
     Decrqcra(Vec<u16>),
     /// `CSI Pn i` (`CSI i` is 0): media copy.
@@ -213,7 +215,7 @@ impl Held {
     /// Whether answering or acting on this reads what the grid and title are now, so a
     /// synchronized update in progress must be drawn first.
     pub fn reads_state(&self) -> bool {
-        matches!(self, Held::ClearHistory | Held::TitleReport(_) | Held::Decrqcra(_) | Held::Print(_) | Held::Cup { .. })
+        matches!(self, Held::ClearHistory | Held::TitleReport(_) | Held::WinPixelSize | Held::Decrqcra(_) | Held::Print(_) | Held::Cup { .. })
     }
 }
 
@@ -228,6 +230,7 @@ pub fn rebuild(h: &Held) -> Vec<u8> {
         Held::ClearHistory => b"\x1b[3J".to_vec(),
         Held::AltScreen { params, set } => format!("\x1b[?{}{}", join(params), if *set { 'h' } else { 'l' }).into_bytes(),
         Held::TitleReport(n) => format!("\x1b[{n}t").into_bytes(),
+        Held::WinPixelSize => b"\x1b[14t".to_vec(),
         Held::Decrqcra(p) => format!("\x1b[{}*y", join(p)).into_bytes(),
         Held::Print(n) => format!("\x1b[{n}i").into_bytes(),
         Held::Enq => vec![0x05],

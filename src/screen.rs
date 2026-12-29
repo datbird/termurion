@@ -3,7 +3,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::index::{Column, Line};
@@ -2358,6 +2358,16 @@ impl Screen {
                 }
                 None
             }
+            Held::WinPixelSize => {
+                // Needs trust, as ReportWindowFrame does (iTerm2 cb639f98e).
+                if self.trusted {
+                    let (w, h) = self.cell_px;
+                    let height = self.term.screen_lines() * usize::from(h);
+                    let width = self.term.columns() * usize::from(w);
+                    self.replies.extend(format!("\x1b[4;{height};{width}t").into_bytes());
+                }
+                None
+            }
             // ENQs in one batch coalesce: one answerback (a flood would queue 256 bytes each).
             Held::Enq if std::mem::replace(&mut self.answerback_sent, true) => None,
             Held::Enq => {
@@ -3327,15 +3337,6 @@ impl Screen {
                         _ => self.palette.fg,
                     });
                     reply.extend_from_slice(answer(color).as_bytes());
-                }
-                Event::TextAreaSizeRequest(answer) => {
-                    let size = WindowSize {
-                        num_lines: self.term.screen_lines() as u16,
-                        num_cols: self.term.columns() as u16,
-                        cell_width: self.cell_px.0,
-                        cell_height: self.cell_px.1,
-                    };
-                    reply.extend_from_slice(answer(size).as_bytes());
                 }
                 // Allow Title Setting gates programs' titles (`PS:19364-19371`); an applied
                 // one may go to the window's other sessions.
@@ -9810,5 +9811,54 @@ mod tests {
         let mouse_ui = include_str!("app/mouse_ui.rs");
         assert!(req_ui.contains("Request::LeftAltScreen => self.alt_infer_left_alt(pane)"));
         assert!(mouse_ui.contains("pub(super) fn alt_infer_left_alt(&mut self, id: PaneId)"));
+    }
+
+    /// iTerm2 cb639f98e: with the position, the pixel size tells what ReportWindowFrame does.
+    #[test]
+    fn untrusted_csi_14t_answers_nothing() {
+        let mut s = Screen::new(20, 3);
+        s.set_cell_px(8, 16);
+        assert!(!s.feed(b"\x1b[14t").is_empty(), "control");
+        s.trusted = false;
+        assert_eq!(s.feed(b"\x1b[14t"), b"");
+        assert_eq!(s.feed(b"\x1b[14;2t"), b"");
+    }
+
+    #[test]
+    fn trusted_csi_14t_answers_pixels() {
+        let mut s = Screen::new(20, 3);
+        s.set_cell_px(8, 16);
+        assert_eq!(s.feed(b"\x1b[14t"), b"\x1b[4;48;160t");
+        assert_eq!(s.feed(b"a\x1b[1"), b"");
+        assert_eq!(s.feed(b"4tb"), b"\x1b[4;48;160t", "split across reads");
+        assert_eq!(s.feed(b"\x1b[?2026h\x1b[6n\x1b[14t"), b"\x1b[1;3R\x1b[4;48;160t", "in order inside a synchronized update");
+    }
+
+    #[test]
+    fn csi_16t_answers_whatever_the_trust() {
+        let mut s = Screen::new(20, 3);
+        s.set_cell_px(8, 16);
+        for trusted in [true, false] {
+            s.trusted = trusted;
+            assert_eq!(s.feed(b"\x1b[16t"), b"\x1b[6;16;8t", "trusted {trusted}");
+        }
+    }
+
+    /// Stricter than iTerm2: the window position is not reported at all.
+    #[test]
+    fn csi_13t_is_never_answered() {
+        let mut s = Screen::new(20, 3);
+        for trusted in [true, false] {
+            s.trusted = trusted;
+            assert_eq!(s.feed(b"\x1b[13t\x1b[13;2t"), b"", "trusted {trusted}");
+        }
+    }
+
+    #[test]
+    fn insecure_setting_help_names_every_refused_sequence() {
+        assert_eq!(
+            crate::schema::find_global("DisablePotentiallyInsecureEscapeSequences").unwrap().help,
+            "Disable potentially insecure escape sequences.\nSome features of Termurion expand the surface area for security issues. Consider turning this on when viewing untrusted content. The following custom escape sequences will be disabled: RemoteHost, StealFocus, CurrentDir, SetProfile, CopyToClipboard, EndCopy, File, SetBackgroundImageFile, ReportWindowFrame, ReportScreenFrames, it2ssh, SendConductor, OSC 134, OSC 6\u{2019}s proxy icon-changing feature. The following DEC sequences are disabled: DECRQCRA. The following xterm extensions are disabled: Window Title Reporting, Icon Title Reporting, Window Position Reporting, Window Size Reporting. This will break displaying inline images, file download, some shell integration features, and other features. SSH integration (it2ssh) is also turned off."
+        );
     }
 }
