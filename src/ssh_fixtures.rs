@@ -99,9 +99,9 @@ pub fn framer_cmd(lines: &[&str]) -> Vec<u8> {
         let last = pieces.len().saturating_sub(1);
         for (i, p) in pieces.iter().enumerate() {
             if i < last {
-                chunks.push(format!("{p}\\"));
+                chunks.push(format!("\u{3}\u{15}{p}\\"));
             } else {
-                chunks.push((*p).to_string());
+                chunks.push(format!("\u{3}\u{15}{p}"));
             }
         }
     }
@@ -125,7 +125,7 @@ mod tests {
     fn fixtures_follow_framer() {
         assert_eq!(osc134("x"), b"\x1b]134;:x\x1b\\");
         assert_eq!(osc135("x"), b"\x1b]135;:x\x1b\\");
-        assert_eq!(framer_cmd(&["send", "4242", "bHMN"]), b"c2VuZA==\nNDI0Mg==\nYkhNTg==\n\n");
+        assert_eq!(framer_cmd(&["send", "4242", "bHMN"]), b"\x03\x15c2VuZA==\n\x03\x15NDI0Mg==\n\x03\x15YkhNTg==\n\n");
         let send = Command::FramerSend { data: b"ls\r".to_vec(), pid: 4242 };
         let lines: Vec<String> = send.string_value().split('\n').map(String::from).collect();
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -139,7 +139,7 @@ mod tests {
         // arg 0 is 1 chunk; arg 1 (268 base64 bytes) is 3 chunks with 2 trailing backslashes.
         assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 4);
         assert_eq!(text.lines().filter(|l| l.ends_with('\\')).count(), 2);
-        assert_eq!(framer_cmd(&["login", ""]), b"bG9naW4=\n=\n\n");
+        assert_eq!(framer_cmd(&["login", ""]), b"\x03\x15bG9naW4=\n\x03\x15=\n\n");
         // A pre-framer command: the prefix in front of each chunk.
         let cd = Command::Cd("/tmp".into());
         let lines: Vec<String> = cd.string_value().split('\n').map(String::from).collect();

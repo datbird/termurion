@@ -429,6 +429,10 @@ pub fn encode(cmd: &Command, line_prefix: &str) -> String {
     encode_arguments(&args, cmd.is_framer(), line_prefix)
 }
 
+/// iTerm2's `lineSafetyPrefix` (254b69486): a shell that reads a conductor's line instead of
+/// conductor.sh or framer.py drops what was pending. `^U` as well as `^C`, for fish 4.
+pub const LINE_SAFETY: &str = "\u{3}\u{15}";
+
 /// Wire encoding for raw argument strings before `write()`'s final `\n`.
 pub fn encode_arguments(arguments: &[String], is_framer: bool, line_prefix: &str) -> String {
     let encoded: Vec<String> = arguments.iter().map(|arg| b64(arg.as_bytes())).collect();
@@ -445,9 +449,9 @@ pub fn encode_arguments(arguments: &[String], is_framer: bool, line_prefix: &str
         let last = pieces.len().saturating_sub(1);
         for (i, piece) in pieces.iter().enumerate() {
             if i < last {
-                chunks.push(format!("{piece}\\"));
+                chunks.push(format!("{LINE_SAFETY}{piece}\\"));
             } else {
-                chunks.push((*piece).to_string());
+                chunks.push(format!("{LINE_SAFETY}{piece}"));
             }
         }
     }
@@ -1085,7 +1089,7 @@ impl Conductor {
             framer_panes: BTreeSet::new(),
             #[cfg(test)]
             completed: Vec::new(),
-            line_prefix: format!("\u{3}\u{15}{prefix_uuid}"),
+            line_prefix: format!("{LINE_SAFETY}{prefix_uuid}"),
             depth,
             failed: false,
             effects: Vec::new(),
@@ -1826,7 +1830,7 @@ impl Conductor {
         if self.framing() {
             self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
         }
-        let line = Command::ExecLoginShell(Vec::new()).string_value() + "\n";
+        let line = format!("{LINE_SAFETY}{}\n", Command::ExecLoginShell(Vec::new()).string_value());
         self.effects.push(Effect::SessionWrite(line.into_bytes()));
         self.effects.push(Effect::Abort(reason.to_string()));
     }
@@ -2513,13 +2517,13 @@ mod tests {
         let setenv = Command::Setenv { key: "A".into(), value: "x\ny".into() };
         assert_eq!(encode(&setenv, p), format!("{p}{}\n", b64(b"setenv A $'x\\ny'")));
 
-        assert_eq!(encode(&Command::FramerSend { data: b"ls\r".to_vec(), pid: 4242 }, p), "c2VuZA==\nNDI0Mg==\nYkhNTg==\n");
+        assert_eq!(encode(&Command::FramerSend { data: b"ls\r".to_vec(), pid: 4242 }, p), "\x03\x15c2VuZA==\n\x03\x15NDI0Mg==\n\x03\x15YkhNTg==\n");
         let runpy = Command::FramerExecPythonStatements("a".repeat(200));
         let out = encode(&runpy, p);
         let body = out.strip_suffix('\n').unwrap();
         // arg 0 ("runpy") is its own chunk without continuation; arg 1 (360 chars) is 3 chunks
         // (128 + `\`, 128 + `\`, 104).
-        let lines: Vec<&str> = body.split('\n').collect();
+        let lines: Vec<&str> = body.split('\n').map(|l| l.strip_prefix("\u{3}\u{15}").expect("every chunk")).collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], "cnVucHk=");
         assert_eq!((lines[1].len(), lines[2].len(), lines[3].len()), (129, 129, 104));
@@ -2534,7 +2538,7 @@ mod tests {
         let multi = Command::FramerRun(format!("echo 1\n{}", "x".repeat(220)));
         assert_eq!(multi.wire_arguments(), vec!["run".to_string(), format!("echo 1\n{}", "x".repeat(220))]);
         let encoded = encode(&multi, "");
-        let lines: Vec<&str> = encoded.strip_suffix('\n').unwrap().split('\n').collect();
+        let lines: Vec<&str> = encoded.strip_suffix('\n').unwrap().split('\n').map(|l| l.strip_prefix("\u{3}\u{15}").expect("every chunk")).collect();
         // Arg 0 is "cnVu", arg 1 is 304 base64 chars -> 128 + '\', 128 + '\', 48.
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], "cnVu");
@@ -2544,7 +2548,7 @@ mod tests {
             .unwrap();
         assert_eq!(decoded_arg1, format!("echo 1\n{}", "x".repeat(220)).as_bytes());
         // Empty argument encodes as "=" so it does not terminate the command.
-        assert_eq!(encode(&Command::FramerLogin { cwd: String::new(), args: vec![] }, ""), "bG9naW4=\n=\n");
+        assert_eq!(encode(&Command::FramerLogin { cwd: String::new(), args: vec![] }, ""), "\u{3}\u{15}bG9naW4=\n\u{3}\u{15}=\n");
     }
 
     #[test]
@@ -2820,7 +2824,7 @@ mod tests {
             let mut parent = root();
             parent.framed_pid = Some(1);
             parent.send(Command::FramerPoll, Handler::FireAndForget, false);
-            assert_eq!(wire(&mut parent), b"cG9sbA==\n\n");
+            assert_eq!(wire(&mut parent), b"\x03\x15cG9sbA==\n\n");
             Conductor::new(setup("C"), Some(Box::new(parent)), "V")
         };
 
@@ -2911,7 +2915,7 @@ mod tests {
         c.take_effects();
 
         c.fail("boom");
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("boom".into())]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("boom".into())]);
         assert_eq!((c.state(), c.in_flight()), (&State::Ground, None));
         assert!(c.queue.is_empty());
         assert_eq!(c.updates, [(cd("/b"), Partial::Abort, State::Ground)], "the queue is aborted, the in-flight command dropped (CD:3085-3093)");
@@ -2958,7 +2962,7 @@ mod tests {
         c.handle_end("2", "r", 1, 0);
         assert_eq!(
             c.take_effects(),
-            [Effect::StopQueueingInput, Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("cd /srv: Unepected status 1".into())]
+            [Effect::StopQueueingInput, Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("cd /srv: Unepected status 1".into())]
         );
         assert_eq!((c.state(), c.in_flight()), (&State::Ground, None));
         assert!(c.queue.is_empty());
@@ -2969,7 +2973,7 @@ mod tests {
         c.handle_end("1", "r", 0, 0);
         c.take_effects();
         c.fail("boom");
-        assert_eq!(c.take_effects(), [Effect::StopQueueingInput, Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("boom".into())]);
+        assert_eq!(c.take_effects(), [Effect::StopQueueingInput, Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("boom".into())]);
         assert_eq!((c.state(), c.in_flight()), (&State::Ground, None));
         assert!(c.queue.is_empty());
     }
@@ -2991,7 +2995,7 @@ mod tests {
         c.take_effects();
         c.handle_end("1", "r", 1, 0);
         assert_eq!(unexpected_status(&cd("/a"), 1), "cd /a: Unepected status 1");
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("cd /a: Unepected status 1".into())]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("cd /a: Unepected status 1".into())]);
         assert_eq!(c.state(), &State::Ground);
         assert!(c.queue.is_empty());
 
@@ -3006,7 +3010,7 @@ mod tests {
         c.send(login.clone(), Handler::NonFramerLogin, false);
         c.take_effects();
         c.handle_end("2", "r", 3, 0);
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("exec_login_shell: Unepected status 3".into())]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("exec_login_shell: Unepected status 3".into())]);
 
         // WriteOnSuccess: the code, "\nEOF\n" and write()'s own newline (CD:2253, CD:3039-3058).
         let py = Command::RunPython("print(1)".into());
@@ -3019,7 +3023,7 @@ mod tests {
         c.take_effects();
         c.handle_end("2", "r", 2, 0);
         assert_eq!(python_status(2), "Status 2 when running python code");
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("Status 2 when running python code".into())]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("Status 2 when running python code".into())]);
 
         // Nested under an unframed parent: the parent carries it raw.
         let mut c = Conductor::new(setup("C"), Some(Box::new(root())), "V");
@@ -3788,7 +3792,7 @@ mod tests {
         assert_eq!(c.in_flight(), Some(&Command::GetShell));
         c.send(cd("/queued"), Handler::FailIfNonzero, false);
         c.tick(t0 + SECS(31));
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("getshell: No response after 30 seconds".into())]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("getshell: No response after 30 seconds".into())]);
         assert_eq!((c.state(), c.in_flight()), (&State::Ground, None));
         assert!(c.queue.is_empty());
         assert_eq!(c.deadline(), None, "a failed conductor waits for nothing");
@@ -3840,7 +3844,7 @@ mod tests {
         c.tick(t0 + SECS(34));
         assert!(c.take_effects().is_empty());
         c.tick(t0 + SECS(36));
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("getshell: No response after 30 seconds".into())], "the last command written");
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("getshell: No response after 30 seconds".into())], "the last command written");
         assert_eq!(c.deadline(), None);
 
         // A silent unhook of the hook (garbage, an unknown word) leaves a command in flight:
@@ -4118,7 +4122,7 @@ mod tests {
         assert!(!cmd.streams() && !fetch_cmd.streams());
         assert_eq!(fetch_cmd.size(), 34);
         assert_eq!(cmd.size(), usize::MAX);
-        let lines: Vec<String> = ["file", "stat", "L3RtcA=="].iter().map(|l| b64(l.as_bytes())).collect();
+        let lines: Vec<String> = ["file", "stat", "L3RtcA=="].iter().map(|l| format!("\u{3}\u{15}{}", b64(l.as_bytes()))).collect();
         assert_eq!(encode(&cmd, ""), lines.join("\n") + "\n");
 
         // Lines are joined with nothing, and the end hands them over.

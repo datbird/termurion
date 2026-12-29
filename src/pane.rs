@@ -1873,6 +1873,13 @@ impl Pane {
         }
     }
 
+    /// Whether the hook `init` at `depth` may get its conductor, and if so whether it is local.
+    /// The local mark is taken first: a refused hook leaves none.
+    pub fn ssh_admit_hook(&mut self, init: &crate::conductor_parser::Init, depth: i32) -> Option<bool> {
+        let local = self.own_mut().ssh_hooks.take_local(&init.token);
+        self.ssh_init_fits(depth).then_some(local)
+    }
+
     /// The writes held while the conductor set up, in order.
     pub fn take_ssh_held(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.ssh_held)
@@ -4803,7 +4810,7 @@ mod tests {
         p.conductor.as_mut().unwrap().framed_pid = Some(1);
         p.write_session(b"q");
         // Framed: a send to the framed pid, written by the conductor (never raw keys).
-        assert_eq!(p.conductor.as_mut().unwrap().take_effects(), [Effect::Write(b"c2VuZA==\nMQ==\nY1E9PQ==\n\n".to_vec())]);
+        assert_eq!(p.conductor.as_mut().unwrap().take_effects(), [Effect::Write(b"\x03\x15c2VuZA==\n\x03\x15MQ==\n\x03\x15Y1E9PQ==\n\n".to_vec())]);
         assert!(p.tmux_io().unwrap().take_input().is_empty(), "nothing written");
         assert!(p.ssh_held.is_empty(), "nothing held");
     }
@@ -6405,7 +6412,7 @@ mod tests {
         chain(&mut p, "x", 1, None);
         wire(&mut p);
         p.conductor.as_mut().unwrap().fail("boom");
-        assert_eq!(wire(&mut p), sent_to(100, b"exec_login_shell\n"));
+        assert_eq!(wire(&mut p), sent_to(100, b"\x03\x15exec_login_shell\n"));
         // A framing conductor's own failure (nothing reads a line at its end) or an unhooked
         // one (its conductor.sh is gone) types nothing.
         let mut p = framed_nested();
@@ -6507,7 +6514,7 @@ mod tests {
         chain(&mut p, "x", 1, None);
         wire(&mut p);
         p.conductor.as_mut().unwrap().fail("boom");
-        assert_eq!(wire(&mut p), sent_to(100, b"exec_login_shell\n"));
+        assert_eq!(wire(&mut p), sent_to(100, b"\x03\x15exec_login_shell\n"));
         assert!(p.ssh_held.is_empty());
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"), "the abort popped the hop");
         // Two hooked framers: the nearest one frames it, and the outer one frames that.
@@ -6515,7 +6522,7 @@ mod tests {
         chain(&mut p, "y", 2, None);
         wire(&mut p);
         p.conductor.as_mut().unwrap().fail("boom");
-        assert_eq!(wire(&mut p), sent_to(100, &sent_to(200, b"exec_login_shell\n")));
+        assert_eq!(wire(&mut p), sent_to(100, &sent_to(200, b"\x03\x15exec_login_shell\n")));
     }
 
     #[test]
@@ -6693,7 +6700,7 @@ mod tests {
         // The stale block starts recovery: "Recovering ssh connection..." and the recover
         // line, with a shim in recovery.
         assert!(!recover_from(&mut p, &crate::ssh_fixtures::osc134("%output 1 2 -1 0")));
-        assert_eq!(p.tmux_io().unwrap().take_input(), b"\ncmVjb3Zlcg==\n\n\n");
+        assert_eq!(p.tmux_io().unwrap().take_input(), b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n");
         assert!(matches!(p.conductor.as_ref().map(|c| c.state().clone()), Some(crate::conductor::State::Recovery(_))));
         assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 1);
         assert!(
@@ -6717,7 +6724,7 @@ mod tests {
         assert!(matches!(&changes[..], [crate::ssh_registry::Change::Add(_, _)]), "{changes:?}");
         p.apply_ssh_effects();
         let sent = p.tmux_io().unwrap().take_input();
-        assert!(sent.starts_with(b"cmVzZXQy\n"), "reset2 first: {:?}", String::from_utf8_lossy(&sent));
+        assert!(sent.starts_with(b"\x03\x15cmVzZXQy\n"), "reset2 first: {:?}", String::from_utf8_lossy(&sent));
         // Output of the framed shell renders again through the recovered hook.
         p.tmux_io().unwrap().push_output(&output("2", 4242, -1, 0, b"hello"));
         p.pump();
@@ -6758,7 +6765,7 @@ mod tests {
         assert_eq!(p.conductor.as_ref().map(|c| c.depth()), Some(1));
         assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 2);
         // The recover line went into the outer framer's shell, framed.
-        assert_eq!(wire(&mut p), sent_to(100, b"\ncmVjb3Zlcg==\n\n\n"));
+        assert_eq!(wire(&mut p), sent_to(100, b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n"));
         let keys = [("dcsID", "D9"), ("sshargs", "h2"), ("boolArgs", ""), ("clientUniqueID", "77")];
         assert!(recover_from(&mut p, &output("b", 100, -1, 0, &recovery(300, &keys, &[]))));
         let c = p.conductor.as_ref().unwrap();
@@ -6807,7 +6814,7 @@ mod tests {
         assert_eq!(p.take_ssh_registry().len(), 2);
         assert!(!p.ssh.was_ssh, "restored conductors are unvouched: only the saved flag gives the right (F27)");
         let sent = p.tmux_io().unwrap().take_input();
-        assert!(sent.starts_with(b"cmVzZXQy\n"), "the outer framer is reset first: {:?}", String::from_utf8_lossy(&sent));
+        assert!(sent.starts_with(b"\x03\x15cmVzZXQy\n"), "the outer framer is reset first: {:?}", String::from_utf8_lossy(&sent));
         // Nothing usable: no conductor and no hook.
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         assert!(!p.restore_conductor("{}", "D1", &tree));
@@ -7524,7 +7531,7 @@ mod tests {
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         p.note_ssh_session();
         recover_from(&mut p, &osc);
-        assert_eq!(p.tmux_io().unwrap().take_input(), b"\ncmVjb3Zlcg==\n\n\n", "control");
+        assert_eq!(p.tmux_io().unwrap().take_input(), b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n", "control");
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         p.note_ssh_session();
         p.own_mut().trusted = false;
@@ -7641,7 +7648,11 @@ mod tests {
         let old = b"\x1bP2000p0123456789abcdef0123456789abcdef 1 YQ== - Yg==\nold log text";
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         p.own_mut().trusted = true;
+        let _log = crate::dlog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::dlog::clear_ring();
         assert!(hook_outs(&mut p, old).is_empty());
+        let logged = crate::dlog::ring_text();
+        assert!(logged.contains("Ignore an SSH hook that this session's conductor.sh didn't make, or that changed what it was sent"), "{logged}");
         assert!(!p.state().ssh_hook.active());
         assert!(p.screen().all_text().contains("old log text"), "the bytes reach the screen");
         let nonce = send_conductor(&mut p, "1", false);
@@ -7695,5 +7706,42 @@ mod tests {
         assert_eq!(hook_outs(&mut p, &block(format!("\x1bP2000p{nonce} 2 YQ== - Yg==\n").as_bytes())).len(), 1, "control");
     }
 
-}
+    /// The local mark leaves with the hook, admitted or not.
+    #[test]
+    fn hook_with_a_local_nonce_that_is_not_admitted_keeps_no_mark() {
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.own_mut().trusted = true;
+        for (uid, depth, admitted) in [("1", 0, Some(true)), ("2", 3, None)] {
+            let nonce = send_conductor(&mut p, uid, true);
+            let inits = hook_outs(&mut p, format!("\x1bP2000p{nonce} {uid} YQ== - Yg==\n").as_bytes());
+            assert_eq!(p.ssh_admit_hook(&inits[0], depth), admitted, "depth {depth}");
+            assert!(!p.own_mut().ssh_hooks.take_local(&nonce), "depth {depth}");
+            p.unhook_ssh();
+        }
+    }
 
+    /// An abandoned connection's hook, then output, in one read: it is all drawn, and nothing is
+    /// typed for it.
+    #[test]
+    fn hook_of_an_abandoned_connection_types_nothing_and_starts_no_recovery() {
+        use crate::ssh_hook::Out;
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&p);
+        p.note_ssh_session();
+        p.state().ssh_hook.refuse_recovery(-1, &["gone".into()]);
+        p.tmux_io().unwrap().take_input();
+        let log = [b"\x1bP2000pnone gone YQ== - Yg==\n".to_vec(), crate::ssh_fixtures::osc134("%output 1 2 -1 0"), b"local% ".to_vec()].concat();
+        p.tmux_io().unwrap().push_output(&log);
+        p.pump();
+        for out in p.take_ssh() {
+            match out {
+                Out::Screen(bytes) => p.feed_after_ssh(&bytes),
+                Out::Ssh(token, _) => panic!("{token:?}"),
+                _ => {}
+            }
+        }
+        let text = p.screen().all_text();
+        assert!(text.contains("local%"), "{text}");
+        assert!(p.tmux_io().unwrap().take_input().is_empty());
+    }
+}

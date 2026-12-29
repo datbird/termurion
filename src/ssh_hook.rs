@@ -208,7 +208,7 @@ struct Child {
 ///   past `MAX_DEPTH` never hook.
 /// - At most one hook per depth owns a conductor: the one whose parser read an init line, on
 ///   a path of main (channel -1) outputs from the root. Another one's init line at that depth
-///   hooks nothing and says nothing (the rest of that read is lost), and a side channel's
+///   hooks nothing and says nothing (the rest of that read is lost, up to an unhook), and a side channel's
 ///   hook never owns (its conductor tokens are dropped, `T:1776-1805`). So the owners form one
 ///   chain from the root, and the app gives each its conductor at the same depth.
 /// - A hook's children belong to its current parser: when the parser ends, however it ends,
@@ -721,17 +721,23 @@ impl Hook {
                     None
                 };
                 let hooked_now = init_uid.is_some();
-                if let Some(uid) = init_uid
-                    && ((self.may_own && !self.can_accept_hook(uid)) || !self.claim())
-                {
-                    // Refused (abandoned connection or another hook at this depth already owns):
-                    // hook nothing; what its parser read is lost with it.
-                    self.end_parser();
-                    match fed.rest {
-                        None => break,
-                        Some(rest) => {
-                            (data, at) = (Cow::Owned(rest), 0);
-                            continue;
+                if let Some(uid) = init_uid {
+                    let abandoned = self.may_own && !self.can_accept_hook(uid);
+                    if abandoned || !self.claim() {
+                        // Abandoned: force-unhooked as above (an accepted line always ends at
+                        // `end`). An owned depth (Termurion's guard): the refused parser reads
+                        // on, and only what its unhook leaves is output.
+                        let rest = match self.parser.as_mut() {
+                            Some(parser) if !abandoned => parser.feed(&data[end..]).rest,
+                            _ => Some(data[end - 1..].to_vec()),
+                        };
+                        self.end_parser();
+                        match rest {
+                            None => break,
+                            Some(rest) => {
+                                (data, at) = (Cow::Owned(rest), 0);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1289,6 +1295,49 @@ mod tests {
         let block = crate::ssh_fixtures::output("p", 8, -1, 0, &inner);
         assert_eq!(inits(&h.read(&block, true, &mut expected)), 1, "control");
         assert!(h.owned(1));
+    }
+
+    fn shown_bytes(out: &[Out]) -> Vec<u8> {
+        out.iter().filter_map(|o| if let Out::Screen(b) = o { Some(b.as_slice()) } else { None }).collect::<Vec<_>>().concat()
+    }
+
+    const ABANDONED: &[u8] = b"\x1bP2000pnone gone YQ== - Yg==\n\x1b]135;:unhook\x1b\\$ ";
+
+    /// A hook refused as abandoned is force-unhooked: the rest of its read is output, and a
+    /// later hook in it is still found.
+    #[test]
+    fn hook_refused_as_abandoned_leaves_the_rest_of_the_read() {
+        let mut h = hook();
+        h.refuse_recovery(-1, &["gone".into()]);
+        let out = h.feed(ABANDONED, true);
+        assert_eq!((shown_bytes(&out), inits(&out)), (ABANDONED[ABANDONED.iter().position(|b| *b == b'\n').unwrap()..].to_vec(), 0));
+        assert!(!h.active() && !h.owned(0));
+        let mut h = hook();
+        h.refuse_recovery(-1, &["gone".into()]);
+        let two = [ABANDONED, INIT].concat();
+        assert_eq!(inits(&h.feed(&two, true)), 1, "the valid hook after it");
+        assert!(h.owned(0));
+        let out = hook().feed(ABANDONED, true);
+        assert_eq!(inits(&out), 1, "control: not abandoned, it hooks");
+
+        let mut h = hooked();
+        h.refuse_recovery(0, &["gone".into()]);
+        let out = h.feed(&crate::ssh_fixtures::output("a", 7, -1, 0, ABANDONED), true);
+        assert!(shown_bytes(&out).ends_with(b"$ ") && inits(&out) == 0 && !h.owned(1), "nested");
+        let inner = b"\x1bP2000pnone new YQ== - Yg==\n";
+        let out = h.feed(&crate::ssh_fixtures::output("b", 8, -1, 0, &[ABANDONED, inner].concat()), true);
+        assert!(inits(&out) == 1 && h.owned(1), "the valid hook after it, nested");
+    }
+
+    /// Another process's hook at an owned depth: an unhook later in the read still gives back
+    /// what follows it.
+    #[test]
+    fn hook_at_an_owned_depth_leaves_what_follows_its_unhook() {
+        let mut h = hooked();
+        let line: &[u8] = b"\x1bP2000pnone 2 YQ== - Yg==\n\x1b]135;:unhook\x1b\\$ ";
+        assert_eq!(inits(&h.feed(&crate::ssh_fixtures::output("a", 7, -1, 0, &line[..26]), true)), 1, "control");
+        let out = h.feed(&crate::ssh_fixtures::output("b", 8, -1, 0, line), true);
+        assert_eq!((shown_bytes(&out), inits(&out)), (b"$ ".to_vec(), 0));
     }
 
     #[test]
@@ -2248,7 +2297,8 @@ mod tests {
         h.refuse_recovery(-1, &["abandoned-1".into()]);
         assert_eq!(h.feed(&osc134("%output x 1 -1 0"), true), vec![s(&osc134("%output x 1 -1 0"))]);
         // Stale hook carrying abandoned clientUniqueID is refused; a fresh one lifts the refusal.
-        assert_eq!(h.feed(b"\x1bP2000pnone abandoned-1 YQ== - Yg==\n\x1b]134;:%output 1 2 -1 0\x1b\\", true), vec![]);
+        // Forced unhook: what follows is output, and the refused recovery only draws it.
+        assert_eq!(h.feed(b"\x1bP2000pnone abandoned-1 YQ== - Yg==\n\x1b]134;:%output 1 2 -1 0\x1b\\", true), vec![s(b"\n\x1b]134;:%output 1 2 -1 0\x1b\\")]);
         assert!(!h.active());
         assert_eq!(h.feed(b"\x1bP2000pnone fresh-2 YQ== - Yg==\n", true), vec![init("none", "fresh-2", "a", "b")]);
         assert!(h.active());

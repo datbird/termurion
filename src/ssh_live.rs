@@ -54,6 +54,18 @@ fn pump(p: &mut Pane, log: &mut Vec<String>) {
             }
             Out::Ssh(Token::Unhook(id), depth) => p.unhook_conductor_with_id_at(&id, depth),
             Out::Ssh(Token::Error(reason), _) => log.push(format!("error: {reason}")),
+            Out::Ssh(Token::BeginFramerRecovery(parent_depth), _) => {
+                log.push("recovery asked".into());
+                p.begin_framer_recovery(parent_depth);
+            }
+            Out::Ssh(Token::RecoveryLine(line), _) => {
+                if p.framer_recovery_line_with_flow(&line, false) {
+                    log.push("recovered".into());
+                    p.apply_ssh_effects();
+                    // As `ssh_pump_pane`: what the batch still holds is dropped.
+                    break;
+                }
+            }
             Out::Ssh(token, depth) => {
                 let Some(c) = p.conductor.as_mut() else { continue };
                 match token {
@@ -112,6 +124,20 @@ fn ssh_integration_connects() {
     until(&mut p, &mut log, "the shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "LIVE-42"));
     p.input(b"uname -s; readlink -f /bin/sh\r");
     until(&mut p, &mut log, "uname", |p| p.screen().all_text().lines().any(|l| l.trim().starts_with('/') && l.contains("sh")));
+    // Typing this long goes to the framer in continuation chunks.
+    let long = format!("v={}; echo LEN-${{#v}}\r", "x".repeat(300));
+    p.input(long.as_bytes());
+    until(&mut p, &mut log, "the long command", |p| p.screen().all_text().lines().any(|l| l.trim() == "LEN-300"));
+    // A framer found mid-stream, as when the parser lost sync: the recover request is typed.
+    if p.ssh_frames() {
+        p.note_ssh_session();
+        p.unhook_ssh();
+        p.input(b"echo LOST\r");
+        // What the framer sent meanwhile is dropped, so only the next command proves it.
+        until(&mut p, &mut log, "the recovery", |p| p.ssh_frames() && p.conductor.as_ref().is_some_and(|c| c.line_prefix().is_empty()));
+        p.input(b"echo BACK-$((2+3))\r");
+        until(&mut p, &mut log, "the recovered shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "BACK-5"));
+    }
     let text = p.screen().all_text();
     println!("LIVE {log:?} level {}\nLIVE screen:\n{}", p.ssh_level(), text.trim_end());
     for stray in ["^U", "^C", "\u{15}", "not found", "BEGIN CONDUCTOR"] {

@@ -69,7 +69,9 @@ impl HookExpectations {
     pub fn make_nonce_for(&mut self, hook_arguments: &str) -> String {
         // A v4 UUID without dashes, as iTerm2's: 32 lowercase hex characters.
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        push_capped(&mut self.expected, format!("{nonce} {hook_arguments}"));
+        if let Some(old) = push_capped(&mut self.expected, format!("{nonce} {hook_arguments}")) {
+            self.drop_local(first_word(&old));
+        }
         nonce
     }
 
@@ -84,12 +86,20 @@ impl HookExpectations {
         let Some((line, _id)) = hook_parameters.rsplit_once(' ') else { return false };
         let nonce = first_word(line);
         let Some(i) = self.expected.iter().position(|l| !nonce.is_empty() && first_word(l) == nonce) else { return false };
-        self.expected.remove(i).is_some_and(|l| l == line)
+        let same = self.expected.remove(i).is_some_and(|l| l == line);
+        if !same {
+            self.drop_local(nonce);
+        }
+        same
     }
 
     /// The hook that repeats `nonce` is a connection made on this computer.
     pub fn mark_local(&mut self, nonce: &str) {
         push_capped(&mut self.local, nonce.to_string());
+    }
+
+    fn drop_local(&mut self, nonce: &str) {
+        self.local.retain(|n| n != nonce);
     }
 
     /// Whether `nonce` was marked local; a true answer forgets it.
@@ -114,11 +124,10 @@ fn first_word(line: &str) -> &str {
     line.split(' ').next().unwrap_or_default()
 }
 
-fn push_capped(list: &mut VecDeque<String>, item: String) {
+/// Adds `item`, giving back what fell off.
+fn push_capped(list: &mut VecDeque<String>, item: String) -> Option<String> {
     list.push_back(item);
-    if list.len() > MAX_EXPECTED {
-        list.pop_front();
-    }
+    if list.len() > MAX_EXPECTED { list.pop_front() } else { None }
 }
 
 #[cfg(test)]
@@ -158,7 +167,7 @@ mod tests {
         let mut e = HookExpectations::default();
         let nonce = made(&mut e, "777");
         for p in [parameters("none", "777"), parameters("", "777"), String::new(), nonce.clone()] {
-            assert!(!e.take(&p), "{p}");
+            assert!(!e.take(&p), "{}", p.len());
         }
         assert!(!HookExpectations::default().take(&parameters("none", "777")));
         assert!(e.take(&parameters(&nonce, "777")), "control: the refusals used nothing up");
@@ -205,6 +214,26 @@ mod tests {
             e.mark_local(&n);
         }
         assert_eq!(e.local.len(), MAX_EXPECTED);
+    }
+
+    /// A nonce that can no longer be taken keeps no local mark.
+    #[test]
+    fn hook_with_a_mismatched_or_evicted_nonce_keeps_no_mark() {
+        let mut e = HookExpectations::default();
+        let (changed, kept) = (made(&mut e, "1"), made(&mut e, "2"));
+        e.mark_local(&changed);
+        e.mark_local(&kept);
+        assert!(!e.take(&parameters(&changed, "9")));
+        assert!(!e.take_local(&changed), "mismatch");
+        assert!(e.take_local(&kept), "control");
+        let first = made(&mut e, "3");
+        e.mark_local(&first);
+        for _ in 1..MAX_EXPECTED {
+            made(&mut e, "4");
+        }
+        assert!(e.local.contains(&first), "control: still expected");
+        made(&mut e, "4");
+        assert!(!e.take_local(&first), "evicted");
     }
 
     #[test]

@@ -1000,12 +1000,14 @@ impl Conductor {
         c
     }
 
-    /// startRecovery (`CD:1789-1794`): "\n", base64("recover") and "\n\n" plus write's newline
-    /// ask a running framer for its state; the lines that answer come to `handle_recovery_line`.
+    /// startRecovery (`CD:1789-1794`): a line of `^C^U` (254b69486: an empty one would be Return
+    /// to a shell), base64("recover") after another, "\n\n" and write's newline ask a running
+    /// framer for its state; the lines that answer come to `handle_recovery_line`.
     pub fn start_recovery(&mut self) {
         use base64::Engine;
         let recover = base64::engine::general_purpose::STANDARD.encode("recover");
-        self.write(&format!("\n{recover}\n\n"));
+        let safe = crate::conductor::LINE_SAFETY;
+        self.write(&format!("{safe}\n{safe}{recover}\n\n"));
         self.waiting_to_resync = true;
         self.state = State::Recovery(RecoveryState::Ground);
         // A recovery the remote never finishes fails at the command timeout.
@@ -2167,7 +2169,7 @@ mod tests {
         let text = "Command failed: [Errno 2] No such file or directory: '/bin/nosh'";
         let mut c = at_login();
         let fx = answer(&mut c, &[text], 1, "r");
-        assert_eq!(fx, [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort(text.into())]);
+        assert_eq!(fx, [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort(text.into())]);
         assert!(!c.framing());
         // Pieces of the message join with nothing (StringArray.string).
         let mut c = at_login();
@@ -2176,7 +2178,7 @@ mod tests {
 
         let mut c = at_login();
         let fx = answer(&mut c, &["abc"], 0, "f");
-        assert_eq!(fx, [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("Invalid process ID from remote: abc".into())]);
+        assert_eq!(fx, [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("Invalid process ID from remote: abc".into())]);
         assert_eq!(invalid_pid("abc"), "Invalid process ID from remote: abc");
         assert!(!c.framing() && c.framed_pid.is_none());
         // Nothing registered, and no pid line at all is not a pid either.
@@ -2251,11 +2253,11 @@ mod tests {
         c.fail("x");
         let fx = c.take_effects();
         assert!(matches!(&fx[0], Effect::Deregistered { guid } if *guid == c.guid), "{fx:?}");
-        assert_eq!(fx[1..], [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("x".into())]);
+        assert_eq!(fx[1..], [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("x".into())]);
         // A conductor that never framed was never registered.
         let mut c = Conductor::new(Setup::default(), None, "P");
         c.fail("x");
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort("x".into())]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort("x".into())]);
         // Each conductor has its own guid.
         assert_ne!(Conductor::new(Setup::default(), None, "P").guid, Conductor::new(Setup::default(), None, "P").guid);
     }
@@ -2310,7 +2312,7 @@ mod tests {
         let mut c = at_runpython();
         c.take_effects();
         feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 1, "0")]);
-        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"exec_login_shell\n".to_vec()), Effect::Abort(python_status(1))]);
+        assert_eq!(c.take_effects(), [Effect::SessionWrite(b"\x03\x15exec_login_shell\n".to_vec()), Effect::Abort(python_status(1))]);
         assert_eq!(python_status(1), "Status 1 when running python code");
     }
 
@@ -2349,7 +2351,7 @@ mod tests {
         assert_eq!(parent_of(&c).in_flight(), Some(&Command::FramerPoll), "the parent's second poll");
         assert!(matches!(c.state(), State::Executing(..)), "the child's is still in flight");
         assert!(!parent_of(&c).has_effects());
-        assert_eq!(c.take_effects(), [Effect::Write(b"cG9sbA==\n\n".to_vec())]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15cG9sbA==\n\n".to_vec())]);
         assert_eq!(c.take_effects(), []);
         c.handle_end("f", "f", 0, 1);
         assert_eq!(c.state(), &State::Ground);
@@ -2437,7 +2439,7 @@ mod tests {
         let mut c = framing_4242();
         assert!(c.handles_keystrokes());
         c.send_keys(b"ls\r");
-        assert_eq!(c.take_effects(), [Effect::Write(b"c2VuZA==\nNDI0Mg==\nYkhNTg==\n\n".to_vec())]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15c2VuZA==\n\x03\x15NDI0Mg==\n\x03\x15YkhNTg==\n\n".to_vec())]);
         // A second one before any reply goes out at once (the pipeline is topped up).
         c.send_keys(b"x");
         assert_eq!(c.take_effects(), [Effect::Write(framer_cmd(&["send", "4242", "eA=="]))]);
@@ -2835,7 +2837,7 @@ mod tests {
         // plus write's newline (`CD:1789-1794`).
         let mut c = Conductor::recovery_shim(None);
         c.start_recovery();
-        assert_eq!(c.take_effects(), [Effect::Write(b"\ncmVjb3Zlcg==\n\n\n".to_vec()), Effect::StateChanged]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n".to_vec()), Effect::StateChanged]);
         assert!(c.waiting_to_resync);
         assert!(matches!(c.state(), State::Recovery(_)));
         for line in &LINES[..8] {
@@ -2969,7 +2971,7 @@ mod tests {
         c.reset_transitively();
         let fx = c.take_effects();
         let Some(Effect::Write(first)) = fx.first() else { panic!("{fx:?}") };
-        assert!(first.starts_with(b"cmVzZXQy\n"), "the parent's reset2 goes to the pty first");
+        assert!(first.starts_with(b"\x03\x15cmVzZXQy\n"), "the parent's reset2 goes to the pty first");
         assert_eq!(fx.len(), 1, "the child's reset waits behind it");
         assert!(matches!(c.parent.as_ref().and_then(|p| p.pending().first().copied()), Some(Command::FramerReset2(_))));
         // The reset waits like every framed command (M14-I2): a slept laptop's late answer counts.
@@ -3088,6 +3090,7 @@ mod tests {
     fn decode_wire_cmd(bytes: &[u8]) -> Vec<String> {
         use base64::Engine;
         let s = std::str::from_utf8(bytes).unwrap().trim_end_matches('\n');
+        let s = s.replace("\u{3}\u{15}", "");
         let joined = s.replace("\\\n", "");
         joined
             .split('\n')
@@ -3449,5 +3452,80 @@ mod tests {
         assert!(fx.iter().any(|e| matches!(e, Effect::FramerPaneExited { pid: 777, rc: 0, .. })), "{fx:?}");
         assert!(!c.flow_known_panes.contains(&777));
         assert!(!c.procs.as_ref().is_some_and(|p| p.tracked().contains(&777)));
+    }
+
+    const SAFE: &str = "\u{3}\u{15}";
+
+    /// iTerm2's `assertSafeForAShell` (254b69486 `ConductorLineSafetyTests`): a shell reading
+    /// `write` could not run what was pending on its command line.
+    fn assert_safe_for_a_shell(write: &[u8]) {
+        let text = String::from_utf8_lossy(write);
+        assert!(text.starts_with(SAFE), "{text:?}");
+        for line in text.split('\n').filter(|l| !l.is_empty()) {
+            assert!(line.starts_with(SAFE), "{line:?} in {text:?}");
+        }
+    }
+
+    /// What framer.py reads: its tty erases the `^C^U`.
+    fn tty_lines(write: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(write).split('\n').map(|l| l.strip_prefix(SAFE).unwrap_or(l).to_string()).collect()
+    }
+
+    fn writes(fx: Vec<Effect>) -> Vec<Vec<u8>> {
+        fx.into_iter().filter_map(|e| match e { Effect::Write(b) | Effect::SessionWrite(b) => Some(b), _ => None }).collect()
+    }
+
+    #[test]
+    fn line_safety_recovery_request() {
+        let mut c = Conductor::recovery_shim(None);
+        c.start_recovery();
+        let wrote = writes(c.take_effects()).concat();
+        assert_safe_for_a_shell(&wrote);
+        assert_eq!(tty_lines(&wrote), ["", "cmVjb3Zlcg==", "", "", ""]);
+    }
+
+    #[test]
+    fn line_safety_every_framer_command_and_its_continuations() {
+        let long = "x".repeat(300);
+        for command in [
+            Command::FramerRun("ls".into()),
+            Command::FramerSend { data: b"echo hi\n".to_vec(), pid: 123 },
+            Command::FramerSend { data: vec![b'A'; 500], pid: 123 },
+            Command::FramerLogin { cwd: "/tmp".into(), args: vec!["-l".into(), long] },
+            Command::FramerIT2Close("ViEw".into()),
+            Command::FramerIT2Send { connid: "abc".into(), data: vec![b'A'; 500] },
+            Command::FramerQuit,
+            Command::FramerPoll,
+        ] {
+            let wrote = (crate::conductor::encode(&command, "") + "\n").into_bytes();
+            assert_safe_for_a_shell(&wrote);
+            assert!(wrote.ends_with(b"\n\n"), "the blank line that ends it stays bare");
+        }
+        let long = crate::conductor::encode_arguments(&["send".into(), "1".into(), "A".repeat(500)], true, "");
+        assert!(long.split('\n').filter(|l| l.ends_with('\\')).count() > 2, "it has continuation lines");
+        assert_safe_for_a_shell(long.as_bytes());
+        assert_safe_for_a_shell(crate::conductor::encode_arguments(&["grant".into(), "it2".into(), "4096".into()], true, "").as_bytes());
+    }
+
+    #[test]
+    fn line_safety_abort_runs_the_login_shell() {
+        let mut c = at_runpython();
+        c.take_effects();
+        feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 1, "0")]);
+        let wrote = writes(c.take_effects());
+        assert_eq!(wrote, [format!("{SAFE}exec_login_shell\n").into_bytes()]);
+    }
+
+    /// As iTerm2 leaves them: the Python body that ends in EOF, the EndSSH reply and a restored
+    /// conductor's pre-framer lines.
+    #[test]
+    fn line_safety_leaves_three_writes_bare() {
+        let mut c = at_runpython();
+        c.take_effects();
+        feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 0, "0")]);
+        assert_eq!(writes(c.take_effects())[0], (framer_code(0) + "\nEOF\n\n").into_bytes());
+        assert_eq!(crate::ssh_session::END_WRITE, b"\x03\n");
+        let restored = Conductor::from_json(&Conductor::new(Setup::default(), None, "P").json()).expect("restores");
+        assert_eq!(crate::conductor::encode(&Command::Quit, restored.line_prefix()), "cXVpdA==\n");
     }
 }

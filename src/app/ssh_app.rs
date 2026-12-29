@@ -8,6 +8,8 @@ use crate::conductor::{hook_banner, setup_for_hook, Conductor};
 use crate::conductor_parser::{Init, Token};
 use crate::screen::Request;
 use crate::ssh_hook::Out;
+use crate::ssh_handshake::Handshake;
+use crate::ssh_secret::Secrets;
 use crate::ssh_session::Hop;
 
 /// iTerm2's ssh_config search order (`ConfigFile` with `is_user_config` per OpenSSH/NMSSH):
@@ -25,6 +27,13 @@ fn ssh_config_files() -> Vec<crate::ssh_args::ConfigFile> {
     out.into_iter()
         .filter(|c| c.path.is_absolute() && crate::scripts::ancestors_stay_local(&c.path, &crate::netpath::read_reparse))
         .collect()
+}
+
+/// SendConductor: the origin token is checked here, since the hook carries this handshake's
+/// nonce in its place, and the answer goes with the nonce.
+fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
+    let local = secrets.check(&h.token);
+    p.ssh_send_conductor(h, local);
 }
 
 impl App {
@@ -45,11 +54,7 @@ impl App {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         match r {
             Request::SshWillBegin => p.ssh_will_begin(),
-            Request::SshSendConductor(h) => {
-                // The token is checked here: the hook carries this handshake's nonce instead.
-                let local = self.ssh_secrets.lock().unwrap().check(&h.token);
-                p.ssh_send_conductor(&h, local);
-            }
+            Request::SshSendConductor(h) => ssh_send_conductor_checked(&mut self.ssh_secrets.lock().unwrap(), p, &h),
             // `PS:20253-20275` (`Pane::end_ssh`, which writes END_WRITE); the banner after
             // the write, as `PS:20269` then `TD:4043-4046`.
             Request::SshEnd(id) => {
@@ -202,9 +207,8 @@ impl App {
     /// the saved state, the reset, then a new conductor chained onto the pane's current one.
     /// Only when it takes its hook's depth there (`Pane::ssh_init_fits`); false when refused.
     fn ssh_hooked(&mut self, pane: PaneId, init: Init, depth: i32) -> bool {
-        if !self.panes.get_mut(&pane).is_some_and(|p| p.ssh_init_fits(depth)) {
-            return false;
-        }
+        // SendConductor checked the origin token; only the hook with its nonce gets the answer.
+        let Some(local) = self.panes.get_mut(&pane).and_then(|p| p.ssh_admit_hook(&init, depth)) else { return false };
         let cfg = match self.profile_of(pane) {
             Some(p) => crate::ssh_config::from_profile(p),
             None => Default::default(),
@@ -223,8 +227,6 @@ impl App {
         let saved = p.own().ssh_saved();
         // resetForSSH: before the conductor starts, so its replies are not held behind setup.
         p.own_mut().soft_reset();
-        // SendConductor checked the origin token; only the hook with its nonce gets the answer.
-        let local = p.own_mut().ssh_hooks.take_local(&init.token);
         p.note_hook(local);
         // The directory and the start (`PS:20129-20169`): the SSH profile's folder, a pending
         // jump's directory, and the jumps left to make.
@@ -571,15 +573,23 @@ impl App {
 mod tests {
     use super::*;
 
-    /// The origin token is checked at SendConductor, and only the hook with that nonce gets the
-    /// answer (the token is no longer in the hook).
+    /// The origin token is checked at SendConductor, and only the hook with that nonce is local.
     #[test]
-    fn hook_with_a_local_nonce_is_wired_to_send_conductor() {
-        let src = include_str!("ssh_app.rs");
-        let src = &src[..src.find("mod tests {").expect("tests")];
-        assert!(src.contains("let local = self.ssh_secrets.lock().unwrap().check(&h.token);\n                p.ssh_send_conductor(&h, local);"));
-        assert!(src.contains("let local = p.own_mut().ssh_hooks.take_local(&init.token);"));
-        assert_eq!(src.matches(".check(").count(), 1);
+    fn hook_with_a_local_nonce_comes_from_a_minted_token_only() {
+        let mut secrets = Secrets::default();
+        let minted = secrets.mint([7; crate::ssh_secret::SECRET_BYTES]);
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        let send = |secrets: &mut Secrets, p: &mut Pane, token: &str| {
+            let h = Handshake { token: token.into(), unique_id: "1".into(), encoded_ba: "YQ==".into(), ssh_args: "Yg==".into(), inject_shell_integration: true };
+            ssh_send_conductor_checked(secrets, p, &h);
+            let nonce = p.own_mut().ssh_hooks.last_nonce();
+            p.own_mut().ssh_hooks.take_local(&nonce)
+        };
+        let unknown = "0".repeat(32);
+        assert!(!send(&mut secrets, &mut p, &unknown), "unknown");
+        assert!(send(&mut secrets, &mut p, &minted), "a minted token");
+        assert!(!send(&mut secrets, &mut p, &minted), "spent");
+        assert!(!p.tmux_io().unwrap().take_input().is_empty(), "the conductor was typed");
     }
 
     #[test]
