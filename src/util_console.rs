@@ -116,6 +116,7 @@ pub(crate) fn with_console_io(f: &mut dyn FnMut(&mut Io) -> i32) -> i32 {
         let mut random = random_15;
         let mut run = run_command;
         let mut secret = || crate::platform::ssh_secret::fetch(Duration::from_millis(500));
+        let mut bind_key = || crate::platform::ssh_secret::fetch_bind_key(Duration::from_millis(500));
         let env_all = || std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
         let mut io = Io {
             out: &mut out,
@@ -130,6 +131,7 @@ pub(crate) fn with_console_io(f: &mut dyn FnMut(&mut Io) -> i32) -> i32 {
             run: &mut run,
             have: &on_path,
             secret: &mut secret,
+            bind_key: &mut bind_key,
             env_all: &env_all,
         };
         let code = f(&mut io);

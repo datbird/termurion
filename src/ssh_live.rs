@@ -6,7 +6,14 @@
 //! spaces; the login must work without a prompt). Unset, the check prints `LIVE SKIP` and passes.
 //! With `TERMURION_SSH_LIVE_NESTED` set, when that host is this computer, it then runs a second
 //! it2ssh inside the framed shell.
+//! The origin token and bind key are real: this test serves both pipes under a suite name of its
+//! own, and the claim must call the connection local, so it2ssh's arguments may hold only what a
+//! reconnection takes (`ssh_jumps::safe_hops`: `-p`, `-l`, `-J` and the host; put the rest in a
+//! config file and name an ssh wrapper in `SSH`). With `TERMURION_SSH_LIVE_FORGED` set, the host
+//! is hostile (it reprints it2ssh's OSCs with its own binding and arguments), and the connection
+//! must not be local.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::conductor::{Conductor, setup_for_hook};
@@ -14,6 +21,7 @@ use crate::conductor_parser::Token;
 use crate::pane::Pane;
 use crate::screen::Request;
 use crate::ssh_hook::Out;
+use crate::ssh_secret::Secrets;
 
 const ARGS: &str = "TERMURION_SSH_LIVE_ARGS";
 
@@ -27,15 +35,19 @@ fn it2ssh_child() {
 }
 
 /// What `App::ssh_pump_pane` does with one batch, without the app.
-fn pump(p: &mut Pane, log: &mut Vec<String>) {
+fn pump(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>) {
     p.pump();
     let requests = p.own_mut().take_requests();
     for r in requests {
         match r {
             Request::SshWillBegin => p.ssh_will_begin(),
+            Request::SshBind(value) => {
+                log.push("bind".into());
+                crate::app::ssh_app::ssh_bind_checked(&mut secrets.lock().unwrap(), value.as_str());
+            }
             Request::SshSendConductor(h) => {
                 log.push("SendConductor".into());
-                p.ssh_send_conductor(&h, false);
+                crate::app::ssh_app::ssh_send_conductor_checked(&mut secrets.lock().unwrap(), p, &h);
             }
             _ => {}
         }
@@ -44,9 +56,11 @@ fn pump(p: &mut Pane, log: &mut Vec<String>) {
         match out {
             Out::Screen(bytes) => p.feed_after_ssh(&bytes),
             Out::Ssh(Token::Init(init), depth) => {
+                let Some(local) = p.ssh_admit_hook(&init, depth) else { continue };
                 log.push(format!("hook accepted at depth {depth}"));
+                p.note_hook(local);
                 let inject = p.ssh.take_inject(&init.unique_id);
-                let setup = setup_for_hook(&init, false, &[], &[], None, inject, &crate::ssh_args::NoConfig);
+                let setup = setup_for_hook(&init, local, &[], &[], None, inject, &crate::ssh_args::NoConfig);
                 let mut c = Conductor::new(setup, p.conductor.take(), "LIVE");
                 c.start();
                 p.ssh.chain.push(crate::ssh_session::Hop { unique_id: c.setup.client_unique_id.clone(), location: "live".into() });
@@ -89,11 +103,11 @@ fn pump(p: &mut Pane, log: &mut Vec<String>) {
     p.apply_ssh_effects();
 }
 
-fn until(p: &mut Pane, log: &mut Vec<String>, what: &str, done: impl Fn(&Pane) -> bool) {
+fn until(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>, what: &str, done: impl Fn(&Pane) -> bool) {
     let end = Instant::now() + Duration::from_secs(60);
     while !done(p) {
         assert!(Instant::now() < end, "LIVE timed out waiting for {what}; {log:?}\n{}", p.screen().all_text().trim_end());
-        pump(p, log);
+        pump(secrets, p, log);
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -107,7 +121,13 @@ fn ssh_integration_connects() {
     };
     let exe = std::env::current_exe().expect("the test binary");
     let cmdline = format!("'{}' ssh_live::it2ssh_child --exact --ignored --nocapture --test-threads=1", exe.display());
+    let suite = format!("ssh-live-{}", std::process::id());
+    let _suite = crate::suite::SuiteGuard::new(Some(&suite));
+    let secrets: Arc<Mutex<Secrets>> = Arc::default();
+    let _tokens = crate::platform::ssh_secret::start(secrets.clone()).expect("the secret pipe");
+    let _keys = crate::platform::ssh_secret::start_bind_keys(secrets.clone()).expect("the bind key pipe");
     let env = [
+        format!("{}={suite}", crate::suite::ENV_VAR),
         format!("{}={}", crate::util_it2ssh::TRANSPORT_VAR, crate::ssh_transport::label(crate::ssh_transport::CHOSEN)),
         "TERM=xterm-256color".to_string(),
         format!("{ARGS}={args}"),
@@ -117,26 +137,39 @@ fn ssh_integration_connects() {
     let mut p = Pane::start(1, &api, &cmdline, None, &env, 200, 2000, notify).expect("a pty");
     p.own_mut().trusted = true;
     let mut log = Vec::new();
-    until(&mut p, &mut log, "the hook", |p| p.conductor.is_some());
-    until(&mut p, &mut log, "the login", |p| p.ssh.connecting.is_none());
+    until(&secrets, &mut p, &mut log, "the hook", |p| p.conductor.is_some());
+    until(&secrets, &mut p, &mut log, "the login", |p| p.ssh.connecting.is_none());
     // What the remote shell has on its command line would end up in this line's output.
     p.input(b"echo LIVE-$((40+2))\r");
-    until(&mut p, &mut log, "the shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "LIVE-42"));
+    until(&secrets, &mut p, &mut log, "the shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "LIVE-42"));
+    // What Duplicate Session and Split Pane ask of the connection.
+    let c = p.conductor.as_deref().expect("connected");
+    let (local, hops, split) = (c.setup.local_origin, c.reconnect_hops(), c.split_identity());
+    let proof = format!("local {local}, reconnect hops {:?}, split to a host {}", hops.as_ref().map(|h| h.len()), split.is_some());
+    println!("LIVE {log:?}; {proof}");
+    assert_eq!(log.iter().filter(|l| *l == "SendConductor").count(), 1, "LIVE");
+    if std::env::var_os("TERMURION_SSH_LIVE_FORGED").is_some() {
+        assert!(log.iter().filter(|l| *l == "bind").count() == 3, "LIVE it2ssh's binding and the host's two: {log:?}");
+        assert!(!local && hops.is_none() && split.is_none(), "LIVE {proof}");
+        p.input(b"exit\r");
+        return;
+    }
+    assert!(local && hops.is_some_and(|h| h.len() == 1) && split.is_some(), "LIVE {proof}");
     p.input(b"uname -s; readlink -f /bin/sh\r");
-    until(&mut p, &mut log, "uname", |p| p.screen().all_text().lines().any(|l| l.trim().starts_with('/') && l.contains("sh")));
+    until(&secrets, &mut p, &mut log, "uname", |p| p.screen().all_text().lines().any(|l| l.trim().starts_with('/') && l.contains("sh")));
     // Typing this long goes to the framer in continuation chunks.
     let long = format!("v={}; echo LEN-${{#v}}\r", "x".repeat(300));
     p.input(long.as_bytes());
-    until(&mut p, &mut log, "the long command", |p| p.screen().all_text().lines().any(|l| l.trim() == "LEN-300"));
+    until(&secrets, &mut p, &mut log, "the long command", |p| p.screen().all_text().lines().any(|l| l.trim() == "LEN-300"));
     // A framer found mid-stream, as when the parser lost sync: the recover request is typed.
     if p.ssh_frames() {
         p.note_ssh_session();
         p.unhook_ssh();
         p.input(b"echo LOST\r");
         // What the framer sent meanwhile is dropped, so only the next command proves it.
-        until(&mut p, &mut log, "the recovery", |p| p.ssh_frames() && p.conductor.as_ref().is_some_and(|c| c.line_prefix().is_empty()));
+        until(&secrets, &mut p, &mut log, "the recovery", |p| p.ssh_frames() && p.conductor.as_ref().is_some_and(|c| c.line_prefix().is_empty()));
         p.input(b"echo BACK-$((2+3))\r");
-        until(&mut p, &mut log, "the recovered shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "BACK-5"));
+        until(&secrets, &mut p, &mut log, "the recovered shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "BACK-5"));
     }
     let text = p.screen().all_text();
     println!("LIVE {log:?} level {}\nLIVE screen:\n{}", p.ssh_level(), text.trim_end());
@@ -144,12 +177,12 @@ fn ssh_integration_connects() {
         assert!(!text.contains(stray), "LIVE stray {stray:?}");
     }
     if std::env::var_os("TERMURION_SSH_LIVE_NESTED").is_some() {
-        let inner = format!("{} {ARGS}='{args}' {cmdline}\r", env[0]);
+        let inner = format!("{} {} {ARGS}='{args}' {cmdline}\r", env[0], env[1]);
         p.input(inner.as_bytes());
-        until(&mut p, &mut log, "the nested hook", |p| p.conductor.as_ref().is_some_and(|c| c.depth() == 1));
-        until(&mut p, &mut log, "the nested login", |p| p.ssh.connecting.is_none());
+        until(&secrets, &mut p, &mut log, "the nested hook", |p| p.conductor.as_ref().is_some_and(|c| c.depth() == 1));
+        until(&secrets, &mut p, &mut log, "the nested login", |p| p.ssh.connecting.is_none());
         p.input(b"echo NEST-$((1+2))\r");
-        until(&mut p, &mut log, "the nested shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "NEST-3"));
+        until(&secrets, &mut p, &mut log, "the nested shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "NEST-3"));
         let text = p.screen().all_text();
         println!("LIVE {log:?}\nLIVE nested screen:\n{}", text.trim_end());
         for stray in ["^U", "^C", "\u{15}", "not found", "BEGIN CONDUCTOR"] {

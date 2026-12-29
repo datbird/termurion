@@ -2385,6 +2385,8 @@ impl Screen {
                         self.ssh_flags = Some(flags);
                     }
                 }
+                // it2ssh's binding goes to the app in order, ahead of the SendConductor that claims it.
+                "it2sshBind" if self.trusted => self.requests.push(Request::SshBind(value.as_str().into())),
                 "SendConductor" if self.trusted => match crate::ssh_handshake::send_conductor(&value, self.ssh_flags.take()) {
                     crate::ssh_handshake::SendConductor::Ignore => {}
                     crate::ssh_handshake::SendConductor::Banner(text) => self.append_banner(text),
@@ -4426,6 +4428,18 @@ mod tests {
         assert_eq!(s.take_requests(), vec![crate::screen::Request::SshWillBegin], "control");
         s.trusted = false;
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
+        assert_eq!(s.take_requests(), vec![]);
+    }
+
+    /// iTerm2 254b69486: a binding is heard only from a trusted terminal.
+    #[test]
+    fn untrusted_bind_is_not_recorded() {
+        use crate::screen::Request;
+        let mut s = crate::screen::Screen::new(80, 24);
+        s.feed(b"\x1b]1337;it2sshBind=k t 1 ba args\x07");
+        assert!(s.take_requests() == vec![Request::SshBind("k t 1 ba args".into())], "control");
+        s.trusted = false;
+        s.feed(b"\x1b]1337;it2sshBind=k t 1 ba args\x07");
         assert_eq!(s.take_requests(), vec![]);
     }
 

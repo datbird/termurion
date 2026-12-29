@@ -270,7 +270,7 @@ mod scripts_app;
 mod script_console_app;
 mod script_deps_app;
 mod builtin_ui;
-mod ssh_app;
+pub(crate) mod ssh_app;
 mod ssh_framer_app;
 mod ssh_it2_app;
 mod ssh_files_app;
@@ -1996,6 +1996,8 @@ pub struct App {
     ssh_batches: HashMap<u64, ssh_panel_app::Batch>,
     /// The secret pipe's server, started with the first window; None when it could not start.
     ssh_secret_server: Option<crate::platform::ssh_secret::Server>,
+    /// The second pipe, whose bind keys it2ssh never sends anywhere.
+    ssh_bind_key_server: Option<crate::platform::ssh_secret::Server>,
     /// The Script Console's entries: scripts, connections and the app-wide logs.
     script_history: crate::script_history::History,
     /// The API's alerts, shown one at a time in order; each window opens on a pass (it needs
@@ -3547,6 +3549,7 @@ pub fn run() {
         ssh_panel: None,
         ssh_batches: HashMap::new(),
         ssh_secret_server: None,
+        ssh_bind_key_server: None,
         script_history: crate::script_history::History::new(aps_logging, api_ui::unix_secs()),
         api_alerts: Vec::new(),
         api_on: false,

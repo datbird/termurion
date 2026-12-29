@@ -447,6 +447,7 @@ mod tests {
             run: &mut run,
             have: &have,
             secret: &mut || None,
+            bind_key: &mut || None,
             env_all: &Vec::new,
         };
         assert_eq!(it2git(&[], &mut io), 0);
@@ -517,6 +518,7 @@ mod tests {
             run: &mut run,
             have: &have,
             secret: &mut || None,
+            bind_key: &mut || None,
             env_all: &Vec::new,
         };
         assert_eq!(it2git(&[], &mut io), 0);

@@ -310,6 +310,13 @@ pub fn secret_pipe_name() -> Result<String, String> {
     Ok(format!(r"\\.\pipe\termurion-ssh-secrets-{}{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }, suffix))
 }
 
+/// `\\.\pipe\termurion-ssh-bindkeys-<user SID>`, suffixed as the secret pipe: the bind keys,
+/// which it2ssh never sends anywhere.
+pub fn bind_key_pipe_name() -> Result<String, String> {
+    let suffix = crate::suite::pipe_suffix();
+    Ok(format!(r"\\.\pipe\termurion-ssh-bindkeys-{}{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }, suffix))
+}
+
 /// `\\.\pipe\termurion-url-<user SID>`, plus `-admin` when elevated and `-suite-<name>` when
 /// active: the pipe a second `termurion.exe --url` hands an ssh: URL to (m14e). It is also the
 /// one channel for every other request of a second `termurion.exe` (`launch::Request`, m13v1):

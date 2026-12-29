@@ -30,6 +30,13 @@ pub struct Handshake {
     pub inject_shell_integration: bool,
 }
 
+impl Handshake {
+    /// The `it2ssh=` fields after the token, in the form `it2sshBind=` binds them.
+    pub fn bound_arguments(&self) -> String {
+        format!("{} {} {}", self.unique_id, self.encoded_ba, self.ssh_args)
+    }
+}
+
 impl std::fmt::Debug for Handshake {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Handshake")

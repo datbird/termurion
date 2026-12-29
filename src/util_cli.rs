@@ -144,6 +144,8 @@ pub struct Io<'a> {
     /// An SSH origin secret from Termurion's secret pipe (`ssh_secret_win::fetch`); None when
     /// no Termurion of this user answers.
     pub secret: &'a mut dyn FnMut() -> Option<String>,
+    /// A bind key from Termurion's second pipe (`ssh_secret`), which never leaves this computer.
+    pub bind_key: &'a mut dyn FnMut() -> Option<String>,
     /// `command env`: every environment variable, in the process's order.
     pub env_all: &'a dyn Fn() -> Vec<(String, String)>,
 }
@@ -363,6 +365,7 @@ pub(crate) struct Harness {
     pub missing: Vec<String>,
     pub randoms: std::collections::VecDeque<u32>,
     pub secrets: std::collections::VecDeque<Option<String>>,
+    pub bind_keys: std::collections::VecDeque<Option<String>>,
 }
 
 #[cfg(test)]
@@ -374,12 +377,13 @@ impl Harness {
 
     /// Calls `f` with an `Io` over the harness's fields (a utility's inner entry point).
     pub fn with_io(&mut self, f: &mut dyn FnMut(&mut Io) -> i32) -> i32 {
-        let Harness { out, err, input, stdin_tty, stdout_tty, env, cwd, tty, runs, answers, missing, randoms, secrets } = self;
+        let Harness { out, err, input, stdin_tty, stdout_tty, env, cwd, tty, runs, answers, missing, randoms, secrets, bind_keys } = self;
         let mut input: &[u8] = input;
         let env_fn = |k: &str| env.get(k).cloned();
         let have = |p: &str| !missing.iter().any(|m| m == p);
         let mut random = || randoms.pop_front().expect("Harness: no $RANDOM value left");
         let mut secret = || secrets.pop_front().flatten();
+        let mut bind_key = || bind_keys.pop_front().flatten();
         let env_all = || env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let mut run_fn = |c: &Cmd| {
             runs.push(c.clone());
@@ -398,6 +402,7 @@ impl Harness {
             run: &mut run_fn,
             have: &have,
             secret: &mut secret,
+            bind_key: &mut bind_key,
             env_all: &env_all,
         };
         f(&mut io)

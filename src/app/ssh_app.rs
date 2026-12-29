@@ -9,7 +9,9 @@ use crate::conductor_parser::{Init, Token};
 use crate::screen::Request;
 use crate::ssh_hook::Out;
 use crate::ssh_handshake::Handshake;
-use crate::ssh_secret::Secrets;
+use crate::platform::ssh_secret::Server;
+use crate::ssh_secret::{Claim, Secrets};
+use std::sync::{Arc, Mutex};
 use crate::ssh_session::Hop;
 
 /// iTerm2's ssh_config search order (`ConfigFile` with `is_user_config` per OpenSSH/NMSSH):
@@ -29,11 +31,65 @@ fn ssh_config_files() -> Vec<crate::ssh_args::ConfigFile> {
         .collect()
 }
 
-/// SendConductor: the origin token is checked here, since the hook carries this handshake's
-/// nonce in its place, and the answer goes with the nonce.
-fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
-    let local = secrets.check(&h.token);
-    p.ssh_send_conductor(h, local);
+/// The word iTerm2's "this Mac" ends in on this OS.
+const THIS_COMPUTER: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+// iTerm2's sentences name the token and the bind keys, words a log format may not hold
+// (`dlog`); none of them carries a value.
+const UNBOUND: &str = "it2ssh’s token is valid, but its arguments weren’t bound to it here, so this connection won’t be reconnected from this";
+const REFUSED: &str = "Refused an it2ssh binding: its key or secret is unknown or used, or the secret is already bound";
+const SECOND_PIPE: &str = "bind keys";
+
+/// SendConductor: the origin token is claimed here with `it2ssh=`'s arguments, since the hook
+/// carries this handshake's nonce in its place, and the answer goes with the nonce. Only the
+/// arguments it2ssh bound to the token here are local: the host saw the token.
+pub(crate) fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
+    let claim = secrets.claim(&h.token, &h.bound_arguments());
+    if claim == Claim::Claimed {
+        // An older it2ssh, a binding that did not arrive, or a host that changed the arguments.
+        crate::rlog!("{} {}", UNBOUND, THIS_COMPUTER);
+    }
+    p.ssh_send_conductor(h, claim == Claim::ClaimedWithBoundArguments);
+}
+
+/// `it2sshBind=`: the key, the token, and the arguments, which have spaces of their own.
+pub(crate) fn ssh_bind_checked(secrets: &mut Secrets, value: &str) {
+    let mut parts = value.splitn(3, ' ');
+    let (Some(key), Some(token), Some(arguments)) = (parts.next(), parts.next(), parts.next()) else {
+        crate::rlog!("Malformed it2ssh binding");
+        return;
+    };
+    if !secrets.bind(token, key, arguments) {
+        crate::rlog!("{}", REFUSED);
+    }
+}
+
+/// Tokens still work, but no it2ssh can bind, so no connection is local (iTerm2 254b69486
+/// e9fc6f267). The error names the pipe too.
+fn bind_keys_unserved(path: &str, error: &str) {
+    crate::rlog!(
+        "Can’t serve {} at {}: {}. SSH Integration connections won’t be reconnected from this {}.",
+        SECOND_PIPE,
+        crate::dlog::private(path),
+        crate::dlog::private(error),
+        THIS_COMPUTER
+    );
+}
+
+/// The secret pipe and, only beside it, the bind key pipe: keys beside another Termurion's
+/// tokens would bind nothing.
+fn secret_pipes(secrets: &Arc<Mutex<Secrets>>) -> (Option<Server>, Option<Server>) {
+    let tokens = match crate::platform::ssh_secret::start(secrets.clone()) {
+        Ok(server) => server,
+        Err(e) => {
+            let e = crate::platform::ssh_secret::scrub_error(e);
+            eprintln!("Termurion: the SSH origin secret pipe did not start: {e}");
+            return (None, None);
+        }
+    };
+    let keys = crate::platform::ssh_secret::start_bind_keys(secrets.clone())
+        .map_err(|e| bind_keys_unserved(&crate::platform::ipc::bind_key_pipe_name().unwrap_or_default(), &e))
+        .ok();
+    (Some(tokens), keys)
 }
 
 impl App {
@@ -41,19 +97,14 @@ impl App {
     /// user holds the name) sets no banner: it2ssh then sends "none", as off macOS. The pipe
     /// name carries the user SID, so the message leaves it out.
     pub(super) fn ssh_secrets_start(&mut self) {
-        match crate::platform::ssh_secret::start(self.ssh_secrets.clone()) {
-            Ok(server) => self.ssh_secret_server = Some(server),
-            Err(e) => {
-                let e = crate::platform::ssh_secret::scrub_error(e);
-                eprintln!("Termurion: the SSH origin secret pipe did not start: {e}");
-            }
-        }
+        (self.ssh_secret_server, self.ssh_bind_key_server) = secret_pipes(&self.ssh_secrets);
     }
 
     pub(super) fn ssh_request(&mut self, pane: PaneId, r: Request) {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         match r {
             Request::SshWillBegin => p.ssh_will_begin(),
+            Request::SshBind(value) => ssh_bind_checked(&mut self.ssh_secrets.lock().unwrap(), value.as_str()),
             Request::SshSendConductor(h) => ssh_send_conductor_checked(&mut self.ssh_secrets.lock().unwrap(), p, &h),
             // `PS:20253-20275` (`Pane::end_ssh`, which writes END_WRITE); the banner after
             // the write, as `PS:20269` then `TD:4043-4046`.
@@ -573,6 +624,145 @@ impl App {
 mod tests {
     use super::*;
 
+    const ARGS: &str = "LXAgMjIgaC5leGFtcGxlIA=="; // "-p 22 h.example "
+    const EVIL: &str = "LXAgMjIgZXZpbC5leGFtcGxlIA=="; // "-p 22 evil.example "
+
+    /// A pane with its own screen, and the requests of `output` run as the app runs them.
+    fn show(secrets: &mut Secrets, p: &mut Pane, output: &str) {
+        p.own_mut().feed(output.as_bytes());
+        let requests = p.own_mut().take_requests();
+        for r in requests {
+            match r {
+                Request::SshBind(value) => ssh_bind_checked(secrets, value.as_str()),
+                Request::SshSendConductor(h) => ssh_send_conductor_checked(secrets, p, &h),
+                _ => {}
+            }
+        }
+    }
+
+    fn bind(key: &str, token: &str, args: &str) -> String {
+        format!("\x1b]1337;it2sshBind={key} {token} 1 NDY= {args}\x07")
+    }
+
+    fn handshake(token: &str, args: &str) -> String {
+        format!("\x1b]1337;it2ssh={token} 1 NDY= {args}\x07\x1b]1337;SendConductor=v=3\x07")
+    }
+
+    /// The conductor the hook of the last SendConductor makes, as `ssh_hooked` sets it up.
+    fn connect(p: &mut Pane, sshargs: &str) -> Conductor {
+        let nonce = p.own_mut().ssh_hooks.last_nonce();
+        let local = p.own_mut().ssh_hooks.take_local(&nonce);
+        let init = Init { token: nonce.as_str().into(), unique_id: "1".into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
+        let setup = setup_for_hook(&init, local, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let mut c = Conductor::new(setup, None, "P");
+        c.start();
+        c
+    }
+
+    fn minted(secrets: &mut Secrets) -> (String, String) {
+        (secrets.mint([1; crate::ssh_secret::SECRET_BYTES]), secrets.mint_bind_key([2; crate::ssh_secret::SECRET_BYTES]))
+    }
+
+    fn local_after(output: impl Fn(&str, &str) -> String) -> (bool, bool) {
+        let (mut secrets, mut p) = (Secrets::default(), Pane::tmux(5, 1, 3, 120, 10));
+        let (token, key) = minted(&mut secrets);
+        show(&mut secrets, &mut p, &output(&token, &key));
+        assert!(!p.tmux_io().unwrap().take_input().is_empty(), "the conductor was typed");
+        let c = connect(&mut p, "-p 22 h.example ");
+        (c.setup.local_origin, c.reconnect_hops().is_some())
+    }
+
+    #[test]
+    fn server_binding_with_a_live_key_is_local() {
+        assert_eq!(local_after(|t, k| bind(k, t, ARGS) + &handshake(t, ARGS)), (true, true));
+    }
+
+    #[test]
+    fn server_binding_without_a_key_is_refused() {
+        let guessed = "0".repeat(32);
+        assert_eq!(local_after(|t, _| bind(&guessed, t, EVIL) + &handshake(t, EVIL)), (false, false));
+        // Nor with the token as the key.
+        assert_eq!(local_after(|t, _| bind(t, t, EVIL) + &handshake(t, EVIL)), (false, false));
+    }
+
+    #[test]
+    fn server_binding_after_it2sshs_does_not_replace_it() {
+        let guessed = "0".repeat(32);
+        assert_eq!(local_after(|t, k| bind(k, t, ARGS) + &bind(&guessed, t, EVIL) + &handshake(t, EVIL)), (false, false));
+    }
+
+    #[test]
+    fn unbound_token_connects_but_is_not_local() {
+        assert_eq!(local_after(|t, _| handshake(t, ARGS)), (false, false));
+    }
+
+    /// A handshake replaced before its SendConductor, or one that comes late, claims only the
+    /// binding made for its own token and arguments.
+    #[test]
+    fn claim_of_a_replaced_or_late_handshake_takes_no_other_binding() {
+        let first = |t: &str| format!("\x1b]1337;it2ssh={t} 1 NDY= {ARGS}\x07");
+        assert_eq!(local_after(|t, k| bind(k, t, ARGS) + &first(t) + &handshake(&"0".repeat(32), ARGS)), (false, false), "replaced by another token");
+        assert_eq!(local_after(|t, k| bind(k, t, ARGS) + &first(t) + &handshake(t, EVIL)), (false, false), "replaced by other arguments");
+        assert_eq!(local_after(|t, k| bind(k, t, ARGS) + &first(t) + &handshake(t, ARGS)), (true, true), "control");
+        let (mut secrets, mut p) = (Secrets::default(), Pane::tmux(5, 1, 3, 120, 10));
+        let (t1, k1) = minted(&mut secrets);
+        let t2 = secrets.mint([3; crate::ssh_secret::SECRET_BYTES]);
+        show(&mut secrets, &mut p, &(bind(&k1, &t1, ARGS) + &handshake(&t2, ARGS)));
+        assert!(!connect(&mut p, "-p 22 h.example ").setup.local_origin, "another it2ssh's binding");
+        show(&mut secrets, &mut p, &handshake(&t1, ARGS));
+        assert!(connect(&mut p, "-p 22 h.example ").setup.local_origin, "its own, late");
+        show(&mut secrets, &mut p, &handshake(&t1, ARGS));
+        assert!(!connect(&mut p, "-p 22 h.example ").setup.local_origin, "once");
+    }
+
+    /// iTerm2 e9fc6f267: the bind key pipe's path never reaches the retrospective log.
+    #[test]
+    fn bind_key_path_never_reaches_the_ring() {
+        let sources = [include_str!("ssh_app.rs"), include_str!("../platform/unix/ssh_secret.rs"), include_str!("../platform/windows/ssh_secret.rs"), include_str!("../platform/ssh_secret.rs")];
+        let mut naming = 0;
+        for text in sources {
+            let live = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for call in live.split("rlog!(").skip(1) {
+                let call = &call[..call.find(");").expect("the call's end")];
+                if call.contains("Can’t serve {} at") {
+                    naming += 1;
+                    assert_eq!(call.matches("dlog::private(").count(), 2, "{call}");
+                }
+            }
+        }
+        assert_eq!(naming, 1);
+        let _log = crate::dlog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::dlog::clear_ring();
+        bind_keys_unserved("/private-home/ssh-bindkeys.sock", "could not bind /private-home/ssh-bindkeys.sock: no");
+        let logged = crate::dlog::ring_text();
+        let from = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
+        assert!(logged.contains("Can’t serve bind keys at <private, "), "{logged}");
+        assert!(logged.contains(&format!("SSH Integration connections won’t be reconnected from this {from}.")), "{logged}");
+        assert!(!logged.contains("private-home"), "{logged}");
+    }
+
+    /// iTerm2 254b69486: a bind key pipe that cannot be served leaves tokens working.
+    #[test]
+    fn bind_key_pipe_that_cannot_listen_leaves_tokens_working() {
+        let _suite = crate::suite::SuiteGuard::new(Some("secret-pipes-test"));
+        let _log = crate::dlog::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let secrets: Arc<Mutex<Secrets>> = Arc::default();
+        let wait = std::time::Duration::from_secs(2);
+        let taken = crate::platform::ipc::Listener::bind(&crate::platform::ipc::bind_key_pipe_name().unwrap()).expect("the name, held");
+        crate::dlog::clear_ring();
+        let (tokens, keys) = secret_pipes(&secrets);
+        assert!(tokens.is_some() && keys.is_none());
+        assert!(crate::platform::ssh_secret::fetch(wait).is_some(), "tokens still work");
+        assert!(crate::dlog::ring_text().contains("Can’t serve bind keys at <private, "));
+        drop((tokens, taken));
+        let (tokens, keys) = secret_pipes(&secrets);
+        assert!(tokens.is_some() && keys.is_some(), "control");
+        assert!(crate::platform::ssh_secret::fetch_bind_key(wait).is_some());
+        // Another Termurion holds the secret pipe: no bind keys beside its tokens.
+        let second = secret_pipes(&secrets);
+        assert!(second.0.is_none() && second.1.is_none());
+    }
+
     /// The origin token is checked at SendConductor, and only the hook with that nonce is local.
     #[test]
     fn hook_with_a_local_nonce_comes_from_a_minted_token_only() {
@@ -581,6 +771,8 @@ mod tests {
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         let send = |secrets: &mut Secrets, p: &mut Pane, token: &str| {
             let h = Handshake { token: token.into(), unique_id: "1".into(), encoded_ba: "YQ==".into(), ssh_args: "Yg==".into(), inject_shell_integration: true };
+            let key = secrets.mint_bind_key([9; crate::ssh_secret::SECRET_BYTES]);
+            ssh_bind_checked(secrets, &format!("{key} {token} 1 YQ== Yg=="));
             ssh_send_conductor_checked(secrets, p, &h);
             let nonce = p.own_mut().ssh_hooks.last_nonce();
             p.own_mut().ssh_hooks.take_local(&nonce)

@@ -755,7 +755,7 @@ pub fn connect_owned(name: &str, wait: Duration) -> Result<Option<Pipe>, Connect
     }
 }
 
-const MAX_SUITE_SOCKET_STEM: usize = "ssh-secret".len();
+const MAX_SUITE_SOCKET_STEM: usize = "ssh-bindkeys".len();
 
 fn sun_path_max() -> usize {
     // SAFETY: zeroed sockaddr_un read solely for sun_path capacity.
@@ -763,7 +763,7 @@ fn sun_path_max() -> usize {
     sa.sun_path.len()
 }
 
-/// Deterministic suite socket suffix for `dir`: `-suite-<name>` when `<dir>/ssh-secret-suite-<name>.sock`
+/// Deterministic suite socket suffix for `dir`: `-suite-<name>` when `<dir>/ssh-bindkeys-suite-<name>.sock`
 /// fits strictly inside `sun_path_limit`, else `-s-<16hex>` from SHA-256(`name`).
 pub fn suite_socket_tag(dir: &Path, name: &str, sun_path_limit: usize) -> String {
     use sha2::Digest;
@@ -794,6 +794,13 @@ pub fn host_pipe_name() -> Result<String, String> {
 /// The SSH origin secret socket: `ssh-secret.sock` (or suite-suffixed) in the runtime folder.
 pub fn secret_pipe_name() -> Result<String, String> {
     let path = suite_socket_path(&runtime_dir()?, "ssh-secret");
+    path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
+}
+
+/// The bind key socket beside it: `ssh-bindkeys.sock` (or suite-suffixed). it2ssh never sends
+/// what this one gives.
+pub fn bind_key_pipe_name() -> Result<String, String> {
+    let path = suite_socket_path(&runtime_dir()?, "ssh-bindkeys");
     path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 

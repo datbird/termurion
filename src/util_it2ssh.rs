@@ -3,6 +3,7 @@
 //! ssh's options and the host, sends the three handshake OSCs (Env, it2ssh, SendConductor)
 //! from the remote side through ssh's remote command, which then reads the conductor Termurion
 //! types, and after ssh ends prints EndSSH and waits for the blank line that answers it.
+//! Before ssh starts it prints `it2sshBind` here, binding those arguments to its token.
 
 use std::io::Write;
 
@@ -330,7 +331,9 @@ fn run_with(args: &[String], io: &mut Io) -> i32 {
         say(io.err, NEEDS_PROFILE);
         return plain_ssh(&ssh, rest, io);
     }
-    let token = (io.secret)().unwrap_or_else(|| NO_TOKEN.to_string());
+    let secret = (io.secret)();
+    let bind_key = secret.as_ref().and_then(|_| (io.bind_key)());
+    let token = secret.as_deref().unwrap_or(NO_TOKEN);
     let ssh_args_b64 = b64(requote(rest).as_bytes());
     let (a, b) = ((io.random)(), (io.random)());
     let uid = unique_id(a, b);
@@ -346,7 +349,14 @@ fn run_with(args: &[String], io: &mut Io) -> i32 {
     let term = util_cli::term(io);
     let term = term.as_deref();
     let env = b64(env_listing(&(io.env_all)()).as_bytes());
-    let intro = intro_with_params(&env, &token, &uid, &b64(boolean.as_bytes()), &ssh_args_b64, term, send_conductor_params);
+    let encoded_ba = b64(boolean.as_bytes());
+    let intro = intro_with_params(&env, token, &uid, &encoded_ba, &ssh_args_b64, term, send_conductor_params);
+    // Printed here before ssh can tell the host the token: the host gets the token and could
+    // print it back with arguments of its own, and only what is bound here may run here again.
+    if let (Some(secret), Some(key)) = (&secret, &bind_key) {
+        let _ = io.out.write_all(osc(term, &format!("1337;it2sshBind={key} {secret} {uid} {encoded_ba} {ssh_args_b64}")).as_bytes());
+        let _ = io.out.flush();
+    }
     let argv = ssh_argv(&parsed, &sanitized(&intro));
     let c = Cmd { program: ssh, args: argv, cwd: None, stdin: None, inherit: true, quiet: false, env: Vec::new(), merge_stderr: false };
     let ssh_status = match (io.run)(&c) {
@@ -620,6 +630,72 @@ mod tests {
             assert!(h.out.is_empty());
             assert_eq!(h.secrets.len(), 1, "no secret fetched");
         }
+    }
+
+    /// What it2ssh printed and ran, in order.
+    #[derive(Default)]
+    struct Events(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for Events {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// iTerm2 254b69486: the binding is printed here before ssh can tell the host the token.
+    #[test]
+    fn it2ssh_prints_bind_before_ssh_runs() {
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        const KEY: &str = "fedcba9876543210fedcba9876543210";
+        // What was printed before ssh ran, everything printed, ssh's arguments, keys asked for.
+        let run = |token: Option<&str>, key: Option<&str>, term: &str| {
+            let events = Events::default();
+            let mut out = Events(events.0.clone());
+            let (mut err, mut input) = (Vec::new(), std::io::empty());
+            let mut tty = crate::util_cli::FakeTty { console: true, replies: [Some(3)].into(), ..Default::default() };
+            let (mut before, mut argv, mut asked) = (Vec::new(), Vec::new(), 0);
+            let env = |k: &str| match k {
+                TRANSPORT_VAR => Some(label(CHOSEN).to_string()),
+                "TERM" => Some(term.to_string()),
+                _ => None,
+            };
+            let mut random = || 12345;
+            let mut secret = || token.map(str::to_string);
+            let mut bind_key = || {
+                asked += 1;
+                key.map(str::to_string)
+            };
+            let mut run_fn = |c: &Cmd| {
+                if c.inherit {
+                    before = events.0.borrow().clone();
+                    argv = c.args.clone();
+                }
+                Ok(Output { code: 0, stdout: WIN_USAGE.as_bytes().to_vec() })
+            };
+            let have = |_: &str| true;
+            let env_all = Vec::new;
+            let mut io = Io { out: &mut out, err: &mut err, input: &mut input, stdin_tty: true, stdout_tty: true, tty: &mut tty, env: &env, cwd: Default::default(), random: &mut random, run: &mut run_fn, have: &have, secret: &mut secret, bind_key: &mut bind_key, env_all: &env_all };
+            assert_eq!(run_with(&strings(&["-p", "2222", "host"]), &mut io), 0);
+            let all = events.0.borrow().clone();
+            (String::from_utf8(before).unwrap(), String::from_utf8(all).unwrap(), argv.join(" "), asked)
+        };
+        let ba = b64(format!("{B}12").as_bytes());
+        let args = b64(requote(&strings(&["-p", "2222", "host"])).as_bytes());
+        let (before, all, argv, asked) = run(Some(TOKEN), Some(KEY), "xterm");
+        assert!(before == format!("\x1b]1337;it2sshBind={KEY} {TOKEN} 1234512345 {ba} {args}\x07"), "the binding, before ssh ({} bytes)", before.len());
+        assert!(argv.contains(&format!("it2ssh={TOKEN} 1234512345 {ba} {args}\x07")), "the same fields go to the host");
+        assert!(!argv.contains(KEY) && !argv.contains("it2sshBind"), "the key stays here");
+        assert_eq!((all.matches("it2sshBind").count(), asked), (1, 1));
+        let (before, ..) = run(Some(TOKEN), Some(KEY), "screen");
+        assert!(before.starts_with("\x1bPtmux;\x1b\x1b]1337;it2sshBind="), "through tmux");
+        let (before, all, _, asked) = run(Some(TOKEN), None, "xterm");
+        assert!(before.is_empty() && !all.contains("it2sshBind") && asked == 1, "no bind key");
+        let (before, all, _, asked) = run(None, Some(KEY), "xterm");
+        assert!(before.is_empty() && !all.contains("it2sshBind") && asked == 0, "no token, so no key is asked for");
     }
 
     #[test]

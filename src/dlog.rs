@@ -356,6 +356,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/secure_keyboard_ui.rs", 1),
     ("app/selection_ui.rs", 1),
     ("app/session_end_ui.rs", 1),
+    // Fixed sentences; the bind key pipe and its error go through `private`.
+    ("app/ssh_app.rs", 4),
     // The tab variable round limit: a constant number.
     ("app/tab.rs", 1),
     // A feature the OS lacks (fixed words).

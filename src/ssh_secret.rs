@@ -1,5 +1,7 @@
 //! The origin secrets it2ssh fetches to prove a session started on this machine
-//! (`SS:54-93`): 16 random bytes as lowercase hex, each accepted once.
+//! (`SS:54-93`): 16 random bytes as lowercase hex, each accepted once. it2ssh sends its secret
+//! to the host, which prints it back, so it also binds its arguments to the secret here, with a
+//! bind key from a second pipe that it never sends anywhere (iTerm2 254b69486).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,39 +20,89 @@ const ACCEPT_WAIT: Duration = Duration::from_millis(250);
 /// The most bytes `fetch` reads; a secret is 32.
 const READ_LIMIT: usize = 64;
 
+/// What claiming a secret found (iTerm2 254b69486 `SecretClaim`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Not a secret given out here, or already claimed.
+    Invalid,
+    /// it2ssh here asked for it, but whoever claims it may have chosen the arguments.
+    Claimed,
+    /// And with the arguments it2ssh here bound to it.
+    ClaimedWithBoundArguments,
+}
+
 /// The secrets handed out and not yet used.
 #[derive(Default)]
 pub struct Secrets {
-    live: VecDeque<String>,
+    /// Each with the arguments bound to it.
+    live: VecDeque<(String, Option<String>)>,
+    /// From the second pipe. No secret can be one.
+    bind_keys: VecDeque<String>,
 }
 
 /// Only how many are live: a secret is never printed.
 impl std::fmt::Debug for Secrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Secrets").field("live_len", &self.live.len()).finish()
+        f.debug_struct("Secrets").field("live_len", &self.live.len()).field("bind_keys_len", &self.bind_keys.len()).finish()
     }
 }
 
 impl Secrets {
-    /// A new secret from `bytes`, remembered until checked (`SS:62-73`).
+    /// A new secret from `bytes`, remembered until claimed (`SS:62-73`).
     pub fn mint(&mut self, bytes: [u8; SECRET_BYTES]) -> String {
         let s = hex(&bytes);
-        self.live.push_back(s.clone());
+        self.live.push_back((s.clone(), None));
         while self.live.len() > MAX_SECRETS {
             self.live.pop_front();
         }
         s
     }
 
-    /// Whether `s` is a remembered secret; a true answer forgets it (`SS:54-60`).
-    pub fn check(&mut self, s: &str) -> bool {
-        match self.live.iter().position(|x| x == s) {
-            Some(i) => {
-                self.live.remove(i);
-                true
-            }
-            None => false,
+    /// A new bind key from `bytes`, remembered until it binds.
+    pub fn mint_bind_key(&mut self, bytes: [u8; SECRET_BYTES]) -> String {
+        let s = hex(&bytes);
+        self.bind_keys.push_back(s.clone());
+        while self.bind_keys.len() > MAX_SECRETS {
+            self.bind_keys.pop_front();
         }
+        s
+    }
+
+    fn secret_at(&self, secret: &str) -> Option<usize> {
+        self.live.iter().position(|(s, _)| s == secret)
+    }
+
+    fn key_at(&self, key: &str) -> Option<usize> {
+        self.bind_keys.iter().position(|k| k == key)
+    }
+
+    /// Binds `arguments` to a live secret that has none, using up the live `key`. Only the first
+    /// binding counts: the host learns the secret after it, so a second one is the host's.
+    pub fn bind(&mut self, secret: &str, key: &str, arguments: &str) -> bool {
+        let (Some(s), Some(k)) = (self.secret_at(secret), self.key_at(key)) else { return false };
+        if self.live[s].1.is_some() {
+            return false;
+        }
+        self.bind_keys.remove(k);
+        self.live[s].1 = Some(arguments.to_string());
+        true
+    }
+
+    /// Uses up `secret`; `arguments` are what the claimant says it2ssh ran with.
+    pub fn claim(&mut self, secret: &str, arguments: &str) -> Claim {
+        match self.secret_at(secret).and_then(|i| self.live.remove(i)) {
+            None => Claim::Invalid,
+            Some((_, Some(bound))) if bound == arguments => Claim::ClaimedWithBoundArguments,
+            Some(_) => Claim::Claimed,
+        }
+    }
+
+    /// Uses up a live secret and a live bind key together: a binding that will not be kept.
+    pub fn forgo(&mut self, secret: &str, key: &str) -> bool {
+        let (Some(s), Some(k)) = (self.secret_at(secret), self.key_at(key)) else { return false };
+        self.live.remove(s);
+        self.bind_keys.remove(k);
+        true
     }
 }
 
@@ -64,6 +116,9 @@ pub fn valid(s: &str) -> bool {
     s.len() == 2 * SECRET_BYTES && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// `Secrets::mint` or `Secrets::mint_bind_key`: which of the two a pipe gives out.
+type Mint = fn(&mut Secrets, [u8; SECRET_BYTES]) -> String;
+
 /// The serving thread; dropping it stops and joins the thread.
 pub struct Server {
     stop: Arc<AtomicBool>,
@@ -76,8 +131,22 @@ impl Server {
         Server::start_on(&crate::platform::ipc::secret_pipe_name()?, secrets)
     }
 
-    /// Serves on `name`. Fails when the name is taken (another Termurion of this user serves it).
+    /// Serves bind keys on this user's second pipe (`platform::ipc::bind_key_pipe_name`).
+    pub fn start_bind_keys(secrets: Arc<Mutex<Secrets>>) -> Result<Server, String> {
+        Server::start_bind_keys_on(&crate::platform::ipc::bind_key_pipe_name()?, secrets)
+    }
+
+    /// Serves secrets on `name`. Fails when the name is taken (another Termurion of this user serves it).
     pub fn start_on(name: &str, secrets: Arc<Mutex<Secrets>>) -> Result<Server, String> {
+        Server::serve_on(name, secrets, Secrets::mint)
+    }
+
+    /// Serves bind keys on `name`, as `start_on`.
+    pub fn start_bind_keys_on(name: &str, secrets: Arc<Mutex<Secrets>>) -> Result<Server, String> {
+        Server::serve_on(name, secrets, Secrets::mint_bind_key)
+    }
+
+    fn serve_on(name: &str, secrets: Arc<Mutex<Secrets>>, mint: Mint) -> Result<Server, String> {
         let mut listener = Listener::bind(name)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -86,7 +155,7 @@ impl Server {
             .spawn(move || {
                 while !stopping.load(Ordering::Acquire) {
                     match listener.accept(ACCEPT_WAIT) {
-                        Ok(Some(pipe)) => serve(&pipe, &secrets),
+                        Ok(Some(pipe)) => serve(&pipe, &secrets, mint),
                         Ok(None) => {}
                         // The waiting instance broke: make a new one and wait a beat, so an
                         // accept that keeps failing never spins the loop.
@@ -104,10 +173,10 @@ impl Server {
 
 /// Hands one client a fresh secret and closes (`SS:62-73`). Nothing is written when the
 /// system random source fails.
-fn serve(pipe: &Pipe, secrets: &Mutex<Secrets>) {
+fn serve(pipe: &Pipe, secrets: &Mutex<Secrets>, mint: Mint) {
     let mut bytes = [0u8; SECRET_BYTES];
     if getrandom::fill(&mut bytes).is_ok() {
-        let secret = secrets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).mint(bytes);
+        let secret = mint(&mut secrets.lock().unwrap_or_else(std::sync::PoisonError::into_inner), bytes);
         let _ = pipe.write_all(secret.as_bytes());
     }
     pipe.shutdown();
@@ -125,6 +194,11 @@ impl Drop for Server {
 /// A secret from this user's Termurion. None when none serves one (`IS:44-56`).
 pub fn fetch(wait: Duration) -> Option<String> {
     fetch_from(&crate::platform::ipc::secret_pipe_name().ok()?, wait)
+}
+
+/// A bind key from this user's Termurion, as `fetch`.
+pub fn fetch_bind_key(wait: Duration) -> Option<String> {
+    fetch_from(&crate::platform::ipc::bind_key_pipe_name().ok()?, wait)
 }
 
 /// A secret from the pipe or socket `name`: None when nothing listens, when the server is another
@@ -166,30 +240,160 @@ mod tests {
         assert!(s.mint([0; SECRET_BYTES]) == "0".repeat(32));
         let ab = s.mint([0xab; SECRET_BYTES]);
         assert!(ab == "ab".repeat(16));
-        assert!(s.check(&ab), "a minted secret is accepted");
-        assert!(!s.check(&ab), "and only once");
-        assert!(!s.check("x"));
+        assert!(live(&mut s, &ab), "a minted secret is accepted");
+        assert!(!live(&mut s, &ab), "and only once");
+        assert!(!live(&mut s, "x"));
         let mut s = Secrets::default();
         let minted: Vec<String> = (0..=MAX_SECRETS as u16).map(|i| {
             let mut b = [0u8; SECRET_BYTES];
             b[..2].copy_from_slice(&i.to_be_bytes());
             s.mint(b)
         }).collect();
-        assert!(!s.check(&minted[0]), "past MAX_SECRETS the oldest is forgotten");
-        assert!(s.check(&minted[MAX_SECRETS]), "the newest is kept");
+        assert!(!live(&mut s, &minted[0]), "past MAX_SECRETS the oldest is forgotten");
+        assert!(live(&mut s, &minted[MAX_SECRETS]), "the newest is kept");
         assert!(!valid(&"AB".repeat(16)), "uppercase is not iTerm2's hex");
         assert!(!valid(&"a".repeat(31)));
         assert!(valid(&minted[1]));
         assert!(hex(&[0, 15, 255]) == "000fff");
     }
 
+    fn live(s: &mut Secrets, secret: &str) -> bool {
+        s.claim(secret, "") != Claim::Invalid
+    }
+
+    fn token(s: &mut Secrets, n: u8) -> String {
+        s.mint([n; SECRET_BYTES])
+    }
+
+    fn key(s: &mut Secrets, n: u8) -> String {
+        s.mint_bind_key([n; SECRET_BYTES])
+    }
+
     #[test]
-    fn secrets_debug_hides_the_secrets() {
+    fn secrets_debug_shows_counts_only() {
         let mut s = Secrets::default();
-        let ab = s.mint([0xab; SECRET_BYTES]);
+        let ab = token(&mut s, 0xab);
+        let cd = key(&mut s, 0xcd);
+        let ef = key(&mut s, 0xef);
+        assert!(s.bind(&ab, &cd, "1 Yg== bGVhaw=="));
         let text = format!("{s:?}");
-        assert!(!text.contains(&ab) && !text.contains("abab"));
-        assert!(text.contains("live_len: 1"));
+        for hidden in [&ab, &cd, &ef] {
+            assert!(!text.contains(hidden.as_str()), "a secret in Debug");
+        }
+        assert!(!text.contains("bGVhaw"), "bound arguments in Debug");
+        assert!(text.contains("live_len: 1") && text.contains("bind_keys_len: 1"), "{text}");
+    }
+
+    #[test]
+    fn bind_needs_a_live_key_and_a_live_unbound_secret() {
+        let mut s = Secrets::default();
+        let (t, k) = (token(&mut s, 1), key(&mut s, 2));
+        let guessed = "0".repeat(32);
+        assert!(!s.bind(&t, &guessed, "a"), "an unknown key");
+        assert!(!s.bind(&t, &t, "a"), "the secret as its own key");
+        assert!(!s.bind(&guessed, &k, "a"), "an unknown secret");
+        assert!(s.bind(&t, &k, "a"), "and the refusals left the key live");
+        let other = key(&mut s, 3);
+        assert!(!s.bind(&t, &other, "b"), "already bound");
+        assert!(s.claim(&t, "b") == Claim::Claimed);
+        let k4 = key(&mut s, 4);
+        assert!(!s.bind(&t, &k4, "a"), "a claimed secret");
+    }
+
+    #[test]
+    fn a_key_binds_once() {
+        let mut s = Secrets::default();
+        let (first, second, k) = (token(&mut s, 1), token(&mut s, 2), key(&mut s, 3));
+        assert!(s.bind(&first, &k, "a"));
+        assert!(!s.bind(&second, &k, "a"));
+        assert!(s.claim(&k, "a") == Claim::Invalid, "a key is no token");
+    }
+
+    #[test]
+    fn a_token_is_never_a_bind_key() {
+        let mut s = Secrets::default();
+        let (held, t) = (token(&mut s, 1), token(&mut s, 2));
+        assert!(!s.bind(&t, &held, "a"));
+        assert!(s.claim(&t, "a") == Claim::Claimed);
+        let k = key(&mut s, 3);
+        assert!(s.bind(&held, &k, "a"), "control");
+    }
+
+    #[test]
+    fn claim_with_bound_arguments_is_local() {
+        let mut s = Secrets::default();
+        let (t, k) = (token(&mut s, 1), key(&mut s, 2));
+        assert!(s.bind(&t, &k, "1 ba args"));
+        assert!(s.claim(&t, "1 ba args") == Claim::ClaimedWithBoundArguments);
+    }
+
+    #[test]
+    fn claim_with_other_arguments_is_not_local() {
+        let mut s = Secrets::default();
+        for (n, other) in ["1 ba evil", "1 ba args ", "1 ba arg", "1  ba args", ""].into_iter().enumerate() {
+            let (t, k) = (token(&mut s, 2 * n as u8), key(&mut s, 2 * n as u8 + 1));
+            assert!(s.bind(&t, &k, "1 ba args"));
+            assert!(s.claim(&t, other) == Claim::Claimed, "{other:?}");
+        }
+        let t = token(&mut s, 100);
+        assert!(s.claim(&t, "1 ba args") == Claim::Claimed, "never bound");
+        assert!(s.claim(&t, "") == Claim::Invalid);
+    }
+
+    #[test]
+    fn claim_uses_the_secret_up() {
+        let mut s = Secrets::default();
+        let (t, k) = (token(&mut s, 1), key(&mut s, 2));
+        assert!(s.bind(&t, &k, "a"));
+        assert!(s.claim(&t, "a") == Claim::ClaimedWithBoundArguments);
+        assert!(s.claim(&t, "a") == Claim::Invalid);
+        // A binding goes with a secret that is pushed out.
+        let (old, k) = (token(&mut s, 3), key(&mut s, 4));
+        assert!(s.bind(&old, &k, "a"));
+        for i in 0..MAX_SECRETS as u16 {
+            let mut b = [9u8; SECRET_BYTES];
+            b[..2].copy_from_slice(&i.to_be_bytes());
+            s.mint(b);
+        }
+        assert!(s.claim(&old, "a") == Claim::Invalid);
+    }
+
+    #[test]
+    fn claim_is_given_up_by_forgo_only_with_a_live_pair() {
+        let mut s = Secrets::default();
+        let (t, k) = (token(&mut s, 1), key(&mut s, 2));
+        let guessed = "0".repeat(32);
+        assert!(!s.forgo(&t, &guessed) && !s.forgo(&guessed, &k));
+        assert!(s.forgo(&t, &k), "both are live");
+        assert!(s.claim(&t, "a") == Claim::Invalid);
+        let t2 = token(&mut s, 3);
+        assert!(!s.bind(&t2, &k, "a"), "the key is used up too");
+    }
+
+    /// iTerm2's two sockets: the second gives bind keys, which are no tokens.
+    #[test]
+    fn bind_keys_come_from_their_own_pipe() {
+        let s = Arc::new(Mutex::new(Secrets::default()));
+        let (tokens, keys) = (test_name("ssh-bind-t"), test_name("ssh-bind-k"));
+        let token_server = Server::start_on(&tokens, s.clone()).unwrap();
+        let key_server = Server::start_bind_keys_on(&keys, s.clone()).unwrap();
+        let t = fetch_from(&tokens, Duration::from_secs(2)).expect("a token");
+        let k = fetch_from(&keys, Duration::from_secs(2)).expect("a bind key");
+        let k2 = fetch_from(&keys, Duration::from_secs(2)).expect("another bind key");
+        assert!(valid(&t) && valid(&k) && valid(&k2) && k != k2 && k != t);
+        {
+            let mut s = s.lock().unwrap();
+            assert!(!s.bind(&t, &t, "a"));
+            assert!(s.claim(&k2, "a") == Claim::Invalid, "a bind key is no token");
+            assert!(s.bind(&t, &k, "a"));
+            assert!(s.claim(&t, "a") == Claim::ClaimedWithBoundArguments);
+        }
+        assert!(Server::start_bind_keys_on(&tokens, s.clone()).is_err(), "a taken name");
+        assert!(fetch_from(&tokens, Duration::from_secs(2)).is_some(), "and tokens still work");
+        drop(key_server);
+        assert!(fetch_from(&keys, Duration::from_millis(100)).is_none(), "nothing serves after the drop");
+        assert!(fetch_from(&tokens, Duration::from_secs(2)).is_some(), "tokens go on without it");
+        drop(token_server);
     }
 
     #[test]
@@ -201,9 +405,9 @@ mod tests {
         let second = fetch_from(&name, Duration::from_secs(2)).expect("a second secret");
         assert!(valid(&first) && valid(&second));
         assert!(first != second, "each client gets a fresh secret");
-        assert!(s.lock().unwrap().check(&first));
-        assert!(!s.lock().unwrap().check(&first), "a secret is used once");
-        assert!(s.lock().unwrap().check(&second));
+        assert!(live(&mut s.lock().unwrap(), &first));
+        assert!(!live(&mut s.lock().unwrap(), &first), "a secret is used once");
+        assert!(live(&mut s.lock().unwrap(), &second));
         assert!(fetch_from(&test_name("ssh-sec-missing"), Duration::from_millis(100)).is_none());
         drop(server);
         assert!(fetch_from(&name, Duration::from_millis(100)).is_none(), "nothing serves after the drop");

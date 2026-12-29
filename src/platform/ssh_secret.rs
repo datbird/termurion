@@ -18,6 +18,16 @@ pub fn start(secrets: Arc<Mutex<Secrets>>) -> Result<Server, String> {
     imp::start(secrets)
 }
 
+/// Serves bind keys on this user's second pipe or socket.
+pub fn start_bind_keys(secrets: Arc<Mutex<Secrets>>) -> Result<Server, String> {
+    imp::start_bind_keys(secrets)
+}
+
+/// Fetches a bind key from this user's Termurion.
+pub fn fetch_bind_key(wait: Duration) -> Option<String> {
+    crate::ssh_secret::fetch_bind_key(wait)
+}
+
 /// Fetches an origin secret from this user's Termurion.
 pub fn fetch(wait: Duration) -> Option<String> {
     crate::ssh_secret::fetch(wait)
