@@ -461,12 +461,15 @@ pub mod dropdown_views;
 mod tmux_probe;
 #[cfg(test)]
 mod tmux_live;
+#[cfg(all(test, unix))]
+mod ssh_live;
 #[cfg(all(test, windows))]
 mod resize_live;
 pub mod tmux_hook;
 pub mod tmux_launch;
 pub mod conductor_parser;
 pub mod ssh_hook;
+pub mod ssh_hook_expect;
 pub mod ssh_args;
 pub mod ssh_inject;
 pub mod ssh_files;

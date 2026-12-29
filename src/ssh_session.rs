@@ -318,8 +318,8 @@ pub fn profile_it2ssh(folder: Option<&Path>, ready: bool, is_file: impl Fn(&Path
 }
 
 /// The bootstrap to type for a version 3 `SendConductor`, when the conductor hook exists.
-pub fn conductor_bytes(h: &Handshake, ready: bool) -> Option<Vec<u8>> {
-    ready.then(|| bootstrap(CONDUCTOR_SH, h))
+pub fn conductor_bytes(h: &Handshake, nonce: &str, ready: bool) -> Option<Vec<u8>> {
+    ready.then(|| bootstrap(CONDUCTOR_SH, h, nonce))
 }
 
 #[cfg(test)]
@@ -365,13 +365,13 @@ mod tests {
         s.begin(false);
         assert_eq!(s.connecting, None);
         assert!(!s.queue(b"ls\r"));
-        assert_eq!(conductor_bytes(&h, false), None);
+        assert_eq!(conductor_bytes(&h, "n", false), None);
         s.begin(true);
         assert_eq!(s.connecting, Some(vec![]));
         assert!(s.queue(b"ls\r"));
         assert_eq!(s.stop_queueing(), b"ls\r".to_vec());
         assert_eq!(s.connecting, None);
-        assert_eq!(conductor_bytes(&h, true), Some(bootstrap(CONDUCTOR_SH, &h)));
+        assert_eq!(conductor_bytes(&h, "n", true), Some(bootstrap(CONDUCTOR_SH, &h, "n")));
         s.begin(true);
         assert!(s.queue(&vec![b'x'; QUEUE_LIMIT + 10]));
         assert!(s.queue(b"more"));

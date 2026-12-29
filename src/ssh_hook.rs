@@ -5,6 +5,7 @@
 use crate::conductor_parser::{FlowStamp, Parser, Token, AUTOPOLL_PID, NOTIF_PID};
 use crate::flow_control::{FlowLedger, FramerRecoveryRefusals, IT2_FLOW};
 use crate::side_channel::Reducer;
+use crate::ssh_hook_expect::HookExpectations;
 use crate::ssh_recovery::Tree as RecoveryTree;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -552,7 +553,8 @@ impl Hook {
         self.charge.tree.ledger.record_arrived(self.depth, IT2_FLOW, send_ms, bytes, flags, carrier_ms);
     }
 
-    fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp>, trusted: bool, out: &mut Vec<Out>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp>, trusted: bool, expected: &mut HookExpectations, out: &mut Vec<Out>) -> bool {
         if self.owner.is_some()
             && let Some(stamp) = flow
             && self.charge.tree.ledger.is_active(self.depth)
@@ -570,7 +572,7 @@ impl Hook {
         let Some(child) = self.children.get_mut(&pid) else { return true };
         let carrier = if channel == -1 { flow.map(|s| s.send_ms) } else { None };
         let mut pieces = Vec::new();
-        for o in child.hook.feed_with_carrier(&data, carrier, trusted) {
+        for o in child.hook.read_with_carrier(&data, carrier, trusted, expected) {
             match o {
                 Out::Screen(bytes) if channel == -1 => screen(out, &bytes),
                 Out::Screen(bytes) => pieces.extend(child.reducer.feed(&bytes)),
@@ -628,12 +630,24 @@ impl Hook {
     }
 
     /// `trusted` is the pane's screen's now: untrusted output starts no conductor and no
-    /// recovery, here or in a hook under this one (iTerm2 101705bd9, c95a6f23f).
-    pub fn feed(&mut self, bytes: &[u8], trusted: bool) -> Vec<Out> {
-        self.feed_with_carrier(bytes, None, trusted)
+    /// recovery, here or in a hook under this one (iTerm2 101705bd9, c95a6f23f). `expected`
+    /// is that screen's too: an init line must be one it asked for (254b69486).
+    pub fn read(&mut self, bytes: &[u8], trusted: bool, expected: &mut HookExpectations) -> Vec<Out> {
+        self.read_with_carrier(bytes, None, trusted, expected)
     }
 
-    pub fn feed_with_carrier(&mut self, bytes: &[u8], carrier_ms: Option<i64>, trusted: bool) -> Vec<Out> {
+    /// `read` with every init line expected: the tests of the hook's own mechanics.
+    #[cfg(test)]
+    pub fn feed(&mut self, bytes: &[u8], trusted: bool) -> Vec<Out> {
+        self.read(bytes, trusted, &mut HookExpectations::accept_any())
+    }
+
+    #[cfg(test)]
+    pub fn feed_vec(&mut self, bytes: Vec<u8>, trusted: bool) -> Vec<Out> {
+        self.read_vec(bytes, trusted, &mut HookExpectations::accept_any())
+    }
+
+    fn read_with_carrier(&mut self, bytes: &[u8], carrier_ms: Option<i64>, trusted: bool, expected: &mut HookExpectations) -> Vec<Out> {
         let prev = self.parser.as_ref().and_then(|p| p.carrier_send_ms);
         if let Some(parser) = &mut self.parser
             && carrier_ms.is_some()
@@ -641,11 +655,11 @@ impl Hook {
             parser.carrier_send_ms = carrier_ms;
         }
         let res = if self.held.is_empty() {
-            self.feed_data(Cow::Borrowed(bytes), carrier_ms, trusted)
+            self.feed_data(Cow::Borrowed(bytes), carrier_ms, trusted, expected)
         } else {
             let mut data = std::mem::take(&mut self.held);
             data.extend_from_slice(bytes);
-            self.feed_data(Cow::Owned(data), carrier_ms, trusted)
+            self.feed_data(Cow::Owned(data), carrier_ms, trusted, expected)
         };
         if let Some(parser) = &mut self.parser {
             parser.carrier_send_ms = prev;
@@ -653,19 +667,19 @@ impl Hook {
         res
     }
 
-    /// `feed` for a read the caller hands over: plain output comes back as the same allocation,
+    /// `read` for a read the caller hands over: plain output comes back as the same allocation,
     /// not a copy.
-    pub fn feed_vec(&mut self, bytes: Vec<u8>, trusted: bool) -> Vec<Out> {
+    pub fn read_vec(&mut self, bytes: Vec<u8>, trusted: bool, expected: &mut HookExpectations) -> Vec<Out> {
         let mut data = std::mem::take(&mut self.held);
         if data.is_empty() {
             data = bytes;
         } else {
             data.extend_from_slice(&bytes);
         }
-        self.feed_data(Cow::Owned(data), None, trusted)
+        self.feed_data(Cow::Owned(data), None, trusted, expected)
     }
 
-    fn feed_data(&mut self, mut data: Cow<[u8]>, carrier_ms: Option<i64>, trusted: bool) -> Vec<Out> {
+    fn feed_data(&mut self, mut data: Cow<[u8]>, carrier_ms: Option<i64>, trusted: bool, expected: &mut HookExpectations) -> Vec<Out> {
         // Where the unread bytes begin: the start and the recovery lines are skipped over, not
         // drained out of the front.
         let mut at = 0;
@@ -676,20 +690,30 @@ impl Hook {
                     parser.carrier_send_ms = carrier_ms;
                 }
                 let past_init = parser.past_init();
-                let fed = parser.feed(&data[at..]);
+                // The init line is read on its own, so a refused hook leaves what follows as output.
+                let line_end = if past_init { None } else { data[at..].iter().position(|b| *b == b'\n').map(|k| at + k + 1) };
+                let end = line_end.unwrap_or(data.len());
+                let mut fed = parser.feed(&data[at..end]);
                 let pending = if fed.rest.is_some() { 0 } else { parser.pending_bytes() };
                 // The setting may have been turned on since the header: iTerm2 asks when the init
-                // line is complete (101705bd9).
-                if !past_init && !trusted && fed.tokens.iter().any(|t| matches!(t, Token::Init(_) | Token::InitFailed { .. })) {
-                    ignore_untrusted_hook();
-                    self.end_parser();
-                    match fed.rest {
-                        None => break,
-                        Some(rest) => {
-                            (data, at) = (Cow::Owned(rest), 0);
-                            continue;
-                        }
+                // line is complete (101705bd9). Then whether this screen's SendConductor asked
+                // for that line (254b69486): printed text can make a hook.
+                let complete = !past_init && fed.tokens.iter().any(|t| matches!(t, Token::Init(_) | Token::InitFailed { .. }));
+                let unexpected = complete && trusted && !parser.init_params.take().as_deref().is_some_and(|p| expected.take(p));
+                if complete && (!trusted || unexpected) {
+                    if unexpected {
+                        crate::rlog!("Ignore an SSH hook that this session's conductor.sh didn't make, or that changed what it was sent");
+                    } else {
+                        ignore_untrusted_hook();
                     }
+                    self.end_parser();
+                    // Forced unhook (iTerm2's): from the line's newline on is the shell's.
+                    at = if line_end.is_some() { end - 1 } else { end };
+                    continue;
+                }
+                // A parser that unhooked in its init line: the rest of the read is output too.
+                if let Some(rest) = &mut fed.rest {
+                    rest.extend_from_slice(&data[end..]);
                 }
                 let init_uid = if !past_init {
                     fed.tokens.iter().find_map(|t| if let Token::Init(init) = t { Some(init.unique_id.as_str()) } else { None })
@@ -720,7 +744,7 @@ impl Hook {
                 for token in fed.tokens {
                     match token {
                         Token::Output { pid, channel, data, flow } => {
-                            if !self.output(pid, channel, data, flow, trusted, &mut out) {
+                            if !self.output(pid, channel, data, flow, trusted, expected, &mut out) {
                                 capped = true;
                                 break;
                             }
@@ -765,7 +789,8 @@ impl Hook {
                     break;
                 }
                 match fed.rest {
-                    None => break,
+                    None if end == data.len() => break,
+                    None => at = end,
                     Some(rest) => {
                         self.end_parser();
                         (data, at) = (Cow::Owned(rest), 0);
@@ -1024,7 +1049,7 @@ mod tests {
                     for token in fed.tokens {
                         match token {
                             Token::Output { pid, channel, data, flow } => {
-                                if !self.output(pid, channel, data, flow, true, &mut out) {
+                                if !self.output(pid, channel, data, flow, true, &mut HookExpectations::accept_any(), &mut out) {
                                     capped = true;
                                     break;
                                 }
@@ -1192,6 +1217,78 @@ mod tests {
         let mut h = hooked();
         assert_eq!(h.feed(b"\x1b]135;:begin 1\x1b\\", true), vec![begin("1")]);
         h
+    }
+
+    /// An init line as conductor.sh prints it, its nonce made by `expected`.
+    fn expected_line(expected: &mut HookExpectations, unique_id: &str) -> Vec<u8> {
+        let nonce = expected.make_nonce(unique_id, "YQ==", "Yg==");
+        format!("\x1bP2000p{nonce} {unique_id} YQ== - Yg==\n").into_bytes()
+    }
+
+    fn inits(out: &[Out]) -> usize {
+        out.iter().filter(|o| matches!(o, Out::Ssh(Token::Init(_) | Token::InitFailed { .. }, _))).count()
+    }
+
+    /// iTerm2 254b69486: a hook no SendConductor of this screen asked for, or one changed from
+    /// what was sent, starts nothing; what follows is output.
+    #[test]
+    fn hook_with_no_expected_nonce_or_changed_fields_is_refused_and_unhooked() {
+        for (from, to) in [("", ""), (" - Yg==", " - ZXZpbA=="), (" 1 ", " 2 "), (" YQ== ", " Yg== "), (" - Yg==", " - %%%")] {
+            let mut expected = HookExpectations::default();
+            let line = expected_line(&mut expected, "1");
+            let forged = match from {
+                "" => INIT.to_vec(),
+                _ => String::from_utf8(line).unwrap().replace(from, to).into_bytes(),
+            };
+            let mut h = hook();
+            assert_eq!(inits(&h.read(&forged, true, &mut expected)), 0, "{to:?}");
+            assert!(!h.active() && !h.owned(0), "{to:?}");
+            assert_eq!(h.read(b"hi", true, &mut expected), vec![s(b"hi")], "{to:?}");
+            let line = expected_line(&mut expected, "3");
+            assert_eq!(inits(&h.read(&line, true, &mut expected)), 1, "control after {to:?}");
+            assert!(h.active() && h.owned(0));
+        }
+    }
+
+    /// An unreadable argument list still needs the nonce: only then does it reach the app,
+    /// which tells conductor.sh to quit.
+    #[test]
+    fn hook_with_unreadable_arguments_needs_the_nonce_too() {
+        let mut expected = HookExpectations::default();
+        assert_eq!(inits(&hook().read(b"\x1bP2000pnone 1 YQ== - %%%\n", true, &mut expected)), 0);
+        let nonce = expected.make_nonce("1", "YQ==", "%%%");
+        let line = format!("\x1bP2000p{nonce} 1 YQ== - %%%\n");
+        let out = hook().read(line.as_bytes(), true, &mut expected);
+        assert!(matches!(&out[..], [Out::Ssh(Token::InitFailed { .. }, 0), Out::Screen(_)]), "control: {}", out.len());
+    }
+
+    #[test]
+    fn hook_with_a_split_line_is_checked_when_it_completes() {
+        let mut expected = HookExpectations::default();
+        let line = expected_line(&mut expected, "1");
+        let mut h = hook();
+        assert_eq!(h.read(&line[..20], true, &mut expected), vec![]);
+        assert_eq!(inits(&h.read(&line[20..], true, &mut expected)), 1);
+        let mut h = hook();
+        assert_eq!(h.read(b"\x1bP2000pnone 1 YQ==", true, &mut expected), vec![]);
+        assert_eq!(h.read(b" - Yg==\nls", true, &mut expected), vec![s(b"\nls")]);
+        assert!(!h.active());
+    }
+
+    /// A nested hop's hook comes through a framed `%output`, and asks the same record.
+    #[test]
+    fn hook_with_a_nonce_nests_and_without_one_does_not() {
+        let mut expected = HookExpectations::default();
+        let line = expected_line(&mut expected, "1");
+        let mut h = hook();
+        h.read(&line, true, &mut expected);
+        let block = crate::ssh_fixtures::output("o", 7, -1, 0, b"\x1bP2000pnone 2 YQ== - Yg==\n");
+        assert_eq!(inits(&h.read(&block, true, &mut expected)), 0);
+        assert!(!h.owned(1));
+        let inner = expected_line(&mut expected, "2");
+        let block = crate::ssh_fixtures::output("p", 8, -1, 0, &inner);
+        assert_eq!(inits(&h.read(&block, true, &mut expected)), 1, "control");
+        assert!(h.owned(1));
     }
 
     #[test]

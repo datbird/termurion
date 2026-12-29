@@ -579,7 +579,7 @@ mod tests {
     fn conductor_runs(u: &str) -> crate::conductor::Command {
         let argv = msvc_argv(&command(on(u)));
         let init = crate::conductor_parser::Init {
-            token: String::new(),
+            token: Default::default(),
             unique_id: "A".into(),
             bool_args: "46AaCfGgKkMNnqsTtVvXxYy".into(),
             sshargs: crate::util_it2ssh::requote(&argv),

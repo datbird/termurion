@@ -1675,7 +1675,7 @@ mod tests {
         Job { command: Command::FramerRun("x".into()), purpose, output: String::new() }
     }
 
-    /// A framing conductor (framed pid 100, depth 0, line prefix "\u{3}P").
+    /// A framing conductor (framed pid 100, depth 0, line prefix "\u{3}\u{15}P").
     fn framing() -> Conductor {
         let mut c = Conductor::new(Setup { client_unique_id: "A".into(), ..Setup::default() }, None, "P");
         c.framed_pid = Some(100);
@@ -1855,7 +1855,7 @@ mod tests {
         assert_eq!(
             c.take_effects(),
             [
-                Effect::Write(pre_cmd("\u{3}P", &["quit"])),
+                Effect::Write(pre_cmd("\u{3}\u{15}P", &["quit"])),
                 Effect::Deregistered { guid: c.guid.clone() },
                 Effect::Quit,
                 Effect::StateChanged,
@@ -1892,7 +1892,7 @@ mod tests {
     fn framed_pid_termination_quits() {
         let mut c = framing();
         c.handle_terminate(100, 0, 0);
-        assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}P", &["quit"]))]);
+        assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}\u{15}P", &["quit"]))]);
         // A remote repeating the terminate does not queue a second quit.
         c.handle_terminate(100, 0, 0);
         assert_eq!(c.take_effects(), []);
@@ -2065,7 +2065,7 @@ mod tests {
             c.take_effects();
             feed(&mut c, &[Token::Begin("env".into()), end("env", 0, "r")]);
         }
-        assert_eq!(c.take_effects(), [Effect::Write(b"\x03PcnVucHl0aG9u\n\n".to_vec())]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15PcnVucHl0aG9u\n\n".to_vec())]);
         feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 0, "0")]);
         let fx = c.take_effects();
         (c, fx)
@@ -2294,7 +2294,7 @@ mod tests {
     #[test]
     fn exec_framer_follows_iterm2() {
         let mut c = at_runpython();
-        assert_eq!(c.take_effects(), [Effect::Write(b"\x03PcnVucHl0aG9u\n\n".to_vec())]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15PcnVucHl0aG9u\n\n".to_vec())]);
         assert_eq!(c.framer_version(), Some(2));
         assert_eq!(c.in_flight(), Some(&Command::RunPython(framer_code(0))));
         feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 0, "0")]);
@@ -2690,7 +2690,7 @@ mod tests {
         assert_eq!(first.my_jump, Some(a.clone()));
         assert_eq!(first.subsequent_jumps, std::slice::from_ref(&b));
         let started = first.take_effects();
-        assert!(matches!(started.first(), Some(Effect::Write(w)) if w.starts_with(b"\x03P")), "start writes the line prefix first: {started:?}");
+        assert!(matches!(started.first(), Some(Effect::Write(w)) if w.starts_with(b"\x03\x15P")), "start writes the line prefix first: {started:?}");
         // The framing sequence queues the jump at once and uses the jump up.
         let (mut c, _) = jumping_to_login(vec![a.clone(), b.clone()]);
         assert_eq!(c.my_jump, None);
@@ -2735,7 +2735,7 @@ mod tests {
         c.take_effects();
         feed(&mut c, &[Token::Begin("2.1".into()), Token::Line("Python 3.6.9".into()), end("2.1", 0, "r")]);
         let eval = format!("eval {}", base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "--no-shell-integration -p 1 a")));
-        assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}P", &[&eval]))]);
+        assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}\u{15}P", &[&eval]))]);
         assert_eq!(c.my_jump, None);
         assert!(!c.python_ok);
         // No jump pending: the login shell, as before.
@@ -2797,7 +2797,7 @@ mod tests {
     #[test]
     fn a_split_takes_only_a_vouched_identity() {
         let hook = |sshargs: &str, local: bool, parent: Option<Box<Conductor>>| {
-            let init = crate::conductor_parser::Init { token: String::new(), unique_id: "U".into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
+            let init = crate::conductor_parser::Init { token: Default::default(), unique_id: "U".into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
             Conductor::new(crate::conductor::setup_for_hook(&init, local, &[], &[], None, false, &crate::ssh_args::NoConfig), parent, "P")
         };
         let root = hook("-l me -p 22 home.lan ", true, None);

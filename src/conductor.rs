@@ -1040,7 +1040,7 @@ pub struct ConductorFlowTelemetry {
 }
 
 impl Conductor {
-    /// A conductor for a hook (`CD:484-517`): `\u{3}` plus `prefix_uuid` starts each
+    /// A conductor for a hook (`CD:484-517`): `^C^U` (254b69486) plus `prefix_uuid` starts each
     /// pre-framer line; the depth is the parent's, one more when the parent frames (an
     /// unframed parent does not wrap input for it).
     pub fn new(setup: Setup, parent: Option<Box<Conductor>>, prefix_uuid: &str) -> Conductor {
@@ -1085,7 +1085,7 @@ impl Conductor {
             framer_panes: BTreeSet::new(),
             #[cfg(test)]
             completed: Vec::new(),
-            line_prefix: format!("\u{3}{prefix_uuid}"),
+            line_prefix: format!("\u{3}\u{15}{prefix_uuid}"),
             depth,
             failed: false,
             effects: Vec::new(),
@@ -2345,6 +2345,17 @@ mod tests {
         ]
     }
 
+    /// iTerm2 254b69486 `lineSafetyPrefix`; a restored conductor's remote code predates it.
+    #[test]
+    fn conductor_command_lines_start_with_ctrl_c_ctrl_u_and_the_uuid() {
+        let c = Conductor::new(Setup::default(), None, "PFX");
+        assert_eq!(c.line_prefix(), "\u{3}\u{15}PFX");
+        let line = encode(&Command::GetShell, c.line_prefix());
+        assert!(line.starts_with("\u{3}\u{15}PFX"), "{line:?}");
+        let restored = Conductor::from_json(&c.json()).expect("restores");
+        assert_eq!(restored.line_prefix(), "");
+    }
+
     #[test]
     fn commands_follow_iterm2() {
         let pre: Vec<String> = pre_framer().iter().map(Command::string_value).collect();
@@ -2587,12 +2598,12 @@ mod tests {
     #[test]
     fn conductor_basics_follow_iterm2() {
         let root = Conductor::new(setup("P"), None, "U");
-        assert_eq!((root.depth(), root.line_prefix()), (0, "\u{3}U"));
+        assert_eq!((root.depth(), root.line_prefix()), (0, "\u{3}\u{15}U"));
         assert!(!root.framing());
 
         let child = Conductor::new(setup("C"), Some(Box::new(root)), "V");
         assert_eq!(child.depth(), 0, "an unframed parent: the same depth");
-        assert_eq!(child.line_prefix(), "\u{3}V");
+        assert_eq!(child.line_prefix(), "\u{3}\u{15}V");
         assert!(child.ancestry_contains("C") && child.ancestry_contains("P"));
         assert!(!child.ancestry_contains("X"));
         assert!(!child.parent.as_ref().unwrap().ancestry_contains("C"));
@@ -2642,7 +2653,7 @@ mod tests {
 
     /// What `write()` puts on the wire for a command of a conductor with prefix `U`.
     fn sent(cmd: &Command) -> Vec<u8> {
-        (encode(cmd, "\u{3}U") + "\n").into_bytes()
+        (encode(cmd, "\u{3}\u{15}U") + "\n").into_bytes()
     }
 
     fn cd(dir: &str) -> Command {
@@ -3106,7 +3117,7 @@ mod tests {
     fn start_follows_iterm2() {
         let mut c = Conductor::new(setup("A"), None, "U");
         c.start();
-        assert_eq!(c.take_effects(), [Effect::Write(b"\x03U\n".to_vec()), Effect::Write(sent(&Command::GetShell))]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15U\n".to_vec()), Effect::Write(sent(&Command::GetShell))]);
         assert_eq!(c.in_flight(), Some(&Command::GetShell));
     }
 
@@ -3357,7 +3368,7 @@ mod tests {
             for e in c.take_effects() {
                 let Effect::Write(bytes) = e else { continue };
                 let text = String::from_utf8(bytes).unwrap();
-                let body: String = text.lines().filter_map(|l| l.strip_prefix("\u{3}U")).collect();
+                let body: String = text.lines().filter_map(|l| l.strip_prefix("\u{3}\u{15}U")).collect();
                 let decoded = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(body).unwrap()).unwrap();
                 out.push(match decoded.strip_prefix("write ") {
                     Some(rest) => format!("write {}", rest.split(' ').nth(1).unwrap()),
@@ -3624,7 +3635,7 @@ mod tests {
         let c = current.as_deref().unwrap();
 
         // The commands, decoded.
-        let prefix = format!("\u{3}{RECORDER_PREFIX}");
+        let prefix = format!("\u{3}\u{15}{RECORDER_PREFIX}");
         let writes: Vec<Vec<u8>> = effects.iter().filter_map(|e| if let Effect::Write(b) = e { Some(b.clone()) } else { None }).collect();
         assert_eq!(writes[0], format!("{prefix}\n").into_bytes(), "the line prefix first");
         let (packed, skipped) = tarballs(&[Payload { source: Source::Disk(hello.clone()), destination: "/$HOME/.t".into() }]);
@@ -3644,6 +3655,8 @@ mod tests {
         }
         assert_eq!(&recorded[at..], b"echo hi\nexit\n", "typed after the unhook, not the conductor's");
         assert_eq!(segments.len(), writes.len());
+        // The recording predates the `^U` after each line's `^C` (254b69486).
+        let segments: Vec<Vec<u8>> = segments.iter().map(|w| String::from_utf8_lossy(w).replace('\u{3}', "\u{3}\u{15}").into_bytes()).collect();
         for (i, (ours, theirs)) in writes.iter().zip(&segments).enumerate() {
             if i == 3 {
                 assert_eq!(decoded_command(theirs, &prefix).split(' ').nth(2), Some("/$HOME/.t"), "the recorded write");
@@ -3741,7 +3754,7 @@ mod tests {
         assert!(second.queue_writes());
         assert_eq!(
             second.effects,
-            [Effect::Write(b"\x03V\n".to_vec()), Effect::Write(sent_with(&Command::GetShell, "\u{3}V"))],
+            [Effect::Write(b"\x03\x15V\n".to_vec()), Effect::Write(sent_with(&Command::GetShell, "\u{3}\u{15}V"))],
             "written through the parent, in the child's effects"
         );
         assert!(second.parent.as_ref().unwrap().effects.is_empty());

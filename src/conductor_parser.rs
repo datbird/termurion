@@ -5,6 +5,7 @@
 //! remote host: each buffer is capped, and past a cap the parser ends with `Token::Error`.
 
 use base64::Engine;
+use crate::ssh_hook_expect::Secret;
 
 const ESC: u8 = 0x1b;
 
@@ -38,7 +39,8 @@ pub const NOTIF_PID: i32 = -1001;
 /// terminalDidHookSSHConductorWithParams).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Init {
-    pub token: String,
+    /// The line's first word: the SendConductor nonce (`ssh_hook_expect`).
+    pub token: Secret,
     pub unique_id: String,
     pub bool_args: String,
     pub sshargs: String,
@@ -59,7 +61,7 @@ pub enum Token {
     /// A hook init line whose parameters (`bool_args` or `sshargs`) failed to decode: the
     /// remote conductor is still waiting for a line prefix + `quit`, so the session must end it
     /// cleanly and explain why (`e6e13ee0b`).
-    InitFailed { token: String, unique_id: String, dcs_id: String },
+    InitFailed { token: Secret, unique_id: String, dcs_id: String },
     /// A command's reply began: its id.
     Begin(String),
     /// One reply payload (it may hold newlines).
@@ -89,7 +91,7 @@ pub enum Token {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitParse {
     Ok(Init),
-    BadArgs { token: String, unique_id: String, dcs_id: String },
+    BadArgs { token: Secret, unique_id: String, dcs_id: String },
     Ignore,
 }
 
@@ -119,14 +121,14 @@ pub fn parse_init_status(line: &str, dcs_id: &str) -> InitParse {
     };
     match (decode_bool(bool_args), decode_args(&sshargs)) {
         (Some(bool_args), Some(sshargs)) => InitParse::Ok(Init {
-            token: token.to_string(),
+            token: token.into(),
             unique_id: unique_id.to_string(),
             bool_args,
             sshargs,
             dcs_id: id.to_string(),
         }),
         _ => InitParse::BadArgs {
-            token: token.to_string(),
+            token: token.into(),
             unique_id: unique_id.to_string(),
             dcs_id: id.to_string(),
         },
@@ -409,6 +411,8 @@ impl Builder {
 }
 
 pub struct Parser {
+    /// The complete init line, a space and `dcs_id`, for the hook to check.
+    pub init_params: Option<Secret>,
     dcs_id: String,
     client_unique_id: Option<String>,
     /// When this parser decodes nested conductor `%output`, the outer carrier frame's send time.
@@ -440,6 +444,7 @@ enum Step {
 impl Parser {
     pub fn new(dcs_id: &str) -> Parser {
         Parser {
+            init_params: None,
             dcs_id: dcs_id.to_string(),
             client_unique_id: None,
             carrier_send_ms: None,
@@ -524,7 +529,9 @@ impl Parser {
                     // The newline is left for ground, which drops it.
                     let line = &rest[..k];
                     i += k;
-                    match std::str::from_utf8(line).ok().map(|s| parse_init_status(s, &self.dcs_id)) {
+                    let line = std::str::from_utf8(line).ok();
+                    self.init_params = line.map(|l| format!("{l} {}", self.dcs_id).as_str().into());
+                    match line.map(|s| parse_init_status(s, &self.dcs_id)) {
                         Some(InitParse::Ok(init)) => {
                             self.client_unique_id = Some(init.unique_id.clone());
                             fed.tokens.push(Token::Init(init));

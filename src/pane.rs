@@ -1442,13 +1442,13 @@ impl Pane {
                 // output (`Out::Raw`) goes, and a level 1 session's coprocess gets nothing.
                 // Without a coprocess nothing needs the read after the hook has had it.
                 let outs = if self.coprocess.is_some() {
-                    let outs = self.state().ssh_hook.feed(&part, trusted);
+                    let outs = self.with_ssh_hook(|hook, expected| hook.read(&part, trusted, expected));
                     if outs.iter().all(|o| matches!(o, crate::ssh_hook::Out::Screen(_))) {
                         self.tee_raw(&part);
                     }
                     outs
                 } else {
-                    self.state().ssh_hook.feed_vec(part, trusted)
+                    self.with_ssh_hook(|hook, expected| hook.read_vec(part, trusted, expected))
                 };
                 for out in outs {
                     match out {
@@ -1463,6 +1463,14 @@ impl Pane {
                 }
             }
         }
+    }
+
+    /// The SSH hook with the pane's own screen's expected hooks, under one lock.
+    fn with_ssh_hook<T>(&self, run: impl FnOnce(&mut crate::ssh_hook::Hook, &mut crate::ssh_hook_expect::HookExpectations) -> T) -> T {
+        let mut guard = self.state();
+        let st = &mut *guard;
+        let own = st.live.as_mut().unwrap_or(&mut st.screen);
+        run(&mut st.ssh_hook, &mut own.ssh_hooks)
     }
 
     /// Whether the raw read may go to the coprocess: no conductor, no hook, nothing waiting.
@@ -1846,12 +1854,21 @@ impl Pane {
         self.send_routed(bytes)
     }
 
-    /// The conductor bootstrap for it2ssh's `SendConductor` (`PS:20290-20300`), when the hook
+    /// The conductor bootstrap for it2ssh's `SendConductor` (`PS:20290-20300`), with a new
+    /// nonce its hook must repeat; `local` says it2ssh showed this computer's token. When the hook
     /// exists: `writeTaskNoBroadcast`, so framed when it2ssh runs in a framed shell (`PS:4280-4285`),
     /// never typed into framer.py's stdin.
-    pub fn ssh_send_conductor(&mut self, h: &crate::ssh_handshake::Handshake) {
+    pub fn ssh_send_conductor(&mut self, h: &crate::ssh_handshake::Handshake, local: bool) {
         self.ssh.record_inject(&h.unique_id, h.inject_shell_integration);
-        if let Some(bytes) = crate::ssh_session::conductor_bytes(h, crate::ssh_session::CONDUCTOR_READY) {
+        let nonce = {
+            let mut screen = self.own_mut();
+            let nonce = screen.ssh_hooks.make_nonce(&h.unique_id, &h.encoded_ba, &h.ssh_args);
+            if local {
+                screen.ssh_hooks.mark_local(&nonce);
+            }
+            nonce
+        };
+        if let Some(bytes) = crate::ssh_session::conductor_bytes(h, &nonce, crate::ssh_session::CONDUCTOR_READY) {
             self.reply(&bytes);
         }
     }
@@ -3581,6 +3598,11 @@ pub fn resize_report_bytes(on: bool, tmux: bool, rows: u16, cols: u16, px: (u32,
 
 #[cfg(test)]
 mod tests {
+    /// For tests of what a conductor does, whose hook lines are hand made: `p` expects any.
+    fn expect_any_hook(p: &Pane) {
+        p.own_mut().ssh_hooks = crate::ssh_hook_expect::HookExpectations::accept_any();
+    }
+
     use std::collections::VecDeque;
 
     fn chunked(chunks: Vec<Vec<u8>>) -> Pane {
@@ -4239,6 +4261,7 @@ mod tests {
         use crate::ssh_session::Hop;
         let at = |id: &str| Setup { client_unique_id: id.into(), parsed: crate::ssh_args::ParsedArgs { hostname: format!("{id}.example"), port: 22, ..Default::default() }, ..Setup::default() };
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&p);
         p.ssh.begin(true);
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone a YQ== - Yg==\n");
         p.pump();
@@ -4258,7 +4281,7 @@ mod tests {
         p.conductor = Some(Box::new(c));
         p.ssh.chain.push(Hop { unique_id: "a".into(), location: "a.example".into() });
         assert!(!p.apply_ssh_effects());
-        assert!(p.tmux_io().unwrap().take_input().starts_with(b"\x03U\n"), "the prefix, then getshell");
+        assert!(p.tmux_io().unwrap().take_input().starts_with(b"\x03\x15U\n"), "the prefix, then getshell");
         // An unframed unhooked parent never vetoes child writes (`caabf13d0`).
         assert!(p.conductor.as_ref().unwrap().queue_writes());
         p
@@ -4425,6 +4448,7 @@ mod tests {
         use crate::ssh_session::Hop;
         let at = |id: &str| Setup { client_unique_id: id.into(), parsed: crate::ssh_args::ParsedArgs { hostname: format!("{id}.example"), port: 22, ..Default::default() }, ..Setup::default() };
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&p);
         p.ssh.begin(true);
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone o YQ== - Yg==\n");
         p.pump();
@@ -4757,6 +4781,7 @@ mod tests {
     fn coprocess_raw_tee_follows_iterm2() {
         // PK:900: with SSH integration in play the raw read never feeds the coprocess.
         let mut p = Pane::tmux(5, 1, 3, 20, 4);
+        expect_any_hook(&p);
         assert!(p.coprocess_gets_raw(), "plain output");
         p.hook_output(b"hello".to_vec());
         assert!(p.coprocess_gets_raw());
@@ -4801,6 +4826,7 @@ mod tests {
         use crate::conductor_parser::Token;
         use crate::ssh_hook::Out;
         let mut p = Pane::tmux(5, 1, 3, 20, 4);
+        expect_any_hook(&p);
         p.tmux_io().unwrap().push_output(b"before\x1bP2000pnone 1 YQ== - Yg==\n");
         p.tmux_io().unwrap().push_output(b"\x1b]135;:unhook\x1b\\after");
         assert!(p.pump());
@@ -4826,6 +4852,7 @@ mod tests {
         use crate::conductor_parser::Token;
         use crate::ssh_hook::Out;
         let mut p = Pane::tmux(5, 1, 3, 20, 4);
+        expect_any_hook(&p);
         assert!(!p.tmux_output(b"plain", true));
         assert!(p.tmux_io().unwrap().answers_osc4.get());
         assert!(p.tmux_output(b"x\x1bP2000pnone 1 YQ== - Yg==\n", false), "the app must run the hook now");
@@ -4885,6 +4912,7 @@ mod tests {
         };
         // The start and a reply block in one read: the reply line carries the raw DCS.
         let mut p = Pane::tmux(5, 1, 3, 20, 4);
+        expect_any_hook(&p);
         let mut read = b"sh\x1bP1000p%begin 1 1 0\n".to_vec();
         read.extend_from_slice(dcs);
         read.extend_from_slice(b"\n%end 1 1 0\n");
@@ -6121,12 +6149,16 @@ mod tests {
         let mut p = framing_root();
         wire(&mut p);
         let h = crate::ssh_handshake::Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: true };
-        p.ssh_send_conductor(&h);
-        let bytes = crate::ssh_session::conductor_bytes(&h, true).unwrap();
+        p.ssh_send_conductor(&h, false);
+        let nonce = p.own_mut().ssh_hooks.last_nonce();
+        let bytes = crate::ssh_session::conductor_bytes(&h, &nonce, true).unwrap();
         assert_eq!(wire(&mut p), sent_to(100, &bytes));
         // With no conductor it is typed as before.
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.ssh_send_conductor(&h);
+        expect_any_hook(&p);
+        p.ssh_send_conductor(&h, false);
+        let nonce = p.own_mut().ssh_hooks.last_nonce();
+        let bytes = crate::ssh_session::conductor_bytes(&h, &nonce, true).unwrap();
         assert_eq!(p.tmux_io().unwrap().take_input(), bytes);
     }
 
@@ -6139,7 +6171,7 @@ mod tests {
         run_hook(&mut p, &output("n", 100, -1, 0, &dcs_hook("", "u", "YQ==", "Yg==")));
         assert_eq!(p.conductor.as_ref().map(|c| c.depth()), Some(1));
         let setup = wire(&mut p);
-        assert!(setup.starts_with(&sent_to(100, b"\x03E\n")), "the child's setup is framed (F5)");
+        assert!(setup.starts_with(&sent_to(100, b"\x03\x15E\n")), "the child's setup is framed (F5)");
         // Typed while it sets up: held for its unhook.
         p.live_input(b"early");
         assert_eq!(wire(&mut p), b"");
@@ -6404,6 +6436,7 @@ mod tests {
         use crate::ssh_session::Hop;
         let at = Setup { client_unique_id: "o".into(), parsed: crate::ssh_args::ParsedArgs { hostname: "o.example".into(), port: 22, ..Default::default() }, ..Setup::default() };
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&p);
         p.ssh.begin(true);
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone o YQ== - Yg==\n");
         p.pump();
@@ -6426,7 +6459,7 @@ mod tests {
         let guid = p.conductor.as_ref().unwrap().guid.clone();
         p.ssh_held.extend_from_slice(b"held");
         p.conductor.as_mut().unwrap().quit();
-        assert_eq!(wire(&mut p), pre_cmd("\u{3}O", &["quit"]));
+        assert_eq!(wire(&mut p), pre_cmd("\u{3}\u{15}O", &["quit"]));
         let screen = p.screen();
         assert_eq!(screen.all_text().matches(&format!("Disconnected from {identity}")).count(), 1, "{}", screen.all_text());
         drop(screen);
@@ -6455,7 +6488,7 @@ mod tests {
         // A parent survives its child's late unhook: a depth 1 unhook does not touch depth 0.
         let mut p = framed_nested();
         p.conductor.as_mut().unwrap().quit();
-        assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::pre_cmd("\u{3}U", &["quit"])));
+        assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::pre_cmd("\u{3}\u{15}U", &["quit"])));
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"));
         let text = p.screen().all_text();
         p.unhook_conductor_at(1);
@@ -6628,6 +6661,7 @@ mod tests {
             }
         };
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&p);
         // The file arrives in two reads, so the second is scanned after the first was handled.
         run(&mut p, &[b"\x1b]1337;it2ssh=a b c d\x07".to_vec(), crate::ssh_fixtures::dcs_hook("", "U", "NDY=", "ZXZpbA=="), b"\x1b]135;:unhook\x1b\\".to_vec()].concat());
         run(&mut p, &stale_then_recovery(4242));
@@ -6637,6 +6671,7 @@ mod tests {
         assert!(!p.was_ssh_session(), "nothing to save for after a restart");
         // A vouched hook does turn it on.
         let mut v = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&v);
         v.note_hook(true);
         assert!(v.state().ssh_hook.recovery_allowed() && v.was_ssh_session());
         // After a restart: a conductor restored from the state file is unvouched (it may have
@@ -6645,6 +6680,7 @@ mod tests {
         c.framed_pid = Some(200);
         c.framer_version = Some(2);
         let mut r = Pane::tmux(5, 1, 3, 120, 10);
+        expect_any_hook(&r);
         assert!(r.restore_conductor(&c.json(), "D0", &c.tree()));
         assert!(!r.state().ssh_hook.recovery_allowed() && !r.was_ssh_session(), "the saved flag alone gives it (only a vouched pane saves it)");
     }
@@ -7049,6 +7085,7 @@ mod tests {
         use crate::ssh_hook::Out;
         use crate::ssh_session::Hop;
         let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        expect_any_hook(&p);
         // Hook a conductor with unique id "cid-abrupt" via DCS 2000p.
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone cid-abrupt YQ== - Yg==\n");
         assert!(p.pump());
@@ -7088,6 +7125,7 @@ mod tests {
         use crate::ssh_hook::Out;
         use crate::ssh_session::Hop;
         let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        expect_any_hook(&p);
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone abandoned-cid YQ== - Yg==\n");
         p.pump();
         let outs = p.take_ssh();
@@ -7129,6 +7167,7 @@ mod tests {
         use crate::ssh_hook::Out;
         use crate::ssh_session::Hop;
         let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        expect_any_hook(&p);
         // Hook outer framing conductor.
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone outer-cid YQ== - Yg==\n");
         p.pump();
@@ -7182,6 +7221,7 @@ mod tests {
         use crate::ssh_hook::Out;
         use crate::ssh_session::Hop;
         let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        expect_any_hook(&p);
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone flow-tick-cid YQ== - Yg==\n");
         p.pump();
         let outs = p.take_ssh();
@@ -7232,6 +7272,7 @@ mod tests {
         use crate::ssh_hook::Out;
         use crate::ssh_session::Hop;
         let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        expect_any_hook(&p);
         p.tmux_io().unwrap().push_output(b"\x1bP2000pnone side-flow-cid YQ== - Yg==\n");
         p.pump();
         let outs = p.take_ssh();
@@ -7341,6 +7382,7 @@ mod tests {
     fn the_unreadable_arguments_banner_follows_iterm2() {
         use crate::ssh_fixtures::dcs_hook;
         let mut p = Pane::tmux(10, 1, 3, 180, 10);
+        expect_any_hook(&p);
         p.ssh.begin(true);
         assert!(p.ssh.queue(b"ls\r"));
         p.pending_jumps.push(crate::ssh_jumps::Reconnection {
@@ -7368,7 +7410,7 @@ mod tests {
         assert!(!p.ssh.queue(b"after"), "failed init hook must stop queueing keystrokes");
         let sent = p.tmux_io().unwrap().take_input();
         let sent_text = String::from_utf8_lossy(&sent);
-        assert!(sent_text.contains("\u{3}PFX\n") && sent_text.contains("cXVpdA==\n"), "quit sent to conductor.sh: {sent_text:?}");
+        assert!(sent_text.contains("\u{3}\u{15}PFX\n") && sent_text.contains("cXVpdA==\n"), "quit sent to conductor.sh: {sent_text:?}");
         let screen = p.screen().all_text();
         assert!(screen.contains(crate::conductor::SSH_ARGUMENTS_UNREADABLE), "{screen}");
         assert!(crate::conductor::SSH_ARGUMENTS_UNREADABLE.contains("Termurion"));
@@ -7376,6 +7418,7 @@ mod tests {
         // An unreadable-arguments hook followed by a valid hook in the same read batch must leave
         // the newly started parser hooked.
         let mut p2 = Pane::tmux(12, 1, 3, 180, 10);
+        expect_any_hook(&p2);
         let mut combined = dcs_hook("none", "cid-bad2", "Ym9vbA==", "%%%");
         combined.extend_from_slice(&dcs_hook("tok2", "cid-good", "Ym9vbA==", "aG9zdA=="));
         p2.tmux_io().unwrap().push_output(&combined);
@@ -7519,6 +7562,7 @@ mod tests {
         // What was typed into the pty, and how many sequences asked the app for anything.
         let run = |trusted: bool| {
             let mut p = Pane::tmux(5, 1, 3, 120, 10);
+            expect_any_hook(&p);
             p.note_ssh_session();
             p.own_mut().trusted = trusted;
             p.tmux_io().unwrap().push_output(&log);
@@ -7538,7 +7582,7 @@ mod tests {
                 for r in requests {
                     match r {
                         Request::SshWillBegin => p.ssh_will_begin(),
-                        Request::SshSendConductor(h) => p.ssh_send_conductor(&h),
+                        Request::SshSendConductor(h) => p.ssh_send_conductor(&h, false),
                         _ => continue,
                     }
                     acted += 1;
@@ -7554,4 +7598,102 @@ mod tests {
         assert_eq!((String::from_utf8_lossy(&typed).into_owned(), acted), (String::new(), 0));
         assert_eq!(key, b"x", "the next key reaches the pty");
     }
+
+    /// The nonce in the conductor bootstrap a pane typed: the first word after `main`, base64.
+    fn typed_nonce(typed: &[u8]) -> String {
+        use base64::Engine;
+        let decode = |s: &str| String::from_utf8(base64::engine::general_purpose::STANDARD.decode(s).unwrap_or_default()).unwrap_or_default();
+        let text = String::from_utf8_lossy(typed);
+        let body: String = text.lines().skip_while(|l| *l != "-- BEGIN CONDUCTOR --").skip(1).take_while(|l| *l != "\x1b").collect();
+        let message = decode(&body);
+        let main = message.lines().last().and_then(|l| l.strip_prefix("main ")).unwrap_or_default();
+        decode(main.split(' ').next().unwrap_or_default())
+    }
+
+    /// Runs SendConductor as printed by it2ssh with `uid`, and gives the nonce typed for it.
+    fn send_conductor(p: &mut Pane, uid: &str, local: bool) -> String {
+        let h = crate::ssh_handshake::Handshake { token: "t".into(), unique_id: uid.into(), encoded_ba: "YQ==".into(), ssh_args: "Yg==".into(), inject_shell_integration: true };
+        p.tmux_io().unwrap().take_input();
+        p.ssh_send_conductor(&h, local);
+        typed_nonce(&p.tmux_io().unwrap().take_input())
+    }
+
+    fn hook_outs(p: &mut Pane, bytes: &[u8]) -> Vec<crate::conductor_parser::Init> {
+        use crate::conductor_parser::Token;
+        use crate::ssh_hook::Out;
+        p.tmux_io().unwrap().push_output(bytes);
+        p.pump();
+        let mut inits = Vec::new();
+        for out in p.take_ssh() {
+            match out {
+                Out::Ssh(Token::Init(init), _) => inits.push(init),
+                Out::Screen(bytes) => p.feed_after_ssh(&bytes),
+                _ => {}
+            }
+        }
+        inits
+    }
+
+    /// iTerm2 254b69486: a session log printed again holds a real hook line, but its nonce
+    /// belongs to no SendConductor here.
+    #[test]
+    fn replayed_hook_from_a_log_is_refused_when_trusted() {
+        let old = b"\x1bP2000p0123456789abcdef0123456789abcdef 1 YQ== - Yg==\nold log text";
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.own_mut().trusted = true;
+        assert!(hook_outs(&mut p, old).is_empty());
+        assert!(!p.state().ssh_hook.active());
+        assert!(p.screen().all_text().contains("old log text"), "the bytes reach the screen");
+        let nonce = send_conductor(&mut p, "1", false);
+        assert_eq!(nonce.len(), 32, "control");
+        assert_eq!(hook_outs(&mut p, format!("\x1bP2000p{nonce} 1 YQ== - Yg==\n").as_bytes()).len(), 1, "control");
+    }
+
+    /// The token was checked at SendConductor; only the hook repeating that nonce is local.
+    #[test]
+    fn hook_with_a_local_nonce_is_local_and_another_is_not() {
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.own_mut().trusted = true;
+        let local = send_conductor(&mut p, "1", true);
+        let remote = send_conductor(&mut p, "2", false);
+        assert!(!p.own_mut().ssh_hooks.take_local(&remote));
+        assert!(!p.own_mut().ssh_hooks.take_local("none"));
+        let inits = hook_outs(&mut p, format!("\x1bP2000p{local} 1 YQ== - Yg==\n").as_bytes());
+        let token = inits[0].token.clone();
+        assert!(p.own_mut().ssh_hooks.take_local(&token), "control");
+    }
+
+    /// The expectations are the pane's own screen's, a filtered or zoomed view or not.
+    #[test]
+    fn hook_with_a_nonce_is_taken_while_a_view_shows() {
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.own_mut().trusted = true;
+        let nonce = send_conductor(&mut p, "1", false);
+        let view = crate::screen::Screen::with_scrollback(120, 10, 10);
+        {
+            let mut st = p.state();
+            let own = std::mem::replace(&mut st.screen, view);
+            st.live = Some(own);
+        }
+        assert_eq!(hook_outs(&mut p, format!("\x1bP2000p{nonce} 1 YQ== - Yg==\n").as_bytes()).len(), 1);
+    }
+
+    /// A recovered framer comes with no SendConductor; a hop made under it has one.
+    #[test]
+    fn hook_with_a_nonce_nests_under_a_recovered_framer() {
+        use crate::ssh_recovery::Tree;
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.own_mut().trusted = true;
+        let tree = Tree(std::collections::BTreeMap::from([(100, ("D1".to_string(), Tree::default()))]));
+        p.state().ssh_hook.start_conductor_recovery("D0", &tree);
+        assert!(p.state().ssh_hook.active(), "recovery needs no nonce");
+        let begin = crate::ssh_fixtures::osc134("%output a 100 -1 0");
+        let end = crate::ssh_fixtures::osc134("%end a");
+        let block = |inner: &[u8]| [begin.as_slice(), inner, &end].concat();
+        assert!(hook_outs(&mut p, &block(b"\x1bP2000pnone 2 YQ== - Yg==\n")).is_empty());
+        let nonce = send_conductor(&mut p, "2", false);
+        assert_eq!(hook_outs(&mut p, &block(format!("\x1bP2000p{nonce} 2 YQ== - Yg==\n").as_bytes())).len(), 1, "control");
+    }
+
 }
+

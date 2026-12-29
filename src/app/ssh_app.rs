@@ -45,7 +45,11 @@ impl App {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         match r {
             Request::SshWillBegin => p.ssh_will_begin(),
-            Request::SshSendConductor(h) => p.ssh_send_conductor(&h),
+            Request::SshSendConductor(h) => {
+                // The token is checked here: the hook carries this handshake's nonce instead.
+                let local = self.ssh_secrets.lock().unwrap().check(&h.token);
+                p.ssh_send_conductor(&h, local);
+            }
             // `PS:20253-20275` (`Pane::end_ssh`, which writes END_WRITE); the banner after
             // the write, as `PS:20269` then `TD:4043-4046`.
             Request::SshEnd(id) => {
@@ -219,8 +223,8 @@ impl App {
         let saved = p.own().ssh_saved();
         // resetForSSH: before the conductor starts, so its replies are not held behind setup.
         p.own_mut().soft_reset();
-        // The origin token is checked before anything the remote sent is parsed.
-        let local = self.ssh_secrets.lock().unwrap().check(&init.token);
+        // SendConductor checked the origin token; only the hook with its nonce gets the answer.
+        let local = p.own_mut().ssh_hooks.take_local(&init.token);
         p.note_hook(local);
         // The directory and the start (`PS:20129-20169`): the SSH profile's folder, a pending
         // jump's directory, and the jumps left to make.
@@ -566,6 +570,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The origin token is checked at SendConductor, and only the hook with that nonce gets the
+    /// answer (the token is no longer in the hook).
+    #[test]
+    fn hook_with_a_local_nonce_is_wired_to_send_conductor() {
+        let src = include_str!("ssh_app.rs");
+        let src = &src[..src.find("mod tests {").expect("tests")];
+        assert!(src.contains("let local = self.ssh_secrets.lock().unwrap().check(&h.token);\n                p.ssh_send_conductor(&h, local);"));
+        assert!(src.contains("let local = p.own_mut().ssh_hooks.take_local(&init.token);"));
+        assert_eq!(src.matches(".check(").count(), 1);
+    }
 
     #[test]
     fn framer_pane_close_kills_remote_and_skips_undo_capture() {

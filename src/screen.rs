@@ -447,6 +447,8 @@ pub struct Screen {
     pub env: Option<Vec<(String, String)>>,
     /// `it2ssh=`'s flags, until a `SendConductor=` takes them (iTerm2's `_sshIntegrationFlags`).
     pub(crate) ssh_flags: Option<Vec<String>>,
+    /// The SSH hooks this screen's SendConductors asked for.
+    pub ssh_hooks: crate::ssh_hook_expect::HookExpectations,
     /// ExecFailed: the command could not start.
     pub exec_failed: bool,
     /// OSC 22: the pointer shape the program asked for over this pane (None is the default).
@@ -1052,6 +1054,7 @@ impl Screen {
             porthole_selection: None,
             env: None,
             ssh_flags: None,
+            ssh_hooks: Default::default(),
             exec_failed: false,
             pointer: None,
             unicode: crate::osc1337::Unicode::default(),

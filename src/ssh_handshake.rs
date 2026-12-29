@@ -16,7 +16,7 @@ pub const CONDUCTOR_SHA256: &str = "bf04e9a90460d9e2de13043d60cc7bea4d797a42a7e6
 pub const OUT_OF_DATE: &str = "Out-of-date version of it2ssh detected. Please upgrade it2ssh.";
 /// `SendConductor` with a version above 3.
 pub const FUTURE: &str = "Future version of it2ssh detected. Please upgrade Termurion.";
-/// The token sent when it2ssh gave an empty one: base64 of "none".
+/// The token it2ssh sends when it got no secret: base64 of "none".
 pub const NO_TOKEN: &str = "bm9uZQ==";
 
 /// The four `it2ssh=` flags a version 3 `SendConductor` hands to the bootstrap. The token is
@@ -108,19 +108,21 @@ pub fn integer_value(s: &str) -> i64 {
     n
 }
 
-/// The bytes typed into the session to start the conductor (`PS:20283-20301`): `^C`, the
-/// marker line, the base64 of the conductor and its `main` call in 80-character lines, and a
-/// line holding only ESC.
-pub fn bootstrap(conductor: &str, h: &Handshake) -> Vec<u8> {
+/// The bytes typed into the session to start the conductor (iTerm2's `conductorTransfer`,
+/// 254b69486): a `^C^U` line, the marker line, the base64 of the conductor and its `main` call
+/// in 80-character lines, and a line holding only ESC. SendConductor can come from printed
+/// text, so a shell may read this: the first line drops what was pending there. The rest are
+/// bare, since it2ssh's remote loop compares them exactly. `nonce` goes where it2ssh's token
+/// did, so conductor.sh prints it first in its hook.
+pub fn bootstrap(conductor: &str, h: &Handshake, nonce: &str) -> Vec<u8> {
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
     // No empty lines: the remote read loop ends at one. A single pass, as iTerm2's.
     let script = conductor.replace("\n\n", "\n \n");
-    let token = if h.token.is_empty() { NO_TOKEN.to_string() } else { b64(&h.token) };
-    let message = format!("{script}main {token} {} {} {}", b64(&h.unique_id), b64(&h.encoded_ba), b64(&h.ssh_args));
+    let message = format!("{script}main {} {} {} {}", b64(nonce), b64(&h.unique_id), b64(&h.encoded_ba), b64(&h.ssh_args));
     let encoded = b64(&message);
     // Base64 is ASCII, so byte chunks are character chunks.
     let lines: Vec<&str> = encoded.as_bytes().chunks(80).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
-    let mut out = b"\x03\n-- BEGIN CONDUCTOR --\n".to_vec();
+    let mut out = b"\x03\x15\n-- BEGIN CONDUCTOR --\n".to_vec();
     out.extend(lines.join("\n").into_bytes());
     out.extend(b"\n\x1b\n");
     out
@@ -143,7 +145,7 @@ mod tests {
 
     fn decoded(bytes: &[u8]) -> String {
         let text = std::str::from_utf8(bytes).unwrap();
-        let body = text.strip_prefix("\x03\n-- BEGIN CONDUCTOR --\n").unwrap().strip_suffix("\n\x1b\n").unwrap();
+        let body = text.strip_prefix("\x03\x15\n-- BEGIN CONDUCTOR --\n").unwrap().strip_suffix("\n\x1b\n").unwrap();
         let joined: String = body.split('\n').collect();
         String::from_utf8(base64::engine::general_purpose::STANDARD.decode(joined).unwrap()).unwrap()
     }
@@ -194,21 +196,50 @@ mod tests {
 
     #[test]
     fn bootstrap_follows_iterm2() {
-        assert_eq!(bootstrap("echo hi\n", &h("none", "1234512345", "NDZBYQ==", "aG9zdCA=")), crate::ssh_probe::BOOTSTRAP);
-        let bytes = bootstrap("echo hi\n", &h("", "1", "QQ==", "aA=="));
-        assert_eq!(decoded(&bytes), format!("echo hi\nmain {NO_TOKEN} MQ== UVE9PQ== YUE9PQ=="));
-        assert!(decoded(&bootstrap("x\n\n\ny\n", &h("", "1", "QQ==", "aA=="))).starts_with("x\n \n\ny\nmain "));
-        let bytes = bootstrap(CONDUCTOR_SH, &h("none", "1234512345", "NDZBYQ==", "aG9zdCA="));
-        assert!(bytes.starts_with(b"\x03\n-- BEGIN CONDUCTOR --\n"));
+        // The probe's recorded bytes predate `^U` (254b69486).
+        let probe = [b"\x03\x15".as_slice(), &crate::ssh_probe::BOOTSTRAP[1..]].concat();
+        assert_eq!(bootstrap("echo hi\n", &h("none", "1234512345", "NDZBYQ==", "aG9zdCA="), "none"), probe);
+        let bytes = bootstrap("echo hi\n", &h("", "1", "QQ==", "aA=="), NONCE);
+        assert_eq!(decoded(&bytes), format!("echo hi\nmain {} MQ== UVE9PQ== YUE9PQ==", b64(NONCE)));
+        assert!(decoded(&bootstrap("x\n\n\ny\n", &h("", "1", "QQ==", "aA=="), NONCE)).starts_with("x\n \n\ny\nmain "));
+        let bytes = bootstrap(CONDUCTOR_SH, &h("none", "1234512345", "NDZBYQ==", "aG9zdCA="), "none");
+        assert!(bytes.starts_with(b"\x03\x15\n-- BEGIN CONDUCTOR --\n"));
         assert!(bytes.ends_with(b"\n\x1b\n"));
         let text = std::str::from_utf8(&bytes).unwrap();
-        let body = text.strip_prefix("\x03\n-- BEGIN CONDUCTOR --\n").unwrap().strip_suffix("\n\x1b\n").unwrap();
+        let body = text.strip_prefix("\x03\x15\n-- BEGIN CONDUCTOR --\n").unwrap().strip_suffix("\n\x1b\n").unwrap();
         let lines: Vec<&str> = body.split('\n').collect();
         assert!(lines.len() > 2);
         for line in &lines[..lines.len() - 1] {
             assert_eq!(line.len(), 80);
         }
         assert!(!lines[lines.len() - 1].is_empty() && lines[lines.len() - 1].len() <= 80);
+    }
+
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn b64(s: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(s)
+    }
+
+    /// iTerm2 254b69486 `conductorTransfer`: a shell that reads this instead of it2ssh's loop
+    /// drops what was pending; the lines after are bare, since the loop compares them exactly.
+    #[test]
+    fn bootstrap_begins_with_a_line_of_ctrl_c_ctrl_u() {
+        let bytes = bootstrap(CONDUCTOR_SH, &h("t", "1", "QQ==", "aA=="), NONCE);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        let lines: Vec<&str> = text.strip_suffix('\n').unwrap().split('\n').collect();
+        assert_eq!(&lines[..2], ["\x03\x15", "-- BEGIN CONDUCTOR --"]);
+        assert_eq!(lines.last(), Some(&"\x1b"));
+        for line in &lines[2..lines.len() - 1] {
+            assert!(!line.is_empty() && line.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn nonce_replaces_the_token_in_main() {
+        let message = decoded(&bootstrap("echo hi\n", &h("s3cr3t", "1", "QQ==", "aA=="), NONCE));
+        assert!(message.ends_with(&format!("main {} {} {} {}", b64(NONCE), b64("1"), b64("QQ=="), b64("aA=="))), "{}", message.len());
+        assert!(!message.contains(&b64("s3cr3t")));
     }
 
     #[test]

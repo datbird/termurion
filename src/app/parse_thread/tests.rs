@@ -142,6 +142,7 @@ fn only_plain_panes_are_eligible() {
     tmux.hook_output_for_test(b"\x1bP1000p");
     assert!(!tmux.thread_may_parse(), "tmux integration");
     let mut ssh = plain();
+    ssh.own_mut().ssh_hooks = crate::ssh_hook_expect::HookExpectations::accept_any();
     ssh.hook_output_for_test(b"\x1bP2000pnone 1 YQ== - Yg==\n");
     assert!(!ssh.thread_may_parse(), "SSH integration");
     let mut conductor = plain();
@@ -480,6 +481,7 @@ fn an_ssh_entry_mid_flood_hands_the_pane_back() {
         let (chunks, before) = entry_flood(at, crate::ssh_hook::START, b"none 1 YQ== - Yg==\n");
         let mut p = Pane::chunked_for_test(1, chunks);
         p.exited = None;
+        p.own_mut().ssh_hooks = crate::ssh_hook_expect::HookExpectations::accept_any();
         p.state().tap = Some(Vec::new());
         let mut panes = HashMap::from([(1, p)]);
         let t = ParseThread::start_with(|| {});
