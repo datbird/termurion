@@ -170,6 +170,15 @@ fn ssh_integration_connects() {
     let long = format!("v={}; echo LEN-${{#v}}\r", "x".repeat(300));
     p.input(long.as_bytes());
     until(&secrets, &mut p, &mut log, "the long command", |p| p.screen().all_text().lines().any(|l| l.trim() == "LEN-300"));
+    // Printed framer output: the hook one depth down reads it, where no conductor frames, so
+    // nothing starts and nothing is typed (254b69486).
+    if p.ssh_frames() {
+        p.input(b"printf '\\033]134;:%%output 1 2 -1 0\\007'; echo DEEP-$((3+3))\r");
+        until(&secrets, &mut p, &mut log, "the printed OSC", |p| p.screen().all_text().lines().any(|l| l.trim() == "DEEP-6"));
+        let depth = p.conductor.as_ref().map(|c| c.depth());
+        println!("LIVE printed OSC 134 at depth 1: {log:?}, innermost depth {depth:?}");
+        assert!(!log.iter().any(|l| l == "recovery asked") && depth == Some(0) && !p.screen().all_text().contains(crate::ssh_recovery::RECOVERING), "LIVE {log:?}");
+    }
     // A framer found mid-stream, as when the parser lost sync: the recover request is typed.
     if p.ssh_frames() {
         p.note_ssh_session();
@@ -186,7 +195,9 @@ fn ssh_integration_connects() {
         assert!(!text.contains(stray), "LIVE stray {stray:?}");
     }
     if std::env::var_os("TERMURION_SSH_LIVE_NESTED").is_some() {
-        let inner = format!("{} {} {ARGS}='{args}' {cmdline}\r", env[0], env[1]);
+        // The nested it2ssh needs the same ssh wrapper, when one is named.
+        let ssh = std::env::var("SSH").map(|s| format!("SSH='{s}' ")).unwrap_or_default();
+        let inner = format!("{ssh}{} {} {ARGS}='{args}' {cmdline}\r", env[0], env[1]);
         p.input(inner.as_bytes());
         until(&secrets, &mut p, &mut log, "the nested hook", |p| p.conductor.as_ref().is_some_and(|c| c.depth() == 1));
         until(&secrets, &mut p, &mut log, "the nested login", |p| p.ssh.connecting.is_none());
@@ -197,6 +208,19 @@ fn ssh_integration_connects() {
         for stray in ["^U", "^C", "\u{15}", "not found", "BEGIN CONDUCTOR"] {
             assert!(!text.contains(stray), "LIVE stray {stray:?}");
         }
+        // An app restart: the saved conductors and tree are restored into the pane, and the
+        // nested shell goes on. The restored framers may recover, and nothing deeper.
+        let c = p.conductor.as_deref().expect("nested");
+        let (json, dcs_id, tree) = (c.json(), c.setup.dcs_id.clone(), c.tree());
+        p.unhook_ssh();
+        p.conductor = None;
+        assert!(p.restore_conductor(&json, &dcs_id, &tree), "LIVE restore");
+        p.note_ssh_session();
+        let rights: Vec<bool> = (0..3).map(|d| p.state().ssh_hook.recovery_allowed_at(d)).collect();
+        p.input(b"echo AFTER-$((4+4))\r");
+        until(&secrets, &mut p, &mut log, "the restored nested shell's answer", |p| p.screen().all_text().lines().any(|l| l.trim() == "AFTER-8"));
+        println!("LIVE restart: rights at depth 0..3 {rights:?}");
+        assert_eq!(rights, [true, true, false], "LIVE");
         p.input(b"exit\r");
     }
     p.input(b"exit\r");

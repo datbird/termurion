@@ -166,8 +166,9 @@ pub struct PaneSsh {
     pub framer_pane_events: Vec<FramerPaneEvent>,
     /// Per-connection shell-integration injection flag sent by `SendConductor=v=3(;si=0)`.
     pub inject_by_unique_id: std::collections::VecDeque<(String, bool)>,
-    /// Set when the pane was adopted as an orphan job whose SSH state was never saved (`2190c6531`).
-    pub adopted_as_orphan_without_ssh_check: bool,
+    /// While a connection recovered from the top brings back its nested hops: how deep it was,
+    /// and until when (`Pane::may_recover_at`).
+    pub nested_recovery: Option<(i32, std::time::Instant)>,
 }
 
 impl Default for PaneSsh {
@@ -192,7 +193,7 @@ impl Default for PaneSsh {
             claude_events: Vec::new(),
             framer_pane_events: Vec::new(),
             inject_by_unique_id: std::collections::VecDeque::new(),
-            adopted_as_orphan_without_ssh_check: false,
+            nested_recovery: None,
         }
     }
 }

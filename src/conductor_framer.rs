@@ -341,9 +341,9 @@ impl Conductor {
 
     /// The hops a new session reconnects through (Duplicate Session, Duplicate Tab, a saved
     /// arrangement), or None for a plain session. Beyond iTerm2 (ruling, final review I1): only
-    /// the hops from the outermost whose hook Termurion's own token vouched for (a nested hook is
-    /// text the host above printed, so in practice the first hop alone), and only through
-    /// `ssh_jumps::safe_hops`, the one validator.
+    /// the hops from the outermost whose arguments it2ssh here bound (`arguments_are_bound`; a
+    /// nested hook is text the host above printed, so in practice the first hop alone), and only
+    /// through `ssh_jumps::safe_hops`, the one validator.
     pub fn reconnect_hops(&self) -> Option<Vec<Reconnection>> {
         let mut chain = Vec::new();
         let mut c = Some(self);
@@ -363,12 +363,12 @@ impl Conductor {
     }
 
     /// The host a split of this session connects to (`PS:2947-2952`), when it may go into a
-    /// local command line. Beyond iTerm2 (no check there): only when Termurion's own token vouched
-    /// for THIS conductor's hook (ruling). The chain's first hook vouching is not enough: a
-    /// nested hook is text the hop above printed and could name any user, port or host. And
-    /// only names `identity_is_safe` takes.
+    /// local command line. Only the outermost hop, and only when it2ssh here bound its arguments
+    /// (`arguments_are_bound`): a nested hook is text the hop above printed and could name any
+    /// user, port or host (iTerm2 254b69486 splits a nested session to its outermost host;
+    /// Termurion splits it with the pane's profile). And only names `identity_is_safe` takes.
     pub fn split_identity(&self) -> Option<crate::ssh_args::Identity> {
-        self.setup.claim.arguments_are_bound().then(|| self.identity()).filter(crate::ssh_jumps::identity_is_safe)
+        (self.parent.is_none() && self.setup.claim.arguments_are_bound()).then(|| self.identity()).filter(crate::ssh_jumps::identity_is_safe)
     }
 
     /// finalizeFraming (`CD:2398-2411`): the login's answer is the shell's pid, or why there is
@@ -771,6 +771,14 @@ impl Conductor {
     /// Whether this conductor or a parent frames (has a process list to publish).
     pub fn frames_anywhere(&self) -> bool {
         self.framing() || self.parent.as_ref().is_some_and(|p| p.frames_anywhere())
+    }
+
+    /// Whether this conductor or a parent at `depth` has a framer a recovery may ask: it frames,
+    /// or a recovery there is under way and may start over (`hasFramingConductorAtDepth`,
+    /// iTerm2 254b69486).
+    pub fn frames_or_recovers_at(&self, depth: i32) -> bool {
+        (self.depth() == depth && (self.framing() || matches!(self.state(), State::Recovery(_))))
+            || self.parent.as_ref().is_some_and(|p| p.frames_or_recovers_at(depth))
     }
 
     /// The innermost conductor that frames: a session shows its remote's values, and while its
@@ -3530,5 +3538,52 @@ mod tests {
         assert_eq!(crate::ssh_session::END_WRITE, b"\x03\n");
         let restored = Conductor::from_json(&Conductor::new(Setup::default(), None, "P").json()).expect("restores");
         assert_eq!(crate::conductor::encode(&Command::Quit, restored.line_prefix()), "cXVpdA==\n");
+    }
+
+    fn claimed(sshargs: &str, claim: crate::ssh_secret::Claim, parent: Option<Box<Conductor>>) -> Conductor {
+        let init = crate::conductor_parser::Init { token: Default::default(), unique_id: sshargs.into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
+        let mut c = Conductor::new(crate::conductor::setup_for_hook(&init, claim, &[], &[], None, false, &crate::ssh_args::NoConfig), parent, "P");
+        c.framed_pid = Some(10);
+        c
+    }
+
+    /// iTerm2 asks "Connect to Nested Host Again?" for a hop it2ssh here did not bind;
+    /// Termurion never replays it (stricter).
+    #[test]
+    fn nested_hop_is_never_replayed() {
+        use crate::ssh_secret::Claim;
+        let args = |c: Conductor| c.reconnect_hops().map(|h| h.into_iter().map(|r| r.sshargs).collect::<Vec<_>>());
+        for claim in [Claim::Invalid, Claim::Claimed] {
+            let root = claimed("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+            let nested = claimed("me@b.lan", claim, Some(Box::new(root)));
+            assert_eq!(args(nested), Some(vec!["me@a.lan".to_string()]));
+        }
+        // Control: a bound hop is replayed, as iTerm2.
+        let root = claimed("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+        let nested = claimed("me@b.lan", Claim::ClaimedWithBoundArguments, Some(Box::new(root)));
+        assert_eq!(args(nested).map(|h| h.len()), Some(2));
+    }
+
+    /// The claim is in no saved state, so a saved connection is never replayed; iTerm2 asks
+    /// "Connect to This Host Again?" (stricter).
+    #[test]
+    fn connection_saved_without_an_origin_is_never_replayed() {
+        let live = claimed("me@a.lan", crate::ssh_secret::Claim::ClaimedWithBoundArguments, None);
+        assert!(live.reconnect_hops().is_some() && live.split_identity().is_some(), "control");
+        let saved = Conductor::from_json(&live.json()).expect("restored");
+        assert!(saved.reconnect_hops().is_none() && saved.split_identity().is_none());
+    }
+
+    /// iTerm2 254b69486: Split Pane goes to the outermost host only. Termurion never names a
+    /// nested one (a split of a nested connection keeps the pane's profile).
+    #[test]
+    fn split_pane_reconnects_to_the_outermost_host_only() {
+        use crate::ssh_secret::Claim;
+        let root = claimed("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+        assert_eq!(root.split_identity().map(|i| i.hostname), Some("a.lan".to_string()), "control");
+        for claim in [Claim::Invalid, Claim::Claimed, Claim::ClaimedWithBoundArguments] {
+            let root = claimed("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+            assert_eq!(claimed("evil.example", claim, Some(Box::new(root))).split_identity(), None);
+        }
     }
 }

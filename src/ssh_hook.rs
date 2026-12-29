@@ -82,6 +82,9 @@ struct Level {
     children: AtomicUsize,
     pending: AtomicUsize,
     owner: AtomicU64,
+    /// Whether an OSC 134 read here, outside a parser, may begin an in-band recovery (F27,
+    /// iTerm2 254b69486). The pane sets it from its conductors, under the parse state's lock.
+    recover: AtomicBool,
 }
 
 /// What a whole hook tree shares. Each depth has its own budget, so hooks at one depth never
@@ -91,9 +94,6 @@ struct Tree {
     levels: [Level; LEVELS],
     /// The last hook serial given out (the root is 1).
     serial: AtomicU64,
-    /// Whether the pane is or was an ssh session, so an OSC 134 outside a parser may begin an
-    /// in-band recovery (F27). Shared by the whole tree: a child hook made later has it too.
-    recovery_ok: AtomicBool,
     /// Arrival/execution timestamps shared with the pane's conductors (never locks ScreenCell).
     ledger: Arc<FlowLedger>,
     /// Connections abandoned with Disconnect whose late framer output must not trigger recovery.
@@ -105,7 +105,6 @@ impl Default for Tree {
         Self {
             levels: std::array::from_fn(|_| Level::default()),
             serial: AtomicU64::new(0),
-            recovery_ok: AtomicBool::new(false),
             ledger: Arc::new(FlowLedger::new()),
             refusals: Arc::new(Mutex::new(FramerRecoveryRefusals::default())),
         }
@@ -385,20 +384,29 @@ impl Hook {
         }
     }
 
-    /// Lets this pane's OSC 134s outside a parser begin a recovery (F27): called for a pane
-    /// that is or was an ssh session, never for a plain local one.
+    /// Lets OSC 134s the tree's hooks at `depth` read outside a parser begin a recovery: a
+    /// framer may be running there. Past the depth cap nothing is recorded.
+    pub fn allow_recovery_at(&self, depth: i32) {
+        if let Some(level) = self.charge.tree.level(depth) {
+            level.recover.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Takes the right `allow_recovery_at` gave back: no framer runs at `depth`.
+    pub fn forbid_recovery_at(&self, depth: i32) {
+        if let Some(level) = self.charge.tree.level(depth) {
+            level.recover.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn recovery_allowed_at(&self, depth: i32) -> bool {
+        self.charge.tree.level(depth).is_some_and(|l| l.recover.load(Ordering::Relaxed))
+    }
+
+    /// Every depth at once: the tests of the hook's own mechanics.
+    #[cfg(test)]
     pub fn allow_recovery(&self) {
-        self.charge.tree.recovery_ok.store(true, Ordering::Relaxed);
-    }
-
-    /// Takes the right `allow_recovery` gave back (final review I2: the pane's last hop ended).
-    pub fn forbid_recovery(&self) {
-        self.charge.tree.recovery_ok.store(false, Ordering::Relaxed);
-    }
-
-    /// Whether `allow_recovery` was called (and not `forbid_recovery` since).
-    pub fn recovery_allowed(&self) -> bool {
-        self.charge.tree.recovery_ok.load(Ordering::Relaxed)
+        (0..=MAX_DEPTH).for_each(|depth| self.allow_recovery_at(depth));
     }
 
     /// A recovery that did not finish (no login line, a refused depth): the next OSC 134 begins
@@ -434,7 +442,7 @@ impl Hook {
             return 0;
         }
         let hooks = self.depth <= MAX_DEPTH;
-        let recovers = hooks && self.recovery_allowed() && !self.is_recovery_refused();
+        let recovers = hooks && self.recovery_allowed_at(self.depth) && !self.is_recovery_refused();
         let (start, osc) = find_triggers(data, hooks, recovers);
         if let Some(k) = [start, osc].into_iter().flatten().min() {
             return k;
@@ -811,7 +819,7 @@ impl Hook {
             }
             // Past the depth cap nothing hooks: the bytes are plain output.
             let hooks = self.depth <= MAX_DEPTH;
-            let recovers = hooks && self.recovery_allowed() && !self.is_recovery_refused();
+            let recovers = hooks && self.recovery_allowed_at(self.depth) && !self.is_recovery_refused();
             let (start, osc) = find_triggers(&data[at..], hooks, recovers);
             match (start, osc) {
                 (Some(k), osc) if osc.is_none_or(|j| k < j) => {
@@ -1115,7 +1123,7 @@ mod tests {
                 }
                 // Past the depth cap nothing hooks: the bytes are plain output.
                 let hooks = self.depth <= MAX_DEPTH;
-                let recovers = hooks && self.recovery_allowed() && !self.is_recovery_refused();
+                let recovers = hooks && self.recovery_allowed_at(self.depth) && !self.is_recovery_refused();
                 let start = if hooks { data.windows(START.len()).position(|w| w == START) } else { None };
                 let osc = if recovers { data.windows(OSC134.len()).position(|w| w == OSC134) } else { None };
                 match (start, osc) {
@@ -1177,6 +1185,25 @@ mod tests {
 
     fn hook() -> Hook {
         Hook::with_ids(|| "D".into())
+    }
+
+    /// The right is per depth; past the cap or below 0 there is none.
+    #[test]
+    fn recovery_needs_the_right_of_its_own_depth() {
+        use crate::ssh_fixtures::osc134;
+        let mut h = hook();
+        for depth in [-1, i32::MIN, MAX_DEPTH + 1, i32::MAX] {
+            h.allow_recovery_at(depth);
+            assert!(!h.recovery_allowed_at(depth), "{depth}");
+        }
+        h.allow_recovery_at(1);
+        assert!(h.recovery_allowed_at(1) && !h.recovery_allowed_at(0) && !h.recovery_allowed_at(2));
+        let stale = osc134("x");
+        assert_eq!(h.feed(&stale, true), vec![Out::Screen(stale.clone())], "depth 0 reads it as output");
+        h.allow_recovery_at(0);
+        h.forbid_recovery_at(1);
+        assert!(h.recovery_allowed_at(0) && !h.recovery_allowed_at(1));
+        assert_eq!(h.feed(&stale, true), vec![Out::Ssh(Token::BeginFramerRecovery(-1), 0)], "control");
     }
 
     fn s(b: &[u8]) -> Out {

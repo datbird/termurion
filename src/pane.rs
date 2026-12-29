@@ -492,6 +492,10 @@ const END_DRAIN_CAP: Duration = Duration::from_millis(200);
 /// The most `%notif search` texts a pane holds between two passes of the app.
 const SEARCH_QUEUE_MAX: usize = 1024;
 
+/// How long each depth of a connection recovered from the top has to bring back the next hop
+/// (iTerm2's `iTermNestedFramerRecoveryTimeout`).
+const NESTED_RECOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub struct Pane {
     pub id: PaneId,
     /// A new session still waits for Force keyboard's once-per-session layout (`needsNewTerminalKeyboardForced`).
@@ -1884,15 +1888,42 @@ impl Pane {
     }
 
     /// The pane is an ssh session (F27): an OSC 134 outside the hook may now start an in-band
-    /// recovery, and the pane saves the fact. Called only when a hook Termurion's origin token
-    /// vouched for hooks (`note_hook`) and for a restored pane that saved the fact; never from
+    /// recovery where a framer runs (`may_recover_at`), and the pane saves the fact. Called
+    /// only when a hook Termurion's origin token vouched for hooks (`note_hook`) and for a
+    /// restored pane that saved the fact; never from
     /// output alone (the it2ssh OSC, an unvouched hook, a restored conductor), so a hostile
     /// file cannot make Termurion type into a shell that never ran a vouched ssh (ruling). The
     /// right ends when EndSSH empties the hop list (`end_ssh`, final review I2), so it does not
     /// hold at the local prompt after ssh exits either.
     pub fn note_ssh_session(&mut self) {
         self.ssh.was_ssh = true;
-        self.state().ssh_hook.allow_recovery();
+        self.publish_recovery_depths();
+    }
+
+    /// Whether an OSC 134 read by the hook at `depth` may start a recovery (iTerm2 254b69486):
+    /// the pane is an ssh session, and a framer runs at that depth, or it is the next hop of a
+    /// connection being recovered from the top. Anywhere else a shell owns the tty, and would
+    /// read the recovery request.
+    fn may_recover_at(&self, depth: i32) -> bool {
+        let Some(c) = self.conductor.as_deref().filter(|_| self.ssh.was_ssh) else { return false };
+        c.frames_or_recovers_at(depth)
+            || self.ssh.nested_recovery.is_some_and(|(target, until)| {
+                depth <= target && c.framing() && crate::conductor::child_depth(Some(c)) == depth && std::time::Instant::now() < until
+            })
+    }
+
+    /// Gives the hook tree the depths that may recover. Called whenever the conductors may have
+    /// changed. The parse thread reads the hook under the same lock, so it sees all or none.
+    fn publish_recovery_depths(&mut self) {
+        let depths: Vec<(i32, bool)> = (0..=crate::ssh_hook::MAX_DEPTH).map(|d| (d, self.may_recover_at(d))).collect();
+        let st = self.state();
+        for (depth, allowed) in depths {
+            if allowed {
+                st.ssh_hook.allow_recovery_at(depth);
+            } else {
+                st.ssh_hook.forbid_recovery_at(depth);
+            }
+        }
     }
 
     /// it2ssh announced itself (OSC 1337 it2ssh, `T:4524-4527`): input typed now waits for
@@ -1905,6 +1936,8 @@ impl Pane {
     /// A conductor hooked. Only one whose it2ssh showed Termurion's origin token makes the pane
     /// an ssh session (F27, ruling).
     pub fn note_hook(&mut self, claim: crate::ssh_secret::Claim) {
+        // A new connection: what a recovery was still bringing back is moot.
+        self.ssh.nested_recovery = None;
         if claim.token_is_ours() {
             self.note_ssh_session();
         }
@@ -1987,6 +2020,9 @@ impl Pane {
     pub fn pop_conductor(&mut self) -> bool {
         let Some(mut c) = crate::conductor::pop(&mut self.conductor) else { return false };
         c.stop_flow_control();
+        // Its framer is gone before anything its shell prints is read.
+        self.ssh.nested_recovery = None;
+        self.publish_recovery_depths();
         // Nothing reads its effects again: the file requests it still owes are answered (-1).
         c.abort_files();
         for effect in c.take_effects() {
@@ -2005,11 +2041,6 @@ impl Pane {
             self.own_mut().restore_ssh_saved(saved);
         }
         true
-    }
-
-    /// Marks this pane as an adopted orphan whose SSH Integration state was never saved (`2190c6531`).
-    pub fn mark_adopted_as_orphan(&mut self) {
-        self.ssh.adopted_as_orphan_without_ssh_check = true;
     }
 
     /// Whether a live `ssh` or `it2ssh` process is currently running under this pane's shell.
@@ -2077,7 +2108,6 @@ impl Pane {
     /// client, and refuses framer recovery at every depth until a new connection hooks (`23090b7cd`).
     pub fn forget_restored_conductor_whose_ssh_ended(&mut self) {
         let client_ids = self.conductor.as_ref().map(|c| c.client_ids()).unwrap_or_default();
-        self.state().ssh_hook.forbid_recovery();
         self.state().ssh_hook.unhook();
         while let Some(c) = self.conductor.as_deref() {
             let dcs_id = c.setup.dcs_id.clone();
@@ -2091,6 +2121,7 @@ impl Pane {
             self.ssh_unhook_conductor();
         }
         self.ssh.was_ssh = false;
+        self.publish_recovery_depths();
         self.ssh_held.clear();
         self.refuse_framer_recovery_for_ended_ssh(&client_ids);
     }
@@ -2102,7 +2133,6 @@ impl Pane {
     }
 
     fn refuse_framer_recovery_for_ended_ssh(&mut self, client_ids: &[String]) {
-        self.state().ssh_hook.forbid_recovery();
         self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(-1, client_ids);
     }
 
@@ -2125,7 +2155,7 @@ impl Pane {
         // review I2, ruling). Only a new vouched hook gives it again.
         if self.ssh.chain.hops.is_empty() {
             self.ssh.was_ssh = false;
-            self.state().ssh_hook.forbid_recovery();
+            self.publish_recovery_depths();
         }
         if banner.is_some() {
             // Keys typed for a remote shell that is gone. A remaining conductor that still sets
@@ -2183,23 +2213,18 @@ impl Pane {
     /// terminalBeginFramerRecoveryForChildOfConductorAtDepth and screenBeginFramerRecovery
     /// (`TD:4067-4071`, `PS:20307-20342`): "Recovering ssh connection..." on the screen; a
     /// depth below 0 unhooks every conductor first; then a shim takes the previous innermost
-    /// as its parent and asks the framer to recover. A depth the conductors do not have (the
-    /// shim would sit where the hook has no owner for it) is not started: nothing is written.
+    /// as its parent and asks the framer to recover. Only where `may_recover_at` allows (iTerm2
+    /// 254b69486; no question as in an adopted job or tmux pane, Termurion refuses), and at a
+    /// depth the conductors have (the shim would otherwise sit where the hook has no owner for
+    /// it): else nothing is written.
     pub fn begin_framer_recovery(&mut self, parent_depth: i32) {
         if self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).is_refused(parent_depth) {
             self.state().ssh_hook.end_recovery();
             return;
         }
-        if parent_depth >= 0 && crate::conductor::child_depth(self.conductor.as_deref()) != parent_depth + 1 {
+        let wrong_shim_depth = parent_depth >= 0 && crate::conductor::child_depth(self.conductor.as_deref()) != parent_depth.saturating_add(1);
+        if !parent_depth.checked_add(1).is_some_and(|depth| self.may_recover_at(depth)) || wrong_shim_depth {
             self.state().ssh_hook.end_recovery();
-            return;
-        }
-        let adopted_orphan = std::mem::take(&mut self.ssh.adopted_as_orphan_without_ssh_check);
-        if adopted_orphan && self.conductor.is_none() && !self.has_live_ssh_client() {
-            // An adopted orphan job with no live ssh client has unread framer output from a dead
-            // connection; refuse recovery so cmVjb3Zlcg== is never typed into its shell (`2190c6531`).
-            self.state().ssh_hook.end_recovery();
-            self.refuse_framer_recovery_for_ended_ssh(&[]);
             return;
         }
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERING);
@@ -2219,9 +2244,14 @@ impl Pane {
         self.ssh.recovery_replaces = None;
         if parent_depth < 0 {
             self.ssh.recovery_replaces = self.ssh.chain.hops.first().map(|h| h.unique_id.clone());
+            // How deep the connection was, or the depth a recovery already under way is bringing
+            // it back to (iTerm2's `_framerRecoveryTargetDepth`).
+            let framing = self.conductor.as_deref().and_then(|c| c.innermost_framing()).map_or(0, |c| c.depth());
+            let target = framing.max(self.ssh.nested_recovery.map_or(0, |(target, _)| target));
             while self.conductor.is_some() {
                 self.ssh_unhook_conductor();
             }
+            self.ssh.nested_recovery = (target > 0).then(|| (target, std::time::Instant::now() + NESTED_RECOVERY_TIMEOUT));
         }
         let mut shim = crate::conductor::Conductor::recovery_shim(self.conductor.take());
         if let Some(id) = &self.ssh.recovery_replaces {
@@ -2281,6 +2311,12 @@ impl Pane {
         recovered.it2_inbox = it2;
         recovered.it2_proxy = it2_proxy;
         recovered.it2_proxy.auth_pending = false;
+        // Each depth gets its own time; back as deep as it was, it is over.
+        self.ssh.nested_recovery = self
+            .ssh
+            .nested_recovery
+            .filter(|(target, _)| recovered.depth() < *target)
+            .map(|(target, _)| (target, std::time::Instant::now() + NESTED_RECOVERY_TIMEOUT));
         self.conductor = Some(Box::new(recovered));
         self.adopt_recovered(&finished.dcs_id, &finished.tree());
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERED);
@@ -2619,6 +2655,8 @@ impl Pane {
                 }
             }
         }
+        // A framer started, a recovery began or ended: the hooks learn where one now runs.
+        self.publish_recovery_depths();
         redraw
     }
 
@@ -6583,12 +6621,12 @@ mod tests {
     fn the_recovery_right_ends_with_the_last_hop() {
         let mut p = framed_root();
         p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
-        assert!(p.state().ssh_hook.recovery_allowed());
+        assert!(p.state().ssh_hook.recovery_allowed_at(0));
         p.unhook_ssh();
         p.end_ssh("o");
         p.tmux_io().unwrap().take_input();
         assert!(p.conductor.is_none() && p.ssh.chain.hops.is_empty());
-        assert!(!p.state().ssh_hook.recovery_allowed() && !p.was_ssh_session(), "the right is gone, and so is the saved fact");
+        assert!(!p.state().ssh_hook.recovery_allowed_at(0) && !p.was_ssh_session(), "the right is gone, and so is the saved fact");
         assert!(!recover_from(&mut p, &stale_then_recovery(4242)));
         assert_eq!(p.tmux_io().unwrap().take_input(), b"", "nothing typed into the local shell");
         assert!(p.conductor.is_none());
@@ -6597,7 +6635,7 @@ mod tests {
         p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         chain(&mut p, "i", 1, Some(200));
         p.end_ssh("i");
-        assert!(p.state().ssh_hook.recovery_allowed() && p.was_ssh_session());
+        assert!(p.state().ssh_hook.recovery_allowed_at(0) && p.was_ssh_session());
     }
 
     /// Final review I2 (ruling): a root-level recovery replaces the hops it pops, and the
@@ -6618,7 +6656,6 @@ mod tests {
         assert!(p.ssh_chain_in_step());
         p.end_ssh("o");
         assert!(p.conductor.is_none() && p.ssh.chain.hops.is_empty(), "EndSSH of the original hop ends it");
-        // With no hop to replace, the framer's own id stands (`framer_recovery_follows_iterm2`).
     }
 
     #[test]
@@ -6672,13 +6709,14 @@ mod tests {
         run(&mut p, &stale_then_recovery(4242));
         let typed = String::from_utf8_lossy(&p.tmux_io().unwrap().take_input()).into_owned();
         assert!(!typed.contains("cmVjb3Zlcg=="), "no recover line is typed: {typed:?}");
-        assert!(p.conductor.is_none() && !p.state().ssh_hook.recovery_allowed());
+        assert!(p.conductor.is_none() && !p.state().ssh_hook.recovery_allowed_at(0));
         assert!(!p.was_ssh_session(), "nothing to save for after a restart");
         // A vouched hook does turn it on.
         let mut v = Pane::tmux(5, 1, 3, 120, 10);
         expect_any_hook(&v);
+        chain(&mut v, "a", 0, Some(100));
         v.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
-        assert!(v.state().ssh_hook.recovery_allowed() && v.was_ssh_session());
+        assert!(v.state().ssh_hook.recovery_allowed_at(0) && v.was_ssh_session());
         // After a restart: a conductor restored from the state file is unvouched (it may have
         // come from a hook a file printed), so it brings no right with it.
         let mut c = crate::conductor::Conductor::new(crate::conductor::Setup { client_unique_id: "a".into(), dcs_id: "D0".into(), ..Default::default() }, None, "U");
@@ -6687,14 +6725,23 @@ mod tests {
         let mut r = Pane::tmux(5, 1, 3, 120, 10);
         expect_any_hook(&r);
         assert!(r.restore_conductor(&c.json(), "D0", &c.tree()));
-        assert!(!r.state().ssh_hook.recovery_allowed() && !r.was_ssh_session(), "the saved flag alone gives it (only a vouched pane saves it)");
+        assert!(!r.state().ssh_hook.recovery_allowed_at(0) && !r.was_ssh_session(), "the saved flag alone gives it (only a vouched pane saves it)");
+    }
+
+    /// A vouched pane whose root framer's parser is lost: the recovery it may start.
+    fn lost_root() -> Pane {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        p.unhook_ssh();
+        wire(&mut p);
+        p.take_ssh_registry();
+        p
     }
 
     #[test]
     fn framer_recovery_follows_iterm2() {
         use crate::ssh_fixtures::output;
-        let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.note_ssh_session();
+        let mut p = lost_root();
         // The stale block starts recovery: "Recovering ssh connection..." and the recover
         // line, with a shim in recovery.
         assert!(!recover_from(&mut p, &crate::ssh_fixtures::osc134("%output 1 2 -1 0")));
@@ -6706,14 +6753,16 @@ mod tests {
             "{}",
             p.own().all_text(),
         );
+        p.take_ssh_registry();
         // The lines finish it: the shim is replaced by the recovered conductor, the hook follows
         // the tree, the framer is reset, the registry hears of it and the banner says so.
         let first = crate::ssh_fixtures::osc134("%output 1 2 -1 0").len();
         let bytes = [stale_then_recovery(4242)[first..].to_vec(), b"dropped".to_vec()].concat();
         assert!(recover_from(&mut p, &bytes), "the last line finished it");
         let c = p.conductor.as_ref().expect("recovered");
-        assert_eq!((c.framed_pid, c.depth(), c.setup.client_unique_id.as_str(), c.setup.dcs_id.as_str()), (Some(4242), 0, "99", "D0"));
-        assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 1 && p.ssh.chain.hops[0].unique_id == "99");
+        // It takes the id of the hop it replaced.
+        assert_eq!((c.framed_pid, c.depth(), c.setup.client_unique_id.as_str(), c.setup.dcs_id.as_str()), (Some(4242), 0, "o", "D0"));
+        assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 1 && p.ssh.chain.hops[0].unique_id == "o");
         let st = p.state();
         assert!(st.ssh_hook.active() && st.ssh_hook.owned(0));
         drop(st);
@@ -6737,8 +6786,7 @@ mod tests {
     #[test]
     fn a_recovery_without_a_login_ends() {
         use crate::ssh_fixtures::osc134;
-        let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.note_ssh_session();
+        let mut p = lost_root();
         recover_from(&mut p, &osc134("junk"));
         p.tmux_io().unwrap().take_input();
         // begin, version, end: no login. The shim quits and goes; the hook stops recovering, so
@@ -6746,6 +6794,10 @@ mod tests {
         let bytes = [osc134("begin-recovery"), osc134("recovery: version 2"), osc134("end-recovery")].concat();
         assert!(!recover_from(&mut p, &bytes));
         assert!(p.conductor.is_none() && p.ssh.chain.hops.is_empty(), "the shim is gone");
+        recover_from(&mut p, &osc134("junk again"));
+        assert!(p.conductor.is_none(), "no framer left to ask");
+        chain(&mut p, "n", 0, Some(100));
+        p.apply_ssh_effects();
         recover_from(&mut p, &osc134("junk again"));
         assert!(p.conductor.is_some(), "a new recovery began");
     }
@@ -6756,6 +6808,9 @@ mod tests {
         let mut p = framing_root();
         p.note_ssh_session();
         assert!(p.state().ssh_hook.active());
+        // As after a recovery from the top of a connection two deep.
+        p.ssh.nested_recovery = Some((1, Instant::now() + Duration::from_secs(60)));
+        p.apply_ssh_effects();
         wire(&mut p);
         // The inner framer (a child of pid 100's shell) is found mid-stream: recovery begins for
         // the child of the depth 0 conductor, which stays as the shim's parent.
@@ -6830,6 +6885,7 @@ mod tests {
         p.note_hook(crate::ssh_secret::Claim::ClaimedWithBoundArguments);
         let mut old = crate::conductor::Conductor::new(crate::conductor::Setup { client_unique_id: "old".into(), ..Default::default() }, None, "U");
         old.it2_inbox = vec!["3 open".into()];
+        old.framed_pid = Some(100);
         p.ssh.chain.push(crate::ssh_session::Hop { unique_id: "old".into(), location: "h".into() });
         p.conductor = Some(Box::new(old));
         p.begin_framer_recovery(-1);
@@ -7514,36 +7570,27 @@ mod tests {
         assert!(p.conductor.is_none());
         assert!(p.tmux_io().unwrap().take_input().is_empty(), "never types cmVjb3Zlcg==");
 
-        // Adopted orphan job with no live ssh client (`2190c6531`): first recovery attempt refuses.
-        let mut orphan = Pane::tmux(13, 1, 3, 80, 10);
-        orphan.mark_adopted_as_orphan();
-        orphan.begin_framer_recovery(-1);
-        assert!(orphan.conductor.is_none());
-        assert!(orphan.tmux_io().unwrap().take_input().is_empty(), "orphan without ssh never starts recovery");
     }
 
     /// iTerm2 c95a6f23f: recovery types a request into the shell.
     #[test]
     fn untrusted_osc134_starts_no_recovery() {
         let osc = crate::ssh_fixtures::osc134("%output 1 2 -1 0");
-        let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.note_ssh_session();
+        let mut p = lost_root();
         recover_from(&mut p, &osc);
         assert_eq!(p.tmux_io().unwrap().take_input(), b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n", "control");
-        let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.note_ssh_session();
+        let mut p = lost_root();
         p.own_mut().trusted = false;
         recover_from(&mut p, &osc);
         assert_eq!(p.tmux_io().unwrap().take_input(), b"", "no recovery line is typed");
-        assert!(p.conductor.is_none());
+        assert_eq!(p.conductor.as_ref().map(|c| c.framed_pid), Some(Some(100)), "no shim");
     }
 
     /// As iTerm2: only the start of a recovery asks for trust.
     #[test]
     fn untrusted_keeps_a_recovery_already_begun() {
         let first = crate::ssh_fixtures::osc134("%output 1 2 -1 0");
-        let mut p = Pane::tmux(5, 1, 3, 120, 10);
-        p.note_ssh_session();
+        let mut p = lost_root();
         recover_from(&mut p, &first);
         p.own_mut().trusted = false;
         assert!(recover_from(&mut p, &stale_then_recovery(4242)[first.len()..]));
@@ -7741,5 +7788,187 @@ mod tests {
         let text = p.screen().all_text();
         assert!(text.contains("local%"), "{text}");
         assert!(p.tmux_io().unwrap().take_input().is_empty());
+    }
+
+    /// A framer's stale OSC 134 as the hook at `depth` reads it: framed by the framers above,
+    /// whose shells are pids 100 and 200.
+    fn stale_at(depth: usize) -> Vec<u8> {
+        let mut bytes = crate::ssh_fixtures::osc134("%output 1 2 -1 0");
+        for pid in [100, 200, 300].iter().take(depth).rev() {
+            bytes = crate::ssh_fixtures::output("a", *pid, -1, 0, &bytes);
+        }
+        bytes
+    }
+
+    const RECOVER_LINE: &[u8] = b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n";
+
+    /// The accepted control: a vouched pane whose root framer's parser is lost recovers it.
+    fn root_recovers() {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        assert_eq!(wire(&mut p), RECOVER_LINE, "control");
+    }
+
+    /// iTerm2 254b69486: recovery begins only where a framing conductor runs at that depth.
+    #[test]
+    fn recovery_needs_a_framing_conductor_at_that_depth() {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        chain(&mut p, "i", 1, Some(200));
+        p.ssh_unhook_conductor();
+        wire(&mut p);
+        for depth in [1, 2, 3] {
+            recover_from(&mut p, &stale_at(depth));
+            assert_eq!(wire(&mut p), b"", "depth {depth}");
+        }
+        for parent_depth in [0, 1, 7, 100, i32::MAX, -2, i32::MIN] {
+            p.begin_framer_recovery(parent_depth);
+            assert_eq!(wire(&mut p), b"", "parent depth {parent_depth}");
+        }
+        assert_eq!(p.conductor.as_ref().map(|c| (c.depth(), c.framed_pid)), Some((0, Some(100))));
+        assert!(p.ssh_chain_in_step());
+        // Depth 0 still has its framer.
+        p.unhook_ssh();
+        recover_from(&mut p, &stale_at(0));
+        assert_eq!(wire(&mut p), RECOVER_LINE);
+
+        // A conductor that never framed (a login shell, no python) gives no right.
+        let mut p = framed_root();
+        p.note_ssh_session();
+        p.conductor.as_mut().unwrap().framed_pid = None;
+        p.apply_ssh_effects();
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        assert_eq!(wire(&mut p), b"");
+    }
+
+    /// Recovers a framer at `depth` under the framers above, to `login`.
+    fn finish_recovery(p: &mut Pane, depth: usize, login: i32) -> bool {
+        let keys = [("dcsID", "D9"), ("sshargs", "h"), ("boolArgs", ""), ("clientUniqueID", "77")];
+        let mut bytes = crate::ssh_fixtures::recovery(login, &keys, &[]);
+        for pid in [100].iter().take(depth).rev() {
+            bytes = crate::ssh_fixtures::output("b", *pid, -1, 0, &bytes);
+        }
+        recover_from(p, &bytes)
+    }
+
+    /// A recovery shim at `depth` waits for the framer there.
+    fn recovering_at(p: &Pane, depth: i32) -> bool {
+        p.conductor.as_ref().is_some_and(|c| c.depth() == depth && matches!(c.state(), crate::conductor::State::Recovery(_)))
+    }
+
+    /// A connection recovered from the top brings back each nested hop it had, and no more
+    /// (iTerm2's `_framerRecoveryTargetDepth`).
+    #[test]
+    fn recovery_needs_no_framer_at_the_next_hop_of_a_connection_being_recovered() {
+        let mut p = framed_root();
+        p.note_ssh_session();
+        chain(&mut p, "i", 1, Some(200));
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        assert_eq!(wire(&mut p), RECOVER_LINE);
+        assert!(finish_recovery(&mut p, 0, 100));
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(1));
+        assert!(recovering_at(&p, 1), "the hop it had");
+        assert!(finish_recovery(&mut p, 1, 200));
+        assert_eq!(p.conductor.as_ref().map(|c| (c.depth(), c.framed_pid)), Some((1, Some(200))));
+        // Back as deep as it was: nothing deeper, and nothing once that hop ends.
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(2));
+        assert_eq!(wire(&mut p), b"");
+        p.ssh_unhook_conductor();
+        p.state().ssh_hook.let_go_owner(1);
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(1));
+        assert_eq!(wire(&mut p), b"", "the hop ended");
+    }
+
+    /// A connection that was one deep has no next hop, and one that had a hop has it only while
+    /// its time lasts.
+    #[test]
+    fn recovery_needs_a_framer_once_the_nested_time_is_up() {
+        for (hop, late) in [(false, false), (true, true), (true, false)] {
+            let mut p = framed_root();
+            p.note_ssh_session();
+            if hop {
+                chain(&mut p, "i", 1, Some(200));
+            }
+            p.unhook_ssh();
+            recover_from(&mut p, &stale_at(0));
+            assert!(finish_recovery(&mut p, 0, 100));
+            if late {
+                p.ssh.nested_recovery = Some((1, Instant::now() - Duration::from_millis(1)));
+                p.apply_ssh_effects();
+            }
+            recover_from(&mut p, &stale_at(1));
+            assert_eq!(recovering_at(&p, 1), hop && !late, "hop {hop}, late {late}");
+        }
+    }
+
+    /// The same after an app restart: the restored conductors are the framers that may recover.
+    /// A pane that saved only the flag recovers nothing.
+    #[test]
+    fn recovery_needs_a_restored_framing_conductor_after_a_restart() {
+        use crate::conductor::{Conductor, Setup};
+        use crate::ssh_recovery::Tree;
+        let outer = {
+            let mut c = Conductor::new(Setup { client_unique_id: "o".into(), dcs_id: "D0".into(), sshargs: "a".into(), ..Default::default() }, None, "P");
+            c.framed_pid = Some(100);
+            c
+        };
+        let mut inner = Conductor::new(Setup { client_unique_id: "i".into(), dcs_id: "D1".into(), sshargs: "b".into(), ..Default::default() }, Some(Box::new(outer)), "Q");
+        inner.framed_pid = Some(200);
+        let tree = Tree([(100, ("D0".to_string(), Tree([(200, ("D1".to_string(), Tree::default()))].into())))].into());
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        assert!(p.restore_conductor(&inner.json(), "D2", &tree));
+        p.note_ssh_session();
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        assert_eq!(wire(&mut p), RECOVER_LINE);
+        assert!(finish_recovery(&mut p, 0, 100));
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(1));
+        assert!(recovering_at(&p, 1), "the nested hop");
+
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        p.note_ssh_session();
+        recover_from(&mut p, &stale_at(0));
+        assert_eq!(wire(&mut p), b"");
+        assert!(p.conductor.is_none());
+    }
+
+    /// iTerm2 asks "Resume SSH Integration?" in an adopted job; Termurion refuses (stricter).
+    #[test]
+    fn adopted_job_without_saved_connection_never_recovers() {
+        let mut p = Pane::tmux(13, 1, 3, 80, 10);
+        recover_from(&mut p, &stale_at(0));
+        p.begin_framer_recovery(-1);
+        assert_eq!(wire(&mut p), b"");
+        assert!(p.conductor.is_none() && !p.own().all_text().contains(crate::ssh_recovery::RECOVERING));
+        root_recovers();
+    }
+
+    /// iTerm2 asks in a tmux pane with no conductor; Termurion refuses (stricter), the saved
+    /// ssh session flag or not.
+    #[test]
+    fn tmux_pane_without_connection_never_recovers() {
+        for flag in [false, true] {
+            let mut p = Pane::tmux(5, 1, 3, 120, 10);
+            if flag {
+                p.note_ssh_session();
+            }
+            recover_from(&mut p, &stale_at(0));
+            p.begin_framer_recovery(-1);
+            assert_eq!(wire(&mut p), b"", "flag {flag}");
+            assert!(p.conductor.is_none());
+        }
+        root_recovers();
     }
 }

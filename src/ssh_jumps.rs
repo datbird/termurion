@@ -636,4 +636,16 @@ mod tests {
         assert!(restored_jumps(Some(&v), false).is_empty(), "a session that does not run ssh");
         assert!(restored_jumps(None, true).is_empty());
     }
+
+    /// iTerm2 254b69486 shell-quotes the identity's command line; Termurion refuses a name
+    /// that would need quoting (stricter).
+    #[test]
+    fn identity_command_line_is_shell_quoted() {
+        let id = |user: Option<&str>, host: &str| crate::ssh_args::Identity { host: host.into(), hostname: host.into(), username: user.map(str::to_string), port: 22 };
+        assert!(identity_is_safe(&id(Some("me"), "a-1.example.com")) && identity_is_safe(&id(None, "[fe80::1%25en0]")), "control");
+        for bad in ["a b", "a;id", "$(id)", "`id`", "a|b", "a&b", "a>b", "a'b", "a\"b", "a\\b", "a\nb", "-oProxyCommand=id", "a*", "a?", "a(b)", ""] {
+            assert!(!identity_is_safe(&id(None, bad)), "host {bad:?}");
+            assert!(!identity_is_safe(&id(Some(bad), "h")), "user {bad:?}");
+        }
+    }
 }

@@ -505,7 +505,7 @@ fn an_osc_134_mid_flood_hands_the_pane_back_where_recovery_is_allowed() {
             let mut p = Pane::chunked_for_test(1, chunks);
             p.exited = None;
             if allowed {
-                p.state().ssh_hook.allow_recovery();
+                p.state().ssh_hook.allow_recovery_at(0);
             }
             p.state().tap = Some(Vec::new());
             let mut panes = HashMap::from([(1, p)]);

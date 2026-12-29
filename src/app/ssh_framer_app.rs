@@ -93,10 +93,10 @@ impl App {
     }
 
     /// The profile a split of `pane` starts with (`PS:2915-2953`): with a conductor, the
-    /// saved profile made an SSH one to the innermost host (`Identity::command_line`); else the
-    /// pane's saved profile, as before. Only an innermost conductor Termurion's own token vouched
-    /// for names the host (`Conductor::split_identity`); a nested or restored one gives the
-    /// saved profile.
+    /// saved profile made an SSH one to the host (`Identity::command_line`); else the pane's
+    /// saved profile, as before. Only an outermost conductor whose arguments it2ssh here bound
+    /// names the host (`Conductor::split_identity`); a nested or restored one gives the saved
+    /// profile.
     pub(super) fn ssh_split_profile(&mut self, pane: PaneId) -> Option<String> {
         let identity = self.panes.get(&pane).and_then(|p| p.conductor.as_deref()).and_then(|c| c.split_identity());
         let is_copy = self.panes.get(&pane).is_some_and(|p| self.store.sessions.iter().any(|s| s.profile.guid() == p.profile));
