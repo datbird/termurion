@@ -400,6 +400,70 @@ Ports 689f9ab4b, d3d3ee714 (left open by 1.1.21 as R-F3a).
 
 **Wave F checkpoint:** hand checks recorded in `docs/port/unix-test-gaps.md`.
 
+# Wave H: everything else still pending (added 2026-12-30, owner asked for it in this build)
+
+Runs after Wave F and before G1. For a bug with an unknown cause: reproduce it, find the cause, then write the failing test. If it cannot be reproduced, report that; do not guess at a fix. For a parity item, read the current iTerm2 source in `target/iterm2-upstream` first and copy its behavior and wording. Each task runs its filters on all three OSes and ends in one commit per item.
+
+### Task H1: Windows console: End Connection, and Ctrl+C while a shell starts
+
+**Files:** `src/platform/windows/pty.rs` (`ignore_ctrl_c`, `taking_ctrl_c`), `src/ssh_live.rs:490`, the End Connection path, `reopen_app`.
+
+- [ ] After End Connection in a PowerShell session the console keeps it2ssh's input mode, so Ctrl+C stops nothing there. Restore the mode the console had before it2ssh ran. Test: `end_connection_restores_the_console_mode`.
+- [ ] Hold `CONSOLE.read()` while a shell starts, so a Ctrl+C at that moment cannot end the session host. Tests: `a_shell_start_holds_the_console_lock`, `host_ignores_ctrl_c_again_after_a_start`.
+- [ ] Remove the Windows exception at `src/ssh_live.rs:490` if the first item makes it needless; start programs from `reopen_app` through the same helper.
+
+### Task H2: Windows: it2ssh over Git Bash's ssh hangs, first key lost after `cls`
+
+- [ ] `it2ssh` on a host reached with Git Bash's own `ssh` hangs the pane ("lost the remote's output"). Cause unknown.
+- [ ] The first key typed after `cls` is lost in PowerShell and cmd. Cause unknown.
+
+### Task H3: SSH sessions: small faults
+
+- [ ] Split Pane of a plain ssh session connects to the resolved address, so a `Host` alias's settings are lost. Keep the words the person typed. Test: `split_of_plain_ssh_keeps_the_host_alias`.
+- [ ] The sticky command line shows an ended ssh session's command. Test: `sticky_command_line_forgets_an_ended_ssh_command`.
+- [ ] Disconnect names port 22 when the ssh config sets another. Test: `disconnect_names_the_configured_port`.
+- [ ] Blank grey rows show under the ssh banner after a split.
+- [ ] Each refused sequence writes one log line and can fill the 10 MB log. Limit it. Test: `refused_sequences_do_not_flood_the_log`.
+
+### Task H4: Settings, help and focus: small faults
+
+- [ ] "Remote host can control Termurion" looks enabled although its help says it is not available: draw it disabled.
+- [ ] Settings > Advanced shows a `%APPDATA%` path on macOS and Linux: show the path of that OS.
+- [ ] Help and the m14c checklist suggest `it2getvar session.columns`; only `columns` works. Check what iTerm2 accepts; fix the code or the text to match.
+- [ ] Keys typed while a close or quit question is open run in the shell afterwards. They must not reach the shell.
+- [ ] macOS: opening a file with `open` puts the terminal window over the Settings window. Compare with iTerm2 and match it.
+
+### Task H5: The one macOS test failure in the 1.1.23 suite
+
+`direct_bytes_reach_the_screen_once_with_the_thread` failed once on macOS and never again. The handover of a session between app and host may lose or repeat output.
+
+- [ ] Read the handover for an ordering that can lose or repeat bytes, and force it in a test, as `src/app/parse_thread.rs` was fixed in 1.1.23. If no ordering can do it, show why and fix the test's own race.
+
+### Task H6: Print inline images
+
+**Files:** the print paths in `src/platform/{windows,macos,linux}/` and their shared row model.
+
+- [ ] Print Screen, Selection and Buffer draw inline images (OSC 1337, sixel, kitty; the current frame of an animation) at their cells on all three OSes. Linux: images in the PDF. Tests: `print_rows_carry_their_images`, `an_image_cut_by_a_page_break_prints_on_both_pages`, `linux_pdf_holds_the_image`.
+
+### Task H7: SGR-pixel mouse reports (mode 1016)
+
+- [ ] `CSI ? 1016 h` reports the pointer in pixels with SGR framing, as iTerm2 does; DECRQM answers for 1016 (691f87977's mouse part); mode 1006 is unchanged; tmux and SSH panes follow iTerm2. Tests: `sgr_pixel_reports_pixels`, `decrqm_answers_1016`, `leaving_1016_restores_cell_reports`.
+
+### Task H8: Cascade Windows in the real window order
+
+- [ ] Stack windows in the real z-order (upstream `moveBehindCascade`), and keep a per-window minimum size for panes and the toolbelt. Wayland does not tell a program the order: keep the window-number order there and say so. Tests: `cascade_follows_the_z_order`, `cascade_keeps_the_minimum_size`.
+
+### Task H9: Quick Look for local files
+
+- [ ] A click bound to QuickLook, and hover where iTerm2 does it, shows a local file: `QLPreviewPanel` on macOS; on Windows and Linux the existing Quick Look popover for images, text and PDF, and today's default app for other kinds. Files on an SSH Integration host download first, as in iTerm2. All probes through `src/localfs.rs`. A previewed file never runs script and never loads the network. Tests: `quick_look_of_a_local_file_opens_a_preview`, `quick_look_never_runs_a_file`, `quick_look_probe_goes_through_the_judge`.
+
+### Task H10: Browser leftovers
+
+- [ ] Linux: check whether a key passed on by the tab switcher reaches the page since 1.1.22. If yes, correct `docs/parity/00-roadmap.md`; if no, carry the call through the web helper.
+- [ ] macOS (R-B1c): the bridge script sends its own content-world mark with each notification post, so a click goes only to the document that posted. Test: `a_later_document_never_gets_the_click`.
+
+**Wave H checkpoint:** full suites on all three OSes; the tmux hand check of `docs/TWEAKS.md` item 13 on each OS, recorded in `docs/port/unix-test-gaps.md`.
+
 # Wave G: docs and release
 
 ### Task G1: Parity docs and the triage record
@@ -427,7 +491,10 @@ Ports 689f9ab4b, d3d3ee714 (left open by 1.1.21 as R-F3a).
 | The 3d08ff7c9 overlays parked as R-F3c (screenshot redaction, preview highlight, note bubble anchor, find-cursor spotlight) | Landed in 1.1.21 (`80e7b151`, `bfcf434f`); F4 keeps their tests green. Termurion has no find indicator to crop and no inline image drag |
 | Per-language settings search stemming, CJK and Thai substrings (3d56c292f, 2ca9112bf, c60cd016f) | Termurion's UI is English only |
 | "Resume SSH Integration?", "Connect to This Host Again?", "Connect to Nested Host Again?" | Termurion refuses those paths (stricter), pinned in 1.1.23 Task 4 |
-| DECRQM 1016 (691f87977) | Needs SGR-pixel mouse reporting, which Termurion lacks (older gap); file it as its own item |
 | CSI 13 t | Not answered at all; pinned in 1.1.23 |
 | Clone Session from PowerShell or cmd | `platform::Unsupported` (F2); needs a PowerShell state reporter first |
 | Floating hotkey windows over a taskbar or panel | `platform::Unsupported` on Windows and Linux (D4) |
+| Flathub and Snap Store packages | Separate project; a submission needs the owner's accounts and go-ahead |
+| Live HDR checks | Need the owner's displays |
+| kitty drops into a program on Wayland, owned alerts on Linux, Linux web notification limits | winit or WebKitGTK gives no way to do it yet (`docs/parity/00-roadmap.md`) |
+| The SSH tier of OSC 72 | Large protocol item with its own trust design; needs its own plan |
