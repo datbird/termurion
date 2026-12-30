@@ -532,22 +532,21 @@ mod tests {
     #[test]
     fn bundled_catalog_is_iterm2s() {
         use sha2::{Digest, Sha256};
-        assert_eq!(BUNDLED_JSON.len(), 30480);
+        assert_eq!(BUNDLED_JSON.len(), 28015);
         let digest: String = Sha256::digest(BUNDLED_JSON.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(digest, "c21ded50ab0c3d890dee31ef59593bc4277fdb59976600a344865270c4dfa520");
+        assert_eq!(digest, "f35f95380de3b48485f6d7cf4c9617d8f0f23ad2378e559c8e0a2b400035e433");
     }
 
     #[test]
-    fn the_catalog_is_version_7_and_lists_grok() {
+    fn the_catalog_lists_grok() {
         let c = bundled();
-        assert_eq!(c.version, 7);
-        assert_eq!(c.models.len(), 62);
+        assert_eq!(c.models.len(), 57);
         // The v7 additions are all there, and the recommended ones are the new flagships.
-        for name in ["gpt-6.2-astra", "gpt-6.2-sol", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-fable-5-2", "grok-4.7", "grok-4.3"] {
+        for name in ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-fable-5-2", "grok-4.7", "grok-4.3"] {
             assert!(c.named(name).is_some(), "{name}");
         }
         let name = |v: Vendor| c.recommended(v).map(|m| m.name.as_str());
-        assert_eq!(name(Vendor::OpenAI), Some("gpt-6.2-astra"));
+        assert_eq!(name(Vendor::OpenAI), Some("gpt-6.3-astra"));
         assert_eq!(name(Vendor::Gemini), Some("gemini-4-neon"));
         assert_eq!(name(Vendor::XAI), Some("grok-4.7"));
         let grok: Vec<&str> = c.models.iter().filter(|m| m.vendor == Vendor::XAI).map(|m| m.name.as_str()).collect();
@@ -567,20 +566,57 @@ mod tests {
     }
 
     #[test]
+    fn catalog_is_version_8() {
+        assert_eq!(bundled().version, 8);
+        assert_eq!(validate(BUNDLED_JSON).map(|c| c.version), Ok(8));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_is_first_and_recommended() {
+        use Feature::*;
+        let c = bundled();
+        let d = c.default_model();
+        assert_eq!(d.name, "gpt-6.3-astra");
+        assert_eq!(c.recommended(Vendor::OpenAI).map(|m| m.name.as_str()), Some("gpt-6.3-astra"));
+        assert_eq!((d.vendor, d.api, d.url.as_str()), (Vendor::OpenAI, Api::Responses, "https://api.openai.com/v1/responses"));
+        assert_eq!((d.context_window_tokens, d.max_response_tokens), (1_050_000, 128_000));
+        assert_eq!(d.features, BTreeSet::from([FunctionCalling, HostedFileSearch, HostedWebSearch, Streaming, HostedCodeInterpreter, ConfigurableThinking]));
+        assert!(d.fixture_exempt && d.recommended);
+        assert_eq!(d.economy_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(d.reasoning_efforts, [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh]);
+        assert_eq!(d.service_tiers, [ServiceTier::Auto, ServiceTier::Default, ServiceTier::Priority]);
+        // The model rejects temperature: its request carries none.
+        let wire = crate::ai_turn::Wire { token_limit: 128000, response_limit: 8192, zdr: false, ollama_num_ctx: 0, ollama_keep_alive: "30m".into() };
+        let hosted = Default::default();
+        let messages = [crate::ai_msg::Message::text(crate::ai_msg::Role::User, "hi")];
+        let build = crate::ai_turn::Build { model: d, key: "sk-a", messages: &messages, tools: &[], stream: true, hosted: &hosted, previous_response_id: None, should_think: None, effort: None, tier: None, volatile: None, frozen: None, wire: &wire };
+        let body = String::from_utf8(crate::ai_turn::Dialect::body(&crate::ai_responses::Responses, &build).unwrap()).unwrap();
+        assert!(body.contains("gpt-6.3-astra") && !body.contains("temperature"), "{body}");
+    }
+
+    #[test]
+    fn retired_models_are_gone() {
+        for name in ["gpt-5", "gpt-5-mini", "gpt-5-nano", "o3", "o3-pro", "claude-sonnet-4-5"] {
+            assert_eq!(bundled().named(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn catalog_decodes_like_iterm2() {
         use Feature::*;
         let c = bundled();
-        assert_eq!(c.version, 7);
-        assert_eq!(c.models.len(), 62);
+        assert_eq!(c.version, 8);
+        assert_eq!(c.models.len(), 57);
         let count = |v: Vendor| c.models.iter().filter(|m| m.vendor == v).count();
         assert_eq!(
             [count(Vendor::OpenAI), count(Vendor::Gemini), count(Vendor::Anthropic), count(Vendor::DeepSeek), count(Vendor::Apple), count(Vendor::Llama), count(Vendor::XAI)],
-            [28, 15, 14, 2, 1, 0, 2]
+            [24, 15, 13, 2, 1, 0, 2]
         );
         let openai: Vec<&str> = c.models.iter().filter(|m| m.vendor == Vendor::OpenAI).map(|m| m.name.as_str()).collect();
         assert_eq!(
             openai,
             [
+                "gpt-6.3-astra",
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
                 "gpt-6-astra",
@@ -600,20 +636,15 @@ mod tests {
                 "gpt-5.2",
                 "gpt-5.2-pro",
                 "gpt-5.1",
-                "gpt-5",
-                "gpt-5-mini",
-                "gpt-5-nano",
                 "gpt-4.1",
                 "gpt-4o",
                 "gpt-4o-mini",
-                "gpt-4.1-mini",
-                "o3",
-                "o3-pro"
+                "gpt-4.1-mini"
             ]
         );
 
         let d = c.default_model();
-        assert_eq!(d.name, "gpt-6.2-astra");
+        assert_eq!(d.name, "gpt-6.3-astra");
         assert_eq!(d.vendor, Vendor::OpenAI);
         assert_eq!(d.api, Api::Responses);
         assert_eq!(d.url, "https://api.openai.com/v1/responses");
@@ -639,7 +670,7 @@ mod tests {
         assert!(four_o.service_tiers.is_empty());
         assert_eq!((four_o.thinking_off_effort, four_o.thinking_on_effort), (Effort::Low, Effort::Medium));
 
-        assert_eq!(c.named("gpt-5").unwrap().vector_store, VectorStore::OpenAI);
+        assert_eq!(c.named("gpt-4.1").unwrap().vector_store, VectorStore::OpenAI);
         assert!(!c.named("claude-opus-4-8").unwrap().supports_temperature);
         assert!(c.named("claude-opus-4-6").unwrap().supports_temperature);
 
@@ -666,7 +697,7 @@ mod tests {
     fn recommended_follows_iterm2() {
         let c = bundled();
         let name = |v: Vendor| c.recommended(v).map(|m| m.name.as_str());
-        assert_eq!(name(Vendor::OpenAI), Some("gpt-6.2-astra"));
+        assert_eq!(name(Vendor::OpenAI), Some("gpt-6.3-astra"));
         assert_eq!(name(Vendor::Anthropic), Some("claude-opus-5-5"));
         assert_eq!(name(Vendor::Gemini), Some("gemini-4-neon"));
         assert_eq!(name(Vendor::DeepSeek), Some("deepseek-flash"));
@@ -693,7 +724,7 @@ mod tests {
         assert_eq!(haiku.api, Api::Anthropic);
 
         // A catalog model pointed at a proxy keeps the proxy.
-        let mut proxied = c.named("gpt-5").unwrap().clone();
+        let mut proxied = c.named("gpt-5.1").unwrap().clone();
         proxied.url = "https://proxy.example/v1/chat".to_string();
         proxied.api = Api::ChatCompletions;
         let e = c.economy_for(&proxied).unwrap();
@@ -702,14 +733,14 @@ mod tests {
         assert_eq!(e.api, Api::ChatCompletions);
 
         // No pointer and no catalog twin.
-        let mut other = c.named("gpt-5").unwrap().clone();
+        let mut other = c.named("gpt-5.1").unwrap().clone();
         other.name = "my-proxy".to_string();
         other.economy_model = None;
         assert_eq!(c.economy_for(&other), None);
         // The economy model has none of its own.
-        assert_eq!(c.economy_for(c.named("gpt-5-mini").unwrap()), None);
+        assert_eq!(c.economy_for(c.named("gpt-6-luna").unwrap()), None);
         // A manual model with a catalog name has no pointer of its own, so it gets none.
-        let mut manual = c.named("gpt-5").unwrap().clone();
+        let mut manual = c.named("gpt-5.1").unwrap().clone();
         manual.economy_model = None;
         assert_eq!(c.economy_for(&manual), None);
         // A pointer to a missing model gives none.
@@ -717,7 +748,7 @@ mod tests {
         assert_eq!(c.economy_for(&manual), None);
 
         // The economy request is authorized as the configured model is.
-        let mut gateway = c.named("gpt-5").unwrap().clone();
+        let mut gateway = c.named("gpt-5.1").unwrap().clone();
         gateway.url = "https://gw.example/v1/chat/completions".into();
         gateway.vendor = Vendor::Anthropic;
         gateway.custom_headers = vec![("X-Team".into(), "blue".into())];
@@ -801,7 +832,7 @@ mod tests {
 
     #[test]
     fn validate_follows_iterm2() {
-        assert_eq!(validate(BUNDLED_JSON).map(|c| c.version), Ok(7));
+        assert_eq!(validate(BUNDLED_JSON).map(|c| c.version), Ok(8));
         let with_economy = |economy: &str| {
             let mut a = entry("a", "anthropic");
             a["economyModel"] = json!(economy);

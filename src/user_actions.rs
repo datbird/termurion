@@ -29,18 +29,47 @@ pub struct UserAction {
     pub version: i64,
 }
 
+// Saved values are read as iTerm2 reads them (24d1b2bec): a missing key is zero or "", a
+// value of the wrong type is None and the caller drops the whole entry.
+
+/// A number. A boolean is one too, as it is an NSNumber there.
+pub fn number(v: Option<&Json>) -> Option<i64> {
+    match v {
+        None => Some(0),
+        Some(Json::Bool(b)) => Some(i64::from(*b)),
+        Some(v) => v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)),
+    }
+}
+
+/// A number, or a string read with -intValue: leading blanks, a sign and digits.
+pub fn int_value(v: Option<&Json>) -> Option<i64> {
+    let Some(Json::String(s)) = v else { return number(v) };
+    let s = s.trim_start();
+    let (sign, rest) = match s.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let n = rest.bytes().take_while(u8::is_ascii_digit).fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
+    Some((sign * n).clamp(i32::MIN.into(), i32::MAX.into()))
+}
+
+pub fn string(v: Option<&Json>) -> Option<String> {
+    match v {
+        None => Some(String::new()),
+        Some(v) => v.as_str().map(str::to_string),
+    }
+}
+
 impl UserAction {
     pub fn from_json(v: &Json) -> Option<UserAction> {
         let o = v.as_object()?;
-        let int = |k: &str| o.get(k).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(0);
-        let text = |k: &str| o.get(k).and_then(Json::as_str).unwrap_or_default().to_string();
-        let version = int("version");
+        let version = int_value(o.get("version"))?;
         let escaping = match version {
             0 => Escaping::Compatibility,
             1 => Escaping::Common,
-            _ => Escaping::from_code(int("escaping")),
+            _ => Escaping::from_code(number(o.get("escaping"))?),
         };
-        Some(UserAction { action: int("action"), title: text("title"), parameter: text("parameter"), escaping, apply_mode: int("applyMode"), version })
+        Some(UserAction { action: int_value(o.get("action"))?, title: string(o.get("title"))?, parameter: string(o.get("parameter"))?, escaping, apply_mode: number(o.get("applyMode"))?, version })
     }
 
     pub fn to_json(&self) -> Json {
@@ -200,5 +229,46 @@ mod tests {
         assert_eq!(with_apply_mode("X", 5), "In all broadcasted-to sessions, X");
         assert_eq!(snippet_action_name(Some("deploy")), "Send Snippet \u{201c}deploy\u{201d}");
         assert_eq!(snippet_action_name(None), "Send Deleted Snippet (no action)");
+    }
+
+    #[test]
+    fn wrong_typed_apply_mode_skips_the_action() {
+        for bad in [json!("4"), json!([4]), json!({}), json!(null)] {
+            assert_eq!(UserAction::from_json(&json!({"action": 12, "applyMode": bad})), None, "{bad}");
+        }
+        // Escaping is read at version 2 and later only.
+        assert_eq!(UserAction::from_json(&json!({"action": 12, "version": 2, "escaping": "1"})), None);
+        assert!(UserAction::from_json(&json!({"action": 12, "version": 1, "escaping": "1"})).is_some());
+    }
+
+    #[test]
+    fn wrong_typed_title_skips_the_action() {
+        for (key, bad) in [("title", json!(5)), ("title", json!(["t"])), ("title", json!(null)), ("parameter", json!(5)), ("action", json!([12])), ("version", json!({}))] {
+            assert_eq!(UserAction::from_json(&json!({ key: bad })), None, "{key} {bad}");
+        }
+        // The setting keeps the good ones.
+        let v = Value::try_from(json!([{"action": 12, "title": 5}, {"action": 11, "title": "ok"}])).unwrap();
+        assert_eq!(load(Some(&v)).iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["ok"]);
+    }
+
+    #[test]
+    fn numeric_string_action_reads_as_int() {
+        let a = UserAction::from_json(&json!({"action": "2", "version": "2", "escaping": 3})).unwrap();
+        assert_eq!((a.action, a.version, a.escaping), (2, 2, Escaping::Vim));
+        // -intValue: leading blanks and digits, 0 when there are none.
+        let read = |s: &str| UserAction::from_json(&json!({"action": s})).unwrap().action;
+        assert_eq!((read(" -7x"), read("x7"), read(""), read("+3.9"), read("99999999999999999999")), (-7, 0, 0, 3, i64::from(i32::MAX)));
+    }
+
+    #[test]
+    fn missing_keys_keep_defaults() {
+        let a = UserAction::from_json(&json!({})).unwrap();
+        assert_eq!(a, UserAction { action: 0, title: String::new(), parameter: String::new(), escaping: Escaping::Compatibility, apply_mode: 0, version: 0 });
+        assert!(UserAction::from_json(&json!({"version": 2})).is_some());
+    }
+
+    #[test]
+    fn import_with_a_wrong_typed_entry_is_malformed() {
+        assert_eq!(import(r#"[{"action":12},{"action":12,"applyMode":"1"}]"#), Err("Malformed file".to_string()));
     }
 }

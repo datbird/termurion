@@ -1412,7 +1412,7 @@ mod tests {
         let mut g = empty();
         assert_eq!(
             default_endpoint(&g, cat, &Default::default()),
-            Some(Endpoint { vendor: Vendor::OpenAI, model: "gpt-6.2-astra".into(), url: "https://api.openai.com/v1/responses".into(), api: Api::Responses, custom_headers: vec![] })
+            Some(Endpoint { vendor: Vendor::OpenAI, model: "gpt-6.3-astra".into(), url: "https://api.openai.com/v1/responses".into(), api: Api::Responses, custom_headers: vec![] })
         );
         assert_eq!(effective_vendor(&g, cat, &Default::default()), Vendor::OpenAI);
 
@@ -1497,13 +1497,13 @@ mod tests {
 
         select_provider(&mut g, Vendor::OpenAI, cat);
         assert_eq!(g.int(ai::VENDOR), 2);
-        assert_eq!(g.string(ai::MODEL), "gpt-6.2-astra");
+        assert_eq!(g.string(ai::MODEL), "gpt-6.3-astra");
         assert_eq!(g.int(ai::API), 2);
         assert!(g.bool(ai::FEATURE_CODE_INTERPRETER) && g.bool(ai::FEATURE_FILE_SEARCH) && g.bool(ai::FEATURE_WEB_SEARCH));
 
         select_provider(&mut g, Vendor::Llama, cat);
         assert_eq!(g.int(ai::VENDOR), 3);
-        assert_eq!(g.string(ai::MODEL), "gpt-6.2-astra", "the Ollama placeholder is never stored");
+        assert_eq!(g.string(ai::MODEL), "gpt-6.3-astra", "the Ollama placeholder is never stored");
 
         let mut n = empty();
         n.set(ai::MODEL, Value::String("not-in-catalog".into()));
@@ -1700,7 +1700,7 @@ mod tests {
         toggle_default(&mut g, &models, 0, cat);
         assert!(g.bool(ai::USE_RECOMMENDED));
         assert_eq!(default_manual_name(&g), None);
-        assert_eq!(g.string(ai::MODEL), "gpt-6.2-astra");
+        assert_eq!(g.string(ai::MODEL), "gpt-6.3-astra");
         // On the economy row it makes it the default and clears the economy name.
         let (mut g, models) = setup();
         g.set(ai::MANUAL_MODELS, Value::Array(Vec::new()));
@@ -1771,7 +1771,7 @@ mod tests {
 
         let cat = bundled();
         let presets = catalog_presets(cat);
-        assert_eq!(presets.len(), 61);
+        assert_eq!(presets.len(), 56);
         assert!(presets.iter().all(|m| m.vendor != Vendor::Apple));
 
         let mut form = EditorForm::from_model(&model("x", "u", 5), cat);

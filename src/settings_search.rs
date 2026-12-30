@@ -6,6 +6,9 @@
 
 use std::sync::OnceLock;
 
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
 use crate::schema::{self, Setting};
 use crate::settings_ui::Page;
 
@@ -39,9 +42,37 @@ pub struct Doc {
     stems: Vec<String>,
 }
 
-/// The words of a phrase: runs of letters and digits, lower case (`it_normalizedTokens`).
+/// The form search compares (iTerm2 efbae542e), for the index and the query alike: case,
+/// accents and width folded, then the Latin letters and quotes that have no decomposition.
+pub fn fold(word: &str) -> String {
+    // The kana voicing marks are letters' worth of meaning, not accents: they stay.
+    let bare: String = word.nfkd().filter(|&c| !is_combining_mark(c) || matches!(c, '\u{3099}' | '\u{309a}')).nfc().collect();
+    let mut out = String::with_capacity(bare.len());
+    for c in bare.to_lowercase().chars() {
+        match c {
+            'ß' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            'ø' => out.push('o'),
+            'đ' | 'ð' => out.push('d'),
+            'ł' => out.push('l'),
+            'ħ' => out.push('h'),
+            'ŧ' => out.push('t'),
+            'ŋ' => out.push('n'),
+            'ı' => out.push('i'),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The words of a phrase: runs of letters and digits, folded (`it_normalizedTokens`).
 pub fn tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    fold(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
 /// A word cut back to its stem (`it_stem`, in a small way): common endings go, down to three letters.
@@ -412,5 +443,36 @@ mod tests {
             }
         }
         assert!(documents().len() > 400);
+    }
+
+    /// The words a label is indexed by are the words the plain query asks for.
+    fn indexed_as(label: &str, query: &str) -> bool {
+        let mut asked = tokens(query);
+        asked.sort();
+        doc(label, "k", Where::Pane(Page::General), &[]).words == asked
+    }
+
+    #[test]
+    fn accentless_query_finds_accented_label() {
+        for (label, query) in [("Włącz", "wlacz"), ("Cài đặt", "cai dat"), ("Ayarları", "ayarlari"), ("Øvrige", "ovrige"), ("Lærred", "laerred"), ("Don’t ask again", "don't ask again"), ("Настройки", "настроики")] {
+            assert!(indexed_as(label, query), "{label} {query}: {:?}", tokens(label));
+        }
+        assert_eq!(tokens("Cafe\u{301}"), ["cafe"], "a decomposed accent does not split the word");
+        assert_eq!(tokens("σοφός"), tokens("ΣΟΦΌΣ"));
+        // Other scripts stay in their script.
+        assert_eq!(tokens("フォント ガイド 한글 字体大小"), ["フォント", "ガイド", "한글", "字体大小"]);
+    }
+
+    #[test]
+    fn sharp_s_folds_to_ss() {
+        assert!(indexed_as("Größe", "grosse"), "{:?}", tokens("Größe"));
+        assert!(indexed_as("GRO\u{1e9e}E", "grosse"));
+    }
+
+    #[test]
+    fn fullwidth_letters_fold() {
+        assert!(indexed_as("Font", "ｆｏｎｔ"), "{:?}", tokens("ｆｏｎｔ"));
+        assert!(indexed_as("フォント ガイド", "ﾌｫﾝﾄ ｶﾞｲﾄﾞ"), "{:?}", tokens("ﾌｫﾝﾄ ｶﾞｲﾄﾞ"));
+        assert!(!search("ｆｏｎｔ").is_empty());
     }
 }

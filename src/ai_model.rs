@@ -816,7 +816,7 @@ mod tests {
         let c = bundled();
         let none = Discovered::default();
         let name = |g: &Globals, f: &Discovered| name_of(configured(g, c, f));
-        assert_eq!(name(&empty(), &none).as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(name(&empty(), &none).as_deref(), Some("gpt-6.3-astra"));
         for (v, expected) in [(4, "claude-opus-5-5"), (0, "deepseek-flash"), (1, "gemini-4-neon"), (6, "grok-4.7")] {
             let mut g = empty();
             g.set(ai::VENDOR, Value::Integer(v));
@@ -1110,7 +1110,7 @@ mod tests {
         let g = empty();
         let none = Discovered::default();
         // The default is OpenAI's cloud; a chat pinned to the Ollama placeholder is never sent there.
-        assert_eq!(name_of(configured(&g, c, &none)).as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(name_of(configured(&g, c, &none)).as_deref(), Some("gpt-6.3-astra"));
         assert_eq!(for_chat(Some(OLLAMA_PENDING), None, &g, c, &none).unwrap_err(), NO_OLLAMA_MODEL);
         assert_eq!(NO_OLLAMA_MODEL, "No Ollama model was found. Start Ollama, or start a new chat with a different AI provider.");
         // Once Ollama lists a model, the placeholder is the vendor's recommended local model.
@@ -1124,7 +1124,7 @@ mod tests {
         // A tag that is installed resolves to the local server.
         assert_eq!(for_chat(Some("qwen3:8b"), None, &g, c, &tags).unwrap().url, OLLAMA_ENDPOINT);
         // No pin is the default model; a pin that resolves is that model.
-        assert_eq!(for_chat(None, None, &g, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(None, None, &g, c, &none).unwrap().name, "gpt-6.3-astra");
         assert_eq!(for_chat(Some("claude-opus-5-5"), None, &g, c, &none).unwrap().vendor, Vendor::Anthropic);
         assert_eq!(for_chat(None, None, &manual_mode("[]"), c, &none).unwrap_err(), crate::ai_turn::NO_MODEL);
     }
@@ -1158,7 +1158,7 @@ mod tests {
         let own = pin_stamp(c.named("gpt-5.6-sol").unwrap());
         assert_eq!(own, Vendor::OpenAI.raw().to_string());
         assert_eq!(for_chat(Some("gpt-5.6-sol"), Some(&own), &without, c, &none).unwrap().url, "https://api.openai.com/v1/responses");
-        assert_eq!(for_chat(Some("gone-model"), Some(&own), &without, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(Some("gone-model"), Some(&own), &without, c, &none).unwrap().name, "gpt-6.3-astra");
         // A manual model at its vendor's own host is stamped with the vendor, so it stays there.
         let direct = globals_with(r#"[{name="my-gpt", url="https://api.openai.com/v1/responses", api=2}]"#);
         let m = for_chat(Some("my-gpt"), None, &direct, c, &none).unwrap();
@@ -1174,7 +1174,7 @@ mod tests {
         // An Ollama stamp fails closed to Ollama models only, never a same-named cloud one.
         assert_eq!(for_chat(Some("gpt-5.6-sol"), Some("3"), &without, c, &none).unwrap_err(), ollama_model_unavailable("gpt-5.6-sol"));
         // A model the catalog dropped moves to its vendor's recommended model, as before.
-        assert_eq!(for_chat(Some("o4-mini"), None, &without, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(Some("o4-mini"), None, &without, c, &none).unwrap().name, "gpt-6.3-astra");
         assert_eq!(for_chat(Some("deepseek-v4-flash"), None, &without, c, &none).unwrap().name, "deepseek-flash");
     }
 

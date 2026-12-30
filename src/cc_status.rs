@@ -262,13 +262,17 @@ pub fn condense(s: &str, limit: usize) -> String {
 }
 
 /// How many background tasks the payload lists as running, `None` when it has no such field
-/// (`CS:274-330`): unknown statuses count as active, `excluding` drops the agent that just stopped.
+/// (`CS:274-330`): unknown statuses count as active, `excluding` drops the agent that just stopped,
+/// and websocket monitors are left out.
 pub fn background_count(event: &Value, excluding: Option<&str>) -> Option<i64> {
     const FINISHED: [&str; 7] = ["completed", "failed", "cancelled", "canceled", "killed", "stopped", "done"];
     match event.get("background_tasks")? {
         Value::Array(items) => {
             let active = items.iter().filter(|e| {
                 let Some(o) = e.as_object() else { return true };
+                if is_websocket_monitor(o) {
+                    return false;
+                }
                 if let (Some(skip), Some(id)) = (excluding, o.get("id").and_then(Value::as_str))
                     && skip == id {
                         return false;
@@ -282,6 +286,17 @@ pub fn background_count(event: &Value, excluding: Option<&str>) -> Option<i64> {
         Value::Bool(b) => Some(i64::from(*b)),
         _ => None,
     }
+}
+
+/// A monitor waiting on a websocket (iTerm2 8d6de11ab). Claude Code opens these itself for a
+/// published artifact and they never finish, so they would hold the session at background for
+/// good. It takes both the shape (no command, server or tool) and the ID: "s" plus eight of 0-9a-z.
+pub fn is_websocket_monitor(entry: &serde_json::Map<String, Value>) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("monitor")
+        && !["command", "server", "tool"].iter().any(|k| entry.contains_key(*k))
+        && entry.get("id").and_then(Value::as_str).is_some_and(|id| {
+            id.len() == 9 && id.starts_with('s') && id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        })
 }
 
 pub fn background_detail(n: i64) -> String {
@@ -1665,5 +1680,53 @@ mod tests {
         }
         let u = Update { tree_changed: true, ..Default::default() };
         assert!(u.invocation().contains("tree_changed: true"));
+    }
+
+    /// The watches Claude Code opens for a published artifact (iTerm2 8d6de11ab's payloads).
+    fn artifact_watches() -> Vec<Value> {
+        vec![
+            json!({"id": "s3bo587zh", "type": "monitor", "status": "running", "description": "live updates for artifact https://claude.ai/artifact/0b5c3f1e-7d2a-4e8b-9f61-2c4d8a1e5b70 (auto-armed on publish)"}),
+            json!({"id": "s7kq2m4xd", "type": "monitor", "status": "running", "description": "presence on artifact https://claude.ai/artifact/0b5c3f1e-7d2a-4e8b-9f61-2c4d8a1e5b70"}),
+            json!({"id": "s2nf8r1tc", "type": "monitor", "status": "running", "description": "live updates for artifact https://claude.ai/artifact/9e2d6a4b-1c3f-4b7e-8a05-6f1d2c9b3e48 (watch requested)"}),
+            json!({"id": "s8wd4j6ya", "type": "monitor", "status": "running", "description": "deploy events from status.example.com"}),
+        ]
+    }
+
+    #[test]
+    fn artifact_watch_monitors_are_not_background_tasks() {
+        assert_eq!(background_count(&json!({"background_tasks": artifact_watches()}), None), Some(0));
+        let stop = json!({"hook_event_name": "Stop", "background_tasks": artifact_watches(), "last_assistant_message": "PUBLISHED"});
+        let u = mapped(stop).0.unwrap();
+        assert_eq!((u.status.as_deref(), u.background_tasks), (Some("idle"), Some(0)));
+        // SubagentStop: the agent that stopped is still listed, next to the watches.
+        let mut tasks = artifact_watches();
+        tasks.push(json!({"id": "agent-1", "type": "subagent", "status": "running", "agent_type": "general-purpose", "description": "sleep then DONE"}));
+        assert_eq!(background_count(&json!({"background_tasks": tasks}), Some("agent-1")), Some(0));
+    }
+
+    #[test]
+    fn bash_monitor_still_counts() {
+        let mut tasks = artifact_watches();
+        tasks.extend([
+            json!({"id": "b1x9v3k7q", "type": "shell", "status": "running", "description": "sleep a minute", "command": "sleep 60"}),
+            json!({"id": "b4c8z2j6w", "type": "monitor", "status": "running", "description": "errors in build.log", "command": "tail -f build.log"}),
+            json!({"id": "m9t5h1n3r", "type": "monitor", "status": "running", "description": "new items in the review queue", "server": "review", "tool": "watch_queue"}),
+            json!({"id": "s5g2p8c3m", "type": "monitor", "status": "running", "description": "a Bash monitor with a websocket-style ID", "command": "tail -f server.log"}),
+            json!({"id": "s6v1x4b9e", "type": "monitor", "status": "running", "description": "an MCP monitor with a websocket-style ID", "server": "review", "tool": "watch_queue"}),
+            json!({"id": "s9a3k7r2f", "type": "subagent", "status": "running", "description": "a subagent with a websocket-style ID"}),
+        ]);
+        assert_eq!(background_count(&json!({"background_tasks": tasks}), None), Some(6));
+    }
+
+    #[test]
+    fn monitor_with_another_id_shape_still_counts() {
+        let tasks = [
+            json!({"id": "q4d7h2n8v", "type": "monitor", "status": "running", "description": "a monitor of a kind this hook does not know"}),
+            json!({"id": "s-watch-1", "type": "monitor", "status": "running", "description": "an ID that is not one Claude Code makes"}),
+            json!({"id": "s3bo587z", "type": "monitor", "status": "running", "description": "one short"}),
+            json!({"id": "s3bo587zhq", "type": "monitor", "status": "running", "description": "one long"}),
+            json!({"id": "s3bo587zH", "type": "monitor", "status": "running", "description": "a capital"}),
+        ];
+        assert_eq!(background_count(&json!({"background_tasks": tasks}), None), Some(5));
     }
 }

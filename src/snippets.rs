@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::keyaction::Escaping;
+use crate::user_actions::{int_value, number, string};
 
 /// Written by this version (iTerm2's currentVersion).
 pub const VERSION: i64 = 2;
@@ -59,22 +60,25 @@ fn guid_of_key(key: &str) -> Option<String> {
 
 impl Snippet {
     /// One of iTerm2's snippet dictionaries; `index` makes the fallback GUID of old files.
+    /// None when a value has the wrong type (iTerm2 147861379).
     pub fn from_json(v: &Value, index: usize) -> Option<Snippet> {
         let o = v.as_object()?;
-        let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        let title = text("title");
-        let value = text("value");
-        let version = o.get("version").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(0);
+        let title = string(o.get("title"))?;
+        let value = string(o.get("value"))?;
+        let version = int_value(o.get("version"))?;
         let escaping = match version {
             0 => Escaping::Compatibility,
             1 => Escaping::Common,
-            _ => Escaping::from_code(o.get("escaping").and_then(Value::as_i64).unwrap_or(0)),
+            _ => Escaping::from_code(number(o.get("escaping"))?),
         };
-        let guid = match o.get("guid").and_then(Value::as_str) {
-            Some(g) => g.to_string(),
+        let guid = match o.get("guid") {
+            Some(g) => g.as_str()?.to_string(),
             None => fallback_guid(&[&index.to_string(), &title, &value]),
         };
-        let tags = o.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let tags = match o.get("tags") {
+            Some(t) => t.as_array()?.iter().map(|t| t.as_str().map(str::to_string)).collect::<Option<_>>()?,
+            None => Vec::new(),
+        };
         Some(Snippet { title, value, guid, tags, escaping, version })
     }
 
@@ -726,5 +730,52 @@ mod tests {
         assert_eq!(c.value, long);
         assert_eq!(c.title, format!("{}\u{2026}", "x".repeat(39)));
         assert_ne!(new_snippet(None).guid, n.guid);
+    }
+
+    #[test]
+    fn wrong_typed_value_skips_the_snippet() {
+        for (key, bad) in [("value", json!(5)), ("value", json!(null)), ("title", json!(["t"])), ("version", json!([2]))] {
+            assert_eq!(Snippet::from_json(&json!({ key: bad }), 0), None, "{key} {bad}");
+        }
+        // Escaping is read at version 2 and later only.
+        assert_eq!(Snippet::from_json(&json!({"version": 2, "escaping": "1"}), 0), None);
+        assert!(Snippet::from_json(&json!({"version": 1, "escaping": "1"}), 0).is_some());
+    }
+
+    #[test]
+    fn wrong_typed_guid_skips_the_snippet() {
+        assert_eq!(Snippet::from_json(&json!({"guid": 5}), 0), None);
+    }
+
+    #[test]
+    fn wrong_typed_tags_skip_the_snippet() {
+        for bad in [json!("a"), json!(["a", 5]), json!({}), json!(null)] {
+            assert_eq!(Snippet::from_json(&json!({"tags": bad}), 0), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn numeric_string_version_reads_as_int() {
+        let s = Snippet::from_json(&json!({"version": "2", "escaping": 0}), 0).unwrap();
+        assert_eq!((s.version, s.escaping), (2, Escaping::None));
+    }
+
+    #[test]
+    fn missing_keys_keep_defaults() {
+        let s = Snippet::from_json(&json!({}), 0).unwrap();
+        assert_eq!((s.title.as_str(), s.value.as_str(), s.tags.len(), s.version, s.escaping), ("", "", 0, 0, Escaping::Compatibility));
+        assert_eq!(s.guid.len(), 64);
+    }
+
+    #[test]
+    fn import_with_a_wrong_typed_entry_is_malformed() {
+        assert_eq!(import(r#"[{"guid":"A"},{"guid":"B","tags":[1]}]"#), Err("Malformed file".to_string()));
+    }
+
+    #[test]
+    fn fallback_guid_index_counts_every_position() {
+        let store = Store::from_file_text(Some(r#"{"snippets":[{"title":5},{"title":"t","value":"v"}]}"#));
+        assert_eq!(store.snippets.len(), 1);
+        assert_eq!(store.snippets[0].guid, Snippet::from_json(&json!({"title": "t", "value": "v"}), 1).unwrap().guid);
     }
 }
