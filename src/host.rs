@@ -1763,17 +1763,22 @@ pub(crate) mod tests {
         }
         // This process ignores Ctrl+C (a console-subsystem test process is not asked by the
         // handler the host installs; termurion-host is a windows-subsystem one). Its sessions
-        // inherit that, so the session's program takes Ctrl+C back first.
-        unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1) };
+        // must not inherit that: their programs do nothing about Ctrl+C here.
+        crate::platform::windows::pty::ignore_ctrl_c();
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = Conn::open(&name);
         c.hello();
-        let script = "$k = Add-Type -Name C -Namespace T -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool SetConsoleCtrlHandler(IntPtr h, bool add);'; [void]$k::SetConsoleCtrlHandler([IntPtr]::Zero, $false); 'ready'; Start-Sleep 60";
+        let script = "'ready'; Start-Sleep 60";
         let id = c.launch(&format!("powershell.exe -NoProfile -EncodedCommand {}", crate::platform::windows::pty::tests::encoded_command(script)));
         c.output_until(id, "ready");
         std::thread::sleep(Duration::from_millis(500));
         c.send(&Msg::Signal { id, ctrl_break: false });
         // Within the 10 s wait, long before the minute is up.
+        c.wait(|m| matches!(m, Msg::Exited { id: i, .. } if *i == id).then_some(()));
+        // The key itself, typed: it stops a program that leaves Ctrl+C alone.
+        let id = c.launch("ping.exe -t 127.0.0.1");
+        c.output_until(id, "127.0.0.1");
+        c.send(&Msg::Write { id, bytes: b"\x03".to_vec() });
         c.wait(|m| matches!(m, Msg::Exited { id: i, .. } if *i == id).then_some(()));
         c.send(&Msg::KillAll);
     }

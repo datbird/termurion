@@ -127,6 +127,30 @@ fn ctrl_answer(kind: u32, attached: bool) -> (bool, bool) {
 /// Set by `ignore_ctrl` when a Ctrl+C or Ctrl+Break reaches this process while attached.
 static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether this process ignores Ctrl+C on purpose (`ignore_ctrl_c`).
+static IGNORES_CTRL_C: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// termurion-host ignores Ctrl+C: it attaches to its sessions' consoles, and one that comes
+/// between an attach and its handler would end the host with every session.
+pub fn ignore_ctrl_c() {
+    IGNORES_CTRL_C.store(true, std::sync::atomic::Ordering::SeqCst);
+    unsafe { SetConsoleCtrlHandler(None, 1) };
+}
+
+/// Runs `create` (a `CreateProcessW`) with "ignore Ctrl+C" off, and puts it back where
+/// `ignore_ctrl_c` set it. A child inherits it, and then Ctrl+C stops no program in the session.
+/// One at a time, so that no other start puts it back in the middle of this one.
+fn taking_ctrl_c<T>(create: impl FnOnce() -> T) -> T {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { SetConsoleCtrlHandler(None, 0) };
+    let made = create();
+    if IGNORES_CTRL_C.load(std::sync::atomic::Ordering::SeqCst) {
+        unsafe { SetConsoleCtrlHandler(None, 1) };
+    }
+    made
+}
+
 /// Sends Ctrl+C (or Ctrl+Break) to the whole console this process is attached to (inside
 /// `attached_unless`), then stays attached until `ignore_ctrl` has seen its own copy, at most
 /// `wait`. Windows delivers that copy on a thread it starts a little later; were it to land
@@ -474,7 +498,7 @@ unsafe fn start(api: &Api, cmdline: &str, cwd: Option<&std::path::Path>, env: &[
         let dir = wide_dir(cwd);
         let block = env_block(env);
         let creation = if block.is_some() { EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT } else { EXTENDED_STARTUPINFO_PRESENT };
-        let ok = CreateProcessW(
+        let ok = taking_ctrl_c(|| CreateProcessW(
             null(),
             cmd.as_mut_ptr(),
             null(),
@@ -485,7 +509,7 @@ unsafe fn start(api: &Api, cmdline: &str, cwd: Option<&std::path::Path>, env: &[
             dir.as_ref().map_or(null(), |d| d.as_ptr()),
             &si.StartupInfo,
             &mut pi,
-        );
+        ));
         DeleteProcThreadAttributeList(attrs);
         if ok == 0 {
             return fail(os_err(&format!("CreateProcessW ({cmdline})")));
@@ -587,7 +611,7 @@ unsafe fn start_pipes(cmdline: &str, cwd: Option<&std::path::Path>, env: &[Strin
         if block.is_some() {
             creation |= CREATE_UNICODE_ENVIRONMENT;
         }
-        let ok = CreateProcessW(
+        let ok = taking_ctrl_c(|| CreateProcessW(
             null(),
             cmd.as_mut_ptr(),
             null(),
@@ -598,7 +622,7 @@ unsafe fn start_pipes(cmdline: &str, cwd: Option<&std::path::Path>, env: &[Strin
             dir.as_ref().map_or(null(), |d| d.as_ptr()),
             &si.StartupInfo,
             &mut pi,
-        );
+        ));
         DeleteProcThreadAttributeList(attrs);
         if ok == 0 {
             return fail(os_err(&format!("CreateProcessW ({cmdline})")));
@@ -1521,9 +1545,8 @@ pub(crate) mod tests {
 
     #[test]
     fn ctrl_c_ends_a_flood_while_it_is_read() {
-        // A test run can ignore Ctrl+C, and every child inherits that (cmd then never stops), so
-        // the flood takes Ctrl+C back first, as signal_child does.
-        let script = "$k = Add-Type -Name C -Namespace T -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern bool SetConsoleCtrlHandler(IntPtr h, bool add);'; [void]$k::SetConsoleCtrlHandler([IntPtr]::Zero, $false); $s = 'x' * 4000; while ($true) { [Console]::Out.Write($s) }";
+        // A test run can ignore Ctrl+C; the program must not inherit that.
+        let script = "$s = 'x' * 4000; while ($true) { [Console]::Out.Write($s) }";
         let p = spawn(&shipped(), &format!("powershell.exe -NoProfile -EncodedCommand {}", encoded_command(script)), 80, 24).unwrap();
         let mut seen = 0;
         let end = Instant::now() + secs(20);
