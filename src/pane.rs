@@ -802,7 +802,9 @@ fn log_cooked_to(st: &mut ParseState, bytes: &[u8]) {
     let (parts, millis) = crate::session_log::now_parts();
     // The pane's own palette, not a Filter or Zoom view's.
     let own_palette = st.own().palette.clone();
+    let c1 = crate::encoding::c1_controls(st.encoding);
     if let Some(log) = st.log.as_mut() {
+        log.set_c1_controls(c1);
         log.cooked(bytes, &own_palette, (&parts, millis));
     }
 }

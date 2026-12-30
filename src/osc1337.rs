@@ -212,7 +212,7 @@ pub fn capabilities(f: Features) -> String {
     out += &format!("Uw{}", f.unicode_version);
     // Title stack and title set, bracketed paste, focus, strikethrough, overline, synchronized
     // output, hyperlinks, sixel, files. Not yet: DECSLRM, notifications, progress.
-    out += "Ts3BFGsGoSyHSxF";
+    out += "Ts3BFGsGoSyHSxFi";
     out
 }
 
@@ -648,9 +648,9 @@ mod tests {
     #[test]
     fn capabilities_follow_features() {
         let f = Features { clipboard_writable: true, ambiguous_wide: false, unicode_version: 9 };
-        assert_eq!(capabilities(f), "T3CwMSc7UUw9Ts3BFGsGoSyHSxF");
+        assert_eq!(capabilities(f), "T3CwMSc7UUw9Ts3BFGsGoSyHSxFi");
         let f = Features { clipboard_writable: false, ambiguous_wide: true, unicode_version: 8 };
-        assert_eq!(capabilities(f), "T3MSc7UAwUw8Ts3BFGsGoSyHSxF");
+        assert_eq!(capabilities(f), "T3MSc7UAwUw8Ts3BFGsGoSyHSxFi");
         let mut s = Screen::new(10, 3);
         assert!(String::from_utf8(s.feed(b"\x1b]1337;Capabilities\x07")).unwrap().starts_with("\x1b]1337;Capabilities=T3"));
         // The reply and TERM_FEATURES agree: the profile's version until a sequence sets one.
@@ -663,6 +663,21 @@ mod tests {
         assert_eq!(String::from_utf8(s.feed(b"\x1b]1337;Capabilities\x07")).unwrap(), want(9));
         s.trusted = false;
         assert!(s.feed(b"\x1b]1337;Capabilities\x07").is_empty(), "needs trust");
+    }
+
+    /// `F` alone is focus reporting; files are `Fi` (iTerm2 `753be4a4e`).
+    #[test]
+    fn capabilities_report_files_as_fi() {
+        let f = Features { clipboard_writable: true, ambiguous_wide: false, unicode_version: 9 };
+        assert!(capabilities(f).ends_with("HSxFi"), "{}", capabilities(f));
+    }
+
+    #[test]
+    fn term_features_report_files_as_fi() {
+        let features = capabilities(Features { clipboard_writable: false, ambiguous_wide: false, unicode_version: 9 });
+        let facts = crate::session_env::Facts { window: 0, tab: 0, pane: 0, id: "1", profile_name: "P", cookie: None, term_features: &features, lc_terminal: false, path: None, ssh_path: None, ssh_transport: None };
+        let var = crate::session_env::vars(&facts).into_iter().find(|v| v.starts_with("TERM_FEATURES="));
+        assert!(var.as_deref().is_some_and(|v| v.ends_with("HSxFi")), "{var:?}");
     }
 
     #[test]

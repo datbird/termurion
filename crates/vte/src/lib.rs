@@ -68,6 +68,10 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    /// 8-bit C1 controls are recognized inside a DCS (an ASCII or Latin-1 session).
+    c1_controls: bool,
+    /// The last high byte of the DCS payload was 0xC3, so a 0x9C after it is its second half.
+    after_c3: bool,
 }
 
 impl Parser {
@@ -95,6 +99,16 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
     #[inline]
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// Whether 0x9C ends a DCS. Off (the default), every byte from 0x80 up is payload.
+    pub fn set_c1_controls(&mut self, on: bool) {
+        self.c1_controls = on;
+    }
+
+    #[inline]
+    pub fn c1_controls(&self) -> bool {
+        self.c1_controls
     }
 
     #[inline]
@@ -335,11 +349,18 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.state = State::Escape
             },
             0x7F => (),
-            0x9C => {
-                performer.unhook();
-                self.state = State::Ground
+            // The input is UTF-8, so a C1 control arrives as C2 and its byte: the second half
+            // of a C3 letter is not one.
+            0x80..=0x9F if self.c1_controls && !self.after_c3 => {
+                if byte == 0x9C {
+                    performer.unhook();
+                    self.state = State::Ground
+                }
             },
-            _ => (),
+            0x80..=0xFF => {
+                self.after_c3 = byte == 0xC3;
+                performer.put(byte)
+            },
         }
     }
 
@@ -1238,6 +1259,7 @@ mod tests {
         const INPUT: &[u8] = b"\x1b[3;1\x1bP1$tx\x9c";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::new();
+        parser.set_c1_controls(true);
 
         parser.advance(&mut dispatcher, INPUT);
 
@@ -1259,6 +1281,7 @@ mod tests {
         const INPUT: &[u8] = b"\x1bP0;1|17/ab\x9c";
         let mut dispatcher = Dispatcher::default();
         let mut parser = Parser::new();
+        parser.set_c1_controls(true);
 
         parser.advance(&mut dispatcher, INPUT);
 

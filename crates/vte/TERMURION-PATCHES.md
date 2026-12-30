@@ -54,4 +54,10 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
 13. `ansi.rs`: `CSI 14 t` is not dispatched to `text_area_size_pixels`. Termurion's scanner holds
     the sequence and its screen answers only a trusted terminal (iTerm2 `cb639f98e`).
 
+14. `lib.rs`, `ansi.rs`: a DCS keeps bytes from 0x80 up (UTF-8 text), and 0x9C ends it only when
+    `Parser::set_c1_controls` (also on `Processor`) is on, as in an ASCII or Latin-1 session. The
+    input is UTF-8, so a 0x9C after 0xC3 is then a letter's second half (iTerm2 `c7f29ab63`).
+
+15. `ansi.rs`: an unknown underline style (`4:6` and up) is ignored (iTerm2 `691f87977`).
+
 To update vte, copy the new version here and apply these changes again.

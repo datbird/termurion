@@ -112,6 +112,11 @@ pub fn utf16le_encode(text: &str) -> Vec<u8> {
 /// The longest run handed to one decode call.
 const RUN_MAX: usize = 64 * 1024;
 
+/// Whether 8-bit C1 controls are recognized: iTerm2's ASCII and Latin-1 sessions.
+pub fn c1_controls(cp: u32) -> bool {
+    matches!(cp, 20127 | 28591)
+}
+
 /// A session's byte stream to UTF-8, one chunk at a time. A character cut by a read waits (at
 /// most three bytes) for the next one; bytes below 0x80 pass unchanged in every code page but
 /// UTF-16, so escape sequences reach the parser as sent.

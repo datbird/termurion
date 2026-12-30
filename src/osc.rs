@@ -392,6 +392,11 @@ fn ground_run(bytes: &[u8]) -> usize {
     memchr::memchr2(0x1b, 0x05, bytes).unwrap_or(bytes.len())
 }
 
+/// The bytes that end a run inside a DCS: 0x9C only where C1 controls are recognized.
+fn dcs_stop(parser: &vte::Parser) -> &'static [u8] {
+    if parser.c1_controls() { &[0x18, 0x1a, 0x1b, 0x9c] } else { &[0x18, 0x1a, 0x1b] }
+}
+
 /// How many bytes at the front of `bytes` are ASCII (below 0x80).
 fn ascii_prefix(bytes: &[u8]) -> usize {
     const HIGH: u128 = u128::from_ne_bytes([0x80; 16]);
@@ -455,7 +460,18 @@ impl Scanner {
     /// Back between sequences, as after Termurion wrote an ESC of its own that cancelled the one
     /// the program left open. The armed state stays.
     pub fn restart(&mut self) {
+        let c1 = self.parser.c1_controls();
         *self = Scanner { cup_armed: self.cup_armed, fast_sgr: self.fast_sgr, ..Scanner::default() };
+        self.set_c1_controls(c1);
+    }
+
+    /// As the screen's parser is set (`vte::Parser::set_c1_controls`).
+    pub fn set_c1_controls(&mut self, on: bool) {
+        self.parser.set_c1_controls(on);
+    }
+
+    pub fn c1_controls(&self) -> bool {
+        self.parser.c1_controls()
     }
 
     /// The events in `bytes`, each with the offset just past its terminator.
@@ -553,7 +569,7 @@ impl Scanner {
                     &[]
                 }
                 VState::OscString => osc_stop(&self.string),
-                VState::DcsPassthrough => &[0x18, 0x1a, 0x1b, 0x9c],
+                VState::DcsPassthrough => dcs_stop(&self.parser),
                 VState::SosPmApcString => &[0x18, 0x1a, 0x1b],
                 _ => &[],
             };
@@ -562,6 +578,10 @@ impl Scanner {
                 if n > 0 {
                     self.string_run(i, &bytes[i..i + n], &mut out);
                     i += n;
+                    if before == VState::DcsPassthrough && self.parser.c1_controls() {
+                        // The parser needs the lead byte of a 0x9C that may come next.
+                        self.parser.advance(&mut self.tap, &bytes[i - 1..i]);
+                    }
                     continue;
                 }
             }
@@ -607,6 +627,9 @@ impl Scanner {
         }
         if tap.unhook {
             self.end_dcs(b, i, out);
+        } else if b == 0x9c && before == VState::DcsPassthrough {
+            // A 0x9C that ended nothing is payload, fed alone past the run.
+            self.string_run(i, &[b], out);
         }
         if before == VState::SosPmApcString && after != VState::SosPmApcString {
             self.end_apc(b);
@@ -669,7 +692,11 @@ impl Scanner {
 
     /// The parser ended a DCS string at the byte `b`.
     fn end_dcs(&mut self, b: u8, i: usize, out: &mut Vec<(usize, usize, Osc)>) {
-        let Str::Dcs { buf, hook, over } = std::mem::take(&mut self.string) else { return };
+        let Str::Dcs { mut buf, hook, over } = std::mem::take(&mut self.string) else { return };
+        // The terminator was C2 9C: its first half was taken as payload.
+        if b == 0x9c && buf.last() == Some(&0xc2) {
+            buf.pop();
+        }
         // A query past the cap is answered as an invalid one (an error reply), not dropped.
         let buf = match (over, dcs_limit(&hook) == QUERY_LIMIT) {
             (true, true) => b"zz".to_vec(),
@@ -860,11 +887,11 @@ impl Scanner {
                     return;
                 }
                 let limit = dcs_limit(hook);
-                // The parser passes on every byte up to DEL; DEL and bytes of 0x80 or more are
-                // ignored.
-                let n = run.iter().filter(|c| **c <= 0x7e).count();
+                // The parser passes on every byte but DEL (and, in a C1 session, C1 controls,
+                // which are kept here and end nothing).
+                let n = run.iter().filter(|c| **c != 0x7f).count();
                 if buf.len() + n <= limit {
-                    buf.extend(run.iter().copied().filter(|c| *c <= 0x7e));
+                    buf.extend(run.iter().copied().filter(|c| *c != 0x7f));
                 } else {
                     buf.clear();
                     *over = true;
@@ -997,7 +1024,7 @@ mod tests {
                         &[]
                     }
                     VState::OscString => osc_stop(&self.string),
-                    VState::DcsPassthrough => &[0x18, 0x1a, 0x1b, 0x9c],
+                    VState::DcsPassthrough => dcs_stop(&self.parser),
                     VState::SosPmApcString => &[0x18, 0x1a, 0x1b],
                     _ => &[],
                 };
@@ -1006,6 +1033,9 @@ mod tests {
                     if n > 0 {
                         self.string_run(i, &bytes[i..i + n], &mut out);
                         i += n;
+                        if before == VState::DcsPassthrough && self.parser.c1_controls() {
+                            self.parser.advance(&mut self.tap, &bytes[i - 1..i]);
+                        }
                         continue;
                     }
                 }
@@ -1136,6 +1166,25 @@ mod tests {
         assert!(matches!(events(b"\x1bP+q", 4096).as_slice(), [Osc::Query(Query::XtGetTcap(_))]));
         assert!(matches!(events(b"\x1bP+q", 100_000).as_slice(), [Osc::Query(Query::XtGetTcap(b))] if b == b"zz"));
         assert!(matches!(events(b"\x1bPq", 100_000).as_slice(), [Osc::Sixel(b)] if b.len() == 100_000), "an image keeps its size");
+    }
+
+    /// A UTF-8 continuation byte is payload, not C1 ST (iTerm2 `c7f29ab63`).
+    #[test]
+    fn dcs_keeps_utf8_continuation_bytes() {
+        use crate::reports::Query;
+        // é is C3 A9 and Ĝ is C4 9C.
+        let bytes = "\x1bP$qm\u{e9}\u{11c}\x1b\\".as_bytes();
+        for chunk in [bytes.len(), 1] {
+            let mut s = Scanner::default();
+            let events: Vec<Osc> = bytes.chunks(chunk).flat_map(|c| s.scan_spans(c)).map(|(_, _, o)| o).collect();
+            assert!(matches!(events.as_slice(), [Osc::Query(Query::Decrqss(b))] if b == "m\u{e9}\u{11c}".as_bytes()), "chunks of {chunk}: {events:?}");
+            let mut screen = crate::screen::Screen::new(20, 3);
+            for c in bytes.chunks(chunk) {
+                screen.feed(c);
+            }
+            screen.feed(b"ok");
+            assert_eq!(screen.text().trim_end(), "ok", "chunks of {chunk}");
+        }
     }
 
     #[test]

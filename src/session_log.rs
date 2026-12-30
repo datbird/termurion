@@ -262,11 +262,13 @@ impl CookState {
                 [4] => at.underline = 1,
                 [4, sub, ..] => at.underline = match sub {
                     0 => 0,
+                    1 => 1,
                     2 => 2,
                     3 => 3,
                     4 => 4,
                     5 => 5,
-                    _ => 1,
+                    // An unknown style changes nothing.
+                    _ => at.underline,
                 },
                 [9] => at.strike = true,
                 [21] => at.underline = 2,
@@ -1096,6 +1098,11 @@ impl Logger {
     }
 
     /// The program's output as text, for plain text and HTML.
+    /// As the screen's parser is set, so a cooked log ends a DCS where the screen does.
+    pub fn set_c1_controls(&mut self, on: bool) {
+        self.cooker.parser.set_c1_controls(on);
+    }
+
     pub fn cooked(&mut self, bytes: &[u8], palette: &Palette, now: (&Parts, u16)) {
         if !self.style.cooked() || self.error.is_some() || self.sink.is_none() {
             return;
@@ -2271,4 +2278,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn sgr_4_6_is_ignored_in_a_cooked_log() {
+        let underlines: Vec<u8> = Cooker::new()
+            .feed(b"\x1b[4:3ma\x1b[4:6mb\x1b[0m\x1b[4:6mc")
+            .into_iter()
+            .filter_map(|c| if let Cooked::Text(_, at) = c { Some(at.underline) } else { None })
+            .collect();
+        assert_eq!(underlines, vec![3, 0], "one run for a and b, then c");
+    }
+
+    #[test]
+    fn dcs_in_8bit_c1_mode_ends_in_a_cooked_log() {
+        let text = |c1: bool| {
+            let mut cooker = Cooker::new();
+            cooker.parser.set_c1_controls(c1);
+            format!("{:?}", cooker.feed("\x1bPq\u{9c}ok".as_bytes()))
+        };
+        assert!(text(true).contains("\"ok\""), "{}", text(true));
+        assert!(!text(false).contains("ok"), "{}", text(false));
+    }
+
 }

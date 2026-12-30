@@ -2213,9 +2213,10 @@ impl Screen {
                 // The rest of the chunk is read again when the person answers, by a scanner
                 // back where this sequence left it (between sequences).
                 self.held_output.extend_from_slice(&bytes[at..]);
-                let fast_sgr = self.osc.fast_sgr;
+                let (fast_sgr, c1) = (self.osc.fast_sgr, self.osc.c1_controls());
                 self.osc = Default::default();
                 self.osc.fast_sgr = fast_sgr;
+                self.osc.set_c1_controls(c1);
                 pending = None;
                 stop = at;
                 break;
@@ -2895,9 +2896,13 @@ impl Screen {
         self.answerback = text;
     }
 
-    /// The code page the answerback leaves in (0 is UTF-8); the pane sets it with its encoding.
+    /// The session's code page (0 is UTF-8); the pane sets it with its encoding. The
+    /// answerback leaves in it, and it says whether 0x9C ends a DCS.
     pub fn set_answerback_encoding(&mut self, cp: u32) {
         self.answerback_cp = cp;
+        let c1 = crate::encoding::c1_controls(cp);
+        self.parser.set_c1_controls(c1);
+        self.osc.set_c1_controls(c1);
     }
 
     /// DECSET 1036 (a program asks Alt to send Esc+) is set.
@@ -7719,6 +7724,39 @@ mod tests {
         assert_eq!(column_of(&s, 0, 'x'), Some(1));
         let row = crate::schema::find("Unicode Version").unwrap();
         assert_eq!(row.default, Some(toml::Value::Integer(9)));
+    }
+
+    /// An ASCII or Latin-1 session keeps C1 ST, which reaches the parser decoded, as C2 9C; a
+    /// Latin-1 letter whose UTF-8 ends in 9C stays in the payload (iTerm2 `c7f29ab63`).
+    #[test]
+    fn dcs_in_8bit_c1_mode_still_ends_at_0x9c() {
+        let decoded = |bytes: &[u8]| crate::encoding::Decoder::new(28591).feed(bytes, crate::encoding::system());
+        for chunk in [64, 1] {
+            let mut s = Screen::new(20, 3);
+            s.set_answerback_encoding(28591);
+            let mut feed = |s: &mut Screen, bytes: &[u8]| decoded(bytes).chunks(chunk).flat_map(|c| s.feed(c)).collect::<Vec<u8>>();
+            assert_eq!(feed(&mut s, b"\x1bP$qm\x9cok"), b"\x1bP1$r0m\x1b\\", "chunks of {chunk}");
+            assert_eq!(s.text().trim_end(), "ok", "chunks of {chunk}");
+            // 0xDC is U+00DC, C3 9C in UTF-8.
+            assert_eq!(feed(&mut s, b"\x1bP$q\xdczz\x1b\\!"), b"\x1bP0$r\x1b\\", "chunks of {chunk}");
+            assert_eq!(s.text().trim_end(), "ok!", "chunks of {chunk}");
+            // A scanner started over keeps the mode.
+            s.restart_scanner();
+            assert_eq!(feed(&mut s, b"\x1bP$qm\x9c"), b"\x1bP1$r0m\x1b\\", "chunks of {chunk}");
+        }
+    }
+
+    #[test]
+    fn sgr_4_6_and_up_is_ignored() {
+        use alacritty_terminal::term::cell::Flags;
+        let flags = |s: &Screen, col: usize| s.term().grid()[Line(0)][Column(col)].flags;
+        let mut s = Screen::new(10, 3);
+        s.feed(b"\x1b[4:3ma\x1b[4:6mb\x1b[4:99mc\x1b[0m\x1b[4:6md\x1b[4me");
+        assert!(flags(&s, 0).contains(Flags::UNDERCURL));
+        assert!(flags(&s, 1).contains(Flags::UNDERCURL) && !flags(&s, 1).contains(Flags::UNDERLINE));
+        assert!(flags(&s, 2).contains(Flags::UNDERCURL) && !flags(&s, 2).contains(Flags::UNDERLINE));
+        assert!(!flags(&s, 3).intersects(Flags::ALL_UNDERLINES), "not turned on by itself");
+        assert!(flags(&s, 4).contains(Flags::UNDERLINE));
     }
 
     #[test]

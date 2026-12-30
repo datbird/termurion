@@ -288,6 +288,11 @@ impl<T: Timeout> Processor<T> {
         Self::default()
     }
 
+    /// `Parser::set_c1_controls` for the parser inside.
+    pub fn set_c1_controls(&mut self, on: bool) {
+        self.parser.set_c1_controls(on);
+    }
+
     /// Synchronized update timeout.
     pub fn sync_timeout(&self) -> &T {
         &self.state.sync_state.timeout
@@ -2068,12 +2073,12 @@ fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIte
             [1] => Some(Attr::Bold),
             [2] => Some(Attr::Dim),
             [3] => Some(Attr::Italic),
-            [4, 0] => Some(Attr::CancelUnderline),
-            [4, 2] => Some(Attr::DoubleUnderline),
-            [4, 3] => Some(Attr::Undercurl),
-            [4, 4] => Some(Attr::DottedUnderline),
-            [4, 5] => Some(Attr::DashedUnderline),
-            [4, ..] => Some(Attr::Underline),
+            [4] | [4, 1, ..] => Some(Attr::Underline),
+            [4, 0, ..] => Some(Attr::CancelUnderline),
+            [4, 2, ..] => Some(Attr::DoubleUnderline),
+            [4, 3, ..] => Some(Attr::Undercurl),
+            [4, 4, ..] => Some(Attr::DottedUnderline),
+            [4, 5, ..] => Some(Attr::DashedUnderline),
             [5] => Some(Attr::BlinkSlow),
             [6] => Some(Attr::BlinkFast),
             [7] => Some(Attr::Reverse),
