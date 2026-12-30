@@ -3133,6 +3133,7 @@ impl Pane {
         if logger.style().raw() {
             // What the screen has of an open report, then what the hooks hold back from it.
             let mut report = st.own().open_report();
+            report.extend_from_slice(st.decoder.as_ref().map_or(&[], |d| d.unread()));
             report.extend_from_slice(st.tmux_hook.unread());
             let (framing, unread) = st.ssh_hook.framing();
             report.extend_from_slice(unread);
@@ -7348,6 +7349,21 @@ mod tests {
             let seen = attached(&mut p, crate::session_log::Style::Raw);
             read(&mut p, &plain.as_bytes()[cut..]);
             assert_eq!(text(&seen), &plain[cut..], "cut {cut}");
+        }
+    }
+
+    /// A UTF-16 session's decoder holds the half of a character a read ended in.
+    #[test]
+    fn a_log_started_inside_a_utf16_character_takes_none_of_the_report() {
+        let wide: Vec<u8> = format!("{HALF}QQQQ\x07after").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for cut in 1..2 * HALF.len() {
+            let mut p = Pane::recording(1, 20, 4);
+            p.state().decoder = Some(crate::encoding::Decoder::new(1200));
+            p.hook_output_for_test(&wide[..cut]);
+            let seen = attached(&mut p, crate::session_log::Style::Raw);
+            p.log_raw(&wide[cut..]);
+            let got = seen.lock().unwrap().clone();
+            assert!(!got.contains(&b'Q') && got.windows(2).any(|w| w == b"a\0"), "cut {cut}: {got:?}");
         }
     }
 

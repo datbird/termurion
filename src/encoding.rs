@@ -130,6 +130,11 @@ impl Decoder {
         self.cp
     }
 
+    /// The bytes of a character a read cut, not yet given out.
+    pub fn unread(&self) -> &[u8] {
+        &self.held
+    }
+
     /// Whether `bytes` come out of `feed` exactly as they are: plain ASCII, with no half
     /// character held from the last read, in a code page that is not UTF-16.
     pub fn passes_unchanged(&self, bytes: &[u8]) -> bool {

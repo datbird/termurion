@@ -2012,13 +2012,13 @@ impl Screen {
         self.menu_epoch
     }
 
-    /// Feeds app output. Returns the bytes the terminal must send back, such as
-    /// answers to device, color, and size queries. An app that gets no answer may hang.
     /// `Scanner::open_report` of this screen's output.
     pub fn open_report(&self) -> Vec<u8> {
         self.osc.open_report()
     }
 
+    /// Feeds app output. Returns the bytes the terminal must send back, such as
+    /// answers to device, color, and size queries. An app that gets no answer may hang.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let before = self.menu_facts();
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);

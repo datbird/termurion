@@ -325,7 +325,6 @@ mod tests {
         assert!(crate::commands::DONE.contains(&"startStopLogging:"));
     }
 
-    /// The questions the alert queue asks: a closed window never starts a log or picks a style.
     /// Manual, restarted and automatic logs all start in one place, which looks for a report
     /// that is half received.
     #[test]
@@ -337,6 +336,7 @@ mod tests {
         assert!(!prod.contains(".log = Some("), "no other way to start one");
     }
 
+    /// The questions the alert queue asks: a closed window never starts a log or picks a style.
     #[test]
     fn a_closed_logging_question_starts_nothing() {
         use super::super::scripts_alerts::{on_close, Answer};

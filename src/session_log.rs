@@ -876,8 +876,10 @@ const MAX_FRAMER_LINE: usize = 256;
 const MAX_FRAMER_DEPTH: usize = crate::ssh_hook::MAX_DEPTH as usize;
 const MAX_FRAMED_STREAMS: usize = crate::ssh_hook::MAX_CHILDREN;
 
-/// The most blocks that shared stream follows inside one another.
+/// The most blocks that shared stream follows inside one another, and the most places whose
+/// open strings it keeps.
 const MAX_DEEPER_BLOCKS: usize = 64;
+const MAX_PLACES: usize = 64;
 
 /// The most bytes of a possible report held back before they are written after all.
 const MAX_HELD_PREFIX: usize = 64;
@@ -1056,23 +1058,26 @@ struct Stream {
     block: Option<Block>,
     /// The processes a report or a string is still open in.
     inner: Vec<(Vec<u8>, Stream)>,
-    /// The id of the conductor that started here, and whether one is known to run here.
+    /// The id of the conductor that started here, and whether one is known to run here (its
+    /// hook line was read, or the log began under it). Elsewhere nothing unwraps a `%output`.
     conductor: Vec<u8>,
     real: bool,
     /// Past a cap this one stream takes all there is: it follows the blocks it is in (`path`)
-    /// and keeps the report it began for the same ones (`owner`). One report at a time: a second
-    /// open at once past a cap is followed only to its block's end.
+    /// and matches each set of them on its own (`places`), so nothing is written unmatched.
     flat: bool,
     path: Vec<Block>,
     from: Vec<u8>,
-    owner: Vec<u8>,
+    /// The places with a string still open, the latest used last.
+    places: Vec<(Vec<u8>, Matcher)>,
+    /// Past a cap, framer strings that outer ones cut in two, by place, until they go on.
+    cut: Vec<(Vec<u8>, Vec<u8>)>,
     /// Takes the processes there is no room to follow.
     spill: Option<Box<Stream>>,
 }
 
 impl Stream {
     fn idle(&self) -> bool {
-        self.matcher.idle() && self.line.is_empty() && self.block.is_none() && self.inner.is_empty() && self.path.is_empty() && self.spill.as_ref().is_none_or(|s| s.idle())
+        self.matcher.idle() && self.places.is_empty() && self.line.is_empty() && self.block.is_none() && self.inner.is_empty() && self.path.is_empty() && self.spill.as_ref().is_none_or(|s| s.idle())
     }
 
     /// Nothing to remember: no open string, and no conductor that a nested one's hook line
@@ -1111,7 +1116,7 @@ impl Stream {
                 if [FRAMER, CONDUCTOR_END, CONDUCTOR_START].iter().any(|t| t.get(..n) == Some(&self.line[..]) && t.get(n) == Some(&b)) {
                     self.line.push(b);
                     bytes = &bytes[1..];
-                } else {
+                } else if !(b == 0x1b && self.set_aside(out)) {
                     self.not_framer(depth, live, out);
                 }
                 continue;
@@ -1126,12 +1131,16 @@ impl Stream {
                     self.conductor_ends(live, out);
                     self.not_framer(depth, live, out);
                 }
+            } else if after_esc && b == 0x1b && self.set_aside(out) {
+                // Cut after its own ESC, which stays with it.
             } else if after_esc {
                 // That ESC began something else, perhaps another framer string.
                 let written = self.written == n;
                 self.line.pop();
                 self.written = self.written.min(n - 1);
-                self.not_framer(depth, live, out);
+                if !self.set_aside(out) {
+                    self.not_framer(depth, live, out);
+                }
                 self.line.push(0x1b);
                 self.written = usize::from(written);
             } else if n < MAX_FRAMER_LINE && (b == 0x1b || (0x20..0x7f).contains(&b)) {
@@ -1146,7 +1155,8 @@ impl Stream {
     /// A conductor starts here, so what the last one left open is over. Inside the block of a
     /// running conductor it is a nested one's, which that block's stream sees for itself.
     fn conductor_starts(&mut self, live: &mut usize, out: &mut Vec<u8>) {
-        if self.block.is_some() && self.real {
+        // Blocks open only where a conductor runs.
+        if self.block.is_some() || !self.path.is_empty() {
             return;
         }
         let id = self.line[CONDUCTOR_START.len()..].split(|c| *c == b' ').nth(1).unwrap_or_default().to_vec();
@@ -1179,12 +1189,49 @@ impl Stream {
         self.inner.iter().map(|(_, s)| 1 + s.streams()).sum()
     }
 
+    /// Where the shared stream's bytes come from now: the processes whose blocks are open. They
+    /// open and close level by level, so their order says nothing.
+    fn at(&self) -> Vec<u8> {
+        let mut open: Vec<&[u8]> = self.path.iter().map(|b| &b.of[..]).collect();
+        open.sort_unstable();
+        let mut at = self.from.clone();
+        for of in open {
+            at.push(b';');
+            at.extend_from_slice(of);
+        }
+        at
+    }
+
+    /// Past a cap, what may be a framer string meets an ESC: an outer string may have cut it,
+    /// so it waits here to go on after that one. False below the caps.
+    fn set_aside(&mut self, out: &mut Vec<u8>) -> bool {
+        let n = self.line.len().min(FRAMER.len());
+        if !(self.flat && self.real && self.line[..n] == FRAMER[..n] && self.cut.len() < MAX_DEEPER_BLOCKS) {
+            return false;
+        }
+        self.flush_held(out);
+        out.extend_from_slice(&self.line[std::mem::take(&mut self.written)..]);
+        self.cut.push((self.at(), std::mem::take(&mut self.line)));
+        true
+    }
+
     fn not_framer(&mut self, depth: usize, live: &mut usize, out: &mut Vec<u8>) {
+        // No outer string followed what was set aside here, so it was output after all.
+        if !self.cut.is_empty() && !self.line.starts_with(FRAMER) {
+            let at = self.at();
+            while let Some(i) = self.cut.iter().position(|(a, _)| *a == at) {
+                let (_, earlier) = self.cut.remove(i);
+                let mut again = Vec::new();
+                self.data(&earlier, depth, live, &mut again);
+                self.release(&mut again);
+            }
+        }
         let mut line = std::mem::take(&mut self.line);
         let written = std::mem::take(&mut self.written);
-        if self.flat && line.starts_with(FRAMER) && !self.matcher.idle() {
-            // Past a cap, not even a cut framer string ends a report.
-            out.append(&mut self.matcher.held);
+        if self.flat && self.real && line.starts_with(FRAMER) {
+            // Past a cap, not even a cut framer string ends a report. Only framer strings are
+            // written past a matcher: they hold no ESC, so none can begin a report.
+            self.flush_held(out);
             out.extend_from_slice(&line[written..]);
         } else {
             if written > 0 {
@@ -1199,28 +1246,41 @@ impl Stream {
         self.line = line;
     }
 
+    /// The shared stream's bytes, through the matcher of the place they come from.
+    fn match_at_place(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        let at = self.at();
+        let (at, mut matcher) = match self.places.iter().position(|(a, _)| *a == at) {
+            Some(i) => self.places.remove(i),
+            None => (at, Matcher::default()),
+        };
+        matcher.feed(bytes, out);
+        if matcher.idle() {
+            return;
+        }
+        // Full: a string that is only a beginning goes before a report does.
+        if self.places.len() >= MAX_PLACES {
+            let i = self.places.iter().position(|(_, m)| !m.in_report()).unwrap_or(0);
+            out.append(&mut self.places.remove(i).1.held);
+        }
+        self.places.push((at, matcher));
+    }
+
+    fn flush_held(&mut self, out: &mut Vec<u8>) {
+        out.append(&mut self.matcher.held);
+        for (_, m) in &mut self.places {
+            out.append(&mut m.held);
+        }
+    }
+
     /// Output that is not a framer string of this level.
     fn data(&mut self, bytes: &[u8], depth: usize, live: &mut usize, out: &mut Vec<u8>) {
         if self.flat {
-            let mut at = self.from.clone();
-            for b in &self.path {
-                at.push(b';');
-                at.extend_from_slice(&b.of);
-            }
-            if self.owner != at {
-                if self.matcher.in_report() {
-                    return out.extend_from_slice(bytes);
-                }
-                // Only a report keeps this stream: what may only begin one gives way.
-                self.matcher = Matcher::default();
-                self.owner = at;
-            }
-            return self.matcher.feed(bytes, out);
+            return self.match_at_place(bytes, out);
         }
         let Some(block) = &self.block else { return self.matcher.feed(bytes, out) };
         let of = &block.of;
         // A report that went to the shared stream stays there.
-        let spilled = self.spill.as_ref().is_some_and(|s| !s.matcher.idle() && s.owner == *of);
+        let spilled = self.spill.as_ref().is_some_and(|s| s.places.iter().any(|(at, _)| at == of));
         let mut at = self.inner.iter().position(|(o, _)| o == of);
         if at.is_none() && !spilled && *live < MAX_FRAMED_STREAMS {
             *live += 1;
@@ -1247,18 +1307,18 @@ impl Stream {
         let end = if line.ends_with(b"\x07") { 1 } else { 2 };
         let text = &line[FRAMER.len()..line.len() - end];
         let words: Vec<&[u8]> = text.splitn(6, |b| *b == b' ').collect();
-        let opens = (words.len() >= 5 && words[0] == b"%output").then(|| Block { id: words[1].to_vec(), of: [words[2], words[3]].join(&b' ') });
+        let opens = (self.real && words.len() >= 5 && words[0] == b"%output").then(|| Block { id: words[1].to_vec(), of: [words[2], words[3]].join(&b' ') });
         let closes = |b: &Block| text.strip_prefix(b"%end ") == Some(&b.id[..]);
-        if self.flat {
+        if self.flat && self.real {
             // Every framer string goes past the report.
-            out.append(&mut self.matcher.held);
-            match opens {
-                Some(b) if self.path.len() < MAX_DEEPER_BLOCKS => self.path.push(b),
-                _ => {
-                    if self.path.last().is_some_and(closes) {
-                        self.path.pop();
-                    }
+            self.flush_held(out);
+            if let Some(b) = opens {
+                if self.path.len() >= MAX_DEEPER_BLOCKS {
+                    self.path.remove(0);
                 }
+                self.path.push(b);
+            } else if let Some(i) = self.path.iter().rposition(closes) {
+                self.path.remove(i);
             }
         } else if self.block.is_none() && opens.is_some() {
             // The header's ESC ended any string left open out here.
@@ -1278,7 +1338,6 @@ impl Stream {
                     self.spill = None;
                 }
             }
-            self.real = true;
         } else {
             self.line = line;
             return self.not_framer(depth, live, out);
@@ -1286,6 +1345,14 @@ impl Stream {
         out.extend_from_slice(&line[std::mem::take(&mut self.written)..]);
         line.clear();
         self.line = line;
+        // That was the string that cut one short; it goes on from here.
+        if !self.cut.is_empty() {
+            let at = self.at();
+            if let Some(i) = self.cut.iter().rposition(|(a, _)| *a == at) {
+                self.line = self.cut.remove(i).1;
+                self.written = self.line.len();
+            }
+        }
     }
 
     fn release_inner(&mut self, out: &mut Vec<u8>) {
@@ -1300,7 +1367,7 @@ impl Stream {
 
     /// Writes what is held back, before other bytes are written. Matches go on.
     fn release(&mut self, out: &mut Vec<u8>) {
-        out.append(&mut self.matcher.held);
+        self.flush_held(out);
         self.release_inner(out);
         out.extend_from_slice(&self.line[self.written..]);
         self.written = self.line.len();
@@ -1317,7 +1384,7 @@ impl Stream {
         if let Some(s) = &mut self.spill {
             s.finish(depth + 1, live, out);
         }
-        out.append(&mut self.matcher.held);
+        self.flush_held(out);
     }
 
     /// Where the pane is when a log starts: `report` is what its OSC scanner has of a string that
@@ -1326,10 +1393,12 @@ impl Stream {
     fn seed(&mut self, report: &[u8], framing: &[crate::conductor_parser::Framing], depth: usize, live: &mut usize) {
         let mut before = Vec::new();
         let Some((level, rest)) = framing.split_first() else {
-            self.matcher.feed(report, &mut before);
-            self.matcher.held.clear();
+            self.data(report, depth, live, &mut before);
+            self.flush_held(&mut before);
             // A UTF-16 session's NUL after the terminator goes too.
-            self.matcher.wide = !self.matcher.idle();
+            for m in std::iter::once(&mut self.matcher).chain(self.places.iter_mut().map(|(_, m)| m)) {
+                m.wide = !m.idle();
+            }
             return;
         };
         self.real = true;
@@ -2529,11 +2598,16 @@ mod tests {
         format!("\x1b]134;:%end {id}\x1b\\")
     }
 
+    /// One conductor's output: its hook line, then `inner` in blocks.
     fn framed(inner: &str, pid: usize, size: usize) -> String {
+        HOOK.to_string() + &blocks_of(inner, pid, size)
+    }
+
+    fn blocks_of(inner: &str, pid: usize, size: usize) -> String {
         inner.as_bytes().chunks(size).enumerate().map(|(i, c)| format!("{}{}{}", framer_head(i, pid), std::str::from_utf8(c).unwrap(), framer_end(i))).collect()
     }
 
-    const HOOK: &str = "\x1bP2000pa b YQ== - Yg==\n";
+    const HOOK: &str = "\x1bP2000pa b YWE= - Yg==\n";
 
     fn raw_in_reads(stream: &str) -> String {
         let chunks: Vec<&[u8]> = stream.as_bytes().chunks(4096).collect();
@@ -2565,11 +2639,11 @@ mod tests {
     fn clone_state_report_after_blocks_that_never_end_is_not_logged() {
         let most = crate::ssh_hook::MAX_DEPTH as usize + 1;
         for stale in [4, most - 1, most, most + 1, 40] {
-            let open: String = (0..stale).map(|i| framer_head(100 + i, 100 + i)).collect();
+            // Headers of a running conductor that never end, each with the next's hook line.
+            let open: String = (0..stale).map(|i| format!("{HOOK}{}", framer_head(100 + i, 100 + i))).collect();
             for between in ["", HOOK] {
                 let report = format!("{open}{between}{}", framed(&format!("a{}z", long_report()), 42, 4096));
-                // The hook line's own base64 has a Q in it.
-                let got = raw_in_reads(&report).replace(HOOK, "");
+                let got = raw_in_reads(&report);
                 assert_eq!(got.matches('Q').count(), 0, "{stale} open {between:?}");
                 let plain = format!("{open}{between}{}", framed(&"w".repeat(6000), 42, 4096));
                 assert_eq!(raw_in_reads(&plain), plain, "control, {stale} open");
@@ -2586,12 +2660,12 @@ mod tests {
         let last = format!("{}QQQQ\x07z{}", framer_head(2, 42), framer_end(2));
         for n in [8, most - 1, most, most + 1] {
             // Opened before the others, and after the table is full of them.
-            for stream in [format!("{first}{}{last}", others(n, 1000)), format!("{}{first}{}{last}", others(n, 1000), others(3, 5000))] {
+            for stream in [format!("{HOOK}{first}{}{last}", others(n, 1000)), format!("{HOOK}{}{first}{}{last}", others(n, 1000), others(3, 5000))] {
                 let got = raw_in_reads(&stream);
                 assert_eq!(got.matches('Q').count(), 0, "{n} others");
                 assert!(got.contains(&format!("z{}", framer_end(2))), "{n}");
             }
-            let plain = format!("{}a{}{}{}b{}", framer_head(1, 42), framer_end(1), others(n, 1000), framer_head(2, 42), framer_end(2));
+            let plain = format!("{HOOK}{}a{}{}{}b{}", framer_head(1, 42), framer_end(1), others(n, 1000), framer_head(2, 42), framer_end(2));
             assert_eq!(raw_in_reads(&plain), plain, "control, {n} others");
         }
     }
@@ -2599,15 +2673,14 @@ mod tests {
     /// A block's header ends a string left open outside the blocks, as the parser does.
     #[test]
     fn an_unfinished_report_does_not_swallow_what_follows_a_block() {
-        let block = framed("in", 42, 8);
-        let got = raw_in_reads(&format!("\x1b]1337;CloneState=x{block}plain text"));
+        let block = blocks_of("in", 42, 8);
+        let got = raw_in_reads(&format!("{HOOK}\x1b]1337;CloneState=x{block}plain text")).replace(HOOK, "");
         assert_eq!(got, format!("{block}plain text"));
     }
 
     /// Each conductor's output begins with its hook line, which the next block out may cut.
     #[test]
     fn clone_state_report_under_nested_hook_lines_is_not_logged() {
-        let hook = "\x1bP2000pa b YWE= - Yg==\n";
         for conductors in 2..=3 {
             for size in 5..40 {
                 let mut stream = format!("a{}z", report("\x07"));
@@ -2616,7 +2689,7 @@ mod tests {
                         let id = 100 * level + i;
                         format!("{}{}{}", framer_head(id, 40 + level), std::str::from_utf8(c).unwrap(), framer_end(id))
                     }).collect();
-                    stream = format!("{hook}{blocks}");
+                    stream = format!("{HOOK}{blocks}");
                 }
                 let got = raw_in_reads(&stream);
                 assert!(!got.contains("VUU1") && !got.contains("789a"), "{conductors} conductors, size {size}: {got:?}");
@@ -2629,12 +2702,11 @@ mod tests {
         let (sink, _out) = vec_sink();
         let mut l = Logger::new(Style::Raw, sink, None, None, None);
         let open = format!("{}x{}y", framer_head(1, 42), framer_head(2, 43));
-        // Printed headers that never end, then a conductor's hook line.
+        // Headers where no conductor runs open nothing.
         l.raw(open.as_bytes(), 0.0);
-        assert!(l.filter.block.is_some());
-        l.raw(HOOK.as_bytes(), 0.0);
         assert!(l.filter.block.is_none() && l.filter.inner.is_empty() && l.streams == 0);
         // A hook line in a running conductor's block is a nested conductor's: nothing is dropped.
+        l.raw(HOOK.as_bytes(), 0.0);
         l.raw(open.as_bytes(), 0.0);
         l.raw(HOOK.as_bytes(), 0.0);
         assert!(l.filter.block.is_some() && l.streams > 0);
@@ -2643,6 +2715,44 @@ mod tests {
         assert!(l.filter.block.is_some());
         l.raw(b"\x1b]1337;EndSSH=b\x07", 0.0);
         assert!(l.filter.block.is_none() && l.filter.inner.is_empty() && l.streams == 0);
+    }
+
+    /// Files that leave the framing in a bad state, printed as they are.
+    fn garbage_files() -> Vec<(&'static str, String)> {
+        let open_report = "\x1b]1337;CloneState=x";
+        let headers = |n: usize, hook: &str| (0..n).map(|i| format!("{hook}{}", framer_head(200 + i, 200 + i))).collect::<String>();
+        let full = |hook: &str| {
+            let filled: String = (0..crate::ssh_hook::MAX_CHILDREN).map(|i| format!("{}x\x1b{}", framer_head(1000 + i, 1000 + i), framer_end(1000 + i))).collect();
+            format!("{hook}{filled}{}{open_report}{}", framer_head(1, 1), framer_head(2, 2))
+        };
+        let most = crate::ssh_hook::MAX_DEPTH as usize + 1;
+        vec![
+            ("9 headers", format!("{}{open_report}{}", headers(most, ""), framer_head(1, 1))),
+            ("8 headers", format!("{}{open_report}{}", headers(most - 1, ""), framer_head(1, 1))),
+            ("full table", full("")),
+            ("9 headers, one hook line", format!("{HOOK}{}{open_report}{}", headers(most, ""), framer_head(1, 1))),
+            ("9 headers, each hooked", format!("{}{open_report}{}", headers(most, HOOK), framer_head(1, 1))),
+            ("12 headers, each hooked", format!("{}{HOOK}{open_report}{}", headers(12, HOOK), framer_head(1, 1))),
+            ("8 headers, each hooked", format!("{}{open_report}{}", headers(most - 1, HOOK), framer_head(1, 1))),
+            ("full table, hooked", full(HOOK)),
+        ]
+    }
+
+    #[test]
+    fn clone_state_report_after_a_printed_file_is_not_logged() {
+        let prompts = "\x1b]133;A\x07$ \x1b]133;B\x07ls\r\nfile\r\n".repeat(50);
+        for (name, file) in garbage_files() {
+            // Ordinary prompts come out as they were.
+            let got = raw_in_reads(&format!("{file}{prompts}"));
+            assert!(got.ends_with(&prompts), "{name}: prompts lost");
+            // The shell's own report, unframed, and from a login shell over SSH Integration.
+            let framed_report = framed(&report("\x07"), 4242, 64);
+            for (kind, later) in [("unframed", report("\x07")), ("framed", framed_report)] {
+                let got = raw_in_reads(&format!("{file}{prompts}{later}{prompts}"));
+                assert!(!got.contains("VUU1") && !got.contains("789a") && !got.contains("bbbb"), "{name}, {kind}: logged");
+                assert!(got.ends_with(&prompts), "{name}, {kind}: what follows is lost");
+            }
+        }
     }
 
     /// Random streams, plain and framed, read in random pieces: no byte of a report's value
@@ -2682,7 +2792,21 @@ mod tests {
                     out.push_str(&format!("{}{}{}", framer_head(id, 40 + level), &rest[..at], framer_end(id)));
                     rest = &rest[at..];
                 }
-                stream = out;
+                stream = format!("{HOOK}{out}");
+            }
+            // Sometimes a printed file comes first: headers, hook lines, `EndSSH`, open reports.
+            if with_report && below(2) == 0 {
+                let mut garbage = String::new();
+                for i in 0..below(40) {
+                    match below(8) {
+                        0..=3 => garbage.push_str(&format!("{HOOK}{}", framer_head(5000 + i, 5000 + i))),
+                        4 => garbage.push_str(&framer_head(6000 + i, 5000 + below(4))),
+                        5 => garbage.push_str("\x1b]1337;CloneState=x"),
+                        6 => garbage.push_str("\x1b]1337;EndSSH=b\x07"),
+                        _ => garbage.push_str(&framer_end(5000 + below(i + 1))),
+                    }
+                }
+                stream = garbage + &stream;
             }
             let (sink, got) = vec_sink();
             let mut l = Logger::new(Style::Raw, sink, None, None, None);
@@ -2713,21 +2837,21 @@ mod tests {
             let whole = format!("c{}d", report(tail));
             for at in 0..=whole.len() {
                 let (a, b) = whole.split_at(at);
-                let stream = format!("{}{a}{}{other}{}{b}{}", head(1, 42), end(1), head(2, 42), end(2));
+                let stream = format!("{HOOK}{}{a}{}{other}{}{b}{}", head(1, 42), end(1), head(2, 42), end(2));
                 let got = String::from_utf8(logged(Style::Raw, &[stream.as_bytes()])).unwrap();
                 assert!(!got.contains(&REPORT_TOKEN[..4]) && !got.contains(&REPORT_STATE[..4]), "cut at {at}: {got:?}");
-                assert!(got.starts_with(&head(1, 42)) && got.ends_with(&end(2)) && got.contains(&other), "cut at {at}: {got:?}");
+                assert!(got.starts_with(&format!("{HOOK}{}", head(1, 42))) && got.ends_with(&end(2)) && got.contains(&other), "cut at {at}: {got:?}");
                 // Past the key, exactly the report is gone.
                 let key_end = 1 + "\x1b]1337;CloneState=".len();
                 if at >= key_end && at <= whole.len() - 1 - tail.len() {
-                    let want = format!("{}c{}{other}{}d{}", head(1, 42), end(1), head(2, 42), end(2));
+                    let want = format!("{HOOK}{}c{}{other}{}d{}", head(1, 42), end(1), head(2, 42), end(2));
                     assert_eq!(got, want, "cut at {at}");
                 }
             }
         }
         // Many blocks, read in small pieces, and a conductor inside a conductor.
         let blocks = |inner: &str, pid: u32, size: usize| {
-            inner.as_bytes().chunks(size).enumerate().map(|(i, c)| format!("{}{}{}", head(i as u32, pid), std::str::from_utf8(c).unwrap(), end(i as u32))).collect::<String>()
+            HOOK.to_string() + &inner.as_bytes().chunks(size).enumerate().map(|(i, c)| format!("{}{}{}", head(i as u32, pid), std::str::from_utf8(c).unwrap(), end(i as u32))).collect::<String>()
         };
         let once = blocks(&format!("c{}d", report("\x07")), 42, 7);
         let twice = blocks(&once, 5, 11);

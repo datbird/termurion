@@ -121,13 +121,13 @@ impl Hook {
         self.feed_vec(bytes.to_vec())
     }
 
-    /// `feed` for a read the caller hands over: plain output comes back as the same allocation,
-    /// not a copy.
     /// Read, but not given on yet: it may begin control mode.
     pub fn unread(&self) -> &[u8] {
         &self.held
     }
 
+    /// `feed` for a read the caller hands over: plain output comes back as the same allocation,
+    /// not a copy.
     pub fn feed_vec(&mut self, bytes: Vec<u8>) -> Vec<Out> {
         if self.sealed {
             return Vec::new();
