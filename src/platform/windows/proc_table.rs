@@ -103,6 +103,19 @@ pub(super) fn open_with(pid: u32, access: u32) -> Option<Handle> {
     (!h.is_null()).then_some(Handle(h))
 }
 
+/// The process that hosts the console `pid` is attached to: the same for every program in one pane.
+/// None without a console, or when it cannot be asked.
+pub fn console_host(pid: u32) -> Option<u32> {
+    let h = open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let query = nt_query_info_process()?;
+    let mut host = 0usize;
+    // ProcessConsoleHostProcess. SAFETY: the buffer is the size passed; the handle is open.
+    let status = unsafe { query(h.0, 49, (&mut host as *mut usize).cast(), size_of::<usize>() as u32, std::ptr::null_mut()) };
+    // The low two bits are flags.
+    let host = host as u32 & !3;
+    (status == 0 && host != 0).then_some(host)
+}
+
 /// The folder process `pid` is in now, read from its process environment block (the current
 /// directory the process keeps in its own parameters). Termurion's own shells and what they run are
 /// the same user's at the same level, so the read is allowed; a process that is gone, off limits or a

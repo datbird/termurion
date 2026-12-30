@@ -256,14 +256,15 @@ fn it2ssh_or_ssh(p: &Proc) -> (bool, bool) {
 
 /// Whether only programs of this computer read the terminal of the shell `root`: no ssh or
 /// it2ssh runs in front of it. `wsl` counts as one, since the ssh it may run is in no table of
-/// this computer's. False when `root` is not there.
-pub fn only_local_readers(procs: &[Proc], root: u32) -> bool {
+/// this computer's. False when `root` is not there. An ended process that is still listed reads
+/// nothing, but is walked through: what it started may run.
+pub fn only_local_readers(procs: &[Proc], root: u32, alive: impl Fn(&Proc) -> bool) -> bool {
     let walked = walk(procs, root);
     let elsewhere = |p: &Proc| {
         let (it2ssh, ssh) = it2ssh_or_ssh(p);
         (!p.background && (it2ssh || ssh)) || base_name(&p.name) == "wsl"
     };
-    !walked.is_empty() && !walked.into_iter().any(|(p, _)| elsewhere(p))
+    !walked.is_empty() && !walked.into_iter().any(|(p, _)| elsewhere(p) && alive(p))
 }
 
 /// An it2ssh's processes, deepest first.
@@ -335,8 +336,8 @@ mod tests {
     #[test]
     fn local_readers_are_all_but_ssh_it2ssh_and_wsl() {
         let shell = || line(10, 1, "bash", "bash -i");
-        let with = |p: Proc| only_local_readers(&[shell(), p], 10);
-        assert!(only_local_readers(&[shell()], 10));
+        let with = |p: Proc| only_local_readers(&[shell(), p], 10, |_| true);
+        assert!(only_local_readers(&[shell()], 10, |_| true));
         for local in [line(11, 10, "cat", "cat README"), line(11, 10, "cat", "cat /repo/it2ssh"), line(11, 10, "vim", "vim ssh"), line(11, 10, "sshd", "sshd -D")] {
             assert!(with(local.clone()), "{local:?}");
         }
@@ -344,13 +345,18 @@ mod tests {
             assert!(!with(away.clone()), "{away:?}");
         }
         // The profile's own command, and an ssh under a wrapper.
-        assert!(!only_local_readers(&[line(10, 1, "ssh", "ssh host")], 10));
-        assert!(!only_local_readers(&[shell(), line(11, 10, "sh", "sh connect.sh"), line(12, 11, "ssh", "ssh host")], 10));
+        assert!(!only_local_readers(&[line(10, 1, "ssh", "ssh host")], 10, |_| true));
+        assert!(!only_local_readers(&[shell(), line(11, 10, "sh", "sh connect.sh"), line(12, 11, "ssh", "ssh host")], 10, |_| true));
         // A tunnel in the background reads nothing.
         assert!(with(Proc { background: true, ..line(11, 10, "ssh", "ssh -N host") }));
+        // An ended process reads nothing, but what it started is still found under it: Git Bash's
+        // fork ends once it has become ssh.
+        let forked = [shell(), line(11, 10, "bash", "bash"), line(12, 11, "ssh", "ssh host")];
+        assert!(!only_local_readers(&forked, 10, |p| p.pid != 11), "a live ssh under an ended bash");
+        assert!(only_local_readers(&forked, 10, |p| p.pid != 11 && p.pid != 12), "that ssh ended too");
         // Another shell's ssh, and a shell that is not in the table.
-        assert!(only_local_readers(&[shell(), line(20, 1, "ssh", "ssh host")], 10));
-        assert!(!only_local_readers(&[shell()], 99));
+        assert!(only_local_readers(&[shell(), line(20, 1, "ssh", "ssh host")], 10, |_| true));
+        assert!(!only_local_readers(&[shell()], 99, |_| true));
     }
 
     /// iTerm2 b8d060070: it2ssh and its ssh, deepest first; never an ssh it2ssh did not run, nor

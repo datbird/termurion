@@ -1025,6 +1025,8 @@ pub struct Conductor {
     pub(crate) flow_pending_retry: Option<u8>,
     pub(crate) abandoned: bool,
     pub(crate) has_ended: bool,
+    /// The framer's `quit` was written: another would reach the shell before it.
+    pub(crate) framer_quit_sent: bool,
     pub(crate) restored: bool,
 }
 
@@ -1122,6 +1124,7 @@ impl Conductor {
             flow_pending_retry: None,
             abandoned: false,
             has_ended: false,
+            framer_quit_sent: false,
             restored: false,
         }
     }
@@ -1614,6 +1617,7 @@ impl Conductor {
             }
             let Some(mut context) = self.queue.pop_front() else { break };
             context.framed_at_write = self.framing();
+            self.framer_quit_sent |= context.command == Command::FramerQuit;
             let text = encode(&context.command, &self.line_prefix);
             context.timeout = command_timeout(text.len());
             // A stall in ground after it waits COMMAND_TIMEOUT, whatever its size.

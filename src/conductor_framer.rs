@@ -442,13 +442,22 @@ impl Conductor {
         self.stop_flow_control();
         self.cancel_all();
         if self.framing() {
-            self.send(Command::FramerQuit, Handler::FireAndForget, false);
+            self.quit_framer();
         } else if can_send_quit {
             self.send(Command::Quit, Handler::FireAndForget, false);
         }
         self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
         self.effects.push(Effect::Quit);
         self.effects.push(Effect::StateChanged);
+    }
+
+    /// The framer's `quit`, once in this conductor's life (stricter than iTerm2): the framer goes at
+    /// the first, and a second would be read by the shell before it. A recovered or restored
+    /// framer has a new conductor.
+    fn quit_framer(&mut self) {
+        if !self.framer_quit_sent && !self.has_command(&|c| *c == Command::FramerQuit) {
+            self.send(Command::FramerQuit, Handler::FireAndForget, false);
+        }
     }
 
     /// Tells `conductor.sh` to exit cleanly when hook parameters could not be understood
@@ -567,10 +576,8 @@ impl Conductor {
             self.has_ended = true;
             self.flow_may_be_on = false;
             self.stop_flow_control();
-            self.cancel_enqueued(&|_| true);
-            if !self.has_command(&|c| *c == Command::FramerQuit) {
-                self.send(Command::FramerQuit, Handler::FireAndForget, false);
-            }
+            self.cancel_enqueued(&|c| *c != Command::FramerQuit);
+            self.quit_framer();
         } else {
             self.flow_pane_did_end(pid);
             self.unregister_tracked_pid(pid);
@@ -1979,9 +1986,29 @@ mod tests {
         assert_eq!(c.take_effects(), []);
         assert_eq!(c.in_flight(), Some(&Command::FramerQuit));
         assert_eq!(c.written_and_queued().count(), 1);
-        // Disconnect after the shell ended sends no other kind.
+        // Nor does one that repeats it after the answer.
+        feed(&mut c, &[Token::Begin("q".into()), end("q", 0, "r")]);
+        assert_eq!(c.in_flight(), None);
+        c.take_effects();
+        c.handle_terminate(100, 0, 0);
+        assert_eq!(writes(c.take_effects()), Vec::<Vec<u8>>::new());
+        // Disconnect then only cleans up (stricter than iTerm2, which sends another): the framer
+        // may be gone, and the shell before it would read a second one.
+        c.quit();
+        assert_eq!(c.take_effects(), [Effect::Deregistered { guid: c.guid.clone() }, Effect::Quit, Effect::StateChanged]);
+        // The other way round, and Disconnect twice.
+        let mut c = framing();
         c.quit();
         assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])]);
+        c.handle_terminate(100, 0, 0);
+        c.quit();
+        assert_eq!(writes(c.take_effects()), Vec::<Vec<u8>>::new());
+        // A framer that was asked for its state again is a new conductor, and gets its own.
+        let mut c = Conductor::from_recovery(&finished(100, vec![]), None);
+        c.did_resynchronize();
+        c.take_effects();
+        c.quit();
+        assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])], "recovered");
         // Behind a command still in flight it waits its turn, once.
         let mut c = framing();
         c.run_remote_command("uname -s", Purpose::Uname);
@@ -1989,6 +2016,16 @@ mod tests {
         c.handle_terminate(100, 0, 0);
         c.handle_terminate(100, 0, 0);
         assert_eq!(c.written_and_queued().filter(|x| x.command == Command::FramerQuit).count(), 1);
+        assert!(writes(c.take_effects()).is_empty());
+        feed(&mut c, &[Token::Begin("a".into()), Token::Line("7".into()), end("a", 0, "f")]);
+        assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])], "a repeat does not cancel it");
+        // While it still waits it was never sent, so Disconnect sends it.
+        let mut c = framing();
+        c.run_remote_command("uname -s", Purpose::Uname);
+        c.take_effects();
+        c.handle_terminate(100, 0, 0);
+        c.quit();
+        assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])], "sent for the first time");
         // A restored conductor.
         let mut c = Conductor::from_json(&framing().json()).expect("restores");
         c.handle_terminate(100, 0, 0);

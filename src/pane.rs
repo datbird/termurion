@@ -6713,6 +6713,12 @@ mod tests {
         let pid = p.conductor.as_ref().and_then(|c| c.framed_pid).expect("frames");
         p.conductor.as_mut().unwrap().handle_terminate(pid, 0, 1);
         assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::framer_cmd(&["quit"])));
+        p.conductor.as_mut().unwrap().quit();
+        assert_eq!(wire(&mut p), b"", "one is enough");
+        // The outer framer, whose quit was not sent, still gets its own.
+        assert_eq!(p.conductor.as_ref().map(|c| c.depth()), Some(0));
+        p.conductor.as_mut().unwrap().quit();
+        assert_eq!(wire(&mut p), crate::ssh_fixtures::framer_cmd(&["quit"]));
         // The outer shell's end reaches the outer framer itself.
         let mut p = framing_root();
         wire(&mut p);

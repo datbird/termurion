@@ -469,15 +469,20 @@ impl JobWatch {
 
 /// `proctree::only_local_readers` as the process table is now; false when it cannot be read.
 pub fn only_local_readers(root: u32) -> bool {
-    let Ok((_, mut trees)) = snapshot_trees(&[root], &[root], &mut Cache::default()) else { return false };
-    let Some(mut procs) = trees.remove(&root) else { return false };
-    if proctree::only_local_readers(&procs, root) {
-        return true;
-    }
+    let Ok((_, trees)) = snapshot_trees(&[root], &[root], &mut Cache::default()) else { return false };
     // Windows lists an ended process while a handle to it is open. A start time of 0 means it
     // could not be asked.
-    procs.retain(|p| p.pid == root || p.created == 0 || crate::platform::proc::process_alive(p.pid, p.created));
-    proctree::only_local_readers(&procs, root)
+    let alive = |p: &Proc| p.created == 0 || crate::platform::proc::process_alive(p.pid, p.created);
+    trees.get(&root).is_some_and(|procs| proctree::only_local_readers(procs, root, alive)) && !ssh_on_the_console_of(root)
+}
+
+/// Whether an ssh or it2ssh is on the console of the shell `root` with no parent that leads there:
+/// Git Bash, MSYS2 and Cygwin end the fork that started it, and Windows forgets that one.
+fn ssh_on_the_console_of(root: u32) -> bool {
+    let Some(host) = proc_table::console_host(root) else { return false };
+    let named = |r: &&proc_table::Row| ["ssh", "it2ssh"].iter().any(|n| proctree::same_job(n, &r.name));
+    let running = |pid: u32| proc_table::open(pid).is_some_and(|h| crate::platform::proc::process_alive(pid, h.created()));
+    proc_table::rows().is_ok_and(|rows| rows.iter().filter(named).any(|r| proc_table::console_host(r.pid) == Some(host) && running(r.pid)))
 }
 
 /// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.

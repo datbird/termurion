@@ -259,7 +259,8 @@ fn ssh_integration_connects() {
 }
 
 /// `exit` and Disconnect each end the connection: ssh goes and the shell before it answers, the
-/// local one after a first hop, the first host's after a nested one.
+/// local one after a first hop, the first host's after a nested one
+/// (`TERMURION_SSH_LIVE_NESTED`). `TERMURION_SSH_LIVE_SHELL` is a bash; on Windows, Git Bash.
 #[test]
 #[ignore]
 fn exit_and_disconnect_end_the_connection() {
@@ -282,10 +283,13 @@ fn exit_and_disconnect_end_the_connection() {
         exe.display()
     );
     let api = crate::platform::pty::test_api();
-    for nested in [false, true] {
+    // A nested hop runs this same binary, so only when the host is this computer.
+    let shell = std::env::var("TERMURION_SSH_LIVE_SHELL").unwrap_or_else(|_| "bash --norc --noprofile -i".into());
+    let both = std::env::var_os("TERMURION_SSH_LIVE_NESTED").is_some();
+    for nested in if both { vec![false, true] } else { vec![false] } {
         for disconnect in [false, true] {
             let what = format!("nested {nested}, disconnect {disconnect}");
-            let mut p = Pane::start(1, &api, "bash --norc --noprofile -i", None, &["TERM=xterm-256color".into()], 200, 2000, Arc::new(|| {})).expect("a pty");
+            let mut p = Pane::start_transport(1, &api, crate::ssh_transport::CHOSEN, &shell, None, &["TERM=xterm-256color".into()], 200, 2000, Arc::new(|| {})).expect("a pty");
             p.own_mut().trusted = true;
             let mut log = Vec::new();
             let root = p.shell_pid().expect("a shell");

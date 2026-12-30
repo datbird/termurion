@@ -1112,6 +1112,47 @@ mod tests {
         assert!(typed_conductor(&p) && p.ssh.connecting.is_some(), "under ssh");
     }
 
+    /// Git Bash runs ssh as a new process and ends the fork that started it. That ssh is in front.
+    #[test]
+    fn an_ssh_that_git_bash_runs_is_in_front() {
+        let git = r"C:\Program Files\Git\usr\bin";
+        if !crate::platform::IS_WINDOWS || !std::path::Path::new(git).join("ssh.exe").exists() {
+            println!("SKIP no Git Bash");
+            return;
+        }
+        let mut p = running(&format!(r#""{git}\bash.exe" --norc --noprofile -i"#), None);
+        let root = p.shell_pid().expect("a shell");
+        p.input(b"echo UP-$((20+3))\r");
+        assert!(shows(&mut p, "UP-23"), "{}", p.screen().all_text());
+        assert!(crate::jobwatch::only_local_readers(root), "control: at the prompt");
+        // It waits for the greeting of a server that says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port().to_string();
+        p.input(format!("/usr/bin/ssh -F none -p {port} 127.0.0.1\r").as_bytes());
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        let (ssh, parent) = loop {
+            let rows = crate::platform::proc_table::rows().unwrap();
+            let ours = |r: &&crate::platform::proc_table::Row| {
+                r.name.eq_ignore_ascii_case("ssh.exe") && crate::platform::proc_table::open(r.pid).and_then(|h| h.cmdline()).is_some_and(|l| l.contains(&port))
+            };
+            if let Some(r) = rows.iter().find(ours) {
+                break ((r.pid, crate::platform::proc_table::open(r.pid).unwrap().created()), rows.iter().any(|q| q.pid == r.ppid));
+            }
+            assert!(Instant::now() < end, "no ssh: {}", p.screen().all_text());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!("ssh {} on the console of {root}; its parent is listed: {parent}; under the shell: {:?}", ssh.0, under(root));
+        assert!(!crate::jobwatch::only_local_readers(root), "ssh reads the terminal");
+        show(&mut Secrets::default(), &mut p, &handshake("none", ARGS));
+        assert!(typed_conductor(&p) && p.ssh.connecting.is_some(), "a script it2ssh there goes on");
+        crate::platform::proc::terminate(ssh.0, ssh.1).expect("ssh ends");
+        while !crate::jobwatch::only_local_readers(root) {
+            assert!(Instant::now() < end + std::time::Duration::from_secs(20), "still counted: {:?}", under(root));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// A host reached by plain ssh prints `it2ssh=`, then SendConductor as its last bytes. The
     /// answer from when its ssh was there does not count.
     #[test]
