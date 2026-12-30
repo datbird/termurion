@@ -430,9 +430,9 @@ impl Conductor {
         self.framer_version = Some(2);
     }
 
-    /// quit (`CD:1822-1843`), Shell > ssh > Disconnect: queued and in-flight work is canceled,
-    /// quit (`CD:1810-1820`, `2154-2172`): cancels all requests and sends `quit` unless an
-    /// unframed conductor has already ended or was restored without a framer (`e0f077e36`).
+    /// quit, Shell > ssh > Disconnect: queued and in-flight work is canceled, then the reader is
+    /// told to quit. A framer gets its own `quit` (`ad80b196b`); conductor.sh gets the pre-framer
+    /// one, unless it has ended or was restored without a framer (`e0f077e36`).
     pub fn quit(&mut self) {
         let can_send_quit = self.can_quit();
         self.has_ended = true;
@@ -441,7 +441,9 @@ impl Conductor {
         self.flow_pending_retry = None;
         self.stop_flow_control();
         self.cancel_all();
-        if self.framing() || can_send_quit {
+        if self.framing() {
+            self.send(Command::FramerQuit, Handler::FireAndForget, false);
+        } else if can_send_quit {
             self.send(Command::Quit, Handler::FireAndForget, false);
         }
         self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
@@ -553,8 +555,9 @@ impl Conductor {
     }
 
     /// handleTerminate (`CD:2544-2575`): a process of a deeper conductor is the parent's. The
-    /// framed shell ending sends the pre-framer `quit` (fire and forget; once, a remote that
-    /// repeats the terminate queues no more); a job completes with its output and `rc`.
+    /// framed shell ending sends the framer's `quit`, so it and then ssh exit (`ad80b196b`; fire
+    /// and forget; once, a remote that repeats the terminate queues no more); a job completes
+    /// with its output and `rc`.
     pub fn handle_terminate(&mut self, pid: i32, rc: i32, depth: i32) {
         if depth != self.depth() {
             self.via_parent(|parent| parent.handle_terminate(pid, rc, depth));
@@ -565,8 +568,8 @@ impl Conductor {
             self.flow_may_be_on = false;
             self.stop_flow_control();
             self.cancel_enqueued(&|_| true);
-            if !self.has_command(&|c| *c == Command::Quit) {
-                self.send(Command::Quit, Handler::FireAndForget, false);
+            if !self.has_command(&|c| *c == Command::FramerQuit) {
+                self.send(Command::FramerQuit, Handler::FireAndForget, false);
             }
         } else {
             self.flow_pane_did_end(pid);
@@ -1859,7 +1862,7 @@ mod tests {
     #[test]
     fn quit_follows_iterm2() {
         // `CD:1822-1843`: queued and in-flight work is canceled without a stale handler, the
-        // state is ground, and the PRE-framer `quit` goes out behind the line prefix.
+        // state is ground, and the framer's own `quit` goes out (ad80b196b).
         let mut c = framing();
         c.send_keys(b"x");
         c.take_effects();
@@ -1869,21 +1872,85 @@ mod tests {
         assert_eq!(
             c.take_effects(),
             [
-                Effect::Write(pre_cmd("\u{3}\u{15}P", &["quit"])),
+                Effect::Write(framer_cmd(&["quit"])),
                 Effect::Deregistered { guid: c.guid.clone() },
                 Effect::Quit,
                 Effect::StateChanged,
             ]
         );
-        assert_eq!(c.written_and_queued().map(|x| x.command.clone()).collect::<Vec<_>>(), [Command::Quit], "only the quit is left");
+        assert_eq!(c.written_and_queued().map(|x| x.command.clone()).collect::<Vec<_>>(), [Command::FramerQuit], "only the quit is left");
         assert!(c.completed.is_empty(), "the Uname handler is not fired");
         assert_eq!(c.take_effects(), []);
-        // A restored conductor has no line prefix.
-        let mut c = framing();
-        c.line_prefix = String::new();
+        // A restored one, which has no line prefix, sends the same.
+        let mut c = Conductor::from_json(&framing().json()).expect("restores");
+        assert!(c.framing() && c.line_prefix.is_empty());
         c.quit();
-        assert_eq!(c.take_effects()[0], Effect::Write(pre_cmd("", &["quit"])));
-        assert_eq!(pre_cmd("", &["quit"]), b"cXVpdA==\n\n");
+        assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])]);
+        // Still setting up, conductor.sh reads the pre-framer one; restored without a framer,
+        // nothing does.
+        let mut c = Conductor::new(Setup::default(), None, "P");
+        c.quit();
+        assert_eq!(writes(c.take_effects()), [pre_cmd("\u{3}\u{15}P", &["quit"])]);
+        let mut c = Conductor::from_json(&Conductor::new(Setup::default(), None, "P").json()).expect("restores");
+        c.quit();
+        assert!(writes(c.take_effects()).is_empty());
+    }
+
+    /// framer.py itself, given what Disconnect and the end of its shell write: it says so and ends.
+    #[cfg(unix)]
+    #[test]
+    fn the_framer_ends_at_the_quit_it_is_sent() {
+        use std::io::{Read, Write};
+        use std::process::{Command as Run, Stdio};
+        if !Run::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let td = crate::test_tmp::TempDir::new("framer-quit");
+        let program = td.join("framer.py");
+        std::fs::write(&program, framer_code(0)).unwrap();
+        // Whether the framer ended by itself after `line`, and what it said.
+        let run = |line: &[u8]| {
+            let mut child = Run::new("python3").arg(&program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(line).unwrap();
+            let mut out = child.stdout.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut said = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = out.read(&mut buf) {
+                    said.extend_from_slice(&buf[..n]);
+                    let _ = tx.send(String::from_utf8_lossy(&said).into_owned());
+                }
+            });
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut said = String::new();
+            while !said.contains("]134;:end ") && std::time::Instant::now() < end {
+                said = rx.recv_timeout(std::time::Duration::from_millis(200)).unwrap_or(said);
+            }
+            // Refused, it goes on reading.
+            let wait = if said.contains(" 1 r") { 2 } else { 20 };
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+            let mut ended = None;
+            while ended.is_none() && std::time::Instant::now() < end {
+                ended = child.try_wait().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            (ended.is_some_and(|s| s.success()), said)
+        };
+        let mut disconnected = framing();
+        disconnected.quit();
+        let mut exited = framing();
+        exited.handle_terminate(100, 0, 0);
+        for (what, mut c) in [("disconnect", disconnected), ("exit", exited)] {
+            let (ended, said) = run(&writes(c.take_effects()).concat());
+            assert!(ended, "{what}: {said:?}");
+        }
+        // Control: the pre-framer one is a malformed command to it, and it stays.
+        let (ended, said) = run(&pre_cmd("\u{3}\u{15}0F6E3A52-7C1B-4D0E-9C55-2B7D1D9C8A11", &["quit"]));
+        assert!(!ended && said.contains(" 1 r"), "control: {said:?}");
     }
 
     #[test]
@@ -1906,11 +1973,26 @@ mod tests {
     fn framed_pid_termination_quits() {
         let mut c = framing();
         c.handle_terminate(100, 0, 0);
-        assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}\u{15}P", &["quit"]))]);
+        assert_eq!(c.take_effects(), [Effect::Write(framer_cmd(&["quit"]))]);
         // A remote repeating the terminate does not queue a second quit.
         c.handle_terminate(100, 0, 0);
         assert_eq!(c.take_effects(), []);
-        assert_eq!(c.in_flight(), Some(&Command::Quit));
+        assert_eq!(c.in_flight(), Some(&Command::FramerQuit));
+        assert_eq!(c.written_and_queued().count(), 1);
+        // Disconnect after the shell ended sends no other kind.
+        c.quit();
+        assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])]);
+        // Behind a command still in flight it waits its turn, once.
+        let mut c = framing();
+        c.run_remote_command("uname -s", Purpose::Uname);
+        c.take_effects();
+        c.handle_terminate(100, 0, 0);
+        c.handle_terminate(100, 0, 0);
+        assert_eq!(c.written_and_queued().filter(|x| x.command == Command::FramerQuit).count(), 1);
+        // A restored conductor.
+        let mut c = Conductor::from_json(&framing().json()).expect("restores");
+        c.handle_terminate(100, 0, 0);
+        assert_eq!(writes(c.take_effects()), [framer_cmd(&["quit"])]);
     }
 
     #[test]

@@ -6684,15 +6684,15 @@ mod tests {
 
     #[test]
     fn disconnect_follows_iterm2() {
-        use crate::ssh_fixtures::pre_cmd;
+        use crate::ssh_fixtures::framer_cmd;
         // `PS:25603-25612`: the banner names the identity, the conductor and its hop go, what
-        // was held is dropped, and the write is iTerm2's pre-framer quit with the prefix.
+        // was held is dropped, and the write is the framer's quit.
         let mut p = framed_root();
         let identity = p.conductor.as_ref().unwrap().identity().description();
         let guid = p.conductor.as_ref().unwrap().guid.clone();
         p.ssh_held.extend_from_slice(b"held");
         p.conductor.as_mut().unwrap().quit();
-        assert_eq!(wire(&mut p), pre_cmd("\u{3}\u{15}O", &["quit"]));
+        assert_eq!(wire(&mut p), framer_cmd(&["quit"]));
         let screen = p.screen();
         assert_eq!(screen.all_text().matches(&format!("Disconnected from {identity}")).count(), 1, "{}", screen.all_text());
         drop(screen);
@@ -6702,6 +6702,21 @@ mod tests {
         // Typing after it goes straight to the pty.
         p.write_session(b"k");
         assert_eq!(p.tmux_io().unwrap().take_input(), b"k");
+    }
+
+    /// The nested shell's end quits the nested framer, through the outer one, and only that.
+    #[test]
+    fn a_nested_shells_end_quits_the_nested_framer() {
+        let mut p = framed_nested();
+        wire(&mut p);
+        let pid = p.conductor.as_ref().and_then(|c| c.framed_pid).expect("frames");
+        p.conductor.as_mut().unwrap().handle_terminate(pid, 0, 1);
+        assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::framer_cmd(&["quit"])));
+        // The outer shell's end reaches the outer framer itself.
+        let mut p = framing_root();
+        wire(&mut p);
+        p.conductor.as_mut().unwrap().handle_terminate(100, 0, 0);
+        assert_eq!(wire(&mut p), crate::ssh_fixtures::framer_cmd(&["quit"]));
     }
 
     #[test]
@@ -6721,7 +6736,7 @@ mod tests {
         // A parent survives its child's late unhook: a depth 1 unhook does not touch depth 0.
         let mut p = framed_nested();
         p.conductor.as_mut().unwrap().quit();
-        assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::pre_cmd("\u{3}\u{15}U", &["quit"])));
+        assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::framer_cmd(&["quit"])));
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"));
         let text = p.screen().all_text();
         p.unhook_conductor_at(1);

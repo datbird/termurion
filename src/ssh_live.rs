@@ -49,6 +49,9 @@ fn pump(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>) {
         match r {
             Request::SshBind(_) => log.push("bind".into()),
             Request::SshSendConductor(_) => log.push("SendConductor".into()),
+            Request::SshEnd(ref id) => {
+                p.end_ssh(id);
+            }
             _ => {}
         }
         if let Some(text) = crate::app::ssh_app::ssh_secret_request(&mut secrets.lock().unwrap(), p, r) {
@@ -99,10 +102,17 @@ fn pump(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>) {
                     c.handle_side(&text, pid, channel, depth);
                 }
             }
+            Out::FlowExecuted { depth, bytes } => {
+                p.ssh.flow_ledger.record_executed(depth, bytes);
+                if let Some(c) = p.conductor.as_mut() {
+                    c.drain_flow_ledger();
+                }
+            }
             _ => {}
         }
         p.apply_ssh_effects();
     }
+    p.tick_ssh(Instant::now());
     p.apply_ssh_effects();
 }
 
@@ -246,6 +256,81 @@ fn ssh_integration_connects() {
         p.input(b"exit\r");
     }
     p.input(b"exit\r");
+}
+
+/// `exit` and Disconnect each end the connection: ssh goes and the shell before it answers, the
+/// local one after a first hop, the first host's after a nested one.
+#[test]
+#[ignore]
+fn exit_and_disconnect_end_the_connection() {
+    let Ok(args) = std::env::var(ARGS) else {
+        println!("LIVE SKIP {ARGS} is unset");
+        return;
+    };
+    let suite = format!("ssh-live-{}", std::process::id());
+    let _suite = crate::suite::SuiteGuard::new(Some(&suite));
+    let secrets: Arc<Mutex<Secrets>> = Arc::default();
+    let _tokens = crate::platform::ssh_secret::start(secrets.clone()).expect("the secret pipe");
+    let _keys = crate::platform::ssh_secret::start_bind_keys(secrets.clone()).expect("the bind key pipe");
+    let ssh = std::env::var("SSH").map(|s| format!("SSH='{s}' ")).unwrap_or_default();
+    let transport = crate::ssh_transport::label(crate::ssh_transport::CHOSEN);
+    let exe = std::env::current_exe().expect("the test binary");
+    let it2ssh = format!(
+        "{ssh}{}={suite} {}={transport} {ARGS}='{args}' '{}' ssh_live::it2ssh_child --exact --ignored --nocapture --test-threads=1\r",
+        crate::suite::ENV_VAR,
+        crate::util_it2ssh::TRANSPORT_VAR,
+        exe.display()
+    );
+    let api = crate::platform::pty::test_api();
+    for nested in [false, true] {
+        for disconnect in [false, true] {
+            let what = format!("nested {nested}, disconnect {disconnect}");
+            let mut p = Pane::start(1, &api, "bash --norc --noprofile -i", None, &["TERM=xterm-256color".into()], 200, 2000, Arc::new(|| {})).expect("a pty");
+            p.own_mut().trusted = true;
+            let mut log = Vec::new();
+            let root = p.shell_pid().expect("a shell");
+            // Which shell answers: each gets its own AT.
+            let at = |p: &mut Pane, log: &mut Vec<String>, name: &str, n: u32| answers(&secrets, p, log, &format!("echo $AT-$(({n}+1))\r"), &format!("{name}-{}", n + 1), 20);
+            let hops = if nested { 2 } else { 1 };
+            let names = ["local", "first", "second"];
+            p.input(b"AT=local\r");
+            for hop in 1..=hops {
+                p.input(it2ssh.as_bytes());
+                until(&secrets, &mut p, &mut log, "a hook", |p| p.conductor.as_ref().is_some_and(|c| c.depth() == hop - 1));
+                until(&secrets, &mut p, &mut log, "a login", |p| p.ssh.connecting.is_none() && p.ssh_frames());
+                p.input(format!("AT={}\r", names[hop as usize]).as_bytes());
+                assert!(at(&mut p, &mut log, names[hop as usize], 10 * hop as u32), "LIVE {what}: {log:?} {}", p.screen().all_text().trim_end());
+            }
+            for hop in (1..=hops).rev() {
+                let start = Instant::now();
+                if disconnect {
+                    p.conductor.as_mut().unwrap().quit();
+                    p.apply_ssh_effects();
+                } else {
+                    p.input(b"exit\r");
+                }
+                let end = start + Duration::from_secs(20);
+                let mut gone = false;
+                while !gone && Instant::now() < end {
+                    settle(&secrets, &mut p, &mut log, 50);
+                    // it2ssh swallows what comes before its end, which the test harness reports.
+                    let done = p.screen().all_text().matches("test result: ok").count();
+                    gone = p.ssh.chain.hops.len() == hop as usize - 1 && done == (hops - hop + 1) as usize && (hop > 1 || !crate::platform::proc::has_ssh_client(root));
+                }
+                assert!(gone, "LIVE {what}: hop {hop} still there: {log:?} {}", p.screen().all_text().trim_end());
+                let took = start.elapsed();
+                assert!(at(&mut p, &mut log, names[hop as usize - 1], 100 * hop as u32), "LIVE {what}: no shell before hop {hop}: {}", p.screen().all_text().trim_end());
+                println!("LIVE {what}: hop {hop} ended in {took:?}");
+            }
+            assert!(p.conductor.is_none() && p.ssh_chain_in_step());
+            let text = p.screen().all_text();
+            for stray in ["not found", "BEGIN CONDUCTOR", "cXVpdA"] {
+                assert!(!text.contains(stray), "LIVE {what}: stray {stray:?}: {}", text.trim_end());
+            }
+            println!("LIVE {what} screen:\n{}", text.trim_end());
+        }
+    }
+    println!("LIVE PASS");
 }
 
 /// it2ssh typed on a host reached by plain ssh: it has no token of ours, and connects because an
