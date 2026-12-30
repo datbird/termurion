@@ -6451,12 +6451,13 @@ mod tests {
     }
 
     #[test]
-    fn animation_frame_gets_einval_text() {
+    fn kitty_still_refuses_animation_until_wired() {
         let mut s = Screen::new(20, 6);
         s.set_cell_px(10, 20);
         let px = [1u8, 2, 3, 4];
         assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,i=5,c=1,r=1,q=2", &px), "");
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,I=7,q=2", &px), "");
+        let (held_images, held_bytes) = (s.kitty.images.len(), s.kitty.held);
         let frame = [0u8; 16];
         assert_eq!(
             send(&mut s, "a=f,i=5,f=32,s=2,v=2", &frame),
@@ -6494,6 +6495,8 @@ mod tests {
         );
         // Control command on existing image still gets no reply.
         assert_eq!(send(&mut s, "a=a,i=5,s=3", b""), "");
+        // src/kitty_anim.rs is not wired: no refused command stored anything.
+        assert_eq!((s.kitty.images.len(), s.kitty.held), (held_images, held_bytes));
     }
 
     #[test]

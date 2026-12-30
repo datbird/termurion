@@ -181,6 +181,7 @@ pub mod infobar;
 pub mod inline_file;
 pub mod sixel;
 pub mod kitty;
+pub mod kitty_anim;
 pub mod stamps;
 pub mod cmdbuttons;
 pub mod cmdinfo;
