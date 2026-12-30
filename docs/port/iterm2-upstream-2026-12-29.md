@@ -17,6 +17,20 @@ The first half is entries 1 to 145 (2026-12-15 to 2026-12-19, `24d1b2bec` to `63
 
 The 101 A and B commits group into 51 items: 25 lacking, 11 partly present, 9 present, 6 not needed. Two items left open by 1.1.21 are carried as R-F3a.
 
+## Security fixes in 1.1.23
+
+| Item | Upstream | Change | Termurion commits |
+|---|---|---|---|
+| H2-1 | c95a6f23f, 101705bd9, cb639f98e, 408823f1f | SSH Integration, its hook, framer recovery, ReportWindowFrame and CSI 14 t are refused when untrusted | 69eba7f0, 1495fa8f |
+| H2-1 | b8d060070, 80a472864 | an it2ssh that SSH Integration cannot serve is explained and can be ended | 4b79adc8, 4d7484c9, ea402ea0 |
+| H2-2 | 254b69486, e9fc6f267 | the hook needs the nonce of the bootstrap; Ctrl-C Ctrl-U before every line; it2ssh binds its arguments with a local key that no log shows | 3062c8df, a394687b, 6bf2b959, edfe9081 |
+| H2-2 | 254b69486, 00c48fba5 | recovery and replay only for hops Termurion can vouch for | 173fc53f, 4ab453e0 |
+| H2-5 | 0ba18b4ac, aff305c48 | kitty file transmissions read only whole PNG files by absolute path, never for a remote session | bb639fcb, 903fccef |
+| H1-3 | 819d159f8 | animation frame intake with kitty's budget and bounds; wired in 1.1.24 | 0a473eba, a47813fd |
+| H2-19 | c5d721e8e, e43adb458, 93d8a9ff2 | the shell state registry and its log filter; wired in 1.1.24 | a8547ae2, 770302bd, b470c420, c08791e7 |
+| (before the window) | ad80b196b | the end of a framed shell and Disconnect send the framer's own quit | fbf3b712, 30e258a4 |
+| (Termurion only) | none | a printed it2ssh pair types nothing where only the local shell reads; timed reads of /dev/tty on macOS | a3585265, 31193aa3, 30e258a4, 7eb4184a |
+
 ## Items
 
 Status: L lacking, P partly present, Y present, N not needed. Plan: S = security plan 1.1.23 (task), F = feature plan 1.1.24 (task).

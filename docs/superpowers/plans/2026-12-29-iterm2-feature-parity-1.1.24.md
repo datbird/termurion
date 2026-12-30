@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Release: 1.1.24, a patch bump from 1.1.23. The security plan (`docs/superpowers/plans/2026-12-29-iterm2-security-parity-1.1.23.md`) ships first. Do not change in this plan the rules it set: the trust gates in `src/marks.rs` and `src/ssh_hook.rs`, `ssh_hook_expect`, `ssh_secret` bind and claim, kitty file media (`read_media`, `read_open`, `file_keys_allowed`), the limits and error texts in `src/kitty_anim.rs`, and the rules and log filter of `src/clone_state.rs`. Tasks C1 and F2 build on those modules; they consume them and add no way around them.
+- Release: 1.1.24, a patch bump from 1.1.23. The security plan (`docs/superpowers/plans/2026-12-29-iterm2-security-parity-1.1.23.md`) ships first. Do not change in this plan the rules it set: the trust gates in `src/marks.rs` and `src/ssh_hook.rs`, `ssh_hook_expect`, `ssh_secret` bind and claim, kitty file media (`read_media`, `read_open`, `file_keys_allowed`), the limits and error texts in `src/kitty_anim.rs`, and the rules of `src/clone_state.rs`. Tasks C1 and F2 build on those modules; they consume them and add no way around them. Task E2 may change the log filter in `src/session_log.rs` and where it is seeded, as its text says. Order: E2 lands before F2, because the 1.1.23 filter does not recognize a `CloneState` report cut across SSH framer blocks in the raw stream.
 - Exact iTerm2 wording and defaults decide on all three OSes ("iTerm2" becomes "Termurion"; "this Mac" stays on macOS and becomes "this computer" on Windows and Linux; other Mac words go through `ui_labels::mac_words`). The iTerm2 default decides when behavior differs, except where a Termurion performance upgrade is kept.
 - Every feature works on Windows, macOS and Linux, or shows and logs "<feature> is not available on <OS> yet" through `platform::Unsupported`, with the reason from the spec's OS parity matrix in the task and the setting's help text.
 - `localfs` path judge: every filesystem probe goes through `src/localfs.rs` (`every_path_probe_goes_through_the_judge` must stay green).
@@ -176,7 +176,7 @@ Ports 819d159f8. Consumes `src/kitty_anim.rs` from 1.1.23 Task 7.
 
 **Files:** Modify `src/kitty.rs` (replace the `ANIMATION_NOT_SUPPORTED` answers and `RefusedFrameLoad` with `a=f`, `a=a`, `a=c`, `d=f`, `d=F`; the feature query bits), `src/images.rs` (an image holds an `Animation`; its bytes count in the store's budget), `src/render.rs` and `src/scene.rs` (draw the current frame; the image cache keys by image and frame id), the pane refresh cadence in `src/app/mod.rs`. Create `src/anim_refresh.rs` (pure). Test: `src/kitty.rs`, `src/anim_refresh.rs`, `src/scene.rs`.
 
-**Interfaces:** Consumes `kitty_anim::Animation::{load, compose, control, delete_frames, bytes, next_due}`. Produces `anim_refresh::Scheduler` with `should_stay_active(&mut self, until_next: Option<Duration>, active_period: Duration, can_schedule: bool) -> bool` (true when the next frame is due within one active period; otherwise one wake at the due time, never early, with 10% leeway capped at 1 s) and `wake_fired(&mut self)`.
+**Interfaces:** Consumes `kitty_anim::Animation::{new, load, compose, control, delete_frame, advance, canvas, current, resolved_frame_number, bytes, next_due}`; `compose` takes `image_id` and `now`, and `delete_frame(r, byte_limit, now)` serves `d=f` and `d=F` (upstream deletes one frame by number). Produces `anim_refresh::Scheduler` with `should_stay_active(&mut self, until_next: Option<Duration>, active_period: Duration, can_schedule: bool) -> bool` (true when the next frame is due within one active period; otherwise one wake at the due time, never early, with 10% leeway capped at 1 s) and `wake_fired(&mut self)`.
 
 - [ ] **Step 1: Write the failing tests** (from `KittyAnimationTests.swift`, `KittyFeatureQueryTests.swift`, `KittyGraphicsReplyTests.swift`, `AnimationRefreshSchedulerTests.swift`):
   - `frame_load_direct_chunked_file_and_temp` (file and temp frames pass through 1.1.23's `read_media` rules: `t=f` frames must be whole PNGs by absolute path); `shared_memory_frames_stay_refused`.
@@ -185,7 +185,12 @@ Ports 819d159f8. Consumes `src/kitty_anim.rs` from 1.1.23 Task 7.
   - `kitty_still_refuses_animation_until_wired` from 1.1.23 is replaced by `kitty_answers_animation` (the intended change).
   - `current_frame_is_drawn`, `hidden_animation_schedules_no_refresh`, `gapless_loop_never_runs_the_active_cadence`, `far_frame_schedules_one_wake`, `near_frame_keeps_the_active_cadence`, `animation_resumes_at_the_right_frame_when_shown`.
 - [ ] **Step 2: Run** `scripts/check-unix --linux-only --test "kitty::tests:: anim_refresh current_frame hidden_animation gapless_loop far_frame near_frame animation_resumes"`. Expected: FAIL.
-- [ ] **Step 3: Implement.** Animations run only while their image is drawn.
+- [ ] **Step 3: Implement.** Animations run only while their image is drawn. From the 1.1.23 reviews:
+  - Call `advance` and `next_due` only for drawn images: a hidden running image keeps a due time in the past. Redraw only when `advance` returns true.
+  - `Animation::new` returns None both for no pixels and for no room; answer the two differently, as upstream does.
+  - Keep control keys that arrive for an image with no animation yet (upstream `combined`). Append the newline to ENOENT texts, as upstream's controller does. Use a monotonic clock.
+  - The image cache must not key on the frame id alone: ids are renumbered when the counter runs out.
+  - Decide a cap on frames per image: 4.9 million 1x1 frames fit a 320 MiB budget, and one delete then takes about 0.1 s.
 - [ ] **Step 4: Run** on all three OSes and all three draw-bench scripts (no regression with no animation on screen); hand check upstream's `tests/kitty-animation-demo.sh` on each OS (copy it to `tests/kitty-animation-demo.sh`).
 - [ ] **Step 5: Commit** `kitty graphics animation: frames, composition, control, frame deletion (iTerm2 819d159f8)`.
 
@@ -275,6 +280,8 @@ Ports 47098c584. Consumes 1.1.23's `Claim` (a connection is local only with boun
 
 **Interfaces:** Changes `split_from(use_divorced: bool, is_copy: bool, has_conductor: bool) -> SplitFrom` so a conductor wins and the divorced profile is the base it adds ssh to; produces `ssh_framer_app::refusal_text(c: &Conductor) -> Option<&'static str>`.
 
+**From the 1.1.23 reviews** (Windows, Git Bash panes; each needs a test): End Connection and `has_live_ssh_client` find `ssh` only through its parents, and Git Bash ends the process that started it. Use `platform::proc_table::console_host`, as `jobwatch::only_local_readers` does. Also pin that an `ssh` on another pane's console does not count.
+
 - [ ] **Step 1: Write the failing tests.** `divorced_ssh_session_splits_to_its_host`, `divorced_local_session_splits_locally`. Refusal texts, title `Can’t Reconnect to This Host`, shown once per connection and only on user actions (split, duplicate, entering a workgroup, activating a peer), never during restore:
   - not local: `This session’s SSH Integration connection wasn’t made by an it2ssh on this computer, so a remote host may have chosen its ssh arguments. Termurion won’t run them here, so Split Pane, Duplicate Session and workgroup peers won’t connect to that host.\n\nTo open sessions on that host, connect to it with it2ssh on this computer.` ("this Mac" on macOS).
   - a valid token with no binding: `This session’s SSH Integration connection was probably made by an it2ssh from an earlier version of Termurion, or by one run inside tmux, so Termurion can’t confirm which ssh arguments it ran. Termurion won’t run them again, so Split Pane, Duplicate Session and workgroup peers won’t connect to that host.\n\nTo fix this, use the it2ssh that comes with Termurion instead of an older copy such as ~/.iterm2/it2ssh, then connect again. Choosing Termurion > Install Shell Integration and then Internet-Free Install updates that copy. In tmux, turn on allow-passthrough.` (Point the menu path at Termurion's own Install Shell Integration item; if it has no Internet-Free Install, say so in the report and use the item it has.)
@@ -290,9 +297,9 @@ Ports a8c51ec32.
 
 **Files:** Modify `src/pane.rs:1301-1327` (`pump_until`), `src/ssh_hook.rs` (hands back the decoded login-shell bytes), `src/session_log.rs`. Test: `src/pane.rs`, `src/session_log.rs`.
 
-- [ ] **Step 1: Write the failing tests** (from `VT100ParserRawLogTests.swift`): `raw_log_leaves_out_the_hook_and_frames`, `raw_log_holds_the_login_shells_output`, `nested_connection_logs_innermost_output_once`, `asciicast_follows_the_same_bytes`, `rewritten_bytes_are_logged_as_they_arrived`, and keep 1.1.23's `clone_state` log filter test green.
+- [ ] **Step 1: Write the failing tests** (from `VT100ParserRawLogTests.swift`): `raw_log_leaves_out_the_hook_and_frames`, `raw_log_holds_the_login_shells_output`, `nested_connection_logs_innermost_output_once`, `asciicast_follows_the_same_bytes`, `rewritten_bytes_are_logged_as_they_arrived`, `clone_state_report_cut_across_framer_blocks_reaches_no_log`, `log_started_between_two_blocks_of_a_report_records_none_of_it`, `log_started_before_its_conductor_is_restored_records_no_report`, and keep 1.1.23's `clone_state` log filter tests green.
 - [ ] **Step 2: Run** `scripts/check-unix --linux-only --test "raw_log nested_connection_logs asciicast_follows rewritten_bytes clone"`. Expected: FAIL on the new tests.
-- [ ] **Step 3: Implement.**
+- [ ] **Step 3: Implement.** The filter then sees decoded bytes, so `Pane::attach_log` seeds only what the log source has already passed on; bytes the hooks and the decoder still hold reach the filter later and must not be fed twice. Also cover a log started while output is withheld from the screen. Remove the framer limit from the module comment in `src/session_log.rs`. Decide whether raw logs should also drop the `it2sshBind` string and the hook line: a token whose ssh never connected is still live in the log (iTerm2 logs them too).
 - [ ] **Step 4: Run** on all three OSes and `scripts/draw-bench-linux`.
 - [ ] **Step 5: Commit** `Raw and asciicast logs write what the parser consumed (iTerm2 a8c51ec32)`.
 
@@ -339,6 +346,16 @@ Ports 9100bd28c, 6b9b510e9, 3d20a817c, 0f1aba2c0, 6a21b2b30, 996b840e3, 2bc6e5ff
 **Files:** Create `src/clone_session.rs` (pure: menu availability and the reason a session cannot clone). Modify `schema/global.toml` (`TrackShellStateForCloning`, default false, General tab, label `Clone Session:`, checkbox text `Let shells tell Termurion their environments, for Clone Session`), `src/osc1337.rs` and `src/marks.rs` (`CloneState=` goes to the registry, trusted or not: the token and key are the gate), `src/session_env.rs` (`ITERM2_CLONE_TOKEN` for the session's own shell only; never inherited by panes or jobs it starts, never saved), `src/conductor_framer.rs` (the token and the state go to the last jump's login shell once, as transient variables, not saved with the connection), `src/host_proto.rs` (a per-child kept string holding `Registry::saved_form`, never tokens), `schema/menus.toml`, `src/bin/it2.rs` (`clone`), the builtin function `iterm2.clone_session(state, session_id, placement, directory, remote)` (the Script Console hides `state`), `src/api_proto.rs` (menu ids from upstream's `mainmenu.py`), `src/tips*` (the tip). Test: same files.
 
 **Interfaces:** Consumes `clone_state::{Registry, Issuer, Outcome, TOKEN_VAR, STATE_VAR, MAX_ENCODED_LEN}`. Produces `clone_session::why_not(s: &SessionFacts) -> Option<&'static str>` and `clone_session::placement_arg(p: Placement) -> &'static str` (`tab`, `window`, `vertical`, `horizontal`).
+
+**Gate:** do not start until E2 has landed and its three `clone_state` log tests pass. Until then a large report over SSH Integration would be partly written to raw logs.
+
+**Rules from the 1.1.23 reviews** (each needs a test):
+- `src/osc.rs` drops an OSC 1337 over 64 KiB. `CloneState` needs a limit above `MAX_ENCODED_LEN` + 66, and a report over that limit must still clear the stored state.
+- Take reports only from the local shell, or from channel -1 with a pid above 0. The registry cannot check this.
+- Never put the token in a tmux session.
+- Call `revoke_all` when the setting turns off, and save after the calls that change the registry.
+- Coprocess input and the session host's replay buffer still see raw reports; decide each against upstream.
+- `Registry::issue_token` panics when the system's random source fails. Return an error and start the shell without a token.
 
 - [ ] **Step 1: Write the failing tests.**
   - Consent, first use: title `Turn on Clone Session?`, text `When enabled, your shells will tell Termurion their current directory and any changes to environment variables. Termurion keeps them only in memory.`, buttons `Turn On`, `Not Now`; `not_now_leaves_tracking_off`.
