@@ -1115,8 +1115,11 @@ mod tests {
     /// Git Bash runs ssh as a new process and ends the fork that started it. That ssh is in front.
     #[test]
     fn an_ssh_that_git_bash_runs_is_in_front() {
+        if !crate::platform::windows_only("Git Bash, which starts ssh as a new process") {
+            return;
+        }
         let git = r"C:\Program Files\Git\usr\bin";
-        if !crate::platform::IS_WINDOWS || !std::path::Path::new(git).join("ssh.exe").exists() {
+        if !std::path::Path::new(git).join("ssh.exe").exists() {
             println!("SKIP no Git Bash");
             return;
         }
