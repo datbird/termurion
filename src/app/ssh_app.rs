@@ -44,7 +44,7 @@ const SECOND_PIPE: &str = "bind keys";
 /// arguments it2ssh bound to the token here are local: the host saw the token.
 fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
     let claim = secrets.claim(&h.token, &h.bound_arguments());
-    if claim == Claim::Invalid && p.refuses_it2ssh() {
+    if claim == Claim::Invalid && p.refuses_it2ssh(true) {
         return;
     }
     if claim == Claim::Claimed {
@@ -175,7 +175,7 @@ fn end_connection_looking_every(shell: u32, wait: std::time::Duration) -> Vec<u3
 pub(crate) fn ssh_secret_request(secrets: &mut Secrets, p: &mut Pane, r: Request) -> Option<&'static str> {
     match r {
         Request::SshWillBegin(token) => {
-            if secrets.is_live(&token) || !p.refuses_it2ssh() {
+            if secrets.is_live(&token) || !p.refuses_it2ssh(false) {
                 p.ssh_will_begin();
             }
         }
@@ -1110,6 +1110,47 @@ mod tests {
         }
         show(&mut secrets, &mut p, &handshake("none", ARGS));
         assert!(typed_conductor(&p) && p.ssh.connecting.is_some(), "under ssh");
+    }
+
+    /// A host reached by plain ssh prints `it2ssh=`, then SendConductor as its last bytes. The
+    /// answer from when its ssh was there does not count.
+    #[test]
+    fn send_conductor_from_a_host_that_hung_up_types_nothing() {
+        let td = crate::test_tmp::TempDir::new("hung-up");
+        let mut p = if crate::platform::IS_WINDOWS {
+            let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(system.join("PING.EXE"), td.path().join("ssh.exe")).unwrap();
+            running("cmd.exe /d /q /k ssh.exe -n 60 127.0.0.1", Some(td.path()))
+        } else {
+            running("bash -c '(exec -a ssh sleep 60); cat'", None)
+        };
+        let root = p.shell_pid().expect("a shell");
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        let ssh = loop {
+            if let Some(p) = under(root).into_iter().find(|p| p.2) {
+                break p;
+            }
+            assert!(Instant::now() < end, "no ssh");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut secrets = Secrets::default();
+        show(&mut secrets, &mut p, BARE);
+        p.write_session(b"remote");
+        assert_eq!(p.ssh.connecting.as_deref(), Some(&b"remote"[..]), "ssh is in front");
+        // However slow this host is, the answer still holds.
+        assert!(p.ssh.reader_look.is_some_and(|(_, refused)| !refused));
+        p.ssh.reader_look = Some((Instant::now() + std::time::Duration::from_secs(600), false));
+        crate::platform::proc::terminate(ssh.0, ssh.1).expect("ssh ends");
+        while crate::platform::proc::process_alive(ssh.0, ssh.1) {
+            assert!(Instant::now() < end, "ssh still runs");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        show(&mut secrets, &mut p, "\x1b]1337;SendConductor=v=3\x07");
+        assert!(!typed_conductor(&p));
+        assert_eq!(p.ssh.connecting, None);
+        p.write_session(b"zq");
+        assert!(shows(&mut p, "zq"), "the next key reaches the pty");
+        assert!(!p.screen().all_text().contains("remote"));
     }
 
     /// ssh was there at `it2ssh=` and is gone at SendConductor: what was typed was for its host,

@@ -2037,8 +2037,9 @@ impl Pane {
     /// host, so its ssh always runs by then.
     ///
     /// It reads the process table, so an answer is kept a while: output can print any number of
-    /// these.
-    pub fn refuses_it2ssh(&mut self) -> bool {
+    /// these. But `typing` (SendConductor) takes only a kept refusal: a host can print it as its
+    /// last bytes, and its ssh may be gone since.
+    pub fn refuses_it2ssh(&mut self, typing: bool) -> bool {
         use std::time::{Duration, Instant};
         if self.ssh_route() != crate::conductor::Route::Direct {
             return false;
@@ -2046,7 +2047,7 @@ impl Pane {
         let Some(shell) = self.shell_pid().filter(|&pid| pid != 0) else { return false };
         let start = Instant::now();
         let refused = match self.ssh.reader_look {
-            Some((until, refused)) if start < until => refused,
+            Some((until, refused)) if start < until && (refused || !typing) => refused,
             _ => {
                 let refused = crate::jobwatch::only_local_readers(shell);
                 if refused {

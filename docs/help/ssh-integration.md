@@ -38,7 +38,7 @@ it2ssh user@host
 
 It needs a session started from a Termurion SSH profile. In any other session, `it2ssh` explains this and runs plain `ssh`.
 
-A file or a log can hold the same sequences that `it2ssh` prints. When no `ssh` runs in the session, Termurion ignores them, so showing such a file types nothing into your shell.
+A file or a log can hold the same sequences that `it2ssh` prints. In a session that runs a shell on this computer, with no `ssh` in front, Termurion ignores them, so showing such a file types nothing into your shell. This does not cover a WSL shell or a tmux integration session.
 
 ## When SSH Integration is off
 

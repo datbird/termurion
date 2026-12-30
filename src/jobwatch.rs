@@ -469,7 +469,15 @@ impl JobWatch {
 
 /// `proctree::only_local_readers` as the process table is now; false when it cannot be read.
 pub fn only_local_readers(root: u32) -> bool {
-    snapshot_trees(&[root], &[root], &mut Cache::default()).is_ok_and(|(_, trees)| trees.get(&root).is_some_and(|procs| proctree::only_local_readers(procs, root)))
+    let Ok((_, mut trees)) = snapshot_trees(&[root], &[root], &mut Cache::default()) else { return false };
+    let Some(mut procs) = trees.remove(&root) else { return false };
+    if proctree::only_local_readers(&procs, root) {
+        return true;
+    }
+    // Windows lists an ended process while a handle to it is open. A start time of 0 means it
+    // could not be asked.
+    procs.retain(|p| p.pid == root || p.created == 0 || crate::platform::proc::process_alive(p.pid, p.created));
+    proctree::only_local_readers(&procs, root)
 }
 
 /// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.
