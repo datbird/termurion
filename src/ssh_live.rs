@@ -248,6 +248,31 @@ fn ssh_integration_connects() {
     p.input(b"exit\r");
 }
 
+/// it2ssh typed on a host reached by plain ssh: it has no token of ours, and connects because an
+/// ssh runs in the pane.
+#[test]
+#[ignore]
+fn a_bash_it2ssh_on_a_plain_ssh_host_connects() {
+    let (Ok(args), Ok(it2ssh)) = (std::env::var(ARGS), std::env::var("TERMURION_SSH_LIVE_IT2SSH")) else {
+        println!("LIVE SKIP {ARGS} or TERMURION_SSH_LIVE_IT2SSH is unset");
+        return;
+    };
+    let ssh = std::env::var("SSH").unwrap_or_else(|_| "ssh".into());
+    let api = crate::platform::pty::test_api();
+    let mut p = Pane::start(1, &api, "bash --norc --noprofile -i", None, &["TERM=xterm-256color".into()], 200, 2000, Arc::new(|| {})).expect("a pty");
+    p.own_mut().trusted = true;
+    let (secrets, mut log) = (Mutex::<Secrets>::default(), Vec::new());
+    p.input(format!("'{ssh}' {args}\r").as_bytes());
+    settle(&secrets, &mut p, &mut log, 2000);
+    assert!(answers(&secrets, &mut p, &mut log, "echo HOST-$((1+1))-${SSH_CONNECTION:+far}\r", "HOST-2-far", 30), "LIVE plain ssh: {}", p.screen().all_text().trim_end());
+    p.input(format!("SSH='{ssh}' bash '{it2ssh}' {args}\r").as_bytes());
+    until(&secrets, &mut p, &mut log, "the hook", |p| p.conductor.is_some());
+    until(&secrets, &mut p, &mut log, "the login", |p| p.ssh.connecting.is_none());
+    assert!(answers(&secrets, &mut p, &mut log, "echo IN-$((40+2))\r", "IN-42", 30), "LIVE {log:?}");
+    assert!(!p.conductor.as_ref().unwrap().setup.claim.token_is_ours());
+    println!("LIVE PASS {log:?}");
+}
+
 /// `cat` of a file with a printed `it2ssh=` and `SendConductor=` in a real shell: nothing runs,
 /// not even a program at the path one of the conductor's lines spells, and the shell goes on.
 #[test]
@@ -265,7 +290,6 @@ fn a_printed_it2ssh_pair_leaves_a_real_shell_usable() {
             let program = dir.join(line);
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();
             std::fs::write(&program, format!("#!/bin/sh\necho ran > '{}'\n", dir.join("ran").display())).unwrap();
-            assert!(std::process::Command::new("chmod").arg("+x").arg(&program).status().unwrap().success());
         }
     }
     let api = crate::platform::pty::test_api();
@@ -273,7 +297,7 @@ fn a_printed_it2ssh_pair_leaves_a_real_shell_usable() {
     let mut p = Pane::start(1, &api, shell, Some(dir), &[], 100, 400, Arc::new(|| {})).expect("a pty");
     p.own_mut().trusted = true;
     let (secrets, mut log) = (Mutex::<Secrets>::default(), Vec::new());
-    p.input(crate::platform::by_os("type README\r", "cat README\r").as_bytes());
+    p.input(crate::platform::by_os("type README\r", "chmod -R u+x . && cat README\r").as_bytes());
     let end = Instant::now() + Duration::from_secs(30);
     while !log.iter().any(|l| l == "SendConductor") {
         assert!(Instant::now() < end, "never printed: {}", p.screen().all_text().trim_end());
@@ -285,6 +309,11 @@ fn a_printed_it2ssh_pair_leaves_a_real_shell_usable() {
     let usable = answers(&secrets, &mut p, &mut log, line, "42", 10) || p.screen().all_text().contains("42");
     let text = p.screen().all_text();
     assert!(!dir.join("ran").exists(), "a printed file ran a program");
+    // Control: the shell can run what was planted.
+    if !crate::platform::IS_WINDOWS {
+        answers(&secrets, &mut p, &mut log, "for f in */*; do ./\"$f\"; done; echo $((50+5))\r", "55", 10);
+        assert!(dir.join("ran").exists(), "control: {}", p.screen().all_text().trim_end());
+    }
     assert!(usable, "the shell answers: {}", text.trim_end());
     assert!(!text.contains("CONDUCTOR") && !text.contains("not found"), "{}", text.trim_end());
 }

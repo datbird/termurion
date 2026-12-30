@@ -7148,7 +7148,7 @@ mod tests {
         conductor.feed_after_ssh(b"x");
         let mut gateway = Pane::idle(5, 80, 24);
         gateway.follow_gateway(true);
-        let mut reported = Pane::idle(5, 80, 24);
+        let reported = Pane::idle(5, 80, 24);
         reported.own_mut().host_policy.local_names = vec!["pc".to_string()].into();
         reported.own_mut().feed(b"\x1b]1337;RemoteHost=me@far\x07");
         for (what, old) in [("conductor", conductor), ("gateway", gateway), ("reported host", reported)] {
@@ -7323,7 +7323,8 @@ mod tests {
                 read(&mut p, &HALF.as_bytes()[cut..]);
                 read(&mut p, b"QQQQ\x07after");
                 let got = text(&seen);
-                assert!(!got.contains('Q') && !got.contains("0123") && got.contains("after"), "{style:?} cut {cut}: {got:?}");
+                // Letters too: an asciicast time can hold "0123".
+                assert!(!got.contains('Q') && !got.contains("89abcdef") && got.contains("after"), "{style:?} cut {cut}: {got:?}");
                 // Restarted while the next one arrives.
                 read(&mut p, HALF.as_bytes());
                 p.stop_log();

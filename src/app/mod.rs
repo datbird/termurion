@@ -5239,9 +5239,10 @@ impl App {
         // restart appends to it): two writers on one file would interleave.
         old.stop_log();
         crate::session_log::wait_for_writers(Duration::from_millis(500));
-        // The offer and the tmux question are about the shell that is gone (`willRecycleSession`).
+        // The offer, the tmux question and End Connection are about the shell that is gone
+        // (`willRecycleSession`).
         if let Some(b) = self.bars.get_mut(&id) {
-            b.retain(|x| ![crate::session_end::RESTART_BAR, crate::session_end::STORM_BAR, crate::session_end::TMUX_CLOSE_BAR, session_end_ui::SURVIVORS_BAR].contains(&x.id.as_str()));
+            b.retain(|x| ![crate::session_end::RESTART_BAR, crate::session_end::STORM_BAR, crate::session_end::TMUX_CLOSE_BAR, session_end_ui::SURVIVORS_BAR, ssh_app::IT2SSH_OFF_ID].contains(&x.id.as_str()));
         }
         // The pid is reusable once the shell is gone: the watcher forgets the one the pane has or had.
         if let Some(pid) = old.shell_pid().or(old.exit_pid()) {

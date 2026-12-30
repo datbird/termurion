@@ -42,7 +42,7 @@ A file or a log can hold the same sequences that `it2ssh` prints. When no `ssh` 
 
 ## When SSH Integration is off
 
-If "Disable potentially insecure escape sequences" is on in Settings > Advanced, SSH Integration is off. An `it2ssh` or an SSH profile that was started anyway cannot finish connecting, and the session stops responding to typing. Termurion says so in a bar on the session. Its End Connection button ends that `it2ssh` and its `ssh`, and nothing else, so you get your shell back. Or turn the setting off and connect again.
+If "Disable potentially insecure escape sequences" is on in Settings > Advanced, SSH Integration is off. An `it2ssh` or an SSH profile that was started anyway cannot finish connecting, and the session stops responding to typing. Termurion says so in a bar on the session. Its End Connection button ends that `it2ssh` and its `ssh`, and nothing else, so you get your shell back, or the session ends if an SSH profile started it. Or turn the setting off and connect again.
 
 The button cannot end a connection that does not run under the session's own shell, such as one inside a tmux session.
 
@@ -72,7 +72,7 @@ Hold Alt while you drop files onto an SSH session. Termurion asks "OK to copy ..
 
 ## Reconnecting
 
-If the connection drops, or you use Duplicate Session or split a pane, Termurion starts the new session through the same hops. It only accepts user names, host names, and ports it can verify as safe. A hop that fails the check is not used.
+If the connection drops, or you use Duplicate Session or split a pane, Termurion starts the new session through the same hops. It only accepts user names, host names, and ports it can verify as safe. A hop that fails the check is not used. A connection you started with `it2ssh` reconnects only if `it2ssh` ran in a terminal, not with its output sent to a file or a pipe.
 
 ## ssh: links
 

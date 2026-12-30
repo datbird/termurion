@@ -1729,7 +1729,7 @@ mod tests {
     fn the_remote_verdict_travels_with_a_hosted_session() {
         use crate::restore_state::REMOTE_KEY;
         let reported = |host: &str| {
-            let mut p = Pane::idle(1, 80, 24);
+            let p = Pane::idle(1, 80, 24);
             p.own_mut().host_policy.local_names = vec!["pc".to_string()].into();
             p.own_mut().feed(format!("\x1b]1337;RemoteHost=me@{host}\x07").as_bytes());
             p

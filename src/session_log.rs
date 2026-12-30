@@ -806,12 +806,6 @@ pub fn wait_for_writers(wait: Duration) {
     }
 }
 
-/// How many dropped writers are still registered. Tests only.
-#[cfg(test)]
-pub fn writers_draining() -> usize {
-    DRAINING.lock().map_or(0, |l| l.len())
-}
-
 impl Sink for FileSink {
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         if let Some(e) = self.failed() {
@@ -935,7 +929,7 @@ impl Matcher {
             match self.seen {
                 Seen::Text => {
                     // An ESC that can't lead to `]` or another ESC goes on with the text.
-                    let run = plain_run(&bytes[i..], |c| (0x20..0x7f).contains(&c) && c != b']');
+                    let run = plain_run(&bytes[i..]);
                     if run > 0 {
                         out.extend_from_slice(&bytes[i..i + run]);
                         i += run;
@@ -1001,13 +995,13 @@ impl Matcher {
 }
 
 /// How many bytes at the front of `bytes` are text: everything up to the first ESC that is last,
-/// or whose next byte is not `boring`.
-fn plain_run(bytes: &[u8], boring: impl Fn(u8) -> bool) -> usize {
+/// or whose next byte is `]` or no printable ASCII.
+fn plain_run(bytes: &[u8]) -> usize {
     let mut at = 0;
     while let Some(k) = memchr::memchr(0x1b, &bytes[at..]) {
         at += k;
         match bytes.get(at + 1) {
-            Some(&c) if boring(c) => at += 2,
+            Some(&c) if (0x20..0x7f).contains(&c) && c != b']' => at += 2,
             _ => return at,
         }
     }
@@ -1879,8 +1873,6 @@ mod tests {
         assert_eq!(p, PathBuf::from("D:/logs").join("w0t0p0.3.A_B.log"));
     }
 
-    static WRITERS: Mutex<()> = Mutex::new(());
-
     /// Item 4: two writers on one file (a restart's new log while the old one drains) never
     /// overwrite each other: every write goes to the end of the file.
     #[test]
@@ -1909,15 +1901,22 @@ mod tests {
     /// Item 3: a dropped sink's queue is still written when the app waits for the writers.
     #[test]
     fn a_dropped_log_is_written_out_by_wait_for_writers() {
-        let _one = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         let (_td, path) = temp_path("drained");
         let _ = std::fs::remove_file(&path);
         let mut sink = FileSink::open(&path, false);
         sink.write(&vec![b'x'; 1_000_000]).unwrap();
+        // The writer ends late, whatever other tests' logs do meanwhile.
+        let (late, done) = mpsc::channel::<()>();
+        let real = sink.done.replace(done).unwrap();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = real.recv();
+            drop(late);
+        });
         drop(sink);
-        assert!(writers_draining() >= 1, "a dropped sink's writer is registered");
-        wait_for_writers(Duration::from_secs(10));
-        assert_eq!(writers_draining(), 0, "and waited for");
+        wait_for_writers(Duration::from_secs(20));
+        assert!(start.elapsed() >= Duration::from_millis(400), "it waited for the dropped sink's writer");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 1_000_000);
     }
 

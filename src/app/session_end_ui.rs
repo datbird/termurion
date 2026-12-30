@@ -456,6 +456,7 @@ mod tests {
     fn restart_bars_are_cleaned_and_the_storm_bar_is_its_own() {
         let r = body(include_str!("mod.rs"), "    fn restart_confirmed(");
         assert!(r.contains("super::session_end_ui::SURVIVORS_BAR") || r.contains("SURVIVORS_BAR"), "a restart removes the survivors bar");
+        assert!(r.contains("ssh_app::IT2SSH_OFF_ID"), "and End Connection, whose connection is gone");
         assert_ne!(se::STORM_BAR, se::RESTART_BAR);
         let ui = include_str!("session_end_ui.rs").split("#[cfg(test)]").next().unwrap();
         assert!(ui.contains("self.ask(id, se::STORM_BAR, se::KEEPS_ENDING, &[se::RESTART], true)"), "the storm bar asks under its own id, with no Don't Ask Again");

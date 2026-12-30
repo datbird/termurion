@@ -3717,6 +3717,8 @@ impl Screen {
         self.pointer = None;
         self.color_sets.clear();
         self.key_labels = Default::default();
+        self.ssh_flags = None;
+        self.ssh_hooks = Default::default();
         self.shell_mut().host = None;
         self.shell_mut().user = None;
         self.shell_mut().host_local = None;
@@ -3748,7 +3750,8 @@ impl Screen {
 
     /// Whether the program is known to run on another computer: the last host the shell reported
     /// was another one, or the pane runs there (SSH Integration, its pane channel, or tmux of a
-    /// remote gateway; iTerm2 0ba18b4ac asks only the host). It only ever refuses; a host that reads as local grants nothing (14d-G1).
+    /// remote gateway; iTerm2 0ba18b4ac asks only the host). It only ever refuses; a host that
+    /// reads as local grants nothing (14d-G1).
     pub fn session_is_remote(&self) -> bool {
         self.runs_remotely || self.remote_gateway || self.shell().host_local == Some(false)
     }
@@ -7781,6 +7784,24 @@ mod tests {
         s.program_ended();
         assert!(!s.progress.visible());
         assert!(s.take_requests().iter().any(|r| matches!(r, Request::Progress(false))));
+    }
+
+    /// The dead shell's `it2ssh=` does not serve the next one's SendConductor, nor its nonce a hook.
+    #[test]
+    fn program_ended_forgets_the_it2ssh_handshake() {
+        for ended in [false, true] {
+            let mut s = Screen::new(80, 4);
+            let hook = |nonce: &str| format!("{nonce} 1 YQ== - Yg== id");
+            let nonce = s.ssh_hooks.make_nonce("1", "YQ==", "Yg==");
+            s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
+            s.take_requests();
+            if ended {
+                s.program_ended();
+            }
+            s.feed(b"\x1b]1337;SendConductor=v=3\x07");
+            assert_eq!(s.take_requests().iter().any(|r| matches!(r, Request::SshSendConductor(_))), !ended, "ended {ended}");
+            assert_eq!(s.ssh_hooks.take(&hook(&nonce)), !ended, "ended {ended}");
+        }
     }
 
     /// A program that ended mid synchronized update, or with color reports on, leaves neither

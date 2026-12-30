@@ -2846,8 +2846,8 @@ mod tests {
 
     #[test]
     fn recovery_lines_follow_iterm2() {
-        // A shim (empty fields, no parent) starts recovery: "\n" + base64("recover") + "\n\n"
-        // plus write's newline (`CD:1789-1794`).
+        // A shim (empty fields, no parent) starts recovery: a `^C^U` line, then `^C^U` with
+        // base64("recover") + "\n\n" plus write's newline (`CD:1789-1794`, 254b69486).
         let mut c = Conductor::recovery_shim(None);
         c.start_recovery();
         assert_eq!(c.take_effects(), [Effect::Write(b"\x03\x15\n\x03\x15cmVjb3Zlcg==\n\n\n".to_vec()), Effect::StateChanged]);

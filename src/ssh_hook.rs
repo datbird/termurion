@@ -871,7 +871,7 @@ impl Hook {
                             at += k + n;
                             if self.recovery == Recovery::None && !trusted {
                                 // Recovery types a request into the shell.
-                                crate::rlog!("Ignore framer output because the terminal is not trusted");
+                                crate::dlog!("Ignore framer output because the terminal is not trusted");
                             } else if self.recovery == Recovery::None {
                                 // The stale block's own OSC is only the sign of it (`T:2743-2745`).
                                 out.push(Out::Ssh(Token::BeginFramerRecovery(self.depth - 1), self.depth));

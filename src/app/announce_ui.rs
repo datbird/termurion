@@ -6,6 +6,12 @@ use super::*;
 use crate::announce as an;
 use crate::chrome::ResizePermission;
 
+/// The shell whose it2ssh connection the announcement's answer ends: none for a close, or in a
+/// pane with no local process (tmux, a framer's remote pane), as iTerm2's has no shell pid.
+fn shell_to_free(button: Option<&str>, shell: Option<u32>) -> Option<u32> {
+    shell.filter(|&pid| pid != 0 && button == Some(super::ssh_app::END_CONNECTION))
+}
+
 impl App {
     /// A program tried to resize or move the window and the profile refuses: the announcement asks
     /// (unless "Don't Show This Again" was chosen); a later request replaces the one waiting.
@@ -46,11 +52,8 @@ impl App {
                 true
             }
             super::ssh_app::IT2SSH_OFF_ID => {
-                // The tree is read at the click. A pane with no local process (tmux, a framer's
-                // remote pane) has nothing to end, as iTerm2's has no shell pid.
-                if button == Some(super::ssh_app::END_CONNECTION)
-                    && let Some(shell) = self.panes.get(&pane).and_then(|p| p.shell_pid())
-                {
+                // The tree is read at the click.
+                if let Some(shell) = shell_to_free(button, self.panes.get(&pane).and_then(|p| p.shell_pid())) {
                     super::ssh_app::end_it2ssh_connection(shell);
                 }
                 true
@@ -91,6 +94,19 @@ impl App {
             self.ask_scripts(super::scripts_alerts::ask(an::JSON_DONE_HEADING, an::JSON_FEATURE_LOCATION, &[crate::api_auth::OK], None, crate::warnings::Kind::Persistent, super::scripts_alerts::Then::Nothing));
         } else {
             self.ask_scripts(super::scripts_alerts::ask("", an::JSON_SELECTION_CHANGED, &[crate::api_auth::OK], None, crate::warnings::Kind::Persistent, super::scripts_alerts::Then::Nothing));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_end_connection_in_a_pane_with_a_shell_ends_anything() {
+        assert_eq!(shell_to_free(Some("End Connection"), Some(7)), Some(7));
+        for (button, shell) in [(None, Some(7)), (Some("OK"), Some(7)), (Some("End Connection"), None), (Some("End Connection"), Some(0))] {
+            assert_eq!(shell_to_free(button, shell), None, "{button:?} {shell:?}");
         }
     }
 }
