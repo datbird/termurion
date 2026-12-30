@@ -2014,11 +2014,11 @@ impl Pane {
         self.state().ssh_hook.await_recovery(&pids);
         self.begin_framer_recovery(depth);
         if !self.conductor.as_deref().is_some_and(|c| matches!(c.state(), crate::conductor::State::Recovery(_))) {
-            // Not asked: nothing more to wait for.
+            // Not asked: nothing more to wait for. What was typed was for the nested host, never
+            // for this one.
             self.ssh.nested_recovery = None;
             self.publish_recovery_depths();
-            let held = self.take_ssh_held();
-            self.send_routed(&held);
+            self.ssh_held.clear();
         }
     }
 
@@ -2445,6 +2445,9 @@ impl Pane {
 
     pub fn framer_recovery_line_with_flow(&mut self, line: &str, flow_control_available: bool) -> bool {
         use crate::conductor::State;
+        // Before the line can finish a recovery: past its time, the keys held for the nested host
+        // would go to this one.
+        self.expire_nested_recovery(std::time::Instant::now());
         let Some(shim) = self.conductor.as_mut().filter(|c| matches!(c.state(), State::Recovery(_))) else {
             self.state().ssh_hook.end_recovery();
             return false;
@@ -8360,6 +8363,46 @@ mod tests {
         assert!(!contains(&got, &sent_to(100, b"k")), "keys for the lost hop are dropped");
         recover_from(&mut p, &stale_at(1));
         assert!(!recovering_at(&p, 1), "the hop is given up");
+    }
+
+    /// Keys typed for the nested host never reach the outer one when the nested hop is given up:
+    /// its time ran out while the root recovered, or it may not be asked for.
+    #[test]
+    fn recovery_needs_the_nested_hop_for_the_keys_typed_for_it() {
+        let sent = |p: &mut Pane| {
+            let c = p.conductor.as_ref().expect("the root is back");
+            assert_eq!((c.depth(), c.framed_pid, p.ssh.nested_recovery), (0, Some(100), None));
+            let has = |p: &Pane, keys: &[u8]| p.conductor.as_ref().unwrap().pending().iter().any(|c| matches!(c, crate::conductor::Command::FramerSend { data, .. } if data == keys));
+            let nested = has(p, b"k") || !p.ssh_held.is_empty();
+            p.send_routed(b"z");
+            assert!(has(p, b"z"), "typing works");
+            nested
+        };
+        for given_up in ["late", "refused"] {
+            let mut p = framed_root();
+            p.note_ssh_session();
+            chain(&mut p, "i", 1, Some(200));
+            p.unhook_ssh();
+            wire(&mut p);
+            recover_from(&mut p, &stale_at(0));
+            p.send_routed(b"k");
+            if given_up == "late" {
+                p.ssh.nested_recovery = Some((1, Instant::now() - Duration::from_millis(1)));
+            } else {
+                p.ssh.recovery_refusals.lock().unwrap().refuse(0, &[]);
+            }
+            assert!(finish_recovery(&mut p, 0, 100));
+            assert!(!sent(&mut p), "{given_up}: the outer host got the keys");
+        }
+        // Control: with no nested hop they were typed for the root.
+        let mut p = framed_root();
+        p.note_ssh_session();
+        p.unhook_ssh();
+        wire(&mut p);
+        recover_from(&mut p, &stale_at(0));
+        p.send_routed(b"k");
+        assert!(finish_recovery(&mut p, 0, 100));
+        assert!(sent(&mut p), "control");
     }
 
     /// A target whose time ran out is gone: the next recovery from the top does not take it up

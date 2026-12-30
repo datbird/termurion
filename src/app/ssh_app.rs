@@ -102,25 +102,72 @@ fn announce_it2ssh_off(bars: &mut std::collections::HashMap<PaneId, crate::infob
 /// End Connection: ends the it2ssh connections under the pane's shell, as the process table has
 /// them now. Nothing is typed. The ids it ended.
 pub(crate) fn end_it2ssh_connection(shell: u32) -> Vec<u32> {
-    let tree = match crate::jobwatch::snapshot_trees(&[shell], &[shell], &mut Default::default()) {
-        Ok((_, mut trees)) => trees.remove(&shell).unwrap_or_default(),
-        Err(e) => {
-            crate::rlog!("End Connection could not read the process table: {}", crate::dlog::private(&e));
-            return Vec::new();
-        }
-    };
-    let mut ended = Vec::new();
-    for pid in crate::proctree::it2ssh_connection_pids(&tree, shell) {
-        let Some(p) = tree.iter().find(|p| p.pid == pid) else { continue };
-        match crate::platform::proc::terminate(pid, p.created) {
-            Ok(()) => ended.push(pid),
+    end_connection_looking_every(shell, std::time::Duration::from_millis(30))
+}
+
+/// The most waits between looks, 90 ms in all: the click waits for this.
+const LATE_LOOKS: usize = 3;
+
+/// An ssh may be only starting. So an it2ssh that has none yet gets two waits for it to show, and
+/// after the end one more look finds what became ssh meanwhile.
+fn end_connection_looking_every(shell: u32, wait: std::time::Duration) -> Vec<u32> {
+    let mut ended: Vec<(u32, u64)> = Vec::new();
+    // Started by an it2ssh and not ssh so far. Once it2ssh is gone they are not under the shell.
+    let mut undecided: Vec<(u32, u64)> = Vec::new();
+    for look in 0..=LATE_LOOKS {
+        let roots: Vec<u32> = std::iter::once(shell).chain(undecided.iter().map(|p| p.0)).collect();
+        let trees = match crate::jobwatch::snapshot_trees(&roots, &roots, &mut Default::default()) {
+            Ok((_, trees)) => trees,
             Err(e) => {
-                crate::rlog!("End Connection left process {}: {}", pid, crate::dlog::private(&e));
+                crate::rlog!("End Connection could not read the process table: {}", crate::dlog::private(&e));
+                break;
             }
+        };
+        let (mut ends, mut others, mut has_ssh) = (Vec::new(), Vec::new(), false);
+        for root in roots {
+            let Some(tree) = trees.get(&root) else { continue };
+            // The same process as before, not another with its id.
+            let within = undecided.iter().any(|&(pid, created)| pid == root && tree.iter().any(|p| p.pid == pid && p.created == created));
+            if root != shell && !within {
+                continue;
+            }
+            let found = crate::proctree::it2ssh_connection(tree, root, within);
+            has_ssh |= found.has_ssh;
+            let known = |pid: u32| tree.iter().find(|p| p.pid == pid).map(|p| (p.pid, p.created));
+            for p in found.ends.into_iter().filter_map(known) {
+                if !ended.contains(&p) && !ends.contains(&p) {
+                    ends.push(p);
+                }
+            }
+            others.extend(found.others.into_iter().filter_map(known));
+        }
+        others.sort_unstable();
+        others.dedup();
+        undecided = others;
+        let after = !ended.is_empty();
+        let starting = !after && !ends.is_empty() && !has_ssh;
+        if !starting || look + 1 >= LATE_LOOKS {
+            for (pid, created) in ends {
+                match crate::platform::proc::terminate(pid, created) {
+                    Ok(()) => ended.push((pid, created)),
+                    // An it2ssh may go by itself once its ssh is ended.
+                    Err(_) if !crate::platform::proc::process_alive(pid, created) => ended.push((pid, created)),
+                    Err(e) => {
+                        crate::rlog!("End Connection left process {}: {}", pid, crate::dlog::private(&e));
+                    }
+                }
+            }
+            // One look after the end, and more only while something may still become ssh.
+            if ended.is_empty() || (after && undecided.is_empty()) {
+                break;
+            }
+        }
+        if look < LATE_LOOKS {
+            std::thread::sleep(wait);
         }
     }
     crate::rlog!("End Connection ended {} it2ssh processes", ended.len());
-    ended
+    ended.into_iter().map(|p| p.0).collect()
 }
 
 /// The handshake's requests that spend origin secrets, for a pane of the app or of a test: the
@@ -826,42 +873,41 @@ mod tests {
         assert_eq!(announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS)), vec![OFF]);
     }
 
-    /// A shell running a stand-in it2ssh and its ssh, all processes of this test's own: End
-    /// Connection ends those two and the shell goes on.
-    #[test]
-    fn end_connection_ends_a_real_it2ssh_and_leaves_its_shell() {
-        let td = crate::test_tmp::TempDir::new("end-connection");
-        let dir = td.path();
+    /// A shell that runs a stand-in it2ssh with its ssh, then writes `alive`: all processes of
+    /// this test's own. On Unix `script` is the it2ssh; on Windows `late` starts its ssh a second
+    /// after it.
+    fn it2ssh_under_a_shell(dir: &std::path::Path, script: &str, late: bool) -> std::process::Child {
         let alive = dir.join("alive");
-        let mut shell = if crate::platform::IS_WINDOWS {
+        let mut c = if crate::platform::IS_WINDOWS {
             let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
             let (it2ssh, ssh) = (dir.join("it2ssh.exe"), dir.join("ssh.exe"));
             std::fs::copy(system.join("cmd.exe"), &it2ssh).unwrap();
             std::fs::copy(system.join("PING.EXE"), &ssh).unwrap();
+            let batch = dir.join("late.cmd");
+            std::fs::write(&batch, format!("@{}\"{}\" -n 60 127.0.0.1\r\n", if late { "ping -n 2 127.0.0.1 >NUL & " } else { "" }, ssh.display())).unwrap();
             let mut c = std::process::Command::new("cmd.exe");
-            c.args(["/d", "/c"]).arg(&it2ssh).args(["/d", "/c"]).arg(&ssh).args(["-n", "60", "127.0.0.1", "&", "echo", "alive>"]).arg(&alive);
+            c.args(["/d", "/c"]).arg(&it2ssh).args(["/d", "/c"]).arg(&batch).args(["&", "echo", "alive>"]).arg(&alive);
             c
         } else {
             let it2ssh = dir.join("it2ssh");
-            std::fs::write(&it2ssh, "bash -c 'exec -a ssh sleep 60' &\nwait\n").unwrap();
+            std::fs::write(&it2ssh, script).unwrap();
             let mut c = std::process::Command::new("sh");
             c.args(["-c", "bash \"$0\"; echo alive > \"$1\""]).arg(&it2ssh).arg(&alive);
             c
         };
-        let mut shell = shell.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("the shell starts");
-        let root = shell.id();
-        let tree = || {
-            let procs = crate::jobwatch::snapshot_trees(&[root], &[root], &mut Default::default()).map(|(_, mut t)| t.remove(&root).unwrap_or_default()).unwrap_or_default();
-            let ids = crate::proctree::it2ssh_connection_pids(&procs, root);
-            procs.into_iter().filter(|p| ids.contains(&p.pid)).map(|p| (p.pid, p.created)).collect::<Vec<_>>()
-        };
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("the shell starts")
+    }
+
+    /// Every process under `root`: its id, start time, and whether it is named ssh.
+    fn under(root: u32) -> Vec<(u32, u64, bool)> {
+        let procs = crate::jobwatch::snapshot_trees(&[root], &[root], &mut Default::default()).map(|(_, mut t)| t.remove(&root).unwrap_or_default()).unwrap_or_default();
+        let ssh = |p: &crate::proctree::Proc| crate::proctree::argv0_title(p.cmdline.as_deref().unwrap_or(&p.name)) == "ssh";
+        procs.iter().filter(|p| p.pid != root).map(|p| (p.pid, p.created, ssh(p))).collect()
+    }
+
+    /// The shell went on after its it2ssh, and none of `made` runs.
+    fn only_the_shell_went_on(shell: &mut std::process::Child, dir: &std::path::Path, made: &[(u32, u64, bool)]) {
         let end = Instant::now() + std::time::Duration::from_secs(20);
-        let mut made = tree();
-        while made.len() < 2 && Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            made = tree();
-        }
-        let ended = end_it2ssh_connection(root);
         let status = loop {
             if let Some(s) = shell.try_wait().unwrap() {
                 break Some(s);
@@ -873,14 +919,59 @@ mod tests {
         };
         let _ = shell.kill();
         let _ = shell.wait();
-        assert_eq!(made.len(), 2, "it2ssh and ssh ran");
+        let left = || made.iter().filter(|(pid, c, _)| crate::platform::proc::process_alive(*pid, *c)).collect::<Vec<_>>();
+        while !left().is_empty() && Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let left: Vec<_> = left().into_iter().copied().collect();
+        for (pid, created, _) in &left {
+            let _ = crate::platform::proc::terminate(*pid, *created);
+        }
+        assert!(status.is_some_and(|s| s.success()) && dir.join("alive").exists(), "the shell went on: {status:?}");
+        assert!(left.is_empty(), "still running: {left:?}");
+    }
+
+    /// End Connection ends it2ssh and its ssh, and the shell goes on.
+    #[test]
+    fn end_connection_ends_a_real_it2ssh_and_leaves_its_shell() {
+        let td = crate::test_tmp::TempDir::new("end-connection");
+        let mut shell = it2ssh_under_a_shell(td.path(), "bash -c 'exec -a ssh sleep 60' &\nwait\n", false);
+        let root = shell.id();
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        let mut made = under(root);
+        while !made.iter().any(|p| p.2) && Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            made = under(root);
+        }
+        let ended = end_it2ssh_connection(root);
+        assert!(made.iter().any(|p| p.2), "ssh ran");
+        only_the_shell_went_on(&mut shell, td.path(), &made);
         assert_eq!(ended.len(), 2);
         assert!(!ended.contains(&root));
-        assert!(status.is_some_and(|s| s.success()) && alive.exists(), "the shell went on: {status:?}");
-        let end = Instant::now() + std::time::Duration::from_secs(5);
-        while made.iter().any(|(pid, c)| crate::platform::proc::process_alive(*pid, *c)) {
-            assert!(Instant::now() < end, "it2ssh or ssh still runs");
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    /// An ssh that starts only as End Connection works is ended too: one that comes a moment
+    /// later, and one that it2ssh had forked but that becomes ssh only once it2ssh is gone.
+    #[test]
+    fn end_connection_ends_an_ssh_that_was_just_starting() {
+        let soon = "bash -c 'sleep 1; exec -a ssh sleep 60' &\nwait\n";
+        let after = "bash -c 'while kill -0 $1 2>/dev/null; do :; done; exec -a ssh sleep 60' x $$ &\nwait\n";
+        for script in if crate::platform::IS_WINDOWS { vec![soon] } else { vec![soon, after] } {
+            let td = crate::test_tmp::TempDir::new("end-late");
+            let mut shell = it2ssh_under_a_shell(td.path(), script, true);
+            let root = shell.id();
+            let end = Instant::now() + std::time::Duration::from_secs(20);
+            let mut made = under(root);
+            while made.len() < 2 && Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                made = under(root);
+            }
+            assert!(made.len() >= 2 && !made.iter().any(|p| p.2), "ssh is not there yet: {made:?}");
+            let ended = end_connection_looking_every(root, std::time::Duration::from_secs(2));
+            // The ssh keeps the id of the process it2ssh forked.
+            only_the_shell_went_on(&mut shell, td.path(), &made);
+            assert_eq!(ended.len(), 2, "{script}");
+            assert!(!ended.contains(&root));
         }
     }
 

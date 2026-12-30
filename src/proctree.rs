@@ -266,28 +266,49 @@ pub fn only_local_readers(procs: &[Proc], root: u32) -> bool {
     !walked.is_empty() && !walked.into_iter().any(|(p, _)| elsewhere(p))
 }
 
-/// What End Connection ends under `root` (`SSHClientProcessLocator`, b8d060070): each it2ssh, by
-/// its own name or as the script `bash` or `sh` runs, and each ssh under one. Deepest first, so
-/// ssh puts the terminal back before the shell has it again. A plain ssh, a process that only
-/// names it2ssh among its arguments, and pid 1 are never in it.
-pub fn it2ssh_connection_pids(procs: &[Proc], root: u32) -> Vec<u32> {
+/// An it2ssh's processes, deepest first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Connection {
+    /// What End Connection ends: each it2ssh and each ssh under one.
+    pub ends: Vec<u32>,
+    /// The rest under an it2ssh: a wrapper, or a fork that is about to become ssh.
+    pub others: Vec<u32>,
+    /// Whether an ssh is among them.
+    pub has_ssh: bool,
+}
+
+/// The it2ssh connections under `root` (`SSHClientProcessLocator`, b8d060070). `within` says that
+/// `root` itself was started by an it2ssh. Deepest first, so ssh puts the terminal back before the
+/// shell has it again. A plain ssh, a process that only names it2ssh among its arguments, and
+/// pid 1 are never in it.
+pub fn it2ssh_connection(procs: &[Proc], root: u32, within: bool) -> Connection {
     let mut under = HashSet::new();
-    let mut out = Vec::new();
+    let mut out = Connection::default();
     for (p, depth) in walk(procs, root) {
         if depth > SSH_LOCATOR_MAX_DEPTH {
             continue;
         }
         let (it2ssh, ssh) = it2ssh_or_ssh(p);
-        let inherited = under.contains(&p.ppid);
-        if it2ssh || inherited {
-            under.insert(p.pid);
+        let inherited = under.contains(&p.ppid) || (within && p.pid == root);
+        if !it2ssh && !inherited {
+            continue;
         }
-        if p.pid > 1 && (it2ssh || (inherited && ssh)) {
-            out.push(p.pid);
+        under.insert(p.pid);
+        if p.pid <= 1 {
+            continue;
         }
+        if it2ssh || ssh { out.ends.push(p.pid) } else { out.others.push(p.pid) }
+        out.has_ssh |= ssh;
     }
-    out.reverse();
+    out.ends.reverse();
+    out.others.reverse();
     out
+}
+
+/// `it2ssh_connection`'s `ends`.
+#[cfg(test)]
+pub fn it2ssh_connection_pids(procs: &[Proc], root: u32) -> Vec<u32> {
+    it2ssh_connection(procs, root, false).ends
 }
 
 /// What the window knows about one shell's job.
@@ -363,6 +384,10 @@ mod tests {
         // A quoted script path with a blank, run by sh; and `-c` naming it2ssh is no script run.
         let quoted = vec![line(10, 1, "zsh", "zsh"), line(11, 10, "sh", "/bin/sh \"/a b/it2ssh\" host"), line(12, 10, "sh", "sh -c it2ssh")];
         assert_eq!(it2ssh_connection_pids(&quoted, 10), vec![11]);
+        // What is neither it2ssh nor ssh is told apart, and an ssh under it is the connection's.
+        assert_eq!(it2ssh_connection(&windows, 10, false), Connection { ends: vec![13, 11], others: vec![14, 12], has_ssh: true });
+        assert_eq!(it2ssh_connection(&windows, 12, true), Connection { ends: vec![13], others: vec![14, 12], has_ssh: true });
+        assert_eq!(it2ssh_connection(&windows, 12, false), Connection::default());
         // Six levels below the root, and no deeper.
         let mut deep: Vec<Proc> = (1..=6).map(|i| line(10 + i, 9 + i, "zsh", "zsh")).collect();
         deep.insert(0, line(10, 1, "zsh", "zsh"));
