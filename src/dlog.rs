@@ -1460,6 +1460,91 @@ mod tests {
         out
     }
 
+    /// What in `text` would put Clone Session's token or state where it is saved, logged or put
+    /// on a command line (iTerm2 c5d721e8e e43adb458).
+    fn clone_state_offenses(rel: &str, text: &str) -> Vec<String> {
+        const NAMES: [&str; 5] = ["clone_state", "ITERM2_CLONE_TOKEN", "ITERM2_CLONE_STATE", "TOKEN_VAR", "STATE_VAR"];
+        let named = |code: &str| NAMES.iter().any(|n| code.contains(n));
+        // From `rest`'s start to the bracket that closes the first one opened.
+        let span = |rest: &str| {
+            let mut depth = 0i32;
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '(' | '{' => depth += 1,
+                    ')' | '}' => {
+                        depth -= 1;
+                        if depth <= 0 {
+                            return i + 1;
+                        }
+                    }
+                    ';' if depth == 0 => return i,
+                    _ => {}
+                }
+            }
+            rest.len()
+        };
+        let sites = regex::Regex::new(r"\b(?:dlog|rlog)!\s*[(\[{]|\.args?\(|derive\([^)]*\b(?:Serialize|Deserialize)\b[^)]*\)\]").unwrap();
+        let mut out = Vec::new();
+        for m in sites.find_iter(text) {
+            let from = if m.as_str().starts_with("derive") { m.end() } else { m.start() };
+            let code = &text[from..from + span(&text[from..])];
+            if named(code) {
+                out.push(format!("{rel}: {}", m.as_str()));
+            }
+        }
+        for line in text.lines().filter(|l| (l.contains("arrangement") || l.contains("restore_state")) && named(l)) {
+            out.push(format!("{rel}: {}", line.trim()));
+        }
+        if (rel.contains("arrangement") || rel.contains("restore")) && named(text) {
+            out.push(format!("{rel}: a saved-state file names it"));
+        }
+        out
+    }
+
+    #[test]
+    fn clone_state_reaches_no_saved_or_logged_place() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut offenders, mut seen, mut dirs) = (Vec::new(), 0, vec![src.clone()]);
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let live = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
+                    seen += 1;
+                    offenders.extend(clone_state_offenses(&rel, live));
+                    // The registry's own file logs, serializes by derive and starts nothing.
+                    if rel == "clone_state.rs" {
+                        for word in ["rlog!", "dlog!", "println!", "Serialize", "Command", "std::fs"] {
+                            assert!(!live.contains(word), "clone_state.rs has {word}");
+                        }
+                        assert!(live.contains("pub struct Registry"), "the scan read the registry");
+                    }
+                }
+            }
+        }
+        assert!(seen > 300, "the scan found only {seen} files");
+        assert!(offenders.is_empty(), "Clone Session's secrets:\n{}", offenders.join("\n"));
+        for bad in [
+            "crate::rlog!(\"{}\",\n    crate::clone_state::STATE_VAR);",
+            "crate::dlog!(\"{:?}\", std::env::var(\"ITERM2_CLONE_TOKEN\"));",
+            "cmd.arg(format!(\"ITERM2_CLONE_STATE={s}\"));",
+            "cmd.args([\"-e\", TOKEN_VAR]);",
+            "#[derive(Debug, serde::Serialize)]\nstruct Saved {\n    registry: crate::clone_state::Registry,\n}",
+            "arrangement.insert(clone_state::STATE_VAR, v);",
+            "self.restore_state(env[\"ITERM2_CLONE_STATE\"]);",
+        ] {
+            assert!(!clone_state_offenses("plant.rs", bad).is_empty(), "not caught: {bad}");
+        }
+        assert!(!clone_state_offenses("arrangement.rs", "let k = \"ITERM2_CLONE_STATE\";").is_empty());
+        for good in ["cmd.env_remove(crate::clone_state::TOKEN_VAR);", "crate::rlog!(\"a\"); let r = clone_state::Registry::new(now);", "#[derive(Serialize)]\nstruct A { b: u8 }\nuse crate::clone_state::Issuer;"] {
+            assert!(clone_state_offenses("plant.rs", good).is_empty(), "caught: {good}");
+        }
+    }
+
     /// iTerm2 5a8bb341f's source scan: no `rlog!` in `src/` passes a private value through a
     /// log-name helper. Error text stays plain by the owner's decision, as upstream.
     #[test]

@@ -335,6 +335,7 @@ pub mod screenterm;
 pub mod shell_history;
 pub mod snippets;
 pub mod clippings;
+pub mod clone_state;
 pub mod cockpit;
 pub mod stable_id;
 pub mod session_state;
