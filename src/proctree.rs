@@ -244,6 +244,28 @@ fn base_name(word: &str) -> String {
     strip_exe(word.rsplit(['\\', '/']).next().unwrap_or(word)).to_ascii_lowercase()
 }
 
+/// Whether `p` is an it2ssh, by its own name or as the script `bash` or `sh` runs, and whether it
+/// is an ssh. Never by another argument: `vim it2ssh` is neither.
+fn it2ssh_or_ssh(p: &Proc) -> (bool, bool) {
+    let name = base_name(&p.name);
+    let words = p.cmdline.as_deref().map(words).unwrap_or_default();
+    let arg = |i: usize| words.get(i).map(|w| base_name(w)).unwrap_or_default();
+    let it2ssh = name == "it2ssh" || arg(0) == "it2ssh" || (matches!(arg(0).as_str(), "bash" | "sh") && arg(1) == "it2ssh");
+    (it2ssh, name == "ssh" || arg(0) == "ssh")
+}
+
+/// Whether only programs of this computer read the terminal of the shell `root`: no ssh or
+/// it2ssh runs in front of it. `wsl` counts as one, since the ssh it may run is in no table of
+/// this computer's. False when `root` is not there.
+pub fn only_local_readers(procs: &[Proc], root: u32) -> bool {
+    let walked = walk(procs, root);
+    let elsewhere = |p: &Proc| {
+        let (it2ssh, ssh) = it2ssh_or_ssh(p);
+        (!p.background && (it2ssh || ssh)) || base_name(&p.name) == "wsl"
+    };
+    !walked.is_empty() && !walked.into_iter().any(|(p, _)| elsewhere(p))
+}
+
 /// What End Connection ends under `root` (`SSHClientProcessLocator`, b8d060070): each it2ssh, by
 /// its own name or as the script `bash` or `sh` runs, and each ssh under one. Deepest first, so
 /// ssh puts the terminal back before the shell has it again. A plain ssh, a process that only
@@ -255,11 +277,7 @@ pub fn it2ssh_connection_pids(procs: &[Proc], root: u32) -> Vec<u32> {
         if depth > SSH_LOCATOR_MAX_DEPTH {
             continue;
         }
-        let name = base_name(&p.name);
-        let words = p.cmdline.as_deref().map(words).unwrap_or_default();
-        let arg = |i: usize| words.get(i).map(|w| base_name(w)).unwrap_or_default();
-        let it2ssh = name == "it2ssh" || arg(0) == "it2ssh" || (matches!(arg(0).as_str(), "bash" | "sh") && arg(1) == "it2ssh");
-        let ssh = name == "ssh" || arg(0) == "ssh";
+        let (it2ssh, ssh) = it2ssh_or_ssh(p);
         let inherited = under.contains(&p.ppid);
         if it2ssh || inherited {
             under.insert(p.pid);
@@ -291,6 +309,27 @@ mod tests {
 
     fn line(pid: u32, ppid: u32, name: &str, cmdline: &str) -> Proc {
         Proc { cmdline: Some(cmdline.into()), ..p(pid, ppid, name, u64::from(pid)) }
+    }
+
+    #[test]
+    fn local_readers_are_all_but_ssh_it2ssh_and_wsl() {
+        let shell = || line(10, 1, "bash", "bash -i");
+        let with = |p: Proc| only_local_readers(&[shell(), p], 10);
+        assert!(only_local_readers(&[shell()], 10));
+        for local in [line(11, 10, "cat", "cat README"), line(11, 10, "cat", "cat /repo/it2ssh"), line(11, 10, "vim", "vim ssh"), line(11, 10, "sshd", "sshd -D")] {
+            assert!(with(local.clone()), "{local:?}");
+        }
+        for away in [line(11, 10, "ssh", "ssh host"), line(11, 10, "ssh.exe", r#""C:\OpenSSH\ssh.exe" host"#), line(11, 10, "it2ssh.exe", "it2ssh.exe host"), line(11, 10, "bash", "bash /opt/u/it2ssh host"), line(11, 10, "wsl.exe", "wsl.exe -d Ubuntu")] {
+            assert!(!with(away.clone()), "{away:?}");
+        }
+        // The profile's own command, and an ssh under a wrapper.
+        assert!(!only_local_readers(&[line(10, 1, "ssh", "ssh host")], 10));
+        assert!(!only_local_readers(&[shell(), line(11, 10, "sh", "sh connect.sh"), line(12, 11, "ssh", "ssh host")], 10));
+        // A tunnel in the background reads nothing.
+        assert!(with(Proc { background: true, ..line(11, 10, "ssh", "ssh -N host") }));
+        // Another shell's ssh, and a shell that is not in the table.
+        assert!(only_local_readers(&[shell(), line(20, 1, "ssh", "ssh host")], 10));
+        assert!(!only_local_readers(&[shell()], 99));
     }
 
     /// iTerm2 b8d060070: it2ssh and its ssh, deepest first; never an ssh it2ssh did not run, nor

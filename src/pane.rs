@@ -2024,9 +2024,49 @@ impl Pane {
 
     /// it2ssh announced itself (OSC 1337 it2ssh, `T:4524-4527`): input typed now waits for
     /// the conductor.
-    /// Any program can print it, so it gives no right to recover (F27).
+    /// Any program can print it, so it gives no right to recover (F27), and the app asks
+    /// `refuses_it2ssh` first.
     pub fn ssh_will_begin(&mut self) {
         self.ssh.begin(crate::ssh_session::CONDUCTOR_READY);
+    }
+
+    /// Whether an it2ssh sequence whose token is not ours is refused: the pane's own shell would
+    /// read, and run, the lines typed for it. Stricter than iTerm2, which types them for any
+    /// printed text. False where another host may be reading: under a framer, in a pane with no
+    /// process here (tmux), or with an ssh in front. The real it2ssh's sequences come from the
+    /// host, so its ssh always runs by then.
+    ///
+    /// It reads the process table, so an answer is kept a while: output can print any number of
+    /// these.
+    pub fn refuses_it2ssh(&mut self) -> bool {
+        use std::time::{Duration, Instant};
+        if self.ssh_route() != crate::conductor::Route::Direct {
+            return false;
+        }
+        let Some(shell) = self.shell_pid().filter(|&pid| pid != 0) else { return false };
+        let start = Instant::now();
+        let refused = match self.ssh.reader_look {
+            Some((until, refused)) if start < until => refused,
+            _ => {
+                let refused = crate::jobwatch::only_local_readers(shell);
+                if refused {
+                    crate::rlog!("Ignored it2ssh output: no ssh runs here, so the local shell would run the conductor");
+                }
+                // At most a twentieth of the time goes to looking.
+                let rest = (start.elapsed() * 20).clamp(Duration::from_millis(250), Duration::from_secs(2));
+                self.ssh.reader_look = Some((Instant::now() + rest, refused));
+                #[cfg(test)]
+                {
+                    self.ssh.reader_looks += 1;
+                }
+                refused
+            }
+        };
+        if refused {
+            // Held since an ssh ran here: typed for its host, so never sent to the local shell.
+            self.ssh.stop_queueing();
+        }
+        refused
     }
 
     /// A conductor hooked. Only one whose it2ssh showed Termurion's origin token makes the pane
@@ -6835,7 +6875,7 @@ mod tests {
                         p.feed_after_ssh(&bytes);
                         let requests = p.own_mut().take_requests();
                         for r in requests {
-                            if r == Request::SshWillBegin {
+                            if matches!(r, Request::SshWillBegin(_)) {
                                 p.ssh_will_begin();
                             }
                         }
@@ -8009,7 +8049,7 @@ mod tests {
                 let requests = p.own_mut().take_requests();
                 for r in requests {
                     match r {
-                        Request::SshWillBegin => p.ssh_will_begin(),
+                        Request::SshWillBegin(_) => p.ssh_will_begin(),
                         Request::SshSendConductor(h) => p.ssh_send_conductor(&h, crate::ssh_secret::Claim::Invalid),
                         _ => continue,
                     }

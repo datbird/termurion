@@ -103,6 +103,11 @@ impl Secrets {
         true
     }
 
+    /// Whether `secret` was given out here and is unused; it stays so.
+    pub fn is_live(&self, secret: &str) -> bool {
+        self.secret_at(secret).is_some()
+    }
+
     /// Uses up `secret`; `arguments` are what the claimant says it2ssh ran with.
     pub fn claim(&mut self, secret: &str, arguments: &str) -> Claim {
         match self.secret_at(secret).and_then(|i| self.live.remove(i)) {

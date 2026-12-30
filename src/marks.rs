@@ -2383,7 +2383,7 @@ impl Screen {
                 // conductor runs, and SendConductor types it into the shell.
                 "it2ssh" if self.trusted => {
                     if let Some(flags) = crate::ssh_handshake::parse_it2ssh(&value) {
-                        self.requests.push(Request::SshWillBegin);
+                        self.requests.push(Request::SshWillBegin(flags.first().map_or("", String::as_str).into()));
                         self.ssh_flags = Some(flags);
                     }
                 }
@@ -4432,7 +4432,7 @@ mod tests {
     fn untrusted_it2ssh_holds_no_keys() {
         let mut s = crate::screen::Screen::new(80, 24);
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
-        assert_eq!(s.take_requests(), vec![crate::screen::Request::SshWillBegin], "control");
+        assert_eq!(s.take_requests(), vec![crate::screen::Request::SshWillBegin("a".into())], "control");
         s.trusted = false;
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
         assert_eq!(s.take_requests(), vec![]);
@@ -4458,7 +4458,7 @@ mod tests {
         use crate::screen::Request;
         let mut s = crate::screen::Screen::new(80, 24);
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=3\x07");
-        assert!(matches!(&s.take_requests()[..], [Request::SshWillBegin, Request::SshSendConductor(_)]), "control");
+        assert!(matches!(&s.take_requests()[..], [Request::SshWillBegin(_), Request::SshSendConductor(_)]), "control");
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
         s.take_requests();
         s.trusted = false;

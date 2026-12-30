@@ -169,6 +169,11 @@ pub struct PaneSsh {
     /// While a connection recovered from the top brings back its nested hops: how deep it was,
     /// and until when (`Pane::may_recover_at`).
     pub nested_recovery: Option<(i32, std::time::Instant)>,
+    /// Until when the last answer of `Pane::refuses_it2ssh`'s process look holds, and the answer.
+    pub reader_look: Option<(std::time::Instant, bool)>,
+    /// How many times it looked.
+    #[cfg(test)]
+    pub reader_looks: usize,
     /// The recovery depths last given to the hook tree (`Pane::publish_recovery_depths`).
     pub published_depths: u16,
 }
@@ -196,6 +201,9 @@ impl Default for PaneSsh {
             framer_pane_events: Vec::new(),
             inject_by_unique_id: std::collections::VecDeque::new(),
             nested_recovery: None,
+            reader_look: None,
+            #[cfg(test)]
+            reader_looks: 0,
             published_depths: 0,
         }
     }

@@ -467,6 +467,11 @@ impl JobWatch {
     }
 }
 
+/// `proctree::only_local_readers` as the process table is now; false when it cannot be read.
+pub fn only_local_readers(root: u32) -> bool {
+    snapshot_trees(&[root], &[root], &mut Cache::default()).is_ok_and(|(_, trees)| trees.get(&root).is_some_and(|procs| proctree::only_local_readers(procs, root)))
+}
+
 /// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.
 pub fn has_ssh_client(root: u32) -> bool {
     if root == 0 {

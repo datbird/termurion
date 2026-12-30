@@ -390,7 +390,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     // Why a kitty file transmission was refused: fixed words, the medium letter and two byte
     // counts, never the name.
     ("kitty.rs", 5),
-    ("pane.rs", 3),
+    ("pane.rs", 4),
     ("perm_queue.rs", 1),
     // A drag type left off (private) and the cap (a constant).
     ("platform/drag.rs", 1),

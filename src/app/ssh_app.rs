@@ -44,6 +44,9 @@ const SECOND_PIPE: &str = "bind keys";
 /// arguments it2ssh bound to the token here are local: the host saw the token.
 fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake) {
     let claim = secrets.claim(&h.token, &h.bound_arguments());
+    if claim == Claim::Invalid && p.refuses_it2ssh() {
+        return;
+    }
     if claim == Claim::Claimed {
         // An older it2ssh, a binding that did not arrive, or a host that changed the arguments.
         crate::rlog!("{} {}", UNBOUND, THIS_COMPUTER);
@@ -124,6 +127,11 @@ pub(crate) fn end_it2ssh_connection(shell: u32) -> Vec<u32> {
 /// announcement to show, if one. Any other request does nothing.
 pub(crate) fn ssh_secret_request(secrets: &mut Secrets, p: &mut Pane, r: Request) -> Option<&'static str> {
     match r {
+        Request::SshWillBegin(token) => {
+            if secrets.is_live(&token) || !p.refuses_it2ssh() {
+                p.ssh_will_begin();
+            }
+        }
         Request::SshBind(value) => ssh_bind_checked(secrets, value.as_str()),
         Request::SshSendConductor(h) => ssh_send_conductor_checked(secrets, p, &h),
         Request::SshRefusedLocalIt2ssh(value) => return ssh_refused_bind(secrets, p, value.as_str()),
@@ -172,7 +180,6 @@ impl App {
     pub(super) fn ssh_request(&mut self, pane: PaneId, r: Request) {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         match r {
-            Request::SshWillBegin => p.ssh_will_begin(),
             // `PS:20253-20275` (`Pane::end_ssh`, which writes END_WRITE); the banner after
             // the write, as `PS:20269` then `TD:4043-4046`.
             Request::SshEnd(id) => {
@@ -898,6 +905,134 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert!(crate::platform::proc::terminate(pid, made).is_err(), "{pid}");
         }
+    }
+
+    /// A pane on a real pty that runs `cmd`, trusted.
+    fn running(cmd: &str, dir: Option<&std::path::Path>) -> Pane {
+        let api = crate::platform::pty::test_api();
+        let p = Pane::start(1, &api, cmd, dir, &[], 80, 24, Arc::new(|| {})).expect("a pty");
+        p.own_mut().trusted = true;
+        p
+    }
+
+    /// Reads the terminal and shows what is typed.
+    fn local_shell() -> Pane {
+        running(crate::platform::by_os("cmd.exe /d /q", "/bin/sh -c cat"), None)
+    }
+
+    /// Whether the last SendConductor of `p` typed the conductor.
+    fn typed_conductor(p: &Pane) -> bool {
+        !p.own().ssh_hooks.last_nonce().is_empty()
+    }
+
+    fn shows(p: &mut Pane, what: &str) -> bool {
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        while Instant::now() < end {
+            p.pump();
+            if p.screen().all_text().contains(what) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    const BARE: &str = "\x1b]1337;it2ssh=a b c d\x07";
+
+    /// A file with `it2ssh=` and `SendConductor=`, printed where only the local shell reads.
+    #[test]
+    fn printed_it2ssh_pair_types_nothing_into_a_local_shell() {
+        let (mut secrets, mut p) = (Secrets::default(), local_shell());
+        show(&mut secrets, &mut p, &handshake("a", ARGS));
+        assert!(!typed_conductor(&p));
+        assert_eq!(p.ssh.connecting, None);
+        p.write_session(b"zq");
+        assert!(shows(&mut p, "zq"), "the next key reaches the pty");
+        assert!(!p.screen().all_text().contains("CONDUCTOR"));
+        // Control: the token of an it2ssh that ran here.
+        let (token, key) = minted(&mut secrets);
+        show(&mut secrets, &mut p, &(bind(&key, &token, ARGS) + &handshake(&token, ARGS)));
+        assert!(typed_conductor(&p) && p.ssh.connecting.is_some(), "control");
+    }
+
+    #[test]
+    fn printed_bare_it2ssh_holds_no_keys_in_a_local_shell() {
+        let (mut secrets, mut p) = (Secrets::default(), local_shell());
+        show(&mut secrets, &mut p, BARE);
+        assert_eq!(p.ssh.connecting, None);
+        p.write_session(b"zq");
+        assert!(shows(&mut p, "zq"), "the next key reaches the pty");
+        // Control: a real one holds them before its SendConductor, and its token stays good.
+        let (token, _) = minted(&mut secrets);
+        show(&mut secrets, &mut p, &format!("\x1b]1337;it2ssh={token} 1 NDY= {ARGS}\x07"));
+        p.write_session(b"held");
+        assert_eq!(p.ssh.connecting.as_deref(), Some(&b"held"[..]), "control");
+        assert_eq!(secrets.claim(&token, ARGS), Claim::Claimed, "control");
+    }
+
+    #[test]
+    fn many_printed_it2ssh_pairs_look_at_the_processes_seldom() {
+        let (mut secrets, mut p) = (Secrets::default(), local_shell());
+        let start = Instant::now();
+        show(&mut secrets, &mut p, &handshake("a", ARGS).repeat(2000));
+        let took = start.elapsed();
+        assert!(!typed_conductor(&p) && p.ssh.connecting.is_none());
+        let most = 1 + took.as_millis() as usize / 250;
+        assert!((1..=most).contains(&p.ssh.reader_looks), "{} looks in {took:?}", p.ssh.reader_looks);
+        p.write_session(b"zq");
+        assert!(shows(&mut p, "zq"));
+        let start = Instant::now();
+        assert!((0..20).all(|_| crate::jobwatch::only_local_readers(p.shell_pid().unwrap())));
+        println!("one look at the processes: {:?}", start.elapsed() / 20);
+    }
+
+    /// Controls: whoever else may read the terminal, a bash it2ssh with no token goes on.
+    #[test]
+    fn an_it2ssh_without_a_token_goes_on_where_another_host_may_read() {
+        // Under a framer the lines go to the framed shell.
+        let mut secrets = Secrets::default();
+        let mut p = local_shell();
+        let mut c = Conductor::new(crate::conductor::Setup::default(), None, "P");
+        c.set_framed_pid(Some(100));
+        p.conductor = Some(Box::new(c));
+        assert_ne!(p.ssh_route(), crate::conductor::Route::Direct);
+        show(&mut secrets, &mut p, &handshake("none", ARGS));
+        assert!(typed_conductor(&p) && p.ssh.connecting.is_some(), "a nested hop");
+        // A tmux pane has no process here.
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        show(&mut secrets, &mut p, &handshake("none", ARGS));
+        assert!(!p.tmux_io().unwrap().take_input().is_empty() && p.ssh.connecting.is_some(), "tmux");
+        // A plain ssh under the shell, on whose host it2ssh was typed.
+        let td = crate::test_tmp::TempDir::new("ssh-child");
+        let mut p = if crate::platform::IS_WINDOWS {
+            let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(system.join("PING.EXE"), td.path().join("ssh.exe")).unwrap();
+            running("cmd.exe /d /c ssh.exe -n 60 127.0.0.1", Some(td.path()))
+        } else {
+            running("bash -c '(exec -a ssh sleep 60); echo'", None)
+        };
+        let root = p.shell_pid().expect("a shell");
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        while !crate::platform::proc::has_ssh_client(root) {
+            assert!(Instant::now() < end, "no ssh");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        show(&mut secrets, &mut p, &handshake("none", ARGS));
+        assert!(typed_conductor(&p) && p.ssh.connecting.is_some(), "under ssh");
+    }
+
+    /// ssh was there at `it2ssh=` and is gone at SendConductor: what was typed was for its host,
+    /// so the local shell never gets it, and the keyboard is free again.
+    #[test]
+    fn keys_held_for_an_ssh_that_ended_are_dropped_at_the_refusal() {
+        let (mut secrets, mut p) = (Secrets::default(), local_shell());
+        p.ssh_will_begin();
+        p.write_session(b"remote");
+        show(&mut secrets, &mut p, &handshake("a", ARGS));
+        assert!(!typed_conductor(&p));
+        p.write_session(b"zq");
+        assert!(shows(&mut p, "zq"));
+        assert!(!p.screen().all_text().contains("remote"));
     }
 
     #[test]

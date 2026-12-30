@@ -38,6 +38,8 @@ it2ssh user@host
 
 It needs a session started from a Termurion SSH profile. In any other session, `it2ssh` explains this and runs plain `ssh`.
 
+A file or a log can hold the same sequences that `it2ssh` prints. When no `ssh` runs in the session, Termurion ignores them, so showing such a file types nothing into your shell.
+
 ## When SSH Integration is off
 
 If "Disable potentially insecure escape sequences" is on in Settings > Advanced, SSH Integration is off. An `it2ssh` or an SSH profile that was started anyway cannot finish connecting, and the session stops responding to typing. Termurion says so in a bar on the session. Its End Connection button ends that `it2ssh` and its `ssh`, and nothing else, so you get your shell back. Or turn the setting off and connect again.

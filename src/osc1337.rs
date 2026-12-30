@@ -747,13 +747,13 @@ mod tests {
         use crate::ssh_handshake::{Handshake, FUTURE, OUT_OF_DATE};
         let mut s = Screen::new(80, 24);
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
-        assert_eq!(s.take_requests(), vec![Request::SshWillBegin]);
+        assert_eq!(s.take_requests(), vec![Request::SshWillBegin("a".into())]);
         s.feed(b"\x1b]1337;SendConductor=v=3\x07");
         let h = Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: true };
         assert_eq!(s.take_requests(), vec![Request::SshSendConductor(h)]);
         s.feed(b"\x1b]1337;it2ssh=a b2 c d\x07\x1b]1337;SendConductor=v=3;si=0\x07");
         let h_no_si = Handshake { token: "a".into(), unique_id: "b2".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: false };
-        assert_eq!(s.take_requests(), vec![Request::SshWillBegin, Request::SshSendConductor(h_no_si)]);
+        assert_eq!(s.take_requests(), vec![Request::SshWillBegin("a".into()), Request::SshSendConductor(h_no_si)]);
         s.feed(b"\x1b]1337;SendConductor=v=3\x07");
         assert!(s.take_requests().is_empty(), "the flags were taken");
         s.feed(b"\x1b]1337;it2ssh=a b c\x07");
@@ -762,12 +762,12 @@ mod tests {
         assert!(s.take_requests().is_empty(), "no flags");
         assert!(rows(&s).iter().all(|r| r.trim().is_empty()), "nothing shown so far");
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=2\x07");
-        assert_eq!(s.take_requests(), vec![Request::SshWillBegin]);
+        assert_eq!(s.take_requests(), vec![Request::SshWillBegin("a".into())]);
         assert!(rows(&s)[..2].iter().any(|r| r.trim_end() == OUT_OF_DATE));
         s.feed(b"\x1b]1337;SendConductor=v=3\x07");
         assert!(s.take_requests().is_empty(), "a banner clears the flags");
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=4\x07");
-        assert_eq!(s.take_requests(), vec![Request::SshWillBegin]);
+        assert_eq!(s.take_requests(), vec![Request::SshWillBegin("a".into())]);
         assert!(rows(&s).iter().any(|r| r.trim_end() == FUTURE));
     }
 
@@ -783,7 +783,7 @@ mod tests {
         s.feed(b"\x1b]1337;EndSSH=\x07");
         assert!(s.take_requests().is_empty(), "an empty id is ignored");
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07\x1b]1337;EndSSH=1\x07\x1b]1337;SendConductor=v=3\x07");
-        assert_eq!(s.take_requests(), vec![Request::SshWillBegin, Request::SshEnd("1".into())], "EndSSH clears the flags");
+        assert_eq!(s.take_requests(), vec![Request::SshWillBegin("a".into()), Request::SshEnd("1".into())], "EndSSH clears the flags");
     }
 
     #[test]
@@ -793,7 +793,7 @@ mod tests {
         s.feed(b"p\x07");
         assert!(rows(&s).iter().any(|r| r.trim_end() == crate::ssh_handshake::OUT_OF_DATE));
         assert_eq!(s.shell().cwd.as_deref(), Some("/tmp"), "the OSC split around the banner survived");
-        assert!(s.requests.contains(&Request::SshWillBegin));
+        assert!(s.requests.contains(&Request::SshWillBegin("a".into())));
     }
 
     #[test]

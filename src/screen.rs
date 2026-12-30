@@ -664,8 +664,8 @@ pub enum Request {
     /// ShellIntegrationVersion: the version and the shell this report names (None when it
     /// names none), for the outdated scripts notice.
     ShellIntegrationReported { version: Option<u32>, shell: Option<String> },
-    /// `it2ssh=`: the pane starts connecting (`screenWillBeginSSHIntegration`).
-    SshWillBegin,
+    /// `it2ssh=` with its token: the pane starts connecting (`screenWillBeginSSHIntegration`).
+    SshWillBegin(crate::ssh_hook_expect::Secret),
     /// Trusted `it2sshBind=`: it2ssh's binding, with its bind key and token.
     SshBind(crate::ssh_hook_expect::Secret),
     /// `it2sshBind=` while untrusted: SSH Integration stays off, and a genuine one is explained.

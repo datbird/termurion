@@ -47,17 +47,12 @@ fn pump(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>) {
     let requests = p.own_mut().take_requests();
     for r in requests {
         match r {
-            Request::SshWillBegin => p.ssh_will_begin(),
-            r => {
-                match r {
-                    Request::SshBind(_) => log.push("bind".into()),
-                    Request::SshSendConductor(_) => log.push("SendConductor".into()),
-                    _ => {}
-                }
-                if let Some(text) = crate::app::ssh_app::ssh_secret_request(&mut secrets.lock().unwrap(), p, r) {
-                    log.push(format!("announce: {text}"));
-                }
-            }
+            Request::SshBind(_) => log.push("bind".into()),
+            Request::SshSendConductor(_) => log.push("SendConductor".into()),
+            _ => {}
+        }
+        if let Some(text) = crate::app::ssh_app::ssh_secret_request(&mut secrets.lock().unwrap(), p, r) {
+            log.push(format!("announce: {text}"));
         }
     }
     for out in p.take_ssh() {
@@ -251,6 +246,47 @@ fn ssh_integration_connects() {
         p.input(b"exit\r");
     }
     p.input(b"exit\r");
+}
+
+/// `cat` of a file with a printed `it2ssh=` and `SendConductor=` in a real shell: nothing runs,
+/// not even a program at the path one of the conductor's lines spells, and the shell goes on.
+#[test]
+fn a_printed_it2ssh_pair_leaves_a_real_shell_usable() {
+    let td = crate::test_tmp::TempDir::new("printed-it2ssh");
+    let dir = td.path();
+    std::fs::write(dir.join("README"), "\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=3\x07read\r\n").unwrap();
+    if !crate::platform::IS_WINDOWS {
+        let h = crate::ssh_handshake::Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: true };
+        let bytes = crate::ssh_session::conductor_bytes(&h, "n", true).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let paths: Vec<&str> = text.lines().filter(|l| l.contains('/') && !l.starts_with('/')).collect();
+        assert!(!paths.is_empty(), "a line is a path");
+        for line in paths {
+            let program = dir.join(line);
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, format!("#!/bin/sh\necho ran > '{}'\n", dir.join("ran").display())).unwrap();
+            assert!(std::process::Command::new("chmod").arg("+x").arg(&program).status().unwrap().success());
+        }
+    }
+    let api = crate::platform::pty::test_api();
+    let shell = crate::platform::by_os("cmd.exe /d", "bash --norc --noprofile -i");
+    let mut p = Pane::start(1, &api, shell, Some(dir), &[], 100, 400, Arc::new(|| {})).expect("a pty");
+    p.own_mut().trusted = true;
+    let (secrets, mut log) = (Mutex::<Secrets>::default(), Vec::new());
+    p.input(crate::platform::by_os("type README\r", "cat README\r").as_bytes());
+    let end = Instant::now() + Duration::from_secs(30);
+    while !log.iter().any(|l| l == "SendConductor") {
+        assert!(Instant::now() < end, "never printed: {}", p.screen().all_text().trim_end());
+        settle(&secrets, &mut p, &mut log, 20);
+    }
+    settle(&secrets, &mut p, &mut log, 1500);
+    // cmd prints the sum without a new line.
+    let line = crate::platform::by_os("set /a 40+2\r", "echo $((40+2))\r");
+    let usable = answers(&secrets, &mut p, &mut log, line, "42", 10) || p.screen().all_text().contains("42");
+    let text = p.screen().all_text();
+    assert!(!dir.join("ran").exists(), "a printed file ran a program");
+    assert!(usable, "the shell answers: {}", text.trim_end());
+    assert!(!text.contains("CONDUCTOR") && !text.contains("not found"), "{}", text.trim_end());
 }
 
 /// The pane runs what is typed: it answers `what` within `secs`.
