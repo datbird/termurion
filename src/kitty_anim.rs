@@ -130,7 +130,8 @@ impl Frame {
 
 impl Animation {
     /// An animation of an image's own pixels, frame 1. None when the size is zero or too large,
-    /// the pixels are short, or the frame does not fit in `byte_limit`.
+    /// the pixels are short, or the frame does not fit in `byte_limit`. The caller must tell
+    /// "no pixels" from "no room" itself.
     pub fn new(pixels: Vec<u8>, w: u32, h: u32, opaque: bool, byte_limit: usize) -> Option<Animation> {
         if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
             return None;
@@ -189,6 +190,7 @@ impl Animation {
 
     /// Adds a frame, or draws onto an existing one. `byte_limit` is the most all this
     /// animation's frames may hold, those already held included (upstream's frameByteLimit).
+    /// It counts stored bytes only, not temporary canvases or allocator overhead.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         &mut self,
@@ -214,9 +216,6 @@ impl Animation {
             return Err(format!("ENODATA:Insufficient image data {} < {needed}", pixels.len()));
         }
         let number = self.resolved_frame_number(keys.frame);
-        if self.frames.is_empty() {
-            return Err(format!("EINVAL:No frame with number: {number} found"));
-        }
         let new = number as usize > self.frames.len();
         if new && !self.fits(needed + FRAME_OVERHEAD, 0, byte_limit) {
             return Err(NO_ROOM_NEW.into());
@@ -260,6 +259,7 @@ impl Animation {
     }
 
     fn add(&mut self, mut frame: Frame, number: u32, base_number: u32, byte_limit: usize) -> Result<(), String> {
+        let mut under = None;
         if base_number != 0 {
             let base = self
                 .index_of_number(base_number)
@@ -274,19 +274,45 @@ impl Animation {
                 let (pixels, opaque) = self.drawn_over(base, &frame).ok_or_else(unreadable)?;
                 frame = Frame { pixels, opaque, x: 0, y: 0, w: self.width, h: self.height, ..frame };
             } else {
-                frame.base = self.frames[base].id;
+                under = Some(base);
             }
         }
-        self.last_id = self.last_id.wrapping_add(1).max(1);
+        if self.last_id == u32::MAX {
+            self.renumber();
+        }
+        self.last_id += 1;
         frame.id = self.last_id;
+        if let Some(base) = under {
+            frame.base = self.frames[base].id;
+        }
         self.bytes += frame.cost();
         self.duration += u64::from(frame.gap);
         self.frames.push(frame);
         Ok(())
     }
 
+    /// Numbers the frames 1 to n in order, so that an id is never used twice.
+    fn renumber(&mut self) {
+        let bases: Vec<u32> = self
+            .frames
+            .iter()
+            .map(|f| self.index_of_id(f.base).map_or(0, |i| i as u32 + 1))
+            .collect();
+        for (i, (frame, base)) in self.frames.iter_mut().zip(bases).enumerate() {
+            frame.id = i as u32 + 1;
+            frame.base = base;
+        }
+        self.last_id = self.frames.len() as u32;
+    }
+
     /// Draws a rectangle of one frame onto another (`a=c`). `byte_limit` as for `load`.
-    pub fn compose(&mut self, keys: &ComposeKeys, image_id: u32, byte_limit: usize) -> Result<Change, String> {
+    pub fn compose(
+        &mut self,
+        keys: &ComposeKeys,
+        image_id: u32,
+        byte_limit: usize,
+        now: f64,
+    ) -> Result<Change, String> {
         let (src_n, dst_n) = (keys.src_frame, keys.dst_frame);
         let src = self
             .index_of_number(src_n)
@@ -330,6 +356,9 @@ impl Animation {
         }
         drop(source);
         self.make_whole(dst, pixels, opaque);
+        if dst == self.current && valid_time(now) {
+            self.shown_at = now;
+        }
         Ok(self.touched(dst))
     }
 
@@ -408,21 +437,6 @@ impl Animation {
         DeleteResult::Deleted(change)
     }
 
-    /// Drops every frame but the root, or with `free` the root too, after which the animation
-    /// takes nothing more. Returns how many frames went.
-    pub fn delete_frames(&mut self, free: bool) -> usize {
-        let keep = usize::from(!free);
-        let gone = self.frames.len().saturating_sub(keep);
-        if gone > 0 {
-            self.frames.truncate(keep);
-            self.frames.shrink_to_fit();
-            self.current = 0;
-            self.bytes = self.frames.iter().map(Frame::cost).sum();
-            self.duration = self.frames.iter().map(|f| u64::from(f.gap)).sum();
-        }
-        gone
-    }
-
     /// When `advance` next has something to do, or None until a command changes that.
     pub fn next_due(&self) -> Option<f64> {
         let waiting = self.state == State::Loading && self.current + 1 == self.frames.len();
@@ -430,6 +444,7 @@ impl Animation {
     }
 
     /// Moves on to the frame to show at `now`, skipping gapless ones. True when it shows another.
+    /// It can also move `current` onto a gapless frame and return false, so redraw only on true.
     pub fn advance(&mut self, now: f64) -> bool {
         if !self.runs() || !valid_time(now) {
             return false;
@@ -535,12 +550,9 @@ impl Animation {
         Change { root_changed: index == 0, current_changed: index == self.current }
     }
 
-    /// Ids rise with the frame order until the counter wraps.
+    /// Ids rise with the frame order.
     fn index_of_id(&self, id: u32) -> Option<usize> {
-        self.frames
-            .binary_search_by_key(&id, |f| f.id)
-            .ok()
-            .or_else(|| self.frames.iter().position(|f| f.id == id))
+        self.frames.binary_search_by_key(&id, |f| f.id).ok()
     }
 
     fn index_of_number(&self, number: u32) -> Option<usize> {
@@ -554,7 +566,12 @@ impl Animation {
 
     /// Whether trading `removed` held bytes for `added` ones stays in budget, or grows nothing.
     fn fits(&self, added: usize, removed: usize, byte_limit: usize) -> bool {
-        added <= removed || (self.bytes - removed).checked_add(added).is_some_and(|total| total <= byte_limit)
+        added <= removed
+            || self
+                .bytes
+                .checked_sub(removed)
+                .and_then(|kept| kept.checked_add(added))
+                .is_some_and(|total| total <= byte_limit)
     }
 
     fn set_gap(&mut self, index: usize, gap: u32) {
@@ -787,9 +804,9 @@ mod tests {
             Err("EINVAL:No frame with number: 9 found".into())
         );
         let k = ComposeKeys { src_frame: 9, dst_frame: 1, ..Default::default() };
-        assert_eq!(a.compose(&k, 7, ANY), Err("ENOENT:No source frame number 9 exists in image id: 7".into()));
+        assert_eq!(a.compose(&k, 7, ANY, 0.0), Err("ENOENT:No source frame number 9 exists in image id: 7".into()));
         let k = ComposeKeys { src_frame: 1, dst_frame: 0, ..Default::default() };
-        assert_eq!(a.compose(&k, 7, ANY), Err("ENOENT:No destination frame number 0 exists in image id: 7".into()));
+        assert_eq!(a.compose(&k, 7, ANY, 0.0), Err("ENOENT:No destination frame number 0 exists in image id: 7".into()));
         assert_eq!(a, before);
         add(&mut a, BLUE, 1, 1, FrameKeys { base_frame: 3, ..keys() }).unwrap();
         assert_eq!(a.frames().len(), 4);
@@ -871,16 +888,16 @@ mod tests {
             (ComposeKeys { src_y: u32::MAX, ..base }, src),
             (ComposeKeys { dst_x: 1, ..same }, lap),
         ] {
-            assert_eq!(a.compose(&k, 1, ANY), Err(err.into()), "{k:?}");
+            assert_eq!(a.compose(&k, 1, ANY, 0.0), Err(err.into()), "{k:?}");
         }
         assert_eq!(a, before);
         // Just inside each limit.
-        a.compose(&ComposeKeys { dst_x: 2, dst_y: 3, src_x: 2, src_y: 3, ..base }, 1, ANY).unwrap();
+        a.compose(&ComposeKeys { dst_x: 2, dst_y: 3, src_x: 2, src_y: 3, ..base }, 1, ANY, 0.0).unwrap();
         assert_eq!((pixel(&a, 0, 3, 3), pixel(&a, 0, 1, 3)), (BLUE, WHITE));
-        a.compose(&ComposeKeys { dst_x: 2, ..same }, 1, ANY).unwrap();
+        a.compose(&ComposeKeys { dst_x: 2, ..same }, 1, ANY, 0.0).unwrap();
         // w and h of 0 are the whole image.
         let k = ComposeKeys { src_frame: 3, dst_frame: 1, ..Default::default() };
-        assert_eq!(a.compose(&k, 1, ANY), Ok(Change { root_changed: true, current_changed: true }));
+        assert_eq!(a.compose(&k, 1, ANY, 0.0), Ok(Change { root_changed: true, current_changed: true }));
         assert_eq!(pixel(&a, 0, 0, 0), GREEN);
     }
 
@@ -891,18 +908,18 @@ mod tests {
         let before = a.clone();
         let limit = 2 * (64 + O);
         let k = ComposeKeys { src_frame: 1, dst_frame: 2, ..Default::default() };
-        assert_eq!(a.compose(&k, 1, limit - 1), Err("ENOSPC:Failed to store image data in cache".into()));
+        assert_eq!(a.compose(&k, 1, limit - 1, 0.0), Err("ENOSPC:Failed to store image data in cache".into()));
         let edit = FrameKeys { frame: 2, gap: 500, ..keys() };
         assert_eq!(
             a.load(fill(RED, 1), 1, 1, false, &edit, limit - 1, 0.0),
             Err("ENOSPC:Failed to cache data for image frame".into())
         );
         assert_eq!(a, before);
-        a.clone().compose(&k, 1, limit).unwrap();
+        a.clone().compose(&k, 1, limit, 0.0).unwrap();
         a.load(fill(RED, 1), 1, 1, false, &edit, limit, 0.0).unwrap();
         assert_eq!((a.bytes(), a.frames()[1].gap), (limit, 500));
         // A change that does not grow passes even over the limit.
-        a.compose(&k, 1, 0).unwrap();
+        a.compose(&k, 1, 0, 0.0).unwrap();
     }
 
     #[test]
@@ -1100,24 +1117,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_frames_keeps_the_root_or_frees_all() {
-        let mut a = three();
-        a.control(&ControlKeys { current: Some(3), state: Some(3), ..Default::default() }, 0.0);
-        assert_eq!(a.delete_frames(false), 2);
-        assert_eq!((a.frames().len(), a.current(), a.bytes(), a.next_due()), (1, 0, 64 + O, None));
-        assert_eq!(a.delete_frames(false), 0);
-        assert_eq!(a.delete_frames(true), 1);
-        assert_eq!((a.frames().len(), a.bytes()), (0, 0));
-        // Nothing works on a freed animation, and nothing panics.
-        assert!(add(&mut a, BLUE, 1, 1, keys()).is_err());
-        assert!(a.compose(&ComposeKeys { src_frame: 1, dst_frame: 1, ..Default::default() }, 1, ANY).is_err());
-        a.control(&ControlKeys { state: Some(3), current: Some(1), gap_frame: Some(1), gap: Some(5), ..Default::default() }, 0.0);
-        assert!(!a.advance(9.0));
-        assert_eq!((a.delete_frames(true), a.delete_frame(1, ANY, 0.0)), (0, DeleteResult::OnlyRootFrame));
-        assert!(a.canvas(0).is_none());
-    }
-
-    #[test]
     fn partial_frame_is_composed_over_its_background() {
         let mut a = white();
         add(&mut a, BLUE, 1, 1, FrameKeys { x: 1, y: 1, ..keys() }).unwrap();
@@ -1138,6 +1137,163 @@ mod tests {
         assert_eq!(over(RED, false, [0, 0, 255, 128], 0), [126, 0, 128, 255]);
         assert_eq!(over([255, 0, 0, 128], false, [0, 0, 255, 128], 0), [84, 0, 170, 191]);
         assert_eq!(over(RED, true, [0, 0, 255, 0], 1), [0, 0, 255, 255]);
+    }
+
+    /// Ids rise with the frame order, so every base is an earlier frame.
+    fn sound(a: &Animation) {
+        let ids: Vec<u32> = a.frames().iter().map(|f| f.id).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+        for (i, f) in a.frames().iter().enumerate() {
+            assert!(f.base == 0 || ids[..i].contains(&f.base), "frame {i} {ids:?} base {}", f.base);
+        }
+    }
+
+    #[test]
+    fn a_wrapping_id_counter_keeps_ids_unique_and_bases_earlier() {
+        let mut a = white();
+        for n in 1..=4u32 {
+            add(&mut a, BLUE, 1, 1, FrameKeys { base_frame: n, x: n % 4, ..keys() }).unwrap();
+        }
+        add(&mut a, GREEN, 1, 1, FrameKeys { base_frame: 1, ..keys() }).unwrap();
+        a.delete_frame(2, ANY, 0.0);
+        let shown: Vec<Vec<u8>> = (0..a.frames().len()).map(|i| a.canvas(i).unwrap().pixels.into_owned()).collect();
+        a.last_id = u32::MAX;
+        add(&mut a, RED, 1, 1, FrameKeys { base_frame: 3, y: 1, ..keys() }).unwrap();
+        sound(&a);
+        let ids: Vec<u32> = a.frames().iter().map(|f| f.id).collect();
+        assert_eq!(ids, (1..=a.frames().len() as u32).collect::<Vec<_>>());
+        for (i, pixels) in shown.iter().enumerate() {
+            assert_eq!(a.canvas(i).unwrap().pixels.as_ref(), pixels.as_slice(), "{i}");
+        }
+        assert_eq!(a.frames().last().unwrap().base, a.frames()[2].id);
+        add(&mut a, RED, 1, 1, FrameKeys { base_frame: 1, ..keys() }).unwrap();
+        sound(&a);
+        // A refused load renumbers nothing.
+        a.last_id = u32::MAX;
+        let before = a.clone();
+        assert!(add(&mut a, RED, 1, 1, FrameKeys { base_frame: 99, ..keys() }).is_err());
+        assert_eq!(a, before);
+    }
+
+    #[test]
+    fn a_frame_never_becomes_its_own_base_after_a_wrap() {
+        let mut a = Animation::new(fill(WHITE, 100), 10, 10, false, ANY).unwrap();
+        add(&mut a, BLUE, 1, 1, keys()).unwrap();
+        a.delete_frame(1, ANY, 0.0);
+        a.last_id = u32::MAX;
+        add(&mut a, BLUE, 1, 1, keys()).unwrap();
+        a.delete_frame(2, ANY, 0.0);
+        add(&mut a, BLUE, 1, 2, FrameKeys { base_frame: 1, ..keys() }).unwrap();
+        // The frame the unchecked counter made its own base: deleting it underflowed.
+        assert!(matches!(a.delete_frame(2, ANY, 0.0), DeleteResult::Deleted(_)));
+        assert_eq!((a.frames().len(), a.bytes()), (1, sum(&a)));
+        add(&mut a, BLUE, 1, 2, FrameKeys { base_frame: 1, ..keys() }).unwrap();
+        sound(&a);
+        assert!(a.canvas(1).is_some());
+    }
+
+    /// Frame 2 (gap 40) current and running since 0.
+    fn on_frame_two() -> Animation {
+        let mut a = three();
+        a.control(&ControlKeys { current: Some(2), state: Some(3), ..Default::default() }, 0.0);
+        assert_eq!(a.next_due(), Some(0.04));
+        a
+    }
+
+    #[test]
+    fn composing_onto_the_current_frame_restarts_its_timer() {
+        let onto = |dst_frame, src_frame, now| {
+            let mut a = on_frame_two();
+            a.compose(&ComposeKeys { src_frame, dst_frame, ..Default::default() }, 1, ANY, now).unwrap();
+            a.next_due()
+        };
+        assert_eq!(onto(2, 3, 10.0), Some(10.04));
+        assert_eq!(onto(3, 2, 10.0), Some(0.04), "another frame");
+        assert_eq!(onto(2, 3, f64::NAN), Some(0.04));
+    }
+
+    #[test]
+    fn editing_the_current_frame_restarts_its_timer() {
+        let edit = |frame| {
+            let mut a = on_frame_two();
+            a.load(fill(RED, 1), 1, 1, false, &FrameKeys { frame, ..keys() }, ANY, 10.0).unwrap();
+            a.next_due()
+        };
+        assert_eq!(edit(2), Some(10.04));
+        assert_eq!(edit(3), Some(0.04));
+    }
+
+    #[test]
+    fn deleting_the_current_frame_restarts_the_timer() {
+        let mut a = on_frame_two();
+        a.delete_frame(2, ANY, 10.0);
+        assert_eq!(a.next_due(), Some(10.04));
+    }
+
+    /// Upstream's testDeletingAnotherFrameKeepsTheCurrentFramesTime.
+    #[test]
+    fn deleting_another_frame_keeps_the_current_frames_time() {
+        let mut a = three();
+        add(&mut a, RED, 4, 4, keys()).unwrap();
+        run(&mut a, 0.0);
+        assert_eq!(at(&mut a, 0), 2);
+        assert_eq!(at(&mut a, 40), 3);
+        let DeleteResult::Deleted(c) = a.delete_frame(2, ANY, 0.06) else { panic!() };
+        assert_eq!((a.current() + 1, c.current_changed, a.next_due()), (2, false, Some(0.08)));
+        assert_eq!(at(&mut a, 80), 3);
+        assert_eq!(pixel(&a, a.current(), 0, 0), RED);
+    }
+
+    #[test]
+    fn a_chain_of_twice_the_area_is_made_whole() {
+        let base_after = |h| {
+            let mut a = white();
+            add(&mut a, BLUE, 4, h, FrameKeys { base_frame: 1, ..keys() }).unwrap();
+            add(&mut a, RED, 1, 1, FrameKeys { base_frame: 2, ..keys() }).unwrap();
+            (a.frames()[2].base != 0, a.frames()[2].pixels.len())
+        };
+        assert_eq!(base_after(4), (false, 64), "16 and 16 pixels");
+        assert_eq!(base_after(3), (true, 4), "12 and 16 pixels");
+    }
+
+    /// Frames set by hand, each drawn over the one before. `add` never builds such a chain.
+    fn chained(n: u32) -> Animation {
+        let mut a = white();
+        for id in 2..=n {
+            add(&mut a, BLUE, 1, 1, keys()).unwrap();
+            a.frames[id as usize - 1].base = id - 1;
+        }
+        a
+    }
+
+    #[test]
+    fn a_chain_past_max_chain_is_not_composed() {
+        let a = chained(33);
+        assert!(a.canvas(31).is_some(), "32 frames");
+        assert!(a.canvas(32).is_none(), "33 frames");
+        let mut own = chained(2);
+        own.frames[1].base = own.frames[1].id;
+        assert!(own.canvas(1).is_none());
+    }
+
+    #[test]
+    fn unreadable_frames_are_named_in_errors() {
+        let mut a = three();
+        a.frames[1].base = a.frames[1].id;
+        let before = a.clone();
+        assert_eq!(
+            add(&mut a, RED, 1, 1, FrameKeys { base_frame: 2, ..keys() }),
+            Err("EINVAL:Failed to get data from frame referenced by frame: 4".into())
+        );
+        assert_eq!(
+            add(&mut a, RED, 1, 1, FrameKeys { frame: 2, ..keys() }),
+            Err("EINVAL:No data associated with frame number: 2".into())
+        );
+        let k = ComposeKeys { src_frame: 2, dst_frame: 1, ..Default::default() };
+        assert_eq!(a.compose(&k, 1, ANY, 0.0), Err("EINVAL:Failed to get data for src frame: 1".into()));
+        let k = ComposeKeys { src_frame: 1, dst_frame: 2, ..Default::default() };
+        assert_eq!(a.compose(&k, 1, ANY, 0.0), Err("EINVAL:Failed to get data for destination frame: 1".into()));
+        assert_eq!(a, before);
     }
 
     struct Rng(u64);
@@ -1189,7 +1345,7 @@ mod tests {
         let mut a = fresh();
         let (mut loaded, mut composed) = (0, 0);
         for step in 0..6000 {
-            if a.frames().is_empty() || step % 700 == 699 {
+            if step % 700 == 699 {
                 a = fresh();
             }
             let limit = match r.next() % 6 {
@@ -1197,9 +1353,13 @@ mod tests {
                 1 => ANY,
                 _ => (r.next() % 3000) as usize,
             };
+            if r.next() % 50 == 0 {
+                // Only upward, as the real counter goes.
+                a.last_id = a.last_id.max(u32::MAX - (r.next() % 2) as u32);
+            }
             let before = a.clone();
             let mut failed = false;
-            match r.next() % 16 {
+            match r.next() % 14 {
                 0..=6 => {
                     let k = FrameKeys {
                         x: r.mild(),
@@ -1228,7 +1388,7 @@ mod tests {
                         blend: r.key(),
                     };
                     // A w or h of 0 is the whole image, which fits only at 0, 0.
-                    failed = a.compose(&k, r.key(), limit).is_err();
+                    failed = a.compose(&k, r.key(), limit, 0.0).is_err();
                     composed += usize::from(!failed);
                 }
                 9 | 10 => {
@@ -1242,9 +1402,6 @@ mod tests {
                     a.control(&k, r.time());
                 }
                 11 => failed = !matches!(a.delete_frame(r.key(), limit, r.time()), DeleteResult::Deleted(_)),
-                12 if r.next() % 20 == 0 => {
-                    a.delete_frames(r.next() % 2 == 0);
-                }
                 _ => {
                     a.advance(r.time());
                 }
@@ -1254,7 +1411,8 @@ mod tests {
             }
             assert_eq!(a.bytes(), sum(&a), "step {step}");
             assert!(a.bytes() <= before.bytes().max(limit), "step {step}");
-            assert!(a.frames().is_empty() || a.current() < a.frames().len(), "step {step}");
+            assert!(a.current() < a.frames().len(), "step {step}");
+            sound(&a);
             assert!(a.next_due().is_none_or(f64::is_finite), "step {step}");
             let gaps: u64 = a.frames().iter().map(|f| u64::from(f.gap)).sum();
             assert_eq!(a.duration, gaps, "step {step}");
