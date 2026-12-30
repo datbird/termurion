@@ -114,7 +114,7 @@ heal_disk() {
         return 0
     fi
     # find, not a glob: thousands of names are more than one macOS command line holds (1 MiB).
-    on_host "$h" "find '$tdir/debug/deps' -maxdepth 1 -type f -name 'termurion-*' -delete; find '$tdir/debug/incremental' -maxdepth 1 -name 'termurion-*' -exec rm -rf {} +" || echo "$os: the prune failed"
+    on_host "$h" "rc=0; find '$tdir/debug/deps' -maxdepth 1 -type f -name 'termurion-*' -delete || rc=1; [ ! -d '$tdir/debug/incremental' ] || find '$tdir/debug/incremental' -maxdepth 1 -name 'termurion-*' -exec rm -rf {} + || rc=1; exit \$rc" || echo "$os: the prune failed"
     after=$(free_gib "$h" "$tdir")
     echo "$os: only $before GiB free, pruned the termurion test binaries and incremental caches, freed $((${after:-$before} - before)) GiB"
 }
