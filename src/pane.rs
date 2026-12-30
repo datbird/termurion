@@ -3135,9 +3135,8 @@ impl Pane {
             let mut report = st.own().open_report();
             report.extend_from_slice(st.decoder.as_ref().map_or(&[], |d| d.unread()));
             report.extend_from_slice(st.tmux_hook.unread());
-            let (framing, unread) = st.ssh_hook.framing();
-            report.extend_from_slice(unread);
-            logger.start_within(&report, &framing);
+            report.extend_from_slice(st.ssh_hook.unread());
+            logger.start_within(&report);
         }
         st.log = Some(logger);
         st.log_started = Some(Instant::now());
@@ -7314,41 +7313,6 @@ mod tests {
             let seen = attached(&mut p, crate::session_log::Style::Raw);
             read(&mut p, rest.as_bytes());
             assert_eq!(text(&seen), rest, "after {before:?}");
-        }
-    }
-
-    /// Over SSH Integration the report is in the login shell's `%output` blocks: a log may start
-    /// between two of them, inside one, or inside a framer string.
-    #[test]
-    fn a_log_started_inside_a_framed_report_takes_none_of_it() {
-        let head = |id: u32| format!("\x1b]134;:%output {id} 42 -1 0\x1b\\");
-        let end = |id: u32| format!("\x1b]134;:%end {id}\x1b\\");
-        let hook = "\x1bP2000pa b YQ== - Yg==\n";
-        let stream = format!("{}hi{}{}{HALF}{}{}QQQQ{}{}QQQQ\x07after{}", head(1), end(1), head(2), end(2), head(3), end(3), head(4), end(4));
-        let report_ends = stream.find("\x07after").unwrap();
-        // Every cut from the block that begins the report to its terminator.
-        for cut in stream.find(&head(2)).unwrap()..=report_ends {
-            let mut p = Pane::recording(1, 20, 4);
-            read(&mut p, hook.as_bytes());
-            read(&mut p, &stream.as_bytes()[..cut]);
-            let seen = attached(&mut p, crate::session_log::Style::Raw);
-            read(&mut p, &stream.as_bytes()[cut..]);
-            let got = text(&seen);
-            let report = stream.find("\x1b]1337").unwrap();
-            if cut > report {
-                assert!(!got.contains('Q') && !got.contains("0123"), "cut {cut}: {got:?}");
-            }
-            assert!(got.contains("after") && got.ends_with(&end(4)), "cut {cut}: {got:?}");
-        }
-        // Control: with no report, what follows the start is logged as it came.
-        let plain = format!("{}hi{}{}there{}", head(1), end(1), head(2), end(2));
-        for cut in 0..plain.len() {
-            let mut p = Pane::recording(1, 20, 4);
-            read(&mut p, hook.as_bytes());
-            read(&mut p, &plain.as_bytes()[..cut]);
-            let seen = attached(&mut p, crate::session_log::Style::Raw);
-            read(&mut p, &plain.as_bytes()[cut..]);
-            assert_eq!(text(&seen), &plain[cut..], "cut {cut}");
         }
     }
 
