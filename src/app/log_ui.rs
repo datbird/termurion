@@ -142,8 +142,7 @@ impl App {
         let logger = Logger::new(style, Box::new(sink), timestamps, header, stylesheet);
         if let Some(p) = self.panes.get_mut(&id) {
             p.stop_log();
-            p.state().log = Some(logger);
-            p.state().log_started = Some(Instant::now());
+            p.attach_log(logger);
         }
         self.menus_dirty = true;
         Ok(())
@@ -327,6 +326,17 @@ mod tests {
     }
 
     /// The questions the alert queue asks: a closed window never starts a log or picks a style.
+    /// Manual, restarted and automatic logs all start in one place, which looks for a report
+    /// that is half received.
+    #[test]
+    fn every_log_starts_through_attach_log() {
+        let prod = include_str!("log_ui.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(body(prod, "    pub(super) fn start_log(").contains("p.attach_log(logger)"));
+        assert!(body(prod, "    fn begin_log(").contains("self.start_log("));
+        assert!(body(prod, "    pub(super) fn start_auto_log(").contains("self.begin_log("));
+        assert!(!prod.contains(".log = Some("), "no other way to start one");
+    }
+
     #[test]
     fn a_closed_logging_question_starts_nothing() {
         use super::super::scripts_alerts::{on_close, Answer};

@@ -1467,9 +1467,15 @@ mod tests {
         let named = |code: &str| NAMES.iter().any(|n| code.contains(n));
         // From `rest`'s start to the bracket that closes the first one opened.
         let span = |rest: &str| {
-            let mut depth = 0i32;
+            let (mut depth, mut quoted, mut escaped) = (0i32, false, false);
             for (i, c) in rest.char_indices() {
+                if quoted {
+                    quoted = escaped || c != '"';
+                    escaped = !escaped && c == '\\';
+                    continue;
+                }
                 match c {
+                    '"' => quoted = true,
                     '(' | '{' => depth += 1,
                     ')' | '}' => {
                         depth -= 1;
@@ -1536,6 +1542,7 @@ mod tests {
             "#[derive(Debug, serde::Serialize)]\nstruct Saved {\n    registry: crate::clone_state::Registry,\n}",
             "arrangement.insert(clone_state::STATE_VAR, v);",
             "self.restore_state(env[\"ITERM2_CLONE_STATE\"]);",
+            "crate::rlog!(\"a) {}\", TOKEN_VAR);",
         ] {
             assert!(!clone_state_offenses("plant.rs", bad).is_empty(), "not caught: {bad}");
         }

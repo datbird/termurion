@@ -2014,6 +2014,11 @@ impl Screen {
 
     /// Feeds app output. Returns the bytes the terminal must send back, such as
     /// answers to device, color, and size queries. An app that gets no answer may hang.
+    /// `Scanner::open_report` of this screen's output.
+    pub fn open_report(&self) -> Vec<u8> {
+        self.osc.open_report()
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let before = self.menu_facts();
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);

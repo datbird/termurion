@@ -442,6 +442,19 @@ impl Hook {
         pids
     }
 
+    /// The conductors the screen's output comes through, outermost first: this hook's, then its
+    /// login shell's, and so on. With them, what the last hook has read and not yet given on.
+    pub fn framing(&self) -> (Vec<crate::conductor_parser::Framing<'_>>, &[u8]) {
+        let (mut hook, mut levels) = (self, Vec::new());
+        while let Some(parser) = &hook.parser {
+            levels.push(crate::conductor_parser::Framing { main: hook.main_pid, ..parser.framing() });
+            let Some(child) = hook.main_pid.and_then(|pid| hook.children.get(&pid)) else { break };
+            hook = &child.hook;
+        }
+        // A hooked parser's own `held` is in its `Framing`.
+        (levels, if hook.parser.is_some() { &[] } else { &hook.held })
+    }
+
     pub fn active(&self) -> bool {
         self.parser.is_some()
     }

@@ -864,12 +864,20 @@ const REPORT: &[u8] = b"1337;CloneState";
 /// What starts the SSH framer's OSC strings (`conductor_parser`).
 const FRAMER: &[u8] = b"\x1b]134;:";
 
-/// The longest framer header or end mark looked at.
+/// What a conductor's start and end look like in the output (`ssh_hook`, `conductor_parser`).
+const CONDUCTOR_START: &[u8] = crate::ssh_hook::START;
+const CONDUCTOR_END: &[u8] = b"\x1b]1337;EndSSH=";
+
+/// The longest framer header, end mark or conductor line looked at.
 const MAX_FRAMER_LINE: usize = 256;
 
-/// How many conductors deep, and how many cut reports in each, framed output is followed.
-const MAX_FRAMER_DEPTH: usize = 4;
-const MAX_FRAMED_STREAMS: usize = 8;
+/// The hook's own limits: how deep conductors nest, and how many processes are followed (here in
+/// the whole tree). Past either, one shared stream keeps a cut report going.
+const MAX_FRAMER_DEPTH: usize = crate::ssh_hook::MAX_DEPTH as usize;
+const MAX_FRAMED_STREAMS: usize = crate::ssh_hook::MAX_CHILDREN;
+
+/// The most blocks that shared stream follows inside one another.
+const MAX_DEEPER_BLOCKS: usize = 64;
 
 /// The most bytes of a possible report held back before they are written after all.
 const MAX_HELD_PREFIX: usize = 64;
@@ -919,6 +927,16 @@ impl Matcher {
         self.seen = Seen::Text;
     }
 
+    fn in_report(&self) -> bool {
+        matches!(self.seen, Seen::Report | Seen::ReportEsc)
+    }
+
+    /// The parser ended whatever string was open.
+    fn end_string(&mut self) {
+        self.seen = Seen::Text;
+        self.drop_nul = false;
+    }
+
     fn end_report(&mut self) {
         self.held.clear();
         self.seen = Seen::Text;
@@ -933,11 +951,15 @@ impl Matcher {
                 i += 1;
                 continue;
             }
-            // The C0 controls the parser acts on or ignores without leaving an escape or a string.
+            // The C0 controls vte acts on or ignores without leaving an escape or a string. They are
+            // ignored anywhere in the prefix, more than the OSC scanner does (it keeps most of them,
+            // so `Clo\nneState` is no report to it): a UTF-16 log has a NUL after every character,
+            // and dropping too much is the safe side.
             let ignored = matches!(b, 0x00..=0x17 | 0x19 | 0x1c..=0x1f);
             match self.seen {
                 Seen::Text => {
-                    let run = memchr::memchr(0x1b, &bytes[i..]).unwrap_or(bytes.len() - i);
+                    // An ESC that can't lead to `]` or another ESC goes on with the text.
+                    let run = plain_run(&bytes[i..], |c| (0x20..0x7f).contains(&c) && c != b']');
                     if run > 0 {
                         out.extend_from_slice(&bytes[i..i + run]);
                         i += run;
@@ -1002,6 +1024,20 @@ impl Matcher {
     }
 }
 
+/// How many bytes at the front of `bytes` are text: everything up to the first ESC that is last,
+/// or whose next byte is not `boring`.
+fn plain_run(bytes: &[u8], boring: impl Fn(u8) -> bool) -> usize {
+    let mut at = 0;
+    while let Some(k) = memchr::memchr(0x1b, &bytes[at..]) {
+        at += k;
+        match bytes.get(at + 1) {
+            Some(&c) if boring(c) => at += 2,
+            _ => return at,
+        }
+    }
+    bytes.len()
+}
+
 /// An open `%output` block: its id, and whose output it is (pid and channel).
 struct Block {
     id: Vec<u8>,
@@ -1013,146 +1049,308 @@ struct Block {
 #[derive(Default)]
 struct Stream {
     matcher: Matcher,
-    /// What may be a framer string.
+    /// What may be a framer string, or a conductor's start or end.
     line: Vec<u8>,
     /// How much of `line` is already written (`release`).
     written: usize,
     block: Option<Block>,
     /// The processes a report or a string is still open in.
     inner: Vec<(Vec<u8>, Stream)>,
+    /// The id of the conductor that started here, and whether one is known to run here.
+    conductor: Vec<u8>,
+    real: bool,
+    /// Past a cap this one stream takes all there is: it follows the blocks it is in (`path`)
+    /// and keeps the report it began for the same ones (`owner`). One report at a time: a second
+    /// open at once past a cap is followed only to its block's end.
+    flat: bool,
+    path: Vec<Block>,
+    from: Vec<u8>,
+    owner: Vec<u8>,
+    /// Takes the processes there is no room to follow.
+    spill: Option<Box<Stream>>,
 }
 
 impl Stream {
     fn idle(&self) -> bool {
-        self.matcher.idle() && self.line.is_empty() && self.block.is_none() && self.inner.is_empty()
+        self.matcher.idle() && self.line.is_empty() && self.block.is_none() && self.inner.is_empty() && self.path.is_empty() && self.spill.as_ref().is_none_or(|s| s.idle())
     }
 
-    fn feed(&mut self, mut bytes: &[u8], depth: usize, out: &mut Vec<u8>) {
-        if depth >= MAX_FRAMER_DEPTH {
-            return self.matcher.feed(bytes, out);
-        }
+    /// Nothing to remember: no open string, and no conductor that a nested one's hook line
+    /// would otherwise seem to replace.
+    fn forgettable(&self) -> bool {
+        self.idle() && !self.real
+    }
+
+    /// `live` counts the streams in the whole tree.
+    fn feed(&mut self, mut bytes: &[u8], depth: usize, live: &mut usize, out: &mut Vec<u8>) {
         while let Some(&b) = bytes.first() {
             let n = self.line.len();
             if n == 0 {
-                let run = memchr::memchr(0x1b, bytes).unwrap_or(bytes.len());
+                // Only `ESC ]` and `ESC P` begin what is looked for.
+                let run = plain_run(bytes, |c| !matches!(c, b']' | b'P' | 0x1b));
                 if run > 0 {
-                    self.data(&bytes[..run], depth, out);
+                    self.data(&bytes[..run], depth, live, out);
                 } else {
                     self.line.push(b);
                 }
                 bytes = &bytes[run.max(1)..];
                 continue;
             }
-            let after_esc = self.line[n - 1] == 0x1b;
-            if n < FRAMER.len() {
-                if b == FRAMER[n] {
+            if self.line.starts_with(CONDUCTOR_START) {
+                // The init line: a token, the conductor's id, and more.
+                if n < MAX_FRAMER_LINE && (0x20..0x7f).contains(&b) && self.line.iter().filter(|c| **c == b' ').count() < 2 {
                     self.line.push(b);
                     bytes = &bytes[1..];
                 } else {
-                    self.not_framer(depth, out);
+                    self.conductor_starts(live, out);
+                    self.not_framer(depth, live, out);
                 }
-            } else if b == 0x07 && !after_esc || b == b'\\' && after_esc {
+                continue;
+            }
+            if !self.line.starts_with(FRAMER) && !self.line.starts_with(CONDUCTOR_END) {
+                if [FRAMER, CONDUCTOR_END, CONDUCTOR_START].iter().any(|t| t.get(..n) == Some(&self.line[..]) && t.get(n) == Some(&b)) {
+                    self.line.push(b);
+                    bytes = &bytes[1..];
+                } else {
+                    self.not_framer(depth, live, out);
+                }
+                continue;
+            }
+            let after_esc = self.line[n - 1] == 0x1b;
+            if b == 0x07 && !after_esc || b == b'\\' && after_esc {
                 self.line.push(b);
                 bytes = &bytes[1..];
-                self.framer_line(depth, out);
+                if self.line.starts_with(FRAMER) {
+                    self.framer_line(depth, live, out);
+                } else {
+                    self.conductor_ends(live, out);
+                    self.not_framer(depth, live, out);
+                }
             } else if after_esc {
                 // That ESC began something else, perhaps another framer string.
                 let written = self.written == n;
                 self.line.pop();
                 self.written = self.written.min(n - 1);
-                self.not_framer(depth, out);
+                self.not_framer(depth, live, out);
                 self.line.push(0x1b);
                 self.written = usize::from(written);
             } else if n < MAX_FRAMER_LINE && (b == 0x1b || (0x20..0x7f).contains(&b)) {
                 self.line.push(b);
                 bytes = &bytes[1..];
             } else {
-                self.not_framer(depth, out);
+                self.not_framer(depth, live, out);
             }
         }
     }
 
-    fn not_framer(&mut self, depth: usize, out: &mut Vec<u8>) {
-        let line = std::mem::take(&mut self.line);
-        let written = std::mem::take(&mut self.written);
-        if written > 0 {
-            // Matched like the rest, but not written twice.
-            let mut again = Vec::new();
-            self.data(&line[..written], depth, &mut again);
-            self.release(&mut again);
+    /// A conductor starts here, so what the last one left open is over. Inside the block of a
+    /// running conductor it is a nested one's, which that block's stream sees for itself.
+    fn conductor_starts(&mut self, live: &mut usize, out: &mut Vec<u8>) {
+        if self.block.is_some() && self.real {
+            return;
         }
-        self.data(&line[written..], depth, out);
+        let id = self.line[CONDUCTOR_START.len()..].split(|c| *c == b' ').nth(1).unwrap_or_default().to_vec();
+        self.drop_blocks(live, out);
+        self.conductor = id;
+        self.real = true;
+    }
+
+    /// `EndSSH` with this level's own id, as the conductor parser reads it.
+    fn conductor_ends(&mut self, live: &mut usize, out: &mut Vec<u8>) {
+        let end = if self.line.ends_with(b"\x07") { 1 } else { 2 };
+        if !self.conductor.is_empty() && self.line[CONDUCTOR_END.len()..self.line.len() - end] == self.conductor[..] {
+            self.drop_blocks(live, out);
+            self.conductor.clear();
+            self.real = false;
+        }
+    }
+
+    fn drop_blocks(&mut self, live: &mut usize, out: &mut Vec<u8>) {
+        self.release_inner(out);
+        *live -= self.streams();
+        self.inner.clear();
+        self.spill = None;
+        self.block = None;
+        self.path.clear();
+    }
+
+    /// The streams under this one.
+    fn streams(&self) -> usize {
+        self.inner.iter().map(|(_, s)| 1 + s.streams()).sum()
+    }
+
+    fn not_framer(&mut self, depth: usize, live: &mut usize, out: &mut Vec<u8>) {
+        let mut line = std::mem::take(&mut self.line);
+        let written = std::mem::take(&mut self.written);
+        if self.flat && line.starts_with(FRAMER) && !self.matcher.idle() {
+            // Past a cap, not even a cut framer string ends a report.
+            out.append(&mut self.matcher.held);
+            out.extend_from_slice(&line[written..]);
+        } else {
+            if written > 0 {
+                // Matched like the rest, but not written twice.
+                let mut again = Vec::new();
+                self.data(&line[..written], depth, live, &mut again);
+                self.release(&mut again);
+            }
+            self.data(&line[written..], depth, live, out);
+        }
+        line.clear();
+        self.line = line;
     }
 
     /// Output that is not a framer string of this level.
-    fn data(&mut self, bytes: &[u8], depth: usize, out: &mut Vec<u8>) {
-        let Some(block) = &self.block else { return self.matcher.feed(bytes, out) };
-        let at = match self.inner.iter().position(|(of, _)| *of == block.of) {
-            Some(at) => at,
-            None => {
-                if self.inner.len() >= MAX_FRAMED_STREAMS {
-                    self.inner.remove(0);
-                }
-                self.inner.push((block.of.clone(), Stream::default()));
-                self.inner.len() - 1
+    fn data(&mut self, bytes: &[u8], depth: usize, live: &mut usize, out: &mut Vec<u8>) {
+        if self.flat {
+            let mut at = self.from.clone();
+            for b in &self.path {
+                at.push(b';');
+                at.extend_from_slice(&b.of);
             }
-        };
-        self.inner[at].1.feed(bytes, depth + 1, out);
+            if self.owner != at {
+                if self.matcher.in_report() {
+                    return out.extend_from_slice(bytes);
+                }
+                // Only a report keeps this stream: what may only begin one gives way.
+                self.matcher = Matcher::default();
+                self.owner = at;
+            }
+            return self.matcher.feed(bytes, out);
+        }
+        let Some(block) = &self.block else { return self.matcher.feed(bytes, out) };
+        let of = &block.of;
+        // A report that went to the shared stream stays there.
+        let spilled = self.spill.as_ref().is_some_and(|s| !s.matcher.idle() && s.owner == *of);
+        let mut at = self.inner.iter().position(|(o, _)| o == of);
+        if at.is_none() && !spilled && *live < MAX_FRAMED_STREAMS {
+            *live += 1;
+            at = Some(self.inner.len());
+            self.inner.push((of.clone(), Stream { flat: depth >= MAX_FRAMER_DEPTH, from: of.clone(), ..Default::default() }));
+        }
+        match at {
+            Some(at) if !spilled => self.inner[at].1.feed(bytes, depth + 1, live, out),
+            _ => {
+                let spill = self.spill.get_or_insert_with(|| Box::new(Stream { flat: true, ..Default::default() }));
+                if spill.from != *of && !spill.line.is_empty() {
+                    // The last process's pending bytes are its own (all written at its block end).
+                    spill.not_framer(depth + 1, live, out);
+                }
+                spill.from.clone_from(of);
+                spill.feed(bytes, depth + 1, live, out);
+            }
+        }
     }
 
     /// A whole framer string: `%output` opens a block and its `%end` closes it. Both are logged.
-    fn framer_line(&mut self, depth: usize, out: &mut Vec<u8>) {
-        let end = if self.line.ends_with(b"\x07") { 1 } else { 2 };
-        let line = self.line.clone();
+    fn framer_line(&mut self, depth: usize, live: &mut usize, out: &mut Vec<u8>) {
+        let mut line = std::mem::take(&mut self.line);
+        let end = if line.ends_with(b"\x07") { 1 } else { 2 };
         let text = &line[FRAMER.len()..line.len() - end];
-        match &self.block {
-            None => {
-                let words: Vec<&[u8]> = text.splitn(6, |b| *b == b' ').collect();
-                if words.len() < 5 || words[0] != b"%output" {
-                    return self.not_framer(depth, out);
-                }
-                self.line.clear();
-                self.block = Some(Block { id: words[1].to_vec(), of: [words[2], words[3]].join(&b' ') });
-                out.append(&mut self.matcher.held);
-            }
-            Some(block) => {
-                if text.strip_prefix(b"%end ") != Some(&block.id[..]) {
-                    return self.not_framer(depth, out);
-                }
-                self.line.clear();
-                if let Some(at) = self.inner.iter().position(|(of, _)| *of == block.of) {
-                    self.inner[at].1.release(out);
-                    if self.inner[at].1.idle() {
-                        self.inner.remove(at);
+        let words: Vec<&[u8]> = text.splitn(6, |b| *b == b' ').collect();
+        let opens = (words.len() >= 5 && words[0] == b"%output").then(|| Block { id: words[1].to_vec(), of: [words[2], words[3]].join(&b' ') });
+        let closes = |b: &Block| text.strip_prefix(b"%end ") == Some(&b.id[..]);
+        if self.flat {
+            // Every framer string goes past the report.
+            out.append(&mut self.matcher.held);
+            match opens {
+                Some(b) if self.path.len() < MAX_DEEPER_BLOCKS => self.path.push(b),
+                _ => {
+                    if self.path.last().is_some_and(closes) {
+                        self.path.pop();
                     }
                 }
-                self.block = None;
             }
+        } else if self.block.is_none() && opens.is_some() {
+            // The header's ESC ended any string left open out here.
+            out.append(&mut self.matcher.held);
+            self.matcher.end_string();
+            self.block = opens;
+        } else if self.block.as_ref().is_some_and(closes) {
+            self.release_inner(out);
+            if let Some(block) = self.block.take() {
+                if let Some(at) = self.inner.iter().position(|(o, _)| *o == block.of)
+                    && self.inner[at].1.forgettable()
+                {
+                    self.inner.remove(at);
+                    *live -= 1;
+                }
+                if self.spill.as_ref().is_some_and(|s| s.forgettable()) {
+                    self.spill = None;
+                }
+            }
+            self.real = true;
+        } else {
+            self.line = line;
+            return self.not_framer(depth, live, out);
         }
         out.extend_from_slice(&line[std::mem::take(&mut self.written)..]);
+        line.clear();
+        self.line = line;
+    }
+
+    fn release_inner(&mut self, out: &mut Vec<u8>) {
+        let Some(block) = &self.block else { return };
+        if let Some((_, s)) = self.inner.iter_mut().find(|(o, _)| *o == block.of) {
+            s.release(out);
+        }
+        if let Some(s) = &mut self.spill {
+            s.release(out);
+        }
     }
 
     /// Writes what is held back, before other bytes are written. Matches go on.
     fn release(&mut self, out: &mut Vec<u8>) {
         out.append(&mut self.matcher.held);
-        if let Some(block) = &self.block
-            && let Some((_, s)) = self.inner.iter_mut().find(|(of, _)| *of == block.of)
-        {
-            s.release(out);
-        }
+        self.release_inner(out);
         out.extend_from_slice(&self.line[self.written..]);
         self.written = self.line.len();
     }
 
     /// The log ends: what turned out to be nothing is written.
-    fn finish(&mut self, depth: usize, out: &mut Vec<u8>) {
+    fn finish(&mut self, depth: usize, live: &mut usize, out: &mut Vec<u8>) {
         if !self.line.is_empty() {
-            self.not_framer(depth, out);
+            self.not_framer(depth, live, out);
         }
         for (_, s) in &mut self.inner {
-            s.finish(depth + 1, out);
+            s.finish(depth + 1, live, out);
+        }
+        if let Some(s) = &mut self.spill {
+            s.finish(depth + 1, live, out);
         }
         out.append(&mut self.matcher.held);
+    }
+
+    /// Where the pane is when a log starts: `report` is what its OSC scanner has of a string that
+    /// may be a report, `framing` the conductors that output comes through, outermost first.
+    /// Nothing of this is written: it was before the log.
+    fn seed(&mut self, report: &[u8], framing: &[crate::conductor_parser::Framing], depth: usize, live: &mut usize) {
+        let mut before = Vec::new();
+        let Some((level, rest)) = framing.split_first() else {
+            self.matcher.feed(report, &mut before);
+            self.matcher.held.clear();
+            // A UTF-16 session's NUL after the terminator goes too.
+            self.matcher.wide = !self.matcher.idle();
+            return;
+        };
+        self.real = true;
+        self.conductor = level.client_id.to_vec();
+        match level.main {
+            Some(pid) => {
+                let of = format!("{pid} -1").into_bytes();
+                let mut s = Stream { flat: depth >= MAX_FRAMER_DEPTH, from: of.clone(), ..Default::default() };
+                s.seed(report, rest, depth + 1, live);
+                *live += 1;
+                self.inner.push((of, s));
+            }
+            None => self.seed(report, &[], depth, live),
+        }
+        // What the parser has read but not given to the screen: a block's bytes, then the rest.
+        if let Some((id, pid, channel, raw)) = level.block {
+            self.block = Some(Block { id: id.to_vec(), of: format!("{pid} {channel}").into_bytes() });
+            self.data(raw, depth, live, &mut before);
+        }
+        self.feed(level.held, depth, live, &mut before);
+        self.release(&mut before);
     }
 }
 
@@ -1168,6 +1366,8 @@ pub struct Logger {
     error: Option<String>,
     /// Takes Clone Session's reports out of raw and asciicast logs.
     filter: Stream,
+    /// The streams in the filter's tree.
+    streams: usize,
     elapsed: f64,
 }
 
@@ -1175,7 +1375,7 @@ impl Logger {
     /// `timestamps` is the plain-text pattern when `LogTimestampsWithPlainText` is on.
     /// The asciicast header or the HTML stylesheet is written first (`LH:195-219`).
     pub fn new(style: Style, sink: Box<dyn Sink>, timestamps: Option<String>, header: Option<AsciicastHeader>, stylesheet: Option<String>) -> Logger {
-        let mut l = Logger { style, sink: Some(sink), timestamps, cooker: Cooker::new(), line_start: true, error: None, filter: Stream::default(), elapsed: 0.0 };
+        let mut l = Logger { style, sink: Some(sink), timestamps, cooker: Cooker::new(), line_start: true, error: None, filter: Stream::default(), streams: 0, elapsed: 0.0 };
         match style {
             Style::Asciicast => {
                 if let Some(h) = header {
@@ -1190,6 +1390,12 @@ impl Logger {
             _ => {}
         }
         l
+    }
+
+    /// A log that starts while a report arrives takes none of the rest of it (`Stream::seed`).
+    /// Called before the first `raw`.
+    pub fn start_within(&mut self, report: &[u8], framing: &[crate::conductor_parser::Framing]) {
+        self.filter.seed(report, framing, 0, &mut self.streams);
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -1213,7 +1419,7 @@ impl Logger {
             return self.record(bytes);
         }
         let mut out = Vec::with_capacity(bytes.len());
-        self.filter.feed(bytes, 0, &mut out);
+        self.filter.feed(bytes, 0, &mut self.streams, &mut out);
         self.record(&out);
     }
 
@@ -1231,7 +1437,7 @@ impl Logger {
     /// Writes what the filter still holds, as the log ends.
     fn finish(&mut self) {
         let mut out = Vec::new();
-        self.filter.finish(0, &mut out);
+        self.filter.finish(0, &mut self.streams, &mut out);
         self.record(&out);
     }
 
@@ -2313,6 +2519,187 @@ mod tests {
         let long = format!("a\x1b]{}1337;CloneState={REPORT_STATE}\x07b", "\x00".repeat(100_000));
         let got = logged(Style::Raw, &[long.as_bytes()]);
         assert!(!String::from_utf8_lossy(&got).contains(REPORT_STATE) && got.ends_with(b"b"));
+    }
+
+    fn framer_head(id: usize, pid: usize) -> String {
+        format!("\x1b]134;:%output {id} {pid} -1 0\x1b\\")
+    }
+
+    fn framer_end(id: usize) -> String {
+        format!("\x1b]134;:%end {id}\x1b\\")
+    }
+
+    fn framed(inner: &str, pid: usize, size: usize) -> String {
+        inner.as_bytes().chunks(size).enumerate().map(|(i, c)| format!("{}{}{}", framer_head(i, pid), std::str::from_utf8(c).unwrap(), framer_end(i))).collect()
+    }
+
+    const HOOK: &str = "\x1bP2000pa b YQ== - Yg==\n";
+
+    fn raw_in_reads(stream: &str) -> String {
+        let chunks: Vec<&[u8]> = stream.as_bytes().chunks(4096).collect();
+        String::from_utf8(logged(Style::Raw, &chunks)).unwrap()
+    }
+
+    fn long_report() -> String {
+        format!("\x1b]1337;CloneState={REPORT_TOKEN}:{}:{}\x07", "b".repeat(32), "Q".repeat(6000))
+    }
+
+    /// The parser hooks `MAX_DEPTH` conductors under the first; one more is past the cap.
+    #[test]
+    fn clone_state_report_under_many_conductors_is_not_logged() {
+        let most = crate::ssh_hook::MAX_DEPTH as usize + 1;
+        for conductors in [4, 5, most - 1, most, most + 1] {
+            let (mut report, mut plain) = (format!("a{}z", long_report()), format!("a\x1b]0;t\x07{}z", "w".repeat(6000)));
+            for level in 0..conductors {
+                report = framed(&report, level + 1, 4096);
+                plain = framed(&plain, level + 1, 4096);
+            }
+            let got = raw_in_reads(&report);
+            assert_eq!(got.matches('Q').count(), 0, "{conductors} conductors");
+            assert!(got.contains('a') && got.contains('z'), "{conductors}");
+            assert_eq!(raw_in_reads(&plain), plain, "control, {conductors} conductors");
+        }
+    }
+
+    #[test]
+    fn clone_state_report_after_blocks_that_never_end_is_not_logged() {
+        let most = crate::ssh_hook::MAX_DEPTH as usize + 1;
+        for stale in [4, most - 1, most, most + 1, 40] {
+            let open: String = (0..stale).map(|i| framer_head(100 + i, 100 + i)).collect();
+            for between in ["", HOOK] {
+                let report = format!("{open}{between}{}", framed(&format!("a{}z", long_report()), 42, 4096));
+                // The hook line's own base64 has a Q in it.
+                let got = raw_in_reads(&report).replace(HOOK, "");
+                assert_eq!(got.matches('Q').count(), 0, "{stale} open {between:?}");
+                let plain = format!("{open}{between}{}", framed(&"w".repeat(6000), 42, 4096));
+                assert_eq!(raw_in_reads(&plain), plain, "control, {stale} open");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_report_is_never_forgotten_for_other_processes() {
+        let most = crate::ssh_hook::MAX_CHILDREN;
+        // Each of `n` processes ends a block on a bare ESC, which may begin anything.
+        let others = |n: usize, base: usize| (0..n).map(|i| format!("{}x\x1b{}", framer_head(base + i, base + i), framer_end(base + i))).collect::<String>();
+        let first = format!("{}a\x1b]1337;CloneState={REPORT_TOKEN}:k:QQ{}", framer_head(1, 42), framer_end(1));
+        let last = format!("{}QQQQ\x07z{}", framer_head(2, 42), framer_end(2));
+        for n in [8, most - 1, most, most + 1] {
+            // Opened before the others, and after the table is full of them.
+            for stream in [format!("{first}{}{last}", others(n, 1000)), format!("{}{first}{}{last}", others(n, 1000), others(3, 5000))] {
+                let got = raw_in_reads(&stream);
+                assert_eq!(got.matches('Q').count(), 0, "{n} others");
+                assert!(got.contains(&format!("z{}", framer_end(2))), "{n}");
+            }
+            let plain = format!("{}a{}{}{}b{}", framer_head(1, 42), framer_end(1), others(n, 1000), framer_head(2, 42), framer_end(2));
+            assert_eq!(raw_in_reads(&plain), plain, "control, {n} others");
+        }
+    }
+
+    /// A block's header ends a string left open outside the blocks, as the parser does.
+    #[test]
+    fn an_unfinished_report_does_not_swallow_what_follows_a_block() {
+        let block = framed("in", 42, 8);
+        let got = raw_in_reads(&format!("\x1b]1337;CloneState=x{block}plain text"));
+        assert_eq!(got, format!("{block}plain text"));
+    }
+
+    /// Each conductor's output begins with its hook line, which the next block out may cut.
+    #[test]
+    fn clone_state_report_under_nested_hook_lines_is_not_logged() {
+        let hook = "\x1bP2000pa b YWE= - Yg==\n";
+        for conductors in 2..=3 {
+            for size in 5..40 {
+                let mut stream = format!("a{}z", report("\x07"));
+                for level in 0..conductors {
+                    let blocks: String = stream.as_bytes().chunks(size + 7 * level).enumerate().map(|(i, c)| {
+                        let id = 100 * level + i;
+                        format!("{}{}{}", framer_head(id, 40 + level), std::str::from_utf8(c).unwrap(), framer_end(id))
+                    }).collect();
+                    stream = format!("{hook}{blocks}");
+                }
+                let got = raw_in_reads(&stream);
+                assert!(!got.contains("VUU1") && !got.contains("789a"), "{conductors} conductors, size {size}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conductor_starting_or_ending_drops_blocks_left_open() {
+        let (sink, _out) = vec_sink();
+        let mut l = Logger::new(Style::Raw, sink, None, None, None);
+        let open = format!("{}x{}y", framer_head(1, 42), framer_head(2, 43));
+        // Printed headers that never end, then a conductor's hook line.
+        l.raw(open.as_bytes(), 0.0);
+        assert!(l.filter.block.is_some());
+        l.raw(HOOK.as_bytes(), 0.0);
+        assert!(l.filter.block.is_none() && l.filter.inner.is_empty() && l.streams == 0);
+        // A hook line in a running conductor's block is a nested conductor's: nothing is dropped.
+        l.raw(open.as_bytes(), 0.0);
+        l.raw(HOOK.as_bytes(), 0.0);
+        assert!(l.filter.block.is_some() && l.streams > 0);
+        // EndSSH for another conductor changes nothing; for this one it drops them.
+        l.raw(b"\x1b]1337;EndSSH=other\x07", 0.0);
+        assert!(l.filter.block.is_some());
+        l.raw(b"\x1b]1337;EndSSH=b\x07", 0.0);
+        assert!(l.filter.block.is_none() && l.filter.inner.is_empty() && l.streams == 0);
+    }
+
+    /// Random streams, plain and framed, read in random pieces: no byte of a report's value
+    /// (only `Q`s) is logged, and a stream without a report is logged as it came.
+    #[test]
+    fn clone_state_filter_over_random_streams() {
+        const PIECES: &[&str] = &["a", " ", "\x1b", "\x1b", "]", "1337;", "CloneState", "=", "\\", "\x07", "\x18", "\n", "\0", "P", "[1m", "\u{e9}", "\x1b]0;t\x07", "\x1b]134;", "\x1b]134;:%end 9\x1b\\", "\x1b]1337;SetUserVar=a=Yg\x07"];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut below = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for case in 0..1500 {
+            let with_report = case % 2 == 0;
+            let mut stream = String::new();
+            for _ in 0..below(16) {
+                stream.push_str(PIECES[below(PIECES.len())]);
+            }
+            if with_report {
+                // A report from a clean start, ended or not.
+                stream.push_str("\x07\x1b]1337;CloneState=");
+                stream.push_str(&"Q".repeat(1 + below(60)));
+                stream.push_str(["\x07", "\x1b\\", "\x18", ""][below(4)]);
+            }
+            let conductors = below(3);
+            for level in 0..conductors {
+                let mut out = String::new();
+                let (mut rest, mut id) = (stream.as_str(), 1000 * level);
+                while !rest.is_empty() {
+                    let mut at = (1 + below(40)).min(rest.len());
+                    while !rest.is_char_boundary(at) {
+                        at += 1;
+                    }
+                    id += 1;
+                    out.push_str(&format!("{}{}{}", framer_head(id, 40 + level), &rest[..at], framer_end(id)));
+                    rest = &rest[at..];
+                }
+                stream = out;
+            }
+            let (sink, got) = vec_sink();
+            let mut l = Logger::new(Style::Raw, sink, None, None, None);
+            let mut rest = stream.as_bytes();
+            while !rest.is_empty() {
+                let (read, after) = rest.split_at((1 + below(50)).min(rest.len()));
+                l.raw(read, 0.0);
+                rest = after;
+            }
+            l.stop();
+            let got = got.lock().unwrap().clone();
+            if with_report {
+                assert!(!got.contains(&b'Q'), "case {case}: {stream:?}");
+            } else {
+                assert_eq!(String::from_utf8_lossy(&got), stream, "case {case}");
+            }
+        }
     }
 
     /// SSH Integration's raw log holds the framer's stream, which cuts a shell's report into

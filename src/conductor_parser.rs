@@ -426,6 +426,17 @@ pub struct Parser {
     recovering: bool,
 }
 
+/// Where one conductor's output stands, for a log that starts in the middle of it.
+pub struct Framing<'a> {
+    pub client_id: &'a [u8],
+    /// The open `%output` block: id, pid, channel, and the bytes not yet given out.
+    pub block: Option<(&'a [u8], i32, i32, &'a [u8])>,
+    /// Read, but not yet understood.
+    pub held: &'a [u8],
+    /// The login shell's pid (the hook's to fill in).
+    pub main: Option<i32>,
+}
+
 /// Where the scan of `held` stopped.
 #[derive(Clone, Copy, Debug, Default)]
 enum Resume {
@@ -478,6 +489,18 @@ impl Parser {
 
     pub fn set_client_unique_id(&mut self, id: String) {
         self.client_unique_id = Some(id);
+    }
+
+    pub fn framing(&self) -> Framing<'_> {
+        Framing {
+            client_id: self.client_unique_id.as_deref().unwrap_or_default().as_bytes(),
+            block: match &self.state {
+                State::Output(b) if b.flavor == Flavor::Output => Some((b.identifier.as_bytes(), b.pid, b.channel, &b.raw[..])),
+                _ => None,
+            },
+            held: &self.held,
+            main: None,
+        }
     }
 
     fn is_end_ssh(&self, id: &str) -> bool {

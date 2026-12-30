@@ -3126,6 +3126,22 @@ impl Pane {
         log.cooked_text(text, &own_palette, (&parts, millis));
     }
 
+    /// Starts `logger` on this pane. A raw log is told where the output stands, so that a Clone
+    /// Session report already half read stays out of it.
+    pub fn attach_log(&mut self, mut logger: crate::session_log::Logger) {
+        let mut st = self.state();
+        if logger.style().raw() {
+            // What the screen has of an open report, then what the hooks hold back from it.
+            let mut report = st.own().open_report();
+            report.extend_from_slice(st.tmux_hook.unread());
+            let (framing, unread) = st.ssh_hook.framing();
+            report.extend_from_slice(unread);
+            logger.start_within(&report, &framing);
+        }
+        st.log = Some(logger);
+        st.log_started = Some(Instant::now());
+    }
+
     /// Ends the log: nothing is written after this (`PS:4728`, the close). What was queued still
     /// reaches the file on the writer's thread.
     pub fn stop_log(&mut self) {
@@ -7230,6 +7246,109 @@ mod tests {
 
     fn text(seen: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
         String::from_utf8_lossy(&seen.lock().unwrap()).into_owned()
+    }
+
+    // ---- a log that starts inside a Clone Session report
+
+    const HALF: &str = "\x1b]1337;CloneState=0123456789abcdef0123456789abcdef:kk:QQQQ";
+
+    fn attached(p: &mut Pane, style: crate::session_log::Style) -> Arc<std::sync::Mutex<Vec<u8>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        p.attach_log(crate::session_log::Logger::new(style, Box::new(MemSink(seen.clone())), None, None, None));
+        seen
+    }
+
+    /// One read as the pane takes it: logged, then through the SSH hook to the screen.
+    fn read(p: &mut Pane, bytes: &[u8]) {
+        p.log_raw(bytes);
+        let outs = p.state().ssh_hook.feed(bytes, true);
+        for o in outs {
+            if let crate::ssh_hook::Out::Screen(b) = o {
+                p.feed_output(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_started_inside_a_clone_state_report_takes_none_of_it() {
+        use crate::session_log::Style;
+        for style in [Style::Raw, Style::Asciicast] {
+            for cut in [1, 2, 6, 17, 18, HALF.len()] {
+                let mut p = Pane::recording(1, 20, 4);
+                read(&mut p, &HALF.as_bytes()[..cut]);
+                let seen = attached(&mut p, style);
+                read(&mut p, &HALF.as_bytes()[cut..]);
+                read(&mut p, b"QQQQ\x07after");
+                let got = text(&seen);
+                assert!(!got.contains('Q') && !got.contains("0123") && got.contains("after"), "{style:?} cut {cut}: {got:?}");
+                // Restarted while the next one arrives.
+                read(&mut p, HALF.as_bytes());
+                p.stop_log();
+                let seen = attached(&mut p, style);
+                read(&mut p, b"QQQQ\x1b\\again");
+                let got = text(&seen);
+                assert!(!got.contains('Q') && got.contains("again"), "{style:?} restart: {got:?}");
+            }
+        }
+        // Past the scanner's own 64 KiB.
+        let mut p = Pane::recording(1, 20, 4);
+        read(&mut p, HALF.as_bytes());
+        read(&mut p, &vec![b'Q'; 2 << 20]);
+        let seen = attached(&mut p, Style::Raw);
+        read(&mut p, b"QQQQ\x07after");
+        assert_eq!(text(&seen), "after");
+    }
+
+    #[test]
+    fn a_log_started_elsewhere_records_as_before() {
+        for (before, rest) in [
+            ("\x1b]1337;SetUserVar=a=", "Yg\x07after"),
+            ("\x1b]1337;CloneStateX=", "1\x07after"),
+            ("\x1b]0;tit", "le\x07after"),
+            ("plain te", "xt"),
+            ("\x1b]1337;CloneState=1\x07", "1337;CloneState=2 as text"),
+        ] {
+            let mut p = Pane::recording(1, 20, 4);
+            read(&mut p, before.as_bytes());
+            let seen = attached(&mut p, crate::session_log::Style::Raw);
+            read(&mut p, rest.as_bytes());
+            assert_eq!(text(&seen), rest, "after {before:?}");
+        }
+    }
+
+    /// Over SSH Integration the report is in the login shell's `%output` blocks: a log may start
+    /// between two of them, inside one, or inside a framer string.
+    #[test]
+    fn a_log_started_inside_a_framed_report_takes_none_of_it() {
+        let head = |id: u32| format!("\x1b]134;:%output {id} 42 -1 0\x1b\\");
+        let end = |id: u32| format!("\x1b]134;:%end {id}\x1b\\");
+        let hook = "\x1bP2000pa b YQ== - Yg==\n";
+        let stream = format!("{}hi{}{}{HALF}{}{}QQQQ{}{}QQQQ\x07after{}", head(1), end(1), head(2), end(2), head(3), end(3), head(4), end(4));
+        let report_ends = stream.find("\x07after").unwrap();
+        // Every cut from the block that begins the report to its terminator.
+        for cut in stream.find(&head(2)).unwrap()..=report_ends {
+            let mut p = Pane::recording(1, 20, 4);
+            read(&mut p, hook.as_bytes());
+            read(&mut p, &stream.as_bytes()[..cut]);
+            let seen = attached(&mut p, crate::session_log::Style::Raw);
+            read(&mut p, &stream.as_bytes()[cut..]);
+            let got = text(&seen);
+            let report = stream.find("\x1b]1337").unwrap();
+            if cut > report {
+                assert!(!got.contains('Q') && !got.contains("0123"), "cut {cut}: {got:?}");
+            }
+            assert!(got.contains("after") && got.ends_with(&end(4)), "cut {cut}: {got:?}");
+        }
+        // Control: with no report, what follows the start is logged as it came.
+        let plain = format!("{}hi{}{}there{}", head(1), end(1), head(2), end(2));
+        for cut in 0..plain.len() {
+            let mut p = Pane::recording(1, 20, 4);
+            read(&mut p, hook.as_bytes());
+            read(&mut p, &plain.as_bytes()[..cut]);
+            let seen = attached(&mut p, crate::session_log::Style::Raw);
+            read(&mut p, &plain.as_bytes()[cut..]);
+            assert_eq!(text(&seen), &plain[cut..], "cut {cut}");
+        }
     }
 
     #[test]

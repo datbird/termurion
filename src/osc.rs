@@ -32,6 +32,9 @@ fn cut_at_cap(buf: &[u8]) -> bool {
     buf.starts_with(b"52;")
 }
 
+/// The start of a Clone Session report, the value of which is secret.
+const CLONE_REPORT: &[u8] = b"1337;CloneState=";
+
 /// OSC payload prefixes Termurion acts on.
 const WANTED: [&[u8]; 9] = [b"133;", b"7;", b"1337;", b"52;", b"21337;", b"9;", b"72;", b"22;", b"7501;"];
 
@@ -244,6 +247,8 @@ const FRAMER_HDRS: [&[u8]; 7] = [
 ];
 
 struct OscBuf {
+    /// The string was a Clone Session report when its bytes were let go.
+    report: bool,
     buf: Vec<u8>,
     keep: bool,
     cut: bool,
@@ -258,6 +263,7 @@ struct OscBuf {
 impl OscBuf {
     fn new() -> Self {
         Self {
+            report: false,
             buf: Vec::new(),
             keep: true,
             cut: false,
@@ -416,6 +422,17 @@ fn csi_param_run(bytes: &[u8]) -> usize {
 }
 
 impl Scanner {
+    /// What was read of an escape or OSC string that is still open and may be a Clone Session
+    /// report, for a log that starts now: the log filter takes it from here. Empty otherwise.
+    pub fn open_report(&self) -> Vec<u8> {
+        match (self.parser.state(), &self.string) {
+            (VState::Escape, _) => b"\x1b".to_vec(),
+            (VState::OscString, Str::Osc(o)) if o.report || o.buf.starts_with(CLONE_REPORT) => [b"\x1b]", CLONE_REPORT].concat(),
+            (VState::OscString, Str::Osc(o)) if o.keep => [b"\x1b]", &o.buf[..o.buf.len().min(CLONE_REPORT.len())]].concat(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether an OSC 1337 `File` or `MultipartFile` string is open and still being read: the
     /// terminal is receiving a file (`terminalReceivingFile`, `VT100Terminal.m:4071`).
     pub fn receiving_file(&self) -> bool {
@@ -822,6 +839,7 @@ impl Scanner {
                                 }
                             } else {
                                 o.keep = false;
+                                o.report |= o.buf.starts_with(CLONE_REPORT);
                                 o.buf.clear();
                             }
                         }
