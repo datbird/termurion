@@ -51,6 +51,24 @@ fn ssh_send_conductor_checked(secrets: &mut Secrets, p: &mut Pane, h: &Handshake
     p.ssh_send_conductor(h, claim);
 }
 
+/// `it2sshBind=` while untrusted (iTerm2 b8d060070): nothing is bound, but a binding with a live
+/// key and token shows it2ssh ran here, and both are used up so printed text cannot repeat it.
+/// The text to announce; an SSH profile's session never had the person run it2ssh.
+fn ssh_refused_bind(secrets: &mut Secrets, p: &Pane, value: &str) -> Option<&'static str> {
+    let mut parts = value.splitn(3, ' ');
+    let genuine = match (parts.next(), parts.next(), parts.next()) {
+        (Some(key), Some(token), Some(_)) => secrets.forgo(token, key),
+        _ => false,
+    };
+    if !genuine {
+        // The debug log only: output can print any number of these.
+        crate::dlog!("Ignored an it2ssh binding while untrusted");
+        return None;
+    }
+    crate::rlog!("it2ssh started here, but SSH Integration is off: the terminal is not trusted");
+    Some(if p.ssh.profile_ssh && p.conductor.is_none() { OFF_FOR_PROFILE } else { OFF_FOR_IT2SSH })
+}
+
 /// `it2sshBind=`: the key, the token, and the arguments, which have spaces of their own.
 fn ssh_bind_checked(secrets: &mut Secrets, value: &str) {
     let mut parts = value.splitn(3, ' ');
@@ -63,14 +81,55 @@ fn ssh_bind_checked(secrets: &mut Secrets, value: &str) {
     }
 }
 
-/// The handshake's requests that spend origin secrets, for a pane of the app or of a test.
-/// Any other request does nothing.
-pub(crate) fn ssh_secret_request(secrets: &mut Secrets, p: &mut Pane, r: Request) {
+/// The announcement for an it2ssh that SSH Integration cannot serve (iTerm2 b8d060070 80a472864).
+pub(crate) const IT2SSH_OFF_ID: &str = "SSHIntegrationOffForIt2ssh";
+pub(crate) const END_CONNECTION: &str = "End Connection";
+const OFF_FOR_IT2SSH: &str = "SSH Integration is off because “Disable potentially insecure escape sequences” is on in Settings > Advanced, so it2ssh can’t finish connecting and this session will stop responding to typing. End the connection to get your shell back, or turn that setting off and run it2ssh again.";
+const OFF_FOR_PROFILE: &str = "SSH Integration is off because “Disable potentially insecure escape sequences” is on in Settings > Advanced, so this SSH profile can’t finish connecting and this session will stop responding to typing. End the connection, or turn that setting off and open the profile again.";
+
+/// Queues the announcement on the pane, once. Only a genuine binding gets here, so it skips the
+/// cap that output's questions share.
+fn announce_it2ssh_off(bars: &mut std::collections::HashMap<PaneId, crate::infobar::Bars>, pane: PaneId, text: &str) {
+    let bars = bars.entry(pane).or_default();
+    if !bars.has(IT2SSH_OFF_ID) {
+        bars.push(crate::infobar::Bar { id: IT2SSH_OFF_ID.into(), text: text.into(), buttons: vec![END_CONNECTION.into()], important: true });
+    }
+}
+
+/// End Connection: ends the it2ssh connections under the pane's shell, as the process table has
+/// them now. Nothing is typed. The ids it ended.
+pub(crate) fn end_it2ssh_connection(shell: u32) -> Vec<u32> {
+    let tree = match crate::jobwatch::snapshot_trees(&[shell], &[shell], &mut Default::default()) {
+        Ok((_, mut trees)) => trees.remove(&shell).unwrap_or_default(),
+        Err(e) => {
+            crate::rlog!("End Connection could not read the process table: {}", crate::dlog::private(&e));
+            return Vec::new();
+        }
+    };
+    let mut ended = Vec::new();
+    for pid in crate::proctree::it2ssh_connection_pids(&tree, shell) {
+        let Some(p) = tree.iter().find(|p| p.pid == pid) else { continue };
+        match crate::platform::proc::terminate(pid, p.created) {
+            Ok(()) => ended.push(pid),
+            Err(e) => {
+                crate::rlog!("End Connection left process {}: {}", pid, crate::dlog::private(&e));
+            }
+        }
+    }
+    crate::rlog!("End Connection ended {} it2ssh processes", ended.len());
+    ended
+}
+
+/// The handshake's requests that spend origin secrets, for a pane of the app or of a test: the
+/// announcement to show, if one. Any other request does nothing.
+pub(crate) fn ssh_secret_request(secrets: &mut Secrets, p: &mut Pane, r: Request) -> Option<&'static str> {
     match r {
         Request::SshBind(value) => ssh_bind_checked(secrets, value.as_str()),
         Request::SshSendConductor(h) => ssh_send_conductor_checked(secrets, p, &h),
+        Request::SshRefusedLocalIt2ssh(value) => return ssh_refused_bind(secrets, p, value.as_str()),
         _ => {}
     }
+    None
 }
 
 /// Tokens still work, but no it2ssh can bind, so no connection is local (iTerm2 254b69486
@@ -125,7 +184,13 @@ impl App {
                 }
                 self.ssh_registry_drain(pane);
             }
-            r => ssh_secret_request(&mut self.ssh_secrets.lock().unwrap(), p, r),
+            r => {
+                let refused = ssh_secret_request(&mut self.ssh_secrets.lock().unwrap(), p, r);
+                if let Some(text) = refused {
+                    announce_it2ssh_off(&mut self.bars, pane, text);
+                    self.redraw();
+                }
+            }
         }
     }
 
@@ -669,6 +734,170 @@ mod tests {
         assert!(!p.tmux_io().unwrap().take_input().is_empty(), "the conductor was typed");
         let c = connect(&mut p, "-p 22 h.example ");
         (c.setup.claim.arguments_are_bound(), c.reconnect_hops().is_some())
+    }
+
+    const OFF: &str = "SSH Integration is off because \u{201c}Disable potentially insecure escape sequences\u{201d} is on in Settings > Advanced, so it2ssh can\u{2019}t finish connecting and this session will stop responding to typing. End the connection to get your shell back, or turn that setting off and run it2ssh again.";
+    const OFF_PROFILE: &str = "SSH Integration is off because \u{201c}Disable potentially insecure escape sequences\u{201d} is on in Settings > Advanced, so this SSH profile can\u{2019}t finish connecting and this session will stop responding to typing. End the connection, or turn that setting off and open the profile again.";
+
+    type Bars = std::collections::HashMap<PaneId, crate::infobar::Bars>;
+
+    /// As the app: each request of `output`, a refused it2ssh's announcement queued on pane 5.
+    fn announced(secrets: &mut Secrets, p: &mut Pane, bars: &mut Bars, output: &str) -> Vec<&'static str> {
+        p.own_mut().feed(output.as_bytes());
+        let mut texts = Vec::new();
+        let requests = p.own_mut().take_requests();
+        for r in requests {
+            if let Some(text) = ssh_secret_request(secrets, p, r) {
+                announce_it2ssh_off(bars, 5, text);
+                texts.push(text);
+            }
+        }
+        texts
+    }
+
+    fn untrusted() -> (Secrets, Pane, Bars) {
+        let p = Pane::tmux(5, 1, 3, 120, 10);
+        p.own_mut().trusted = false;
+        (Secrets::default(), p, Bars::new())
+    }
+
+    #[test]
+    fn untrusted_genuine_bind_is_used_up_and_announced() {
+        let (mut secrets, mut p, mut bars) = untrusted();
+        let (token, key) = minted(&mut secrets);
+        // Keys a connection already holds stay held: announcing neither types nor drops them.
+        p.ssh_will_begin();
+        p.write_session(b"held");
+        assert_eq!(announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS)), vec![OFF]);
+        assert_eq!(p.ssh.connecting.as_deref(), Some(&b"held"[..]));
+        assert!(p.tmux_io().unwrap().take_input().is_empty(), "nothing is typed");
+        assert!(!secrets.forgo(&token, &key), "used up");
+        assert_eq!(secrets.claim(&token, ARGS), Claim::Invalid);
+        let bar = bars[&5].front().expect("the announcement");
+        assert_eq!((bar.id.as_str(), bar.text.as_str(), bar.important), (IT2SSH_OFF_ID, OFF, true));
+        assert_eq!(bar.buttons, ["End Connection"]);
+        // Printed again, as by `cat`: the key is gone.
+        assert!(announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS)).is_empty());
+        // Another it2ssh while the announcement shows adds none.
+        let (token, key) = (secrets.mint([7; crate::ssh_secret::SECRET_BYTES]), secrets.mint_bind_key([8; crate::ssh_secret::SECRET_BYTES]));
+        announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS));
+        let q = bars.get_mut(&5).unwrap();
+        assert!(q.pop().is_some() && q.is_empty(), "shown once");
+    }
+
+    #[test]
+    fn untrusted_forged_bind_announces_nothing() {
+        let (mut secrets, mut p, mut bars) = untrusted();
+        let (token, key) = minted(&mut secrets);
+        let guessed = "0".repeat(32);
+        for forged in [bind(&guessed, &token, ARGS), bind(&token, &token, ARGS), bind(&key, &guessed, ARGS), "\x1b]1337;it2sshBind=malformed\x07".to_string()] {
+            assert!(announced(&mut secrets, &mut p, &mut bars, &forged.repeat(50)).is_empty());
+        }
+        assert!(bars.is_empty());
+        assert!(p.tmux_io().unwrap().take_input().is_empty(), "the remote learns nothing");
+        // Control: neither was used up, and the genuine one is heard.
+        assert_eq!(announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS)), vec![OFF]);
+        // Control: trusted, it binds and says nothing.
+        let (mut secrets, mut p) = (Secrets::default(), Pane::tmux(5, 1, 3, 120, 10));
+        let (token, key) = minted(&mut secrets);
+        assert!(announced(&mut secrets, &mut p, &mut Bars::new(), &bind(&key, &token, ARGS)).is_empty());
+        assert_eq!(secrets.claim(&token, &format!("1 NDY= {ARGS}")), Claim::ClaimedWithBoundArguments);
+    }
+
+    #[test]
+    fn ssh_profile_session_gets_the_profile_text() {
+        let (mut secrets, mut p, mut bars) = untrusted();
+        p.start_as_profile(true);
+        let (token, key) = minted(&mut secrets);
+        assert_eq!(announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS)), vec![OFF_PROFILE]);
+        assert!(!OFF_PROFILE.contains("run it2ssh again"));
+        // Once a connection has been made, a later it2ssh was typed by the user (80a472864).
+        let (mut secrets, mut p, mut bars) = untrusted();
+        p.start_as_profile(true);
+        p.conductor = Some(Box::new(Conductor::new(crate::conductor::Setup::default(), None, "P")));
+        let (token, key) = minted(&mut secrets);
+        assert_eq!(announced(&mut secrets, &mut p, &mut bars, &bind(&key, &token, ARGS)), vec![OFF]);
+    }
+
+    /// A shell running a stand-in it2ssh and its ssh, all processes of this test's own: End
+    /// Connection ends those two and the shell goes on.
+    #[test]
+    fn end_connection_ends_a_real_it2ssh_and_leaves_its_shell() {
+        let td = crate::test_tmp::TempDir::new("end-connection");
+        let dir = td.path();
+        let alive = dir.join("alive");
+        let mut shell = if crate::platform::IS_WINDOWS {
+            let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            let (it2ssh, ssh) = (dir.join("it2ssh.exe"), dir.join("ssh.exe"));
+            std::fs::copy(system.join("cmd.exe"), &it2ssh).unwrap();
+            std::fs::copy(system.join("PING.EXE"), &ssh).unwrap();
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/d", "/c"]).arg(&it2ssh).args(["/d", "/c"]).arg(&ssh).args(["-n", "60", "127.0.0.1", "&", "echo", "alive>"]).arg(&alive);
+            c
+        } else {
+            let it2ssh = dir.join("it2ssh");
+            std::fs::write(&it2ssh, "bash -c 'exec -a ssh sleep 60' &\nwait\n").unwrap();
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "bash \"$0\"; echo alive > \"$1\""]).arg(&it2ssh).arg(&alive);
+            c
+        };
+        let mut shell = shell.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("the shell starts");
+        let root = shell.id();
+        let tree = || {
+            let procs = crate::jobwatch::snapshot_trees(&[root], &[root], &mut Default::default()).map(|(_, mut t)| t.remove(&root).unwrap_or_default()).unwrap_or_default();
+            let ids = crate::proctree::it2ssh_connection_pids(&procs, root);
+            procs.into_iter().filter(|p| ids.contains(&p.pid)).map(|p| (p.pid, p.created)).collect::<Vec<_>>()
+        };
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        let mut made = tree();
+        while made.len() < 2 && Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            made = tree();
+        }
+        let ended = end_it2ssh_connection(root);
+        let status = loop {
+            if let Some(s) = shell.try_wait().unwrap() {
+                break Some(s);
+            }
+            if Instant::now() >= end {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let _ = shell.kill();
+        let _ = shell.wait();
+        assert_eq!(made.len(), 2, "it2ssh and ssh ran");
+        assert_eq!(ended.len(), 2);
+        assert!(!ended.contains(&root));
+        assert!(status.is_some_and(|s| s.success()) && alive.exists(), "the shell went on: {status:?}");
+        let end = Instant::now() + std::time::Duration::from_secs(5);
+        while made.iter().any(|(pid, c)| crate::platform::proc::process_alive(*pid, *c)) {
+            assert!(Instant::now() < end, "it2ssh or ssh still runs");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn end_connection_terminates_only_the_process_it_saw() {
+        let mut cmd = std::process::Command::new(if crate::platform::IS_WINDOWS { "ping" } else { "sleep" });
+        cmd.args(if crate::platform::IS_WINDOWS { &["-n", "60", "127.0.0.1"][..] } else { &["60"][..] });
+        let mut child = cmd.stdout(std::process::Stdio::null()).spawn().expect("the helper starts");
+        let made = crate::platform::proc_table::open(child.id()).expect("open").created();
+        let reused = crate::platform::proc::terminate(child.id(), made + 1);
+        let running = child.try_wait().unwrap().is_none();
+        let ours = crate::platform::proc::terminate(child.id(), made);
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() && Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let gone = child.try_wait().unwrap().is_some();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(reused.is_err() && running, "another process's start time: {reused:?}");
+        assert!(ours.is_ok() && gone, "control: {ours:?}");
+        for pid in [0, 1, u32::MAX] {
+            assert!(crate::platform::proc::terminate(pid, made).is_err(), "{pid}");
+        }
     }
 
     #[test]

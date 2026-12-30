@@ -278,6 +278,7 @@ pub const TEXT_ONLY: &[(&str, &str, usize)] = &[
     ("probe.rs", "wsl_path_maps_drive_letters", 1),
     ("proctree.rs", "ancestors_exclude_the_root", 1),
     ("proctree.rs", "deepest_console_descendant_wins", 3),
+    ("proctree.rs", "end_connection_targets_it2ssh_and_its_ssh_deepest_first", 1),
     ("proctree.rs", "programs_under_a_gui_program_are_not_the_job", 1),
     ("profile.rs", "recycle_falls_back_home", 1),
     ("profile.rs", "ssh_command_line_follows_iterm2", 1),

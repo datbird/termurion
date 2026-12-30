@@ -13,6 +13,12 @@
 //! is hostile (it reprints it2ssh's OSCs with its own binding and arguments), and the connection
 //! must not be local. With `TERMURION_SSH_LIVE_UNBOUND` set, no bind key is served: the token
 //! is still ours (variables, files, recovery), and nothing may be reconnected.
+//!
+//! `ssh_integration_off_ends_it2ssh` is the check of an untrusted terminal and End Connection.
+//! `TERMURION_SSH_LIVE_IT2SSH` is the it2ssh to type into the pane's shell
+//! (`TERMURION_SSH_LIVE_SHELL`), `SSH` its ssh. With `TERMURION_SSH_LIVE_DROPPED` that ssh fails
+//! at once, so only it2ssh waits. With `TERMURION_SSH_LIVE_NO_BIND` (an it2ssh that fetches no
+//! bind key) no announcement is expected.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,7 +54,9 @@ fn pump(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>) {
                     Request::SshSendConductor(_) => log.push("SendConductor".into()),
                     _ => {}
                 }
-                crate::app::ssh_app::ssh_secret_request(&mut secrets.lock().unwrap(), p, r);
+                if let Some(text) = crate::app::ssh_app::ssh_secret_request(&mut secrets.lock().unwrap(), p, r) {
+                    log.push(format!("announce: {text}"));
+                }
             }
         }
     }
@@ -243,4 +251,146 @@ fn ssh_integration_connects() {
         p.input(b"exit\r");
     }
     p.input(b"exit\r");
+}
+
+/// The pane runs what is typed: it answers `what` within `secs`.
+fn answers(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>, line: &str, what: &str, secs: u64) -> bool {
+    p.input(line.as_bytes());
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        pump(secrets, p, log);
+        if p.screen().all_text().lines().any(|l| l.trim() == what) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn settle(secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>, ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        pump(secrets, p, log);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The it2ssh and ssh under the pane's shell now.
+fn connection(shell: u32) -> Vec<u32> {
+    let procs = crate::jobwatch::snapshot_trees(&[shell], &[shell], &mut Default::default()).map(|(_, mut t)| t.remove(&shell).unwrap_or_default()).unwrap_or_default();
+    crate::proctree::it2ssh_connection_pids(&procs, shell)
+}
+
+#[test]
+#[ignore]
+fn ssh_integration_off_ends_it2ssh() {
+    let (Ok(args), Ok(it2ssh)) = (std::env::var(ARGS), std::env::var("TERMURION_SSH_LIVE_IT2SSH")) else {
+        println!("LIVE SKIP {ARGS} or TERMURION_SSH_LIVE_IT2SSH is unset");
+        return;
+    };
+    let windows = crate::platform::IS_WINDOWS;
+    let dropped = std::env::var_os("TERMURION_SSH_LIVE_DROPPED").is_some();
+    let bound = std::env::var_os("TERMURION_SSH_LIVE_NO_BIND").is_none();
+    let shell = std::env::var("TERMURION_SSH_LIVE_SHELL").unwrap_or_else(|_| crate::platform::by_os("powershell.exe -NoLogo -NoProfile", "bash --norc --noprofile -i").into());
+    // On Windows the shell is cmd or a PowerShell.
+    let cmd = shell.starts_with("cmd");
+    let powershell = windows && !cmd;
+    let suite = format!("ssh-live-{}", std::process::id());
+    let _suite = crate::suite::SuiteGuard::new(Some(&suite));
+    let secrets: Arc<Mutex<Secrets>> = Arc::default();
+    let _tokens = crate::platform::ssh_secret::start(secrets.clone()).expect("the secret pipe");
+    let _keys = crate::platform::ssh_secret::start_bind_keys(secrets.clone()).expect("the bind key pipe");
+    let env = [
+        format!("{}={suite}", crate::suite::ENV_VAR),
+        format!("{}={}", crate::util_it2ssh::TRANSPORT_VAR, crate::ssh_transport::label(crate::ssh_transport::CHOSEN)),
+        "TERM=xterm-256color".to_string(),
+        "IT2_SUITE=".to_string() + &suite,
+    ];
+    let notify: crate::platform::pty::Notify = std::sync::Arc::new(|| {});
+    let api = crate::platform::pty::test_api();
+    let mut p = Pane::start_transport(1, &api, crate::ssh_transport::CHOSEN, &shell, None, &env, 200, 2000, notify).expect("a pty");
+    p.own_mut().trusted = false;
+    let mut log = Vec::new();
+    // The sum is typed, so the answer is the shell's and not the typed line.
+    let sum = |word: &str, a: u32| {
+        if cmd { (format!("echo {word}-{a}\r"), format!("{word}-{a}")) } else if powershell { (format!("echo {word}-$({a}+1)\r"), format!("{word}-{}", a + 1)) } else { (format!("echo {word}-$(({a}+1))\r"), format!("{word}-{}", a + 1)) }
+    };
+    let (line, want) = sum("READY", 1);
+    assert!(answers(&secrets, &mut p, &mut log, &line, &want, 60), "LIVE the shell: {}", p.screen().all_text());
+    let root = p.shell_pid().expect("a shell");
+    // Ctrl+C here before it2ssh ran: a harness whose processes inherit it ignored cannot show it.
+    let long = if cmd { "ping -n 12 127.0.0.1 >NUL\r" } else if powershell { "Start-Sleep 12\r" } else { "sleep 12\r" };
+    let interrupts = |secrets: &Mutex<Secrets>, p: &mut Pane, log: &mut Vec<String>, (line, want): &(String, String)| {
+        p.input(long.as_bytes());
+        settle(secrets, p, log, 2000);
+        p.input(b"\x03");
+        settle(secrets, p, log, 1000);
+        let soon = answers(secrets, p, log, line, want, 4);
+        if !soon {
+            assert!(answers(secrets, p, log, "", want, 20), "LIVE the shell never came back");
+        }
+        soon
+    };
+    let before_interrupts = interrupts(&secrets, &mut p, &mut log, &sum("BEFORE", 6));
+    println!("LIVE Ctrl+C interrupts before it2ssh: {before_interrupts}");
+    assert!(windows || before_interrupts, "LIVE Ctrl+C before it2ssh");
+    // A plain ssh of the person's own, which End Connection leaves.
+    let bystander = !windows && !dropped;
+    if bystander {
+        let ssh = std::env::var("SSH").unwrap_or_else(|_| "ssh".into());
+        let (line, want) = sum("PLAIN", 2);
+        p.input(format!("'{ssh}' {args} sleep 300 </dev/null >/dev/null 2>&1 & PLAIN=$!\r").as_bytes());
+        assert!(answers(&secrets, &mut p, &mut log, &line, &want, 30), "LIVE the bystander");
+        assert!(connection(root).is_empty(), "LIVE a plain ssh is not it2ssh's");
+    }
+    let call = if powershell { format!("& '{it2ssh}' {args}\r") } else { format!("\"{it2ssh}\" {args}\r") };
+    p.input(call.as_bytes());
+    let expect = if dropped { 1 } else { 2 };
+    let end = Instant::now() + Duration::from_secs(60);
+    while connection(root).len() < expect || (bound && !log.iter().any(|l| l.starts_with("announce: "))) {
+        assert!(Instant::now() < end, "LIVE no it2ssh: {log:?} {}\n{}", connection(root).len(), p.screen().all_text().trim_end());
+        settle(&secrets, &mut p, &mut log, 100);
+    }
+    settle(&secrets, &mut p, &mut log, 6000);
+    println!("LIVE {log:?}");
+    // Stuck: neither typing nor Ctrl+C gets the shell back. With ssh gone, it2ssh's own wait
+    // takes ^C or a blank line as its answer, so only typing is tried there.
+    if !dropped {
+        p.input(b"\x03");
+    }
+    let (line, want) = sum("STUCK", 3);
+    assert!(!answers(&secrets, &mut p, &mut log, &line, &want, 3), "LIVE the session still answered");
+    let before = connection(root);
+    println!("LIVE connection processes before: {}", before.len());
+    // The bash it2ssh waiting for its answer is two: itself and the subshell that reads.
+    assert!(before.len() >= expect, "LIVE Ctrl+C ended it: {}", p.screen().all_text());
+    let ended = crate::app::ssh_app::end_it2ssh_connection(root);
+    assert_eq!(ended, before, "LIVE");
+    settle(&secrets, &mut p, &mut log, 2000);
+    assert!(connection(root).is_empty(), "LIVE still running");
+    if dropped && it2ssh.ends_with("resources/ssh/it2ssh") {
+        // The bash it2ssh leaves its `dd` reading, neither it2ssh nor ssh (as iTerm2): it takes
+        // the next byte typed.
+        p.input(b" ");
+        settle(&secrets, &mut p, &mut log, 500);
+    }
+    let (line, want) = sum("BACK", 40);
+    assert!(answers(&secrets, &mut p, &mut log, &line, &want, 20), "LIVE no shell: {}", p.screen().all_text());
+    let typed = line.trim_end();
+    let shown = p.screen().all_text();
+    assert!(shown.contains(typed), "LIVE no echo of {typed:?}: {shown}");
+    if !windows {
+        assert!(answers(&secrets, &mut p, &mut log, "stty -a | tr ' ;' '\\n\\n' | grep -xE -- '-?(echo|isig|icanon)' | sort | tr '\\n' ' '; echo\r", "echo icanon isig", 10), "LIVE modes: {}", p.screen().all_text());
+    }
+    let after = interrupts(&secrets, &mut p, &mut log, &sum("AFTER", 5));
+    assert_eq!(after, before_interrupts, "LIVE Ctrl+C: {}", p.screen().all_text());
+    if bystander {
+        assert!(answers(&secrets, &mut p, &mut log, "kill $PLAIN && echo LEFT-$((8+1))\r", "LEFT-9", 10), "LIVE the plain ssh was ended");
+    }
+    println!("LIVE screen:\n{}", p.screen().all_text().trim_end());
+    let announced = log.iter().filter(|l| l.starts_with("announce: ")).count();
+    assert_eq!(announced, usize::from(bound), "LIVE {log:?}");
+    println!("LIVE PASS ended {} processes, announced {announced}", ended.len());
+    p.input(b"exit\r");
+    settle(&secrets, &mut p, &mut log, 500);
 }

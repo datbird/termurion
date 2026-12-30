@@ -197,12 +197,8 @@ fn ssh_word_matches(word: &str, first: bool) -> bool {
     (first && base.eq_ignore_ascii_case("ssh")) || base.eq_ignore_ascii_case("it2ssh")
 }
 
-fn is_ssh_client(p: &Proc) -> bool {
-    let name = strip_exe(&p.name);
-    if name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("it2ssh") {
-        return true;
-    }
-    let Some(line) = p.cmdline.as_deref() else { return false };
+/// A command line's words, quotes taken off.
+fn words(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -222,7 +218,16 @@ fn is_ssh_client(p: &Proc) -> bool {
     if !cur.is_empty() {
         words.push(cur);
     }
-    words.iter().enumerate().any(|(idx, w)| ssh_word_matches(w, idx == 0))
+    words
+}
+
+fn is_ssh_client(p: &Proc) -> bool {
+    let name = strip_exe(&p.name);
+    if name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("it2ssh") {
+        return true;
+    }
+    let Some(line) = p.cmdline.as_deref() else { return false };
+    words(line).iter().enumerate().any(|(idx, w)| ssh_word_matches(w, idx == 0))
 }
 
 /// Whether an `ssh` or `it2ssh` process runs at or under `root` within `SSH_LOCATOR_MAX_DEPTH`
@@ -232,6 +237,39 @@ pub fn has_ssh_client(procs: &[Proc], root: u32) -> bool {
         return false;
     }
     walk(procs, root).into_iter().filter(|(_, d)| *d <= SSH_LOCATOR_MAX_DEPTH).any(|(p, _)| is_ssh_client(p))
+}
+
+/// A word's file name without ".exe", lowercased.
+fn base_name(word: &str) -> String {
+    strip_exe(word.rsplit(['\\', '/']).next().unwrap_or(word)).to_ascii_lowercase()
+}
+
+/// What End Connection ends under `root` (`SSHClientProcessLocator`, b8d060070): each it2ssh, by
+/// its own name or as the script `bash` or `sh` runs, and each ssh under one. Deepest first, so
+/// ssh puts the terminal back before the shell has it again. A plain ssh, a process that only
+/// names it2ssh among its arguments, and pid 1 are never in it.
+pub fn it2ssh_connection_pids(procs: &[Proc], root: u32) -> Vec<u32> {
+    let mut under = HashSet::new();
+    let mut out = Vec::new();
+    for (p, depth) in walk(procs, root) {
+        if depth > SSH_LOCATOR_MAX_DEPTH {
+            continue;
+        }
+        let name = base_name(&p.name);
+        let words = p.cmdline.as_deref().map(words).unwrap_or_default();
+        let arg = |i: usize| words.get(i).map(|w| base_name(w)).unwrap_or_default();
+        let it2ssh = name == "it2ssh" || arg(0) == "it2ssh" || (matches!(arg(0).as_str(), "bash" | "sh") && arg(1) == "it2ssh");
+        let ssh = name == "ssh" || arg(0) == "ssh";
+        let inherited = under.contains(&p.ppid);
+        if it2ssh || inherited {
+            under.insert(p.pid);
+        }
+        if p.pid > 1 && (it2ssh || (inherited && ssh)) {
+            out.push(p.pid);
+        }
+    }
+    out.reverse();
+    out
 }
 
 /// What the window knows about one shell's job.
@@ -249,6 +287,59 @@ mod tests {
 
     fn p(pid: u32, ppid: u32, name: &str, created: u64) -> Proc {
         Proc { pid, ppid, name: name.into(), created, gui: false, cmdline: None, background: false }
+    }
+
+    fn line(pid: u32, ppid: u32, name: &str, cmdline: &str) -> Proc {
+        Proc { cmdline: Some(cmdline.into()), ..p(pid, ppid, name, u64::from(pid)) }
+    }
+
+    /// iTerm2 b8d060070: it2ssh and its ssh, deepest first; never an ssh it2ssh did not run, nor
+    /// anything that only names it2ssh.
+    #[test]
+    fn end_connection_targets_it2ssh_and_its_ssh_deepest_first() {
+        let procs = vec![
+            line(100, 1, "login", "login -fp someone"),
+            line(110, 100, "zsh", "-zsh"),
+            line(120, 110, "bash", "bash /opt/u/it2ssh host"),
+            line(130, 120, "ssh", "/usr/bin/ssh -t host"),
+            line(140, 110, "git", "git push"),
+            line(150, 140, "ssh", "/usr/bin/ssh git@example.com"),
+            line(160, 110, "vim", "vim /opt/u/it2ssh"),
+            line(170, 110, "sshd-keygen", "/usr/bin/sshd-keygen-wrapper"),
+            line(180, 110, "ssh", "ssh git@host"),
+        ];
+        assert_eq!(it2ssh_connection_pids(&procs, 100), vec![130, 120]);
+        assert_eq!(it2ssh_connection_pids(&procs, 0), Vec::<u32>::new());
+        // An SSH profile's session runs it2ssh itself.
+        assert_eq!(it2ssh_connection_pids(&procs, 120), vec![130, 120]);
+        // Its own name (the utilities folder's it2ssh.exe), and a wrapper between it and ssh.
+        let windows = vec![
+            line(10, 1, "cmd.exe", "cmd.exe"),
+            line(11, 10, "it2ssh.exe", r#""C:\u v\it2ssh.exe" host"#),
+            line(12, 11, "wrap.exe", "wrap"),
+            line(13, 12, "ssh.exe", r#""C:\Windows\System32\OpenSSH\ssh.exe" -t host"#),
+            line(14, 13, "conhost.exe", "conhost.exe"),
+        ];
+        assert_eq!(it2ssh_connection_pids(&windows, 10), vec![13, 11]);
+        // A quoted script path with a blank, run by sh; and `-c` naming it2ssh is no script run.
+        let quoted = vec![line(10, 1, "zsh", "zsh"), line(11, 10, "sh", "/bin/sh \"/a b/it2ssh\" host"), line(12, 10, "sh", "sh -c it2ssh")];
+        assert_eq!(it2ssh_connection_pids(&quoted, 10), vec![11]);
+        // Six levels below the root, and no deeper.
+        let mut deep: Vec<Proc> = (1..=6).map(|i| line(10 + i, 9 + i, "zsh", "zsh")).collect();
+        deep.insert(0, line(10, 1, "zsh", "zsh"));
+        deep.push(line(17, 16, "it2ssh", "it2ssh h"));
+        assert_eq!(it2ssh_connection_pids(&deep, 10), Vec::<u32>::new());
+        assert_eq!(it2ssh_connection_pids(&deep, 11), vec![17], "control: six levels");
+    }
+
+    #[test]
+    fn end_connection_never_signals_the_shell() {
+        for shell in ["-zsh", "bash --norc", "sh -c it2ssh", "pwsh.exe -NoLogo"] {
+            let procs = vec![line(10, 1, "shell", shell), line(11, 10, "it2ssh", "it2ssh h"), line(12, 11, "ssh", "ssh h")];
+            assert_eq!(it2ssh_connection_pids(&procs, 10), vec![12, 11], "{shell}");
+        }
+        // pid 1 never, whatever it is called.
+        assert_eq!(it2ssh_connection_pids(&[line(1, 0, "it2ssh", "it2ssh h"), line(2, 1, "ssh", "ssh h")], 1), vec![2]);
     }
 
     #[test]

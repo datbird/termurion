@@ -2386,7 +2386,12 @@ impl Screen {
                     }
                 }
                 // it2ssh's binding goes to the app in order, ahead of the SendConductor that claims it.
-                "it2sshBind" if self.trusted => self.requests.push(Request::SshBind(value.as_str().into())),
+                // Untrusted, nothing is bound: the app only says why it2ssh will hang (iTerm2
+                // b8d060070).
+                "it2sshBind" => {
+                    let value = value.as_str().into();
+                    self.requests.push(if self.trusted { Request::SshBind(value) } else { Request::SshRefusedLocalIt2ssh(value) });
+                }
                 "SendConductor" if self.trusted => match crate::ssh_handshake::send_conductor(&value, self.ssh_flags.take()) {
                     crate::ssh_handshake::SendConductor::Ignore => {}
                     crate::ssh_handshake::SendConductor::Banner(text) => self.append_banner(text),
@@ -4440,7 +4445,9 @@ mod tests {
         assert!(s.take_requests() == vec![Request::SshBind("k t 1 ba args".into())], "control");
         s.trusted = false;
         s.feed(b"\x1b]1337;it2sshBind=k t 1 ba args\x07");
-        assert_eq!(s.take_requests(), vec![]);
+        let refused = s.take_requests();
+        assert!(refused == vec![Request::SshRefusedLocalIt2ssh("k t 1 ba args".into())], "only to say why");
+        assert!(!format!("{refused:?}").contains("args"), "Debug holds no key or token");
     }
 
     /// iTerm2 101705bd9: it2ssh ran while trusted, so this is SendConductor's own gate.

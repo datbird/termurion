@@ -45,6 +45,16 @@ impl App {
                 }
                 true
             }
+            super::ssh_app::IT2SSH_OFF_ID => {
+                // The tree is read at the click. A pane with no local process (tmux, a framer's
+                // remote pane) has nothing to end, as iTerm2's has no shell pid.
+                if button == Some(super::ssh_app::END_CONNECTION)
+                    && let Some(shell) = self.panes.get(&pane).and_then(|p| p.shell_pid())
+                {
+                    super::ssh_app::end_it2ssh_connection(shell);
+                }
+                true
+            }
             an::JSON_ID => {
                 if button == Some(an::JSON_BUTTONS[0]) {
                     self.json_try_now(pane);

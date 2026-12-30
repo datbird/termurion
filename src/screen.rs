@@ -664,6 +664,8 @@ pub enum Request {
     SshWillBegin,
     /// Trusted `it2sshBind=`: it2ssh's binding, with its bind key and token.
     SshBind(crate::ssh_hook_expect::Secret),
+    /// `it2sshBind=` while untrusted: SSH Integration stays off, and a genuine one is explained.
+    SshRefusedLocalIt2ssh(crate::ssh_hook_expect::Secret),
     /// A version 3 `SendConductor=`: type the conductor bootstrap.
     SshSendConductor(crate::ssh_handshake::Handshake),
     /// Trusted `EndSSH=`: end the pane's hops through this it2ssh unique id.

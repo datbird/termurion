@@ -213,7 +213,7 @@ impl App {
             Request::OpenUrl(value) => self.open_url_request(pane, value),
             Request::ReportVariable(value) => self.report_variable_request(pane, value),
             Request::RequestUpload(value) => self.upload_request(pane, value),
-            Request::SshWillBegin | Request::SshBind(_) | Request::SshSendConductor(_) | Request::SshEnd(_) => self.ssh_request(pane, r),
+            Request::SshWillBegin | Request::SshBind(_) | Request::SshRefusedLocalIt2ssh(_) | Request::SshSendConductor(_) | Request::SshEnd(_) => self.ssh_request(pane, r),
             Request::ClipboardWrite(_) | Request::ClipboardRead(_) => {}
             Request::OfferKeyReportingReset => self.offer_key_reporting_reset(pane),
             Request::DismissKeyReportingOffer => self.dismiss_key_reporting_offer(pane),

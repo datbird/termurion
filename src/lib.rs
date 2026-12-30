@@ -461,7 +461,7 @@ pub mod dropdown_views;
 mod tmux_probe;
 #[cfg(test)]
 mod tmux_live;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod ssh_live;
 #[cfg(all(test, windows))]
 mod resize_live;

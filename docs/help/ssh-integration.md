@@ -38,6 +38,12 @@ it2ssh user@host
 
 It needs a session started from a Termurion SSH profile. In any other session, `it2ssh` explains this and runs plain `ssh`.
 
+## When SSH Integration is off
+
+If "Disable potentially insecure escape sequences" is on in Settings > Advanced, SSH Integration is off. An `it2ssh` or an SSH profile that was started anyway cannot finish connecting, and the session stops responding to typing. Termurion says so in a bar on the session. Its End Connection button ends that `it2ssh` and its `ssh`, and nothing else, so you get your shell back. Or turn the setting off and connect again.
+
+The button cannot end a connection that does not run under the session's own shell, such as one inside a tmux session.
+
 ## Remote requirements
 
 The helper is a Python 3 script that Termurion sends to the host when you connect. The host needs a POSIX shell and `python3`. Termurion puts its shell integration files under `~/.iterm2/shell-integration` on the remote host. See [Shell Integration](shell-integration.md).
