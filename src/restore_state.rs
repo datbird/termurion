@@ -16,6 +16,9 @@ pub const UNDO_KEY: &str = "Undo Close Archives";
 /// Per session: the host session it ran in (`{Id, Pid, Offset}`), iTerm2's `Server Dict`; the
 /// host instance is the state's `Host Instance`.
 pub const HOST_KEY: &str = "Host Session";
+/// Beside it, `true` when the shell's last reported host was another computer (iTerm2 saves
+/// its host's `Locality`). Never written for any other verdict.
+pub const REMOTE_KEY: &str = "Remote Host";
 
 /// Quiet time after the last change before a save, and the least time between saves.
 pub const QUIET: Duration = Duration::from_secs(5);

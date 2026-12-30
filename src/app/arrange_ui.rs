@@ -272,6 +272,7 @@ impl App {
         // Session restoration: the host session, so a later launch can take the shell back.
         if let (Contents::Styled(_) | Contents::KeysOnly, Some((host_id, offset)), Some(pid), Some(t)) = (contents, p.host_session().filter(|_| p.exited.is_none()), p.shell_pid(), v.as_table_mut()) {
             t.insert(crate::restore_state::HOST_KEY.into(), super::restore_ui::host_key_value(host_id, pid, offset));
+            save_remote_mark(p, t);
             // The shell's cookie, so it still works when the shell is taken back (`PS:7395-7396`).
             // Decision (Task 6): saved only under this gate (session restoration of a hosted
             // pane, never a saved arrangement), the write-side twin of `attach_pane` re-adding a
@@ -895,7 +896,7 @@ impl App {
                         self.archived_pane(area, guid.as_deref())
                     } else {
                         match attach {
-                            Some((host_id, pid, since)) => match self.attach_pane(area, guid.as_deref(), host_id, pid, since, super::restore_ui::saved_cookie(&session)) {
+                            Some((host_id, pid, since)) => match self.attach_pane(area, guid.as_deref(), host_id, pid, since, Some(&session)) {
                                 Ok(id) => {
                                     launched = false;
                                     reattached = true;
@@ -1468,6 +1469,22 @@ pub(super) fn save_idle_mark(p: &Pane, v: &mut Value) {
     }
 }
 
+/// Writes the refusing verdict beside the host key (iTerm2 saves its host's `Locality`,
+/// `VT100RemoteHost.m`). A verdict of "local" is never saved: it could only grant.
+pub(super) fn save_remote_mark(p: &Pane, t: &mut toml::Table) {
+    if p.own().shell().host_local == Some(false) {
+        t.insert(crate::restore_state::REMOTE_KEY.into(), Value::Boolean(true));
+    }
+}
+
+/// Puts it back on a shell taken back: the program that was running there still is. A session
+/// saved without it stays unknown.
+pub(super) fn restore_remote_mark(p: &mut Pane, session: &Value) {
+    if session.get(crate::restore_state::REMOTE_KEY).and_then(Value::as_bool) == Some(true) {
+        p.own_mut().shell_mut().host_local = Some(false);
+    }
+}
+
 /// Whether a tab goes into a saved window: a tmux tab only when tmux tabs are kept
 /// (`PT tabsToEncodeExcludingTmux:`).
 fn tab_encoded(tmux_tab: bool, no_tmux: bool) -> bool {
@@ -1704,6 +1721,62 @@ mod tests {
             assert_eq!(saved_cwd(true, true, Some("/C:/Users/evil")), None, "a drive path the remote reported is never a local start folder");
             assert_eq!(saved_cwd(true, true, Some(r"D:\x")), None);
         }
+    }
+
+    /// A shell that reported another computer is still remote when a later launch takes it back
+    /// (iTerm2 saves its host's `Locality`). Only the refusing answer is saved.
+    #[test]
+    fn the_remote_verdict_travels_with_a_hosted_session() {
+        use crate::restore_state::REMOTE_KEY;
+        let reported = |host: &str| {
+            let mut p = Pane::idle(1, 80, 24);
+            p.own_mut().host_policy.local_names = vec!["pc".to_string()].into();
+            p.own_mut().feed(format!("\x1b]1337;RemoteHost=me@{host}\x07").as_bytes());
+            p
+        };
+        let saved = |p: &Pane| {
+            let mut t = toml::Table::new();
+            save_remote_mark(p, &mut t);
+            t
+        };
+        let far = saved(&reported("far"));
+        assert_eq!(far.get(REMOTE_KEY), Some(&Value::Boolean(true)));
+        let text = toml::to_string(&far).unwrap();
+        let mut back = Pane::idle(2, 80, 24);
+        restore_remote_mark(&mut back, &Value::Table(toml::from_str(&text).unwrap()));
+        back.screen().feed_restored_sized("old text", None, None, None);
+        assert!(back.session_is_remote() && back.own().session_is_remote());
+        assert_eq!(saved(&back).get(REMOTE_KEY), Some(&Value::Boolean(true)), "and it survives the next launch too");
+        // The shell's next report decides again.
+        back.own_mut().host_policy.local_names = vec!["pc".to_string()].into();
+        back.own_mut().feed(b"\x1b]1337;RemoteHost=me@pc\x07");
+        assert!(!back.session_is_remote());
+        // A local or unreported host saves nothing, and nothing else in the key grants or refuses:
+        // a 1.1.22 save has no key at all.
+        assert!(saved(&reported("pc")).is_empty() && saved(&Pane::idle(1, 80, 24)).is_empty());
+        for value in [None, Some(Value::Boolean(false)), Some(Value::String("true".into()))] {
+            let mut t = toml::Table::new();
+            if let Some(v) = value.clone() {
+                t.insert(REMOTE_KEY.into(), v);
+            }
+            let mut p = Pane::idle(3, 80, 24);
+            restore_remote_mark(&mut p, &Value::Table(t));
+            assert!(!p.session_is_remote() && p.own().shell().host_local.is_none(), "{value:?}");
+        }
+    }
+
+    /// Saved beside the host key, and put back only on a shell taken back, before the pane is
+    /// installed (so before any output is read and before tmux panes are made).
+    #[test]
+    fn the_remote_verdict_is_saved_and_put_back_where_the_shell_is() {
+        let code = include_str!("arrange_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let gate = code.split("t.insert(crate::restore_state::HOST_KEY.into()").nth(1).unwrap().split("\n        v\n").next().unwrap();
+        assert!(gate.contains("save_remote_mark(p, t)"), "{gate}");
+        let restore = include_str!("restore_ui.rs");
+        let attach = restore.split("    pub(super) fn attach_pane(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let at = |what: &str| attach.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("restore_remote_mark(") < at("self.install_pane("));
+        assert_eq!(restore.matches("restore_remote_mark(").count() + code.matches("restore_remote_mark(&").count(), 1, "no fresh shell takes it");
     }
 
     fn hosted_chain() -> crate::conductor::Conductor {

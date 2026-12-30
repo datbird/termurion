@@ -319,8 +319,8 @@ pub struct Screen {
     pub kitty: crate::kitty::Kitty,
     /// Kitty graphics images and placements for the alternate screen and alternate history.
     pub alt_kitty: crate::kitty::Kitty,
-    /// SSH Integration runs in this pane (the pane keeps it in step with its conductors).
-    pub(crate) ssh_conductor: bool,
+    /// The pane's program runs on another computer by how it is run (`Pane::runs_remotely`).
+    pub(crate) runs_remotely: bool,
     /// A tmux pane whose gateway's session was remote when the pane was made.
     pub(crate) remote_gateway: bool,
     /// Tokens for kitty placements held inside folded blocks, by fold id.
@@ -1011,7 +1011,7 @@ impl Screen {
             inline_holds: 0,
             kitty: crate::kitty::Kitty::default(),
             alt_kitty: crate::kitty::Kitty::default(),
-            ssh_conductor: false,
+            runs_remotely: false,
             remote_gateway: false,
             fold_kitty: std::collections::HashMap::new(),
             porthole_kitty: std::collections::HashMap::new(),
@@ -3742,10 +3742,10 @@ impl Screen {
     }
 
     /// Whether the program is known to run on another computer: the last host the shell reported
-    /// was another one, or SSH Integration runs here (iTerm2 0ba18b4ac, which asks only the
-    /// host). It only ever refuses; a host that reads as local grants nothing (14d-G1).
+    /// was another one, or the pane runs there (SSH Integration, its pane channel, or tmux of a
+    /// remote gateway; iTerm2 0ba18b4ac asks only the host). It only ever refuses; a host that reads as local grants nothing (14d-G1).
     pub fn session_is_remote(&self) -> bool {
-        self.ssh_conductor || self.remote_gateway || self.shell().host_local == Some(false)
+        self.runs_remotely || self.remote_gateway || self.shell().host_local == Some(false)
     }
 
     /// What an SSH conductor restores when it unhooks (iTerm2's savedState, Decision: the

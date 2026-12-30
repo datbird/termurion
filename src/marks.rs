@@ -142,8 +142,10 @@ pub struct Shell {
     pub host: Option<String>,
     pub user: Option<String>,
     /// Whether the reported host was this machine, decided when it was reported and kept
-    /// (iTerm2's frozen locality, `VT100ScreenMutableState.m:4083-4103`). Only the host stack
-    /// reads it; it never feeds an open or run decision (14d-G1).
+    /// (iTerm2's frozen locality, `VT100ScreenMutableState.m:4083-4103`). The host stack, an
+    /// unhooking conductor's saved state and `Screen::session_is_remote`, which only refuses,
+    /// read it; it never feeds an open or run decision (14d-G1). A reattach puts back only
+    /// `Some(false)`.
     pub host_local: Option<bool>,
     /// The OSC 7 `machineID` token of the report that named `host` (bounded, untrusted).
     pub machine_id: Option<String>,

@@ -284,9 +284,10 @@ impl App {
 
     /// Takes over a shell the host still runs, as a new pane. Its output from `since` follows
     /// the restored contents; when the host dropped part of it, the pane is repainted. The
-    /// shell's saved `cookie` goes back in the jar as a Session cookie, so `ITERM2_COOKIE` in
-    /// its environment still works (`PS:2243-2245`).
-    pub(super) fn attach_pane(&mut self, rect: Rect, guid: Option<&str>, host_id: u64, pid: u32, since: u64, cookie: Option<String>) -> Result<PaneId, String> {
+    /// shell's saved cookie goes back in the jar as a Session cookie, so `ITERM2_COOKIE` in
+    /// its environment still works (`PS:2243-2245`), and its remote verdict goes back before
+    /// the pane is installed. `session` is what was saved of it; None for a shell nothing was.
+    pub(super) fn attach_pane(&mut self, rect: Rect, guid: Option<&str>, host_id: u64, pid: u32, since: u64, session: Option<&Value>) -> Result<PaneId, String> {
         let host = self.host.clone().ok_or("no session host is running")?;
         let p = self.profile(guid);
         let cell = self.profile_cell(&p);
@@ -297,10 +298,14 @@ impl App {
         let (pty, _from, dropped) = host.attach(host_id, pid, since, self.pane_notify(id))?;
         self.next_id += 1;
         let mut pane = Pane::attached(id, pty, cols, rows);
+        let cookie = session.and_then(saved_cookie);
         if let Some(c) = &cookie {
             self.api_jar.lock().unwrap().add(c, crate::api_auth::CookieUse::Session);
         }
         pane.cookie = cookie;
+        if let Some(s) = session {
+            super::arrange_ui::restore_remote_mark(&mut pane, s);
+        }
         self.install_pane(id, pane, &p, false);
         if dropped
             && let Some(pane) = self.panes.get_mut(&id) {

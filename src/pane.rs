@@ -894,6 +894,8 @@ impl Pane {
             let mut b = old.state();
             std::mem::swap(&mut a.screen, &mut b.screen);
             a.screen.pty_backed = true;
+            // Where the old shell ran says nothing about the new one.
+            a.screen.remote_gateway = b.screen.remote_gateway;
             // The old session ended and stopped its event triggers: the new one holds them until
             // it is installed (`install_pane` resumes them).
             a.screen.hold_firing();
@@ -923,6 +925,7 @@ impl Pane {
         fresh.workgroup = old.workgroup.take();
         fresh.auto_send_clippings = old.auto_send_clippings;
         fresh.auto_request_review = old.auto_request_review;
+        fresh.mark_remote();
         // The shell started at the size the layout gives now; the kept screen follows it.
         fresh.resize(want.0, want.1);
         fresh
@@ -1277,7 +1280,9 @@ impl Pane {
         let parse = crate::screen_cell::ParseState::new(screen);
         let flow_ledger = parse.ssh_hook.ledger().clone();
         let recovery_refusals = parse.ssh_hook.refusals().clone();
-        Pane { id, needs_forced_layout: true, activity: 0, restored_created: None, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(parse), pty, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, last_slice: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: crate::ssh_session::PaneSsh { flow_ledger, recovery_refusals, ..Default::default() }, motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, force_default_end_action: false, tmux_buried: false, tmux_filter_to_restore: None, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() }
+        let pane = Pane { id, needs_forced_layout: true, activity: 0, restored_created: None, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(parse), pty, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, last_slice: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: crate::ssh_session::PaneSsh { flow_ledger, recovery_refusals, ..Default::default() }, motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, force_default_end_action: false, tmux_buried: false, tmux_filter_to_restore: None, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
+        pane.mark_remote();
+        pane
     }
 
     /// Feeds all waiting output into the screen. Returns true if anything changed.
@@ -1344,10 +1349,16 @@ impl Pane {
         self.coprocess.is_none() && self.conductor.is_none() && !self.gateway && self.ssh_q.is_empty() && self.tmux_q.is_empty() && self.screen_filter.is_none() && !matches!(self.pty, Some(Io::Tmux(_)))
     }
 
-    /// `Screen::session_is_remote` as of now: a conductor counts before any output reaches the
-    /// screen.
+    /// Whether the way the pane runs puts its program on another computer: a framer's pane
+    /// channel, or an SSH Integration conductor. Read from what runs it now, never kept.
+    fn runs_remotely(&self) -> bool {
+        self.conductor.is_some() || self.framer_pane_io().is_some()
+    }
+
+    /// `Screen::session_is_remote` as of now: `runs_remotely` counts before any output reaches
+    /// the screen.
     pub fn session_is_remote(&self) -> bool {
-        if self.conductor.is_some() {
+        if self.runs_remotely() {
             return true;
         }
         let st = self.state();
@@ -1361,12 +1372,13 @@ impl Pane {
         }
     }
 
-    /// Tells the screens whether SSH Integration runs here, so a file transmission is refused.
-    /// Called before the screen reads output and wherever the conductors change.
-    fn mark_ssh_conductor(&self) {
-        let running = self.conductor.is_some();
+    /// Gives the screens `runs_remotely`, so a file transmission is refused. Called when the
+    /// pane is made, when a restart gives it another screen, wherever the conductors change and
+    /// before the main thread feeds output.
+    fn mark_remote(&self) {
+        let remote = self.runs_remotely();
         for screen in self.state().screens_mut() {
-            screen.ssh_conductor = running;
+            screen.runs_remotely = remote;
         }
     }
 
@@ -1553,7 +1565,7 @@ impl Pane {
                         Some(f) => f.feed(&bytes),
                         None => bytes,
                     };
-                    self.mark_ssh_conductor();
+                    self.mark_remote();
                     let reply = feed_own(&mut self.state(), &bytes);
                     crate::pty_budget::recycle(bytes);
                     // A report is a write to the session: it cancels the composer's clear
@@ -1651,7 +1663,7 @@ impl Pane {
             st.fx_dirty = true;
         }
         self.watch_stuck(bytes);
-        self.mark_ssh_conductor();
+        self.mark_remote();
         let reply = feed_own(&mut self.state(), bytes);
         if self.tmux_io().is_some() {
             let answers = crate::tmux_clients::program_status_answers(&reply);
@@ -1697,7 +1709,7 @@ impl Pane {
     /// to a file already dropped does nothing). Reading resumes unless another one waits.
     pub fn inline_answered(&mut self, serial: u64, allow: bool) {
         if self.own().inline_serial() == Some(serial) {
-            self.mark_ssh_conductor();
+            self.mark_remote();
             let reply = self.own_mut().inline_answered(allow);
             if !reply.is_empty() && self.tmux_io().is_none() {
                 self.reply(&reply);
@@ -1955,7 +1967,7 @@ impl Pane {
     /// conductors may have. The parse thread reads the hook under the same lock, so it sees all
     /// or none.
     fn publish_recovery_depths(&mut self) {
-        self.mark_ssh_conductor();
+        self.mark_remote();
         let depths = self.recovery_depths();
         if depths == self.ssh.published_depths {
             return;
@@ -7022,6 +7034,72 @@ mod tests {
         }
     }
 
+    /// Whether output reaching this pane the plain way (`parse_plain`, which marks nothing) gets
+    /// a `t=f` picture looked at.
+    fn file_is_looked_at(p: &mut Pane) -> bool {
+        let td = crate::test_tmp::TempDir::new("pane-remote");
+        let file = td.file("img.png");
+        image::RgbaImage::new(2, 2).save(&file).unwrap();
+        let name = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, file.to_string_lossy().as_bytes());
+        let chunk = format!("\x1b_Ga=q,t=f,f=100,i=1;{name}\x1b\\").into_bytes();
+        let fresh = chunk.len();
+        let before = crate::localfs::judged_count();
+        let _ = parse_plain(&mut p.state(), chunk, fresh);
+        crate::localfs::judged_count() > before
+    }
+
+    fn peer() -> Pane {
+        Pane::framer_pane(5, 1, "guid".into(), 7, 80, 24)
+    }
+
+    /// A workgroup peer on a framer's pane channel runs on the remote host, though the conductor
+    /// is its host pane's.
+    #[test]
+    fn a_framer_pane_peer_is_remote() {
+        let mut p = peer();
+        assert!(p.session_is_remote() && p.own().session_is_remote());
+        assert!(!file_is_looked_at(&mut p));
+        let mut local = Pane::idle(5, 80, 24);
+        assert!(!local.session_is_remote());
+        assert!(file_is_looked_at(&mut local), "control: a local pane looks at the file");
+    }
+
+    #[test]
+    fn a_peer_restarted_remotely_stays_remote() {
+        for old in [peer(), Pane::idle(5, 80, 24)] {
+            let mut p = Pane::relaunch(old, peer());
+            assert!(p.session_is_remote() && p.own().session_is_remote());
+            assert!(!file_is_looked_at(&mut p));
+        }
+    }
+
+    #[test]
+    fn a_peer_restarted_locally_reads_files_again() {
+        let mut p = Pane::relaunch(peer(), Pane::idle(5, 80, 24));
+        assert!(!p.session_is_remote() && !p.own().session_is_remote());
+        assert!(file_is_looked_at(&mut p));
+    }
+
+    /// A restart takes nothing of where the old shell ran: its conductor, its tmux gateway or
+    /// the host it reported.
+    #[test]
+    fn a_restarted_pane_is_local_again() {
+        let mut conductor = Pane::idle(5, 80, 24);
+        conductor.conductor = setting_up();
+        conductor.feed_after_ssh(b"x");
+        let mut gateway = Pane::idle(5, 80, 24);
+        gateway.follow_gateway(true);
+        let mut reported = Pane::idle(5, 80, 24);
+        reported.own_mut().host_policy.local_names = vec!["pc".to_string()].into();
+        reported.own_mut().feed(b"\x1b]1337;RemoteHost=me@far\x07");
+        for (what, old) in [("conductor", conductor), ("gateway", gateway), ("reported host", reported)] {
+            assert!(old.session_is_remote(), "{what}");
+            let mut p = Pane::relaunch(old, Pane::idle(5, 80, 24));
+            assert!(!p.session_is_remote() && !p.own().session_is_remote(), "{what}");
+            assert!(file_is_looked_at(&mut p), "{what}");
+        }
+    }
+
     #[test]
     fn a_tmux_pane_of_a_remote_gateway_is_remote() {
         let mut p = Pane::tmux(5, 1, 3, 20, 4);
@@ -7036,6 +7114,9 @@ mod tests {
         let src = include_str!("app/tmux_tabs_ui.rs");
         let make = src.split("    fn tmux_pane(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(make.contains("pane.follow_gateway(") && make.contains("session_is_remote()"));
+        // Before anything the program wrote is fed.
+        let at = |what: &str| make.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("pane.follow_gateway(") < at("feed_tmux_restore(") && at("pane.follow_gateway(") < at("feed_output("));
     }
 
     #[test]
