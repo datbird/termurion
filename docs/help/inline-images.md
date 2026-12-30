@@ -70,6 +70,8 @@ Termurion also accepts the multipart form (MultipartFile, FilePart, FileEnd) tha
 
 Programs that draw with sixel (`ESC P ... q`) or with the kitty graphics protocol work without any setting. Sixel pixels are drawn opaque.
 
+A kitty graphics program can also ask Termurion to load a picture from a file on this computer. To protect your files, this works only when the file is a PNG and is named by its full path (starting with `/`, or with a drive letter such as `C:\` on Windows). In a session that shell integration or SSH Integration shows is on another computer, a program cannot have Termurion load a file or temporary file at all. Images it sends directly still work.
+
 ## Turn it off
 
 The Advanced setting "Disable potentially insecure escape sequences" turns off the File sequence, along with several other sequences. With it on, inline images and file downloads stop working. Leave it off unless you are viewing content you do not trust. Open Settings with Ctrl+Shift+, and search for the setting by name.

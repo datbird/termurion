@@ -16,6 +16,18 @@ use std::time::SystemTime;
 
 pub use crate::platform::files::{open_beneath, Beneath, create_new_like, create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, is_safe_ssh_include, link_count, open_unfollowed, rename_no_replace, watch_tree};
 
+#[cfg(test)]
+thread_local! {
+    static JUDGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Paths judged on this thread (tests). Every probe takes a `LocalPath`, so none means no stat or
+/// open was made.
+#[cfg(test)]
+pub(crate) fn judged_count() -> usize {
+    JUDGED.with(|n| n.get())
+}
+
 /// A path the judge found local: every folder from the root down was read for links (each link's
 /// target judged the same way) and no step touched the network. Only `LocalPath::judge` (and its
 /// test and Semantic History forms) makes one.
@@ -30,6 +42,8 @@ impl LocalPath {
 
     /// The same judge with the reparse reader and drive answers given (tests).
     pub fn judge_with(p: impl AsRef<Path>, read_link: &dyn Fn(&Path) -> Option<PathBuf>, drives: &dyn crate::netpath::Drives) -> Option<LocalPath> {
+        #[cfg(test)]
+        JUDGED.with(|n| n.set(n.get() + 1));
         let p = p.as_ref();
         crate::netpath::judge(p, read_link, drives).then(|| LocalPath(p.to_path_buf()))
     }

@@ -387,6 +387,9 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     // The handover and the host link: session ids, protocol numbers, byte counts, errno and `name(..)` of an error.
     ("host_client.rs", 15),
     ("jobwatch.rs", 2),
+    // Why a kitty file transmission was refused: fixed words, the medium letter and two byte
+    // counts, never the name.
+    ("kitty.rs", 5),
     ("pane.rs", 3),
     ("perm_queue.rs", 1),
     // A drag type left off (private) and the cap (a constant).

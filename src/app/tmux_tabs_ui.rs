@@ -888,6 +888,7 @@ impl App {
         let mut pane = Pane::tmux(id, gw, p.pane, p.w.clamp(1, u16::MAX as u32) as u16, p.h.clamp(1, u16::MAX as u32) as u16);
         // Event triggers wait until the pane is whole: its restore and deferred output run first.
         pane.own_mut().hold_firing();
+        pane.follow_gateway(self.panes.get(&gw).is_some_and(|g| g.session_is_remote()));
         pane.wheel = crate::wheel::PaneWheel::new(self.globals.number("HorizontalScrollingSensitivity").unwrap_or(0.1));
         let profile = self.profile(Some(&guid));
         pane.restyle(Palette::from_profile(&profile, self.dark()), Look::from_profile(&profile));

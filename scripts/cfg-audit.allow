@@ -74,3 +74,4 @@ src/chat_store.rs:*<=1  # production cfg owed to the port (move under platform/)
 src/browser_download.rs:*<=1  # production cfg owed to the port (move under platform/)
 src/bidi_mirror.rs:*<=1  # production cfg owed to the port (move under platform/)
 src/kitty.rs:// test: a directory junction  # the Windows twin of the folder swap test points a junction (mklink /J) elsewhere
+src/kitty.rs:// test: drive letters  # only Windows has drive-absolute, drive-relative and device names for a t=f path

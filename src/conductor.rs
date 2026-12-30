@@ -562,6 +562,8 @@ pub struct SavedState {
     pub cwd: Option<String>,
     pub host: Option<String>,
     pub user: Option<String>,
+    /// The verdict that host had (iTerm2 keeps it on the saved host).
+    pub host_local: Option<bool>,
 }
 
 /// What the hook knows when a conductor starts (`PS:20118-20170`).

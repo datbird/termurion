@@ -1344,6 +1344,32 @@ impl Pane {
         self.coprocess.is_none() && self.conductor.is_none() && !self.gateway && self.ssh_q.is_empty() && self.tmux_q.is_empty() && self.screen_filter.is_none() && !matches!(self.pty, Some(Io::Tmux(_)))
     }
 
+    /// `Screen::session_is_remote` as of now: a conductor counts before any output reaches the
+    /// screen.
+    pub fn session_is_remote(&self) -> bool {
+        if self.conductor.is_some() {
+            return true;
+        }
+        let st = self.state();
+        st.own().session_is_remote()
+    }
+
+    /// A new tmux pane takes its gateway's answer: tmux runs where the gateway's session does.
+    pub fn follow_gateway(&mut self, remote: bool) {
+        for screen in self.state().screens_mut() {
+            screen.remote_gateway = remote;
+        }
+    }
+
+    /// Tells the screens whether SSH Integration runs here, so a file transmission is refused.
+    /// Called before the screen reads output and wherever the conductors change.
+    fn mark_ssh_conductor(&self) {
+        let running = self.conductor.is_some();
+        for screen in self.state().screens_mut() {
+            screen.ssh_conductor = running;
+        }
+    }
+
     /// What follows the reads of a turn: the coprocess, then the exit check, which waits while
     /// output is unread (`more`) up to `END_DRAIN_CAP`. The parse thread's panes come here with
     /// no reads of their own, once the thread has read everything.
@@ -1527,6 +1553,7 @@ impl Pane {
                         Some(f) => f.feed(&bytes),
                         None => bytes,
                     };
+                    self.mark_ssh_conductor();
                     let reply = feed_own(&mut self.state(), &bytes);
                     crate::pty_budget::recycle(bytes);
                     // A report is a write to the session: it cancels the composer's clear
@@ -1624,6 +1651,7 @@ impl Pane {
             st.fx_dirty = true;
         }
         self.watch_stuck(bytes);
+        self.mark_ssh_conductor();
         let reply = feed_own(&mut self.state(), bytes);
         if self.tmux_io().is_some() {
             let answers = crate::tmux_clients::program_status_answers(&reply);
@@ -1669,6 +1697,7 @@ impl Pane {
     /// to a file already dropped does nothing). Reading resumes unless another one waits.
     pub fn inline_answered(&mut self, serial: u64, allow: bool) {
         if self.own().inline_serial() == Some(serial) {
+            self.mark_ssh_conductor();
             let reply = self.own_mut().inline_answered(allow);
             if !reply.is_empty() && self.tmux_io().is_none() {
                 self.reply(&reply);
@@ -1926,6 +1955,7 @@ impl Pane {
     /// conductors may have. The parse thread reads the hook under the same lock, so it sees all
     /// or none.
     fn publish_recovery_depths(&mut self) {
+        self.mark_ssh_conductor();
         let depths = self.recovery_depths();
         if depths == self.ssh.published_depths {
             return;
@@ -4297,8 +4327,8 @@ mod tests {
         assert!(p.ssh_chain_in_step());
         assert!(!p.pop_conductor(), "nothing to pop");
 
-        let local = SavedState { cwd: Some("/local".into()), host: Some("laptop".into()), user: Some("me".into()) };
-        let first_host = SavedState { cwd: Some("/srv".into()), host: Some("a".into()), user: Some("u".into()) };
+        let local = SavedState { cwd: Some("/local".into()), host: Some("laptop".into()), user: Some("me".into()), ..Default::default() };
+        let first_host = SavedState { cwd: Some("/srv".into()), host: Some("a".into()), user: Some("u".into()), ..Default::default() };
         let mut a = Conductor::new(at("a"), None, "U");
         a.saved = Some(local.clone());
         a.handle_unhook();
@@ -4310,7 +4340,7 @@ mod tests {
         p.ssh.chain.push(hop("b"));
         assert!(p.ssh_chain_in_step());
         assert_eq!(p.ssh_level(), 1);
-        p.own_mut().restore_ssh_saved(&SavedState { cwd: Some("/far".into()), host: Some("b".into()), user: None });
+        p.own_mut().restore_ssh_saved(&SavedState { cwd: Some("/far".into()), host: Some("b".into()), ..Default::default() });
 
         assert!(p.pop_conductor());
         assert_eq!(p.own().ssh_saved(), first_host, "the popped conductor's saved state");
@@ -4329,7 +4359,7 @@ mod tests {
     fn three_hops() -> Pane {
         use crate::conductor::{Conductor, SavedState, Setup};
         use crate::ssh_session::Hop;
-        let saved = |at: &str| SavedState { cwd: Some(format!("/{at}")), host: Some(at.into()), user: Some("u".into()) };
+        let saved = |at: &str| SavedState { cwd: Some(format!("/{at}")), host: Some(at.into()), user: Some("u".into()), ..Default::default() };
         let mut p = Pane::with(5, None, 80, 24);
         let mut chain = None;
         for (id, at) in [("a", "local"), ("b", "alpha"), ("c", "beta")] {
@@ -6929,6 +6959,83 @@ mod tests {
         assert_eq!(wire(&mut p), b"");
         assert_eq!(p.conductor.as_ref().map(|c| (c.depth(), c.framed_pid)), Some((0, Some(100))));
         assert!(p.ssh_chain_in_step());
+    }
+
+    /// A file transmission is refused while any SSH Integration conductor runs (iTerm2 0ba18b4ac).
+    #[test]
+    fn a_running_conductor_marks_the_screen_remote_until_it_ends() {
+        use crate::conductor::{Conductor, Setup};
+        let at = |id: &str| Setup { client_unique_id: id.into(), ..Setup::default() };
+        let mut p = Pane::with(5, None, 80, 24);
+        assert!(!p.own().session_is_remote());
+        let outer = Conductor::new(at("o"), None, "O");
+        p.conductor = Some(Box::new(Conductor::new(at("a"), Some(Box::new(outer)), "U")));
+        // Output that follows a hook reaches the screen marked.
+        p.feed_after_ssh(b"x");
+        assert!(p.own().session_is_remote() && p.session_is_remote());
+        assert!(p.pop_conductor());
+        assert!(p.own().session_is_remote(), "the outer one still runs");
+        assert!(p.pop_conductor());
+        assert!(!p.own().session_is_remote() && !p.session_is_remote());
+        p.conductor = setting_up();
+        p.feed_output(b"x");
+        assert!(p.own().session_is_remote());
+    }
+
+    /// The mark reaches the screen under a Filter or Zoom view too.
+    #[test]
+    fn the_remote_mark_is_on_the_own_screen_under_a_view() {
+        let mut p = Pane::with(5, None, 80, 24);
+        p.show_view(Screen::new(80, 24));
+        p.conductor = setting_up();
+        p.feed_after_ssh(b"x");
+        assert!(p.own().session_is_remote());
+    }
+
+    #[test]
+    fn a_restored_conductor_is_remote_from_the_start() {
+        use crate::conductor::{Conductor, Setup};
+        let mut c = Conductor::new(Setup { client_unique_id: "a".into(), dcs_id: "D0".into(), ..Default::default() }, None, "U");
+        c.framed_pid = Some(200);
+        c.framer_version = Some(2);
+        let mut p = Pane::tmux(5, 1, 3, 120, 10);
+        assert!(p.restore_conductor(&c.json(), "D0", &c.tree()));
+        assert!(p.own().session_is_remote());
+    }
+
+    /// An ended conductor gives back the host it saved with the verdict it had then, so the
+    /// remote's report does not outlive it.
+    #[test]
+    fn an_ended_conductor_leaves_the_session_as_it_was() {
+        use crate::conductor::{Conductor, Setup};
+        for (host, remote) in [("pc", false), ("far", true)] {
+            let mut p = Pane::with(5, None, 80, 24);
+            p.own_mut().host_policy.local_names = vec!["pc".to_string()].into();
+            p.own_mut().feed(format!("\x1b]1337;RemoteHost=me@{host}\x07").as_bytes());
+            let mut c = Conductor::new(Setup::default(), None, "P");
+            c.saved = Some(p.own().ssh_saved());
+            p.conductor = Some(Box::new(c));
+            p.feed_after_ssh(b"\x1b]1337;RemoteHost=me@server\x07");
+            assert!(p.own().session_is_remote());
+            assert!(p.pop_conductor());
+            assert_eq!(p.own().session_is_remote(), remote, "saved on {host}");
+        }
+    }
+
+    #[test]
+    fn a_tmux_pane_of_a_remote_gateway_is_remote() {
+        let mut p = Pane::tmux(5, 1, 3, 20, 4);
+        p.follow_gateway(false);
+        assert!(!p.own().session_is_remote());
+        p.follow_gateway(true);
+        assert!(p.own().session_is_remote() && p.session_is_remote());
+        // Output does not take the mark away, though this pane has no conductor of its own.
+        p.feed_output(b"x");
+        assert!(p.own().session_is_remote());
+        // Where tmux panes are made, they follow their gateway.
+        let src = include_str!("app/tmux_tabs_ui.rs");
+        let make = src.split("    fn tmux_pane(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(make.contains("pane.follow_gateway(") && make.contains("session_is_remote()"));
     }
 
     #[test]

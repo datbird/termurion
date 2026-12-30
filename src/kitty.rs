@@ -1792,7 +1792,7 @@ struct ReadSpec {
     size: u64,
     /// The most the image can use (the data budget, or width x height x bytes for plain pixels).
     usable: u64,
-    /// The data budget: a file named by t=f larger than this is refused, whatever part is asked for.
+    /// The data budget: a file named by t=f larger than this is refused.
     budget: u64,
 }
 
@@ -1843,7 +1843,8 @@ fn did_open(_path: &std::path::Path) {
 /// temporary file must still be in the temp folder, named with the marker; a handle that cannot name
 /// its path is refused), and `named` (the path as given) must still lead to the file that was
 /// opened, so a folder swapped for a link or another folder after the name was checked cannot
-/// reach anything else. A file named by t=f larger than the budget is refused; a temporary file is
+/// reach anything else. A file named by t=f must begin with the PNG signature, read from the same
+/// handle, and only then is its size held to the budget; a temporary file is
 /// read up to the bound and deleted once it is known to be the right file, whether or not its data
 /// turns out to be usable. Never waits on a pipe.
 fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, named: &crate::localfs::LocalPath) -> Option<Vec<u8>> {
@@ -1873,9 +1874,6 @@ fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, nam
     if !meta.is_file || crate::localfs::file_id_of(&file) != Some(pre_id) {
         return None;
     }
-    if matches!(rule, Rule::System) && meta.len > spec.budget {
-        return None;
-    }
     if !handle_allowed(opened_path(&file).as_deref(), rule) {
         return None;
     }
@@ -1887,6 +1885,17 @@ fn read_open(path: &crate::localfs::LocalPath, rule: &Rule, spec: &ReadSpec, nam
             // The name must still resolve to an allowed path that is the file that was opened.
             let again = crate::localfs::canonicalize(named)?;
             if denied_path(again.path()) || crate::localfs::file_id(&again, true) != Some(pre_id) {
+                return None;
+            }
+            // Only a PNG is read, and the signature comes before the size, so a file that is not
+            // one gets the same answer whatever its size (iTerm2 0ba18b4ac).
+            let mut head = [0u8; PNG_SIGNATURE.len()];
+            if file.read_exact(&mut head).is_err() || head != PNG_SIGNATURE {
+                crate::rlog!("readFileMedium: the file is not a PNG");
+                return None;
+            }
+            if meta.len > spec.budget {
+                crate::rlog!("readFileMedium: the file is {} bytes, more than {}", meta.len, spec.budget);
                 return None;
             }
         }
@@ -1912,6 +1921,12 @@ fn read_file(raw: &[u8], temporary: bool) -> Option<Vec<u8>> {
 
 fn read_media(raw: &[u8], temporary: bool, spec: &ReadSpec) -> Option<Vec<u8>> {
     let path = std::str::from_utf8(raw).ok()?;
+    // A relative name would be resolved against Termurion's own working folder, which a program
+    // cannot know (iTerm2 aff305c48). Refused before anything on disk is looked at.
+    if !temporary && !std::path::Path::new(path).is_absolute() {
+        crate::rlog!("readFileMedium: the path is not absolute");
+        return None;
+    }
     // The one judge (network and device paths, mapped and SUBST drives, links to shares).
     let path = crate::localfs::LocalPath::judge(path)?;
     let meta = crate::localfs::stat(&path).ok()?;
@@ -1933,6 +1948,16 @@ fn read_media(raw: &[u8], temporary: bool, spec: &ReadSpec) -> Option<Vec<u8>> {
         return None;
     }
     read_open(&real, &Rule::System, spec, &path)
+}
+
+/// The eight bytes every PNG file begins with.
+const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Whether a file transmission (t=f) asks for a whole, uncompressed PNG file: f=100, no o, and no
+/// O or S. The other forms would let a program learn any file's size or show its bytes as pixels
+/// (iTerm2 0ba18b4ac).
+fn file_keys_allowed(cmd: &Command) -> bool {
+    cmd.num('f') == Some(100) && !cmd.keys.contains_key(&'o') && cmd.num('O').unwrap_or(0) == 0 && cmd.num('S').unwrap_or(0) == 0
 }
 
 const DATA_TOO_LARGE: &str = "ENOSPC:Image data exceeds the storage quota";
@@ -2398,15 +2423,14 @@ fn png_truncation(bytes: &[u8]) -> PngTruncation {
 /// Validates PNG header/chunks as kitty's libpng reader does, optionally returning a trimmed PNG
 /// ending at the chunk where libpng stopped reading, with an `IEND` chunk appended.
 fn check_png(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     const IEND: &[u8; 12] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82";
     if bytes.len() < 8 {
         return Err(TRUNCATED_PNG.into());
     }
-    if bytes[..4] != SIGNATURE[..4] {
+    if bytes[..4] != PNG_SIGNATURE[..4] {
         return Err("EBADPNG:Not a PNG file".into());
     }
-    if bytes[4..8] != SIGNATURE[4..] {
+    if bytes[4..8] != PNG_SIGNATURE[4..] {
         return Err("EBADPNG:PNG file corrupted by ASCII conversion".into());
     }
     match png_truncation(bytes) {
@@ -2453,7 +2477,7 @@ fn indexed_to_rgba(indices: &[u8], pixel_count: usize, has_alpha: bool, palette:
 }
 
 /// The picture a transmit or query carries: width, height, RGBA, and indexed pixels if `f=8|16`.
-fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palette: Option<&[u8; 768]>) -> Result<DecodedKitty, String> {
+fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palette: Option<&[u8; 768]>, remote: bool) -> Result<DecodedKitty, String> {
     let medium = cmd.char('t', 'd');
     let raw = predecoded.unwrap_or_else(|| decoded_prefix(&cmd.payload));
     if medium != 'd' && raw.len() > MAX_MEDIUM_NAME_LEN {
@@ -2464,7 +2488,7 @@ fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palett
     // file exists. A temporary file must sit in the temp folder with kitty's marker in its name, and
     // gets kitty's own replies for bad data.
     let from_file = medium == 'f';
-    decode_payload(cmd, Some(raw), budget, palette).map_err(|e| if from_file { bad_file() } else { e })
+    decode_payload(cmd, Some(raw), budget, palette, remote).map_err(|e| if from_file { bad_file() } else { e })
 }
 
 /// kitty's reply for data that does not inflate, naming the zlib result.
@@ -2487,7 +2511,7 @@ fn read_spec(cmd: &Command, budget: usize) -> ReadSpec {
     ReadSpec { offset: u64::from(cmd.num('O').unwrap_or(0)), size: u64::from(cmd.num('S').unwrap_or(0)), usable, budget }
 }
 
-fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palette: Option<&[u8; 768]>) -> Result<DecodedKitty, String> {
+fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, palette: Option<&[u8; 768]>, remote: bool) -> Result<DecodedKitty, String> {
     let raw = predecoded.unwrap_or_else(|| decoded_prefix(&cmd.payload));
     let medium = cmd.char('t', 'd');
     if medium == 'd'
@@ -2499,6 +2523,16 @@ fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize, pal
     let bytes = match medium {
         'd' => raw,
         m @ ('f' | 't') => {
+            // Both refusals come before anything on disk is looked at, so they take the same time
+            // whether or not the file exists.
+            if remote {
+                crate::rlog!("readMedium: medium {} refused because the session is remote", m);
+                return Err(bad_file());
+            }
+            if m == 'f' && !file_keys_allowed(cmd) {
+                crate::rlog!("readMedium: t=f allows only a whole, uncompressed PNG file");
+                return Err(bad_file());
+            }
             let name = raw.split(|&b| b == 0).next().unwrap_or(&raw);
             read_media(name, m == 't', &read_spec(cmd, budget)).ok_or_else(bad_file)?
         }
@@ -3230,9 +3264,11 @@ impl Screen {
         let mut resolved_id = None;
         let pal = matches!(cmd.num('f'), Some(8 | 16)).then(|| self.kitty_indexed_palette());
         let budget = self.active_kitty().budget;
+        // Asked as the command runs, not when its first chunk came.
+        let remote = self.session_is_remote();
         let result = match cmd.char('a', 't') {
-            'q' => decode_data(&cmd, predecoded, budget, pal.as_ref()).map(|_| ()),
-            a @ ('t' | 'T') => match decode_data(&cmd, predecoded, budget, pal.as_ref()) {
+            'q' => decode_data(&cmd, predecoded, budget, pal.as_ref(), remote).map(|_| ()),
+            a @ ('t' | 'T') => match decode_data(&cmd, predecoded, budget, pal.as_ref(), remote) {
                 Err(e) => Err(e),
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
@@ -4402,12 +4438,14 @@ mod tests {
         let mut s = Screen::new(20, 6);
         let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
         // A folder, a share, and a missing file all get the same answer.
-        let folder = send(&mut s, "a=q,t=f,i=1", path(&d).as_bytes());
-        let share = send(&mut s, "a=q,t=f,i=1", b"\\\\server\\share\\x.png");
-        let missing = send(&mut s, "a=q,t=f,i=1", path(&d.join("none.png")).as_bytes());
+        let folder = send(&mut s, "a=q,t=f,f=100,i=1", path(&d).as_bytes());
+        let share = send(&mut s, "a=q,t=f,f=100,i=1", b"\\\\server\\share\\x.png");
+        // The share spelled so that every OS reads it as absolute.
+        assert_eq!(share, send(&mut s, "a=q,t=f,f=100,i=1", b"//server/share/x.png"));
+        let missing = send(&mut s, "a=q,t=f,f=100,i=1", path(&d.join("none.png")).as_bytes());
         let text = d.join("words.txt");
         std::fs::write(&text, "not an image").unwrap();
-        let not_image = send(&mut s, "a=q,t=f,i=1", path(&text).as_bytes());
+        let not_image = send(&mut s, "a=q,t=f,f=100,i=1", path(&text).as_bytes());
         assert!(folder.contains("EBADF"), "{folder}");
         assert_eq!(folder, share);
         assert_eq!(folder, missing);
@@ -4454,7 +4492,10 @@ mod tests {
         let dir = td.to_path_buf().join(".ssh");
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("pic.bin");
-        std::fs::write(&f, [1, 2, 3, 4]).unwrap();
+        std::fs::write(&f, png(1, 2, 3)).unwrap();
+        let beside = td.to_path_buf().join("pic.bin");
+        std::fs::write(&beside, png(1, 2, 3)).unwrap();
+        assert!(read_file(beside.to_string_lossy().as_bytes(), false).is_some());
         assert!(read_file(f.to_string_lossy().as_bytes(), false).is_none());
     }
 
@@ -4511,8 +4552,10 @@ mod tests {
     #[test]
     fn file_media_answer_is_one_text() {
         let mut s = Screen::new(20, 6);
-        for p in ["/nonexistent/x.png", "/etc/hostname"] {
-            assert_eq!(send(&mut s, "a=q,t=f,i=1", p.as_bytes()), "\x1b_Gi=1;EBADF:Failed to read image file\x1b\\");
+        let td = TempDir::new("kone");
+        let missing = td.file("x.png").to_string_lossy().into_owned();
+        for p in [missing.as_str(), "/nonexistent/x.png", "/etc/hostname"] {
+            assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", p.as_bytes()), "\x1b_Gi=1;EBADF:Failed to read image file\x1b\\");
         }
     }
 
@@ -4571,8 +4614,12 @@ mod tests {
         let dir = td.to_path_buf();
         let read = |p: &std::path::Path| read_file(p.to_string_lossy().as_bytes(), false);
         let normal = dir.join("pic.bin");
-        std::fs::write(&normal, [1, 2, 3, 4]).unwrap();
-        assert_eq!(read(&normal), Some(vec![1, 2, 3, 4]), "a normal file still reads");
+        std::fs::write(&normal, png(1, 2, 3)).unwrap();
+        assert_eq!(read(&normal), Some(png(1, 2, 3)), "a normal file still reads");
+        // None of these is a PNG, so it is also checked that none is opened.
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let o = opened.clone();
+        let _h = Hooks::will(move |_| o.set(o.get() + 1));
         for target in ["/etc/hostname", "/etc/passwd", "/proc/self/status", "/proc/version", "/sys/kernel/mm/transparent_hugepage/enabled"] {
             let target = std::path::Path::new(target);
             if !target.is_file() {
@@ -4588,6 +4635,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc", dir.join("etc-link")).unwrap();
         assert!(read(&dir.join("etc-link").join("hostname")).is_none());
         assert!(read(&dir.join("..").join("..").join("..").join("..").join("etc").join("hostname")).is_none());
+        assert_eq!(opened.get(), 0, "refused by the deny list, before any open");
     }
 
     #[test]
@@ -4612,6 +4660,7 @@ mod tests {
         let t = std::time::Instant::now();
         for p in [r"\\10.255.255.1\x\y", "//10.255.255.1/x", r"\/10.255.255.1/x", r"/\10.255.255.1\x", r"\\?\UNC\10.255.255.1\x"] {
             assert_eq!(read_file(p.as_bytes(), false), None, "{p}");
+            assert_eq!(read_file(p.as_bytes(), true), None, "{p}");
         }
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
     }
@@ -5638,6 +5687,10 @@ mod tests {
         p.to_string_lossy().into_owned()
     }
 
+    fn name_in(td: &TempDir, name: &str) -> String {
+        td.file(name).to_string_lossy().into_owned()
+    }
+
     fn plain(td: &TempDir, name: &str, bytes: &[u8]) -> String {
         let p = td.file(name);
         std::fs::write(&p, bytes).unwrap();
@@ -5647,8 +5700,8 @@ mod tests {
     #[test]
     fn file_replaced_after_check_is_refused() {
         let td = TempDir::new("kfr");
-        let path = plain(&td, "a.rgba", &pixels(0, 0, 255));
-        let other = plain(&td, "b.rgba", &pixels(255, 0, 0));
+        let path = plain(&td, "a.png", &png(0, 0, 255));
+        let other = plain(&td, "b.png", &png(255, 0, 0));
         let (p2, o2) = (path.clone(), other.clone());
         // The name is checked, then another file takes its place before it is opened.
         let _h = Hooks::will(move |opened| {
@@ -5656,22 +5709,22 @@ mod tests {
             std::fs::rename(&o2, &p2).unwrap();
         });
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
     }
 
     #[test]
     fn file_replaced_after_opening_is_refused() {
         let td = TempDir::new("kfo");
-        let path = plain(&td, "a.rgba", &pixels(0, 0, 255));
+        let path = plain(&td, "a.png", &png(0, 0, 255));
         let p2 = path.clone();
         // Opened, then the name is pointed at a different file: the name no longer names what was read.
         let _h = Hooks::will(|_| {}).did(move |_| {
             std::fs::rename(&p2, format!("{p2}.old")).unwrap();
-            std::fs::write(&p2, pixels(255, 0, 0)).unwrap();
+            std::fs::write(&p2, png(255, 0, 0)).unwrap();
         });
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
     }
 
@@ -5681,17 +5734,17 @@ mod tests {
         let td = TempDir::new("kfd");
         let dir = td.file("b");
         std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("img.rgba");
-        std::fs::write(&path, pixels(0, 0, 255)).unwrap();
+        let path = dir.join("img.png");
+        std::fs::write(&path, png(0, 0, 255)).unwrap();
         let (d2, p2) = (dir.clone(), path.clone());
         // A different folder with an allowed file of the same name takes the folder's place.
         let _h = Hooks::will(|_| {}).did(move |_| {
             std::fs::rename(&d2, d2.with_file_name("b-opened")).unwrap();
             std::fs::create_dir(&d2).unwrap();
-            std::fs::write(&p2, pixels(255, 0, 0)).unwrap();
+            std::fs::write(&p2, png(255, 0, 0)).unwrap();
         });
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
     }
 
@@ -5704,18 +5757,18 @@ mod tests {
         let (x, y) = (td.file("x"), td.file("y"));
         std::fs::create_dir(&x).unwrap();
         std::fs::create_dir(&y).unwrap();
-        std::fs::write(x.join("img.rgba"), pixels(0, 0, 255)).unwrap();
-        std::fs::write(y.join("img.rgba"), pixels(255, 0, 0)).unwrap();
+        std::fs::write(x.join("img.png"), png(0, 0, 255)).unwrap();
+        std::fs::write(y.join("img.png"), png(255, 0, 0)).unwrap();
         let link = td.file("b");
         let junction = |to: &std::path::Path| {
             let o = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(to).output().unwrap();
             assert!(o.status.success(), "mklink /J: {}", String::from_utf8_lossy(&o.stdout));
         };
         junction(&x);
-        let path = link.join("img.rgba");
+        let path = link.join("img.png");
         // Through the junction, unswapped, the file loads: the refusal below is the swap's.
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), OK_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.to_string_lossy().as_bytes()), OK_1);
         assert_eq!(stored(&s, 1), Some(pixels(0, 0, 255)));
         let (l2, y2) = (link.clone(), y.clone());
         let _h = Hooks::will(|_| {}).did(move |_| {
@@ -5725,7 +5778,7 @@ mod tests {
             assert!(o.status.success());
         });
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
         let _ = std::fs::remove_dir(&link);
     }
@@ -5733,12 +5786,12 @@ mod tests {
     #[test]
     fn file_read_without_a_swap_loads() {
         let td = TempDir::new("kfn");
-        let path = plain(&td, "a.rgba", &pixels(0, 0, 255));
+        let path = plain(&td, "a.png", &png(0, 0, 255));
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let (c1, c2) = (calls.clone(), calls.clone());
         let _h = Hooks::will(move |_| c1.set(c1.get() + 1)).did(move |_| c2.set(c2.get() + 1));
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.as_bytes()), OK_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.as_bytes()), OK_1);
         assert_eq!(calls.get(), 2, "both hooks ran");
     }
 
@@ -5746,20 +5799,18 @@ mod tests {
     fn size_and_offset_read_only_that_range() {
         let td = TempDir::new("kso");
         let both = [pixels(0, 0, 255), pixels(255, 0, 0)].concat();
-        for (i, medium) in ["f", "t"].into_iter().enumerate() {
-            let name = if medium == "t" { marked(&td, "both", &both) } else { plain(&td, "both", &both) };
-            let mut s = Screen::new(20, 6);
-            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,O=16,S=16"), name.as_bytes()), OK_1, "{i}");
-            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)), "O=16,S=16 reads the second picture from t={medium}");
-        }
+        let name = marked(&td, "both", &both);
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,O=16,S=16", name.as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)), "O=16,S=16 reads the second picture");
     }
 
     #[test]
     fn size_alone_reads_from_the_start() {
         let td = TempDir::new("ksa");
-        let path = plain(&td, "both", &[pixels(0, 0, 255), pixels(255, 0, 0)].concat());
+        let path = marked(&td, "both", &[pixels(0, 0, 255), pixels(255, 0, 0)].concat());
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1,S=16", path.as_bytes()), OK_1);
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,S=16", path.as_bytes()), OK_1);
         assert_eq!(stored(&s, 1), Some(pixels(0, 0, 255)));
     }
 
@@ -5767,34 +5818,30 @@ mod tests {
     fn too_little_data_after_the_offset_is_a_read_failure() {
         let td = TempDir::new("ksl");
         let both = [pixels(0, 0, 255), pixels(255, 0, 0)].concat();
-        for medium in ["f", "t"] {
-            for keys in ["O=24", "O=32", "S=8", "O=16,S=8", "O=4294967295", "O=4294967295,S=4294967295"] {
-                let name = if medium == "t" { marked(&td, "both", &both) } else { plain(&td, "both", &both) };
-                let mut s = Screen::new(20, 6);
-                assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,{keys}"), name.as_bytes()), READ_FAILED_1, "t={medium} {keys}");
-            }
-            // A file shorter than the image needs is the same failure.
-            let name = if medium == "t" { marked(&td, "short", b"abc") } else { plain(&td, "short", b"abc") };
+        for keys in ["O=24", "O=32", "S=8", "O=16,S=8", "O=4294967295", "O=4294967295,S=4294967295"] {
+            let name = marked(&td, "both", &both);
             let mut s = Screen::new(20, 6);
-            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1"), name.as_bytes()), READ_FAILED_1, "t={medium} short");
-            // A size past the end reads to the end.
-            let name = if medium == "t" { marked(&td, "both2", &both) } else { plain(&td, "both2", &both) };
-            let mut s = Screen::new(20, 6);
-            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,O=16,S=4294967295"), name.as_bytes()), OK_1, "t={medium}");
-            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
+            assert_eq!(send(&mut s, &format!("a=t,t=t,f=32,s=2,v=2,i=1,{keys}"), name.as_bytes()), READ_FAILED_1, "{keys}");
         }
+        // A file shorter than the image needs is the same failure.
+        let name = marked(&td, "short", b"abc");
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1", name.as_bytes()), READ_FAILED_1, "short");
+        // A size past the end reads to the end.
+        let name = marked(&td, "both2", &both);
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,O=16,S=4294967295", name.as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
     }
 
     #[test]
     fn compressed_file_media_is_inflated() {
         let td = TempDir::new("kz");
         let packed = zlib(&pixels(255, 0, 0));
-        for medium in ["f", "t"] {
-            let name = if medium == "t" { marked(&td, "z", &packed) } else { plain(&td, "z", &packed) };
-            let mut s = Screen::new(20, 6);
-            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,o=z"), name.as_bytes()), OK_1, "t={medium}");
-            assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)), "t={medium}");
-        }
+        let name = marked(&td, "z", &packed);
+        let mut s = Screen::new(20, 6);
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,o=z", name.as_bytes()), OK_1);
+        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
         // Shared memory is not supported on any OS here, compressed or not.
         let mut s = Screen::new(20, 6);
         assert!(send(&mut s, "a=t,t=s,f=32,s=2,v=2,i=1,o=z", b"/shm").contains("EINVAL:Shared memory is not supported"));
@@ -5808,36 +5855,24 @@ mod tests {
         assert!(bomb.len() < 2048);
         let quota = "\x1b_Gi=1;ENOSPC:Image data exceeds the storage quota\x1b\\";
         let too_big = "\x1b_Gi=1;EINVAL:Failed to inflate image data with error: Z_BUF_ERROR\x1b\\";
-        for medium in ["f", "t"] {
-            let name = if medium == "t" { marked(&td, "bomb", &bomb) } else { plain(&td, "bomb", &bomb) };
-            // Plain pixels inflate into a buffer of exactly their size: more is kitty's Z_BUF_ERROR.
-            let mut s = Screen::new(20, 6);
-            s.kitty.budget = 4096;
-            let reply = send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,o=z"), name.as_bytes());
-            assert_eq!(reply, if medium == "f" { READ_FAILED_1 } else { too_big }, "t={medium}");
-            assert!(stored(&s, 1).is_none(), "nothing past the budget is kept");
-            // PNG data has only the budget as its bound.
-            let mut s = Screen::new(20, 6);
-            s.kitty.budget = 4096;
-            let name = if medium == "t" { marked(&td, "bomb2", &bomb) } else { name };
-            let reply = send(&mut s, &format!("a=q,t={medium},f=100,i=1,o=z"), name.as_bytes());
-            assert_eq!(reply, if medium == "f" { READ_FAILED_1 } else { quota }, "png t={medium}");
-            // Pixels that need more than the budget are refused before anything is inflated.
-            let mut s = Screen::new(20, 6);
-            s.kitty.budget = 4096;
-            let name = if medium == "t" { marked(&td, "bomb3", &bomb) } else { name_of(&td, "bomb") };
-            let reply = send(&mut s, &format!("a=q,t={medium},f=32,s=100,v=100,i=1,o=z"), name.as_bytes());
-            assert_eq!(reply, if medium == "f" { READ_FAILED_1 } else { quota }, "big t={medium}");
-        }
+        // Plain pixels inflate into a buffer of exactly their size: more is kitty's Z_BUF_ERROR.
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = 4096;
+        assert_eq!(send(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,o=z", marked(&td, "bomb", &bomb).as_bytes()), too_big);
+        assert!(stored(&s, 1).is_none(), "nothing past the budget is kept");
+        // PNG data has only the budget as its bound.
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = 4096;
+        assert_eq!(send(&mut s, "a=q,t=t,f=100,i=1,o=z", marked(&td, "bomb2", &bomb).as_bytes()), quota);
+        // Pixels that need more than the budget are refused before anything is inflated.
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = 4096;
+        assert_eq!(send(&mut s, "a=q,t=t,f=32,s=100,v=100,i=1,o=z", marked(&td, "bomb3", &bomb).as_bytes()), quota);
         // The same stream sent directly is bounded the same way.
         let mut s = Screen::new(20, 6);
         s.kitty.budget = 4096;
         assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=1,o=z", &bomb), too_big);
         assert_eq!(send(&mut s, "a=t,f=100,i=1,o=z", &bomb), quota);
-    }
-
-    fn name_of(td: &TempDir, name: &str) -> String {
-        td.file(name).to_string_lossy().into_owned()
     }
 
     #[test]
@@ -5887,12 +5922,13 @@ mod tests {
         // PNG data may use the whole budget: 64 bytes are read and are no PNG.
         let t = marked(&td, "zeros", &vec![0u8; 400]);
         assert_eq!(send(&mut s, "a=q,t=t,f=100,i=1", t.as_bytes()), "\x1b_Gi=1;EBADPNG:Not a PNG file\x1b\\");
-        // A file named by t=f over the budget is refused whatever part is asked for.
-        let f = plain(&td, "big", &big);
-        assert_eq!(send(&mut s, "a=q,t=f,f=32,s=2,v=2,i=1,S=16", f.as_bytes()), READ_FAILED_1);
+        // A file named by t=f over the budget is refused, not read in part.
+        s.kitty.budget = 4096;
+        let f = plain(&td, "big.png", &padded_png(4097));
+        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", f.as_bytes()), READ_FAILED_1);
         // ... and read when it is exactly the budget.
-        let exact = plain(&td, "exact", &vec![7u8; 64]);
-        assert_eq!(send(&mut s, "a=q,t=f,f=24,s=1,v=1,i=1,S=3", exact.as_bytes()), OK_1);
+        let exact = plain(&td, "exact.png", &padded_png(4096));
+        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", exact.as_bytes()), OK_1);
     }
 
     #[test]
@@ -5911,20 +5947,27 @@ mod tests {
         assert_eq!(send(&mut s, "a=q,t=t,f=32,s=2,v=2,i=1,o=z", not_zlib.as_bytes()), "\x1b_Gi=1;EINVAL:Failed to inflate image data with error: Z_DATA_ERROR\x1b\\");
         // A file named by t=f answers every failure alike.
         let text = plain(&td, "text", b"0123456789abcdef");
-        let not_zlib = plain(&td, "nz", b"this is not zlib");
+        let broken = plain(&td, "broken", b"\x89PNG\r\n\x1a\n;not a chunk");
         let short = plain(&td, "short", b"abc");
-        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", text.as_bytes()), READ_FAILED_1);
-        assert_eq!(send(&mut s, "a=q,t=f,f=32,s=2,v=2,i=1,o=z", not_zlib.as_bytes()), READ_FAILED_1);
-        assert_eq!(send(&mut s, "a=q,t=f,f=32,s=2,v=2,i=1", short.as_bytes()), READ_FAILED_1);
+        let whole = png(1, 2, 3);
+        let cut = plain(&td, "cut", &whole[..whole.len() / 2]);
+        let folder = td.to_path_buf().to_string_lossy().into_owned();
+        let missing = name_in(&td, "missing");
+        for name in [text, broken, short, cut, folder, missing] {
+            assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", name.as_bytes()), READ_FAILED_1, "{name}");
+        }
+        let ok = plain(&td, "ok.png", &whole);
+        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", ok.as_bytes()), OK_1);
     }
 
     #[test]
     fn more_flag_is_ignored_for_file_media() {
         let td = TempDir::new("kmf");
         for medium in ["f", "t"] {
-            let name = if medium == "t" { marked(&td, "m", &pixels(255, 0, 0)) } else { plain(&td, "m", &pixels(255, 0, 0)) };
+            let name = if medium == "t" { marked(&td, "m", &pixels(255, 0, 0)) } else { plain(&td, "m.png", &png(255, 0, 0)) };
+            let format = if medium == "t" { "f=32,s=2,v=2" } else { "f=100" };
             let mut s = Screen::new(20, 6);
-            assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1,m=1"), name.as_bytes()), OK_1, "t={medium}");
+            assert_eq!(send(&mut s, &format!("a=t,t={medium},{format},i=1,m=1"), name.as_bytes()), OK_1, "t={medium}");
             assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
         }
     }
@@ -5963,7 +6006,8 @@ mod tests {
     fn file_replaced_by_a_fifo_after_the_checks_is_refused_without_waiting() {
         for medium in ["f", "t"] {
             let td = TempDir::new("kfi");
-            let path = if medium == "t" { marked(&td, "swapped", &pixels(255, 0, 0)) } else { plain(&td, "swapped.rgba", &pixels(255, 0, 0)) };
+            let path = if medium == "t" { marked(&td, "swapped", &pixels(255, 0, 0)) } else { plain(&td, "swapped.png", &png(255, 0, 0)) };
+            let format = if medium == "t" { "f=32,s=2,v=2" } else { "f=100" };
             let (p1, p2) = (path.clone(), path.clone());
             bounded(
                 "reading a pipe swapped in",
@@ -5979,7 +6023,7 @@ mod tests {
                         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
                     });
                     let mut s = Screen::new(20, 6);
-                    assert_eq!(send(&mut s, &format!("a=t,t={medium},f=32,s=2,v=2,i=1"), p1.as_bytes()), READ_FAILED_1);
+                    assert_eq!(send(&mut s, &format!("a=t,t={medium},{format},i=1"), p1.as_bytes()), READ_FAILED_1);
                     assert!(stored(&s, 1).is_none());
                 },
             );
@@ -6005,12 +6049,12 @@ mod tests {
         let root = std::fs::canonicalize(td.path()).unwrap();
         let denied = root.join("a/.ssh");
         std::fs::create_dir_all(&denied).unwrap();
-        let denied_file = denied.join("img.rgba");
-        std::fs::write(&denied_file, pixels(0, 0, 255)).unwrap();
+        let denied_file = denied.join("img.png");
+        std::fs::write(&denied_file, png(0, 0, 255)).unwrap();
         let allowed = root.join("b");
         std::fs::create_dir(&allowed).unwrap();
-        let path = allowed.join("img.rgba");
-        std::fs::write(&path, pixels(0, 0, 255)).unwrap();
+        let path = allowed.join("img.png");
+        std::fs::write(&path, png(0, 0, 255)).unwrap();
         (root, allowed, denied_file, path)
     }
 
@@ -6025,7 +6069,7 @@ mod tests {
             std::os::unix::fs::symlink("a/.ssh", &allowed).unwrap();
         });
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
     }
 
@@ -6047,8 +6091,269 @@ mod tests {
             std::fs::hard_link(&denied_file, &p2).unwrap();
         });
         let mut s = Screen::new(20, 6);
-        assert_eq!(send(&mut s, "a=t,t=f,f=32,s=2,v=2,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=t,t=f,f=100,i=1", path.to_string_lossy().as_bytes()), READ_FAILED_1);
         assert!(stored(&s, 1).is_none());
+    }
+
+    // ---- t=f reads only whole PNG files by absolute path; a remote session reads no file
+    // (iTerm2 0ba18b4ac, aff305c48) ----
+
+    /// A 2x2 PNG of one color; it decodes to `pixels(r, g, b)`.
+    fn png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([r, g, b, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    /// A PNG padded after its end to `len` bytes, which its decoder ignores.
+    fn padded_png(len: usize) -> Vec<u8> {
+        let mut p = png(1, 2, 3);
+        assert!(p.len() <= len);
+        p.resize(len, 0);
+        p
+    }
+
+    /// Sends one command; the reply, the paths judged (no stat or open happens without one) and
+    /// the files about to be opened.
+    fn probed(s: &mut Screen, keys: &str, data: &[u8]) -> (String, usize, usize) {
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+        let o = opened.clone();
+        let _h = Hooks::will(move |_| o.set(o.get() + 1));
+        let before = crate::localfs::judged_count();
+        let reply = send(s, keys, data);
+        (reply, crate::localfs::judged_count() - before, opened.get())
+    }
+
+    /// Refused with the one read failure, and nothing on disk was looked at.
+    fn refused_unprobed(s: &mut Screen, keys: &str, data: &[u8]) {
+        assert_eq!(probed(s, keys, data), (READ_FAILED_1.to_string(), 0, 0), "{keys}");
+    }
+
+    /// Accepted, after the file was judged and opened.
+    fn loads(s: &mut Screen, keys: &str, data: &[u8]) {
+        let (reply, judged, opened) = probed(s, keys, data);
+        assert_eq!(reply, OK_1, "{keys}");
+        assert!(judged > 0 && opened == 1, "{keys}: {judged} {opened}");
+    }
+
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn relative_file_name_is_refused_before_any_probe() {
+        // A real picture in the working folder, so only the form of the name can refuse it.
+        let name = format!("termurion-kitty-rel-{}.png", std::process::id());
+        let full = std::env::current_dir().unwrap().join(&name);
+        std::fs::write(&full, png(1, 2, 3)).unwrap();
+        let _gone = Gone(full.clone());
+        assert!(std::path::Path::new(&name).is_file());
+        let mut s = Screen::new(20, 6);
+        for n in [name.clone(), format!("./{name}"), format!("~/{name}")] {
+            refused_unprobed(&mut s, "a=q,t=f,f=100,i=1", n.as_bytes());
+        }
+        loads(&mut s, "a=q,t=f,f=100,i=1", full.to_string_lossy().as_bytes());
+    }
+
+    #[test]
+    fn file_media_needs_f100() {
+        let td = TempDir::new("kff");
+        let raw = plain(&td, "raw", &pixels(1, 2, 3));
+        let image = plain(&td, "img.png", &png(1, 2, 3));
+        let mut s = Screen::new(20, 6);
+        for keys in ["a=q,t=f,f=32,s=2,v=2,i=1", "a=q,t=f,f=24,s=1,v=1,i=1", "a=q,t=f,f=8,s=2,v=2,i=1", "a=q,t=f,f=16,s=2,v=2,i=1", "a=q,t=f,s=2,v=2,i=1", "a=q,t=f,f=99,i=1"] {
+            refused_unprobed(&mut s, keys, raw.as_bytes());
+            refused_unprobed(&mut s, keys, image.as_bytes());
+        }
+        loads(&mut s, "a=q,t=f,f=100,i=1", image.as_bytes());
+    }
+
+    #[test]
+    fn file_media_refuses_compression() {
+        let td = TempDir::new("kfz");
+        let packed = plain(&td, "img.png.z", &zlib(&png(1, 2, 3)));
+        let image = plain(&td, "img.png", &png(1, 2, 3));
+        let mut s = Screen::new(20, 6);
+        for keys in ["a=q,t=f,f=100,o=z,i=1", "a=q,t=f,f=100,o=x,i=1"] {
+            refused_unprobed(&mut s, keys, packed.as_bytes());
+            refused_unprobed(&mut s, keys, image.as_bytes());
+        }
+        loads(&mut s, "a=q,t=f,f=100,i=1", image.as_bytes());
+    }
+
+    #[test]
+    fn file_media_refuses_offset_and_size() {
+        let td = TempDir::new("kfs");
+        let bytes = png(1, 2, 3);
+        let image = plain(&td, "img.png", &bytes);
+        let shifted = plain(&td, "shifted", &[b"12345678".to_vec(), bytes.clone()].concat());
+        let mut s = Screen::new(20, 6);
+        refused_unprobed(&mut s, "a=q,t=f,f=100,O=8,i=1", shifted.as_bytes());
+        refused_unprobed(&mut s, "a=q,t=f,f=100,S=8,i=1", image.as_bytes());
+        refused_unprobed(&mut s, &format!("a=q,t=f,f=100,S={},i=1", bytes.len()), image.as_bytes());
+        refused_unprobed(&mut s, "a=q,t=f,f=100,O=1,S=1,i=1", image.as_bytes());
+        loads(&mut s, "a=q,t=f,f=100,O=0,S=0,i=1", image.as_bytes());
+    }
+
+    /// The read itself refuses a file that does not begin with the PNG signature, whatever its
+    /// size, so its contents are never taken in.
+    #[test]
+    fn non_png_file_is_refused_whatever_its_size() {
+        let td = TempDir::new("kfp");
+        let budget = 4096;
+        let image = png(1, 2, 3);
+        let files = [
+            plain(&td, "small", b"hello"),
+            plain(&td, "large", &vec![b'A'; budget * 2]),
+            plain(&td, "empty", b""),
+            plain(&td, "cut", &image[..7]),
+            plain(&td, "nearly", &[b"\x89PNG\n\x1a\r\n".to_vec(), image[8..].to_vec()].concat()),
+        ];
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = budget;
+        for f in &files {
+            assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", f.as_bytes()), READ_FAILED_1, "{f}");
+            assert_eq!(read_media(f.as_bytes(), false, &ReadSpec::whole(budget as u64)), None, "{f}");
+        }
+        let ok = plain(&td, "img.png", &image);
+        assert_eq!(read_media(ok.as_bytes(), false, &ReadSpec::whole(budget as u64)), Some(image));
+    }
+
+    #[test]
+    fn png_over_the_budget_is_refused_after_the_signature() {
+        let td = TempDir::new("kfb");
+        let over = plain(&td, "over.png", &padded_png(4097));
+        let exact = plain(&td, "exact.png", &padded_png(4096));
+        let mut s = Screen::new(20, 6);
+        s.kitty.budget = 4096;
+        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", over.as_bytes()), READ_FAILED_1);
+        assert_eq!(send(&mut s, "a=q,t=f,f=100,i=1", exact.as_bytes()), OK_1);
+    }
+
+    #[test]
+    fn whole_png_file_still_loads() {
+        let td = TempDir::new("kfw");
+        let image = plain(&td, "img.png", &png(1, 2, 3));
+        for keys in ["a=t,t=f,f=100,i=1", "a=T,t=f,f=100,i=1", "a=t,t=f,f=100,i=1,m=1"] {
+            let mut s = Screen::new(20, 6);
+            loads(&mut s, keys, image.as_bytes());
+            assert_eq!(stored(&s, 1), Some(pixels(1, 2, 3)), "{keys}");
+        }
+        loads(&mut Screen::new(20, 6), "a=q,t=f,f=100,i=1", image.as_bytes());
+    }
+
+    /// A shell that reports another host, as shell integration does.
+    fn shell_on(host: &str) -> Screen {
+        let mut s = Screen::new(20, 6);
+        s.host_policy.local_names = vec!["pc".to_string()].into();
+        s.feed(format!("\x1b]1337;RemoteHost=me@{host}\x07").as_bytes());
+        s
+    }
+
+    #[test]
+    fn remote_session_refuses_file_and_temp_media() {
+        let td = TempDir::new("kfr-remote");
+        let image = plain(&td, "img.png", &png(1, 2, 3));
+        let temp = marked(&td, "remote", &pixels(1, 2, 3));
+        let mut s = shell_on("elsewhere");
+        assert_eq!(s.shell().host_local, Some(false));
+        for action in ["q", "t", "T"] {
+            for more in ["", ",m=1"] {
+                refused_unprobed(&mut s, &format!("a={action},t=f,f=100,i=1{more}"), image.as_bytes());
+                refused_unprobed(&mut s, &format!("a={action},t=t,f=32,s=2,v=2,i=1{more}"), temp.as_bytes());
+            }
+        }
+        assert!(stored(&s, 1).is_none());
+        assert!(std::path::Path::new(&temp).exists(), "a refused temporary file is not opened or deleted");
+        // A chunked direct upload does not carry a later file command past the check.
+        assert_eq!(send(&mut s, "a=t,f=32,s=2,v=2,i=1,m=1", &pixels(1, 2, 3)[..4]), "");
+        refused_unprobed(&mut s, "a=t,t=f,f=100,i=1", image.as_bytes());
+        // Direct data still loads.
+        assert_eq!(send(&mut s, "a=t,f=100,i=1", &png(1, 2, 3)), OK_1);
+        // The same requests load where the host is this computer, or none was reported.
+        for mut local in [shell_on("pc"), Screen::new(20, 6)] {
+            loads(&mut local, "a=q,t=f,f=100,i=1", image.as_bytes());
+        }
+        loads(&mut shell_on("pc"), "a=q,t=t,f=32,s=2,v=2,i=1", temp.as_bytes());
+        // Back at this computer, the session reads files again.
+        s.feed(b"\x1b]1337;RemoteHost=me@pc\x07");
+        loads(&mut s, "a=q,t=f,f=100,i=1", image.as_bytes());
+    }
+
+    /// An animation frame from a file reads nothing on any session.
+    #[test]
+    fn animation_frame_from_a_file_reads_nothing() {
+        let td = TempDir::new("kfa");
+        let image = plain(&td, "frame.png", &png(1, 2, 3));
+        for mut s in [Screen::new(20, 6), shell_on("elsewhere")] {
+            send(&mut s, "a=t,f=32,s=2,v=2,i=1,q=2", &pixels(9, 9, 9));
+            for keys in ["a=f,i=1,t=f,f=100", "a=f,i=1,t=t,f=100", "a=f,i=1,t=f,f=100,m=1", "a=a,i=1,t=f", "a=c,i=1,t=f", "a=p,i=1,t=f,q=2"] {
+                let (_, judged, opened) = probed(&mut s, keys, image.as_bytes());
+                assert_eq!((judged, opened), (0, 0), "{keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_memory_stays_refused() {
+        for mut s in [Screen::new(20, 6), shell_on("elsewhere")] {
+            let (reply, judged, opened) = probed(&mut s, "a=q,t=s,f=100,i=1", b"/shm");
+            assert_eq!((reply.as_str(), judged, opened), ("\x1b_Gi=1;EINVAL:Shared memory is not supported\x1b\\", 0, 0));
+        }
+    }
+
+    #[test]
+    fn temp_file_rules_unchanged() {
+        let td = TempDir::new("kft");
+        let both = [pixels(0, 0, 255), pixels(255, 0, 0)].concat();
+        let mut s = Screen::new(20, 6);
+        loads(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,O=16,S=16", marked(&td, "os", &both).as_bytes());
+        assert_eq!(stored(&s, 1), Some(pixels(255, 0, 0)));
+        loads(&mut s, "a=t,t=t,f=32,s=2,v=2,i=1,o=z", marked(&td, "z", &zlib(&pixels(1, 2, 3))).as_bytes());
+        assert_eq!(stored(&s, 1), Some(pixels(1, 2, 3)));
+    }
+
+    #[cfg(windows)] // test: drive letters
+    #[test]
+    fn drive_absolute_path_is_accepted() {
+        let td = TempDir::new("kfda");
+        let image = plain(&td, "img.png", &png(1, 2, 3));
+        assert_eq!(image.as_bytes()[1], b':');
+        for name in [image.clone(), image.replace('\\', "/"), format!(r"\\?\{image}")] {
+            loads(&mut Screen::new(20, 6), "a=q,t=f,f=100,i=1", name.as_bytes());
+        }
+    }
+
+    #[cfg(windows)] // test: drive letters and device names
+    #[test]
+    fn drive_relative_path_is_refused() {
+        if !crate::platform::windows_only("drive letters and device names") {
+            return;
+        }
+        let file = format!("termurion-kitty-drive-{}.png", std::process::id());
+        let cwd = std::env::current_dir().unwrap();
+        let full = cwd.join(&file);
+        std::fs::write(&full, png(1, 2, 3)).unwrap();
+        let _gone = Gone(full.clone());
+        let full = full.to_string_lossy().into_owned();
+        let drive = &full[..2];
+        let mut s = Screen::new(20, 6);
+        // Relative to the drive's folder, rooted on no drive, and a bare device name.
+        for name in [format!("{drive}{file}"), full[2..].to_string(), full[2..].replace('\\', "/"), "NUL".to_string()] {
+            assert!(std::path::Path::new(&name).is_relative() || name == "NUL", "{name}");
+            refused_unprobed(&mut s, "a=q,t=f,f=100,i=1", name.as_bytes());
+        }
+        // Absolute to Windows, and the judge still refuses them: shares and devices.
+        let share = format!(r"\\localhost\{}$\{}", &full[..1], &full[3..]);
+        for name in [share.clone(), share.replace('\\', "/"), format!(r"\\?\UNC\{}", &share[2..]), r"\\.\NUL".to_string(), r"\\.\pipe\x".to_string(), format!(r"{drive}\NUL")] {
+            let (reply, _, opened) = probed(&mut s, "a=q,t=f,f=100,i=1", name.as_bytes());
+            assert_eq!((reply.as_str(), opened), (READ_FAILED_1, 0), "{name}");
+        }
+        loads(&mut s, "a=q,t=f,f=100,i=1", full.as_bytes());
     }
 
     #[test]
@@ -6103,9 +6408,10 @@ mod tests {
         s.set_cell_px(10, 20);
         let td = crate::test_tmp::TempDir::new("kitty-idless-q");
         let file = td.path().join("px");
-        std::fs::write(&file, [1u8, 2, 3, 4]).unwrap();
+        std::fs::write(&file, png(1, 2, 3)).unwrap();
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=5,m=1", &[1u8, 2]), "");
-        assert_eq!(send(&mut s, "a=q,f=32,s=1,v=1,t=f", file.to_string_lossy().as_bytes()), "");
+        let (reply, judged, opened) = probed(&mut s, "a=q,f=100,t=f", file.to_string_lossy().as_bytes());
+        assert_eq!((reply.as_str(), judged, opened), ("", 0, 0));
         assert_eq!(send(&mut s, "a=q,f=32,s=1,v=1", &[9u8; 2]), "");
         assert!(s.kitty.pending.is_some(), "the upload is still in progress");
         assert_eq!(send(&mut s, "m=0", &[3u8, 4]), "\x1b_Gi=5;OK\x1b\\");

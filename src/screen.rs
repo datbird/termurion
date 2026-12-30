@@ -319,6 +319,10 @@ pub struct Screen {
     pub kitty: crate::kitty::Kitty,
     /// Kitty graphics images and placements for the alternate screen and alternate history.
     pub alt_kitty: crate::kitty::Kitty,
+    /// SSH Integration runs in this pane (the pane keeps it in step with its conductors).
+    pub(crate) ssh_conductor: bool,
+    /// A tmux pane whose gateway's session was remote when the pane was made.
+    pub(crate) remote_gateway: bool,
     /// Tokens for kitty placements held inside folded blocks, by fold id.
     pub(crate) fold_kitty: std::collections::HashMap<u32, (Option<u64>, Option<u64>)>,
     /// Tokens for kitty placements held inside collapsed portholes, by porthole id.
@@ -1007,6 +1011,8 @@ impl Screen {
             inline_holds: 0,
             kitty: crate::kitty::Kitty::default(),
             alt_kitty: crate::kitty::Kitty::default(),
+            ssh_conductor: false,
+            remote_gateway: false,
             fold_kitty: std::collections::HashMap::new(),
             porthole_kitty: std::collections::HashMap::new(),
             staged_kitty: None,
@@ -3735,10 +3741,17 @@ impl Screen {
         self.key_offer_pending = false;
     }
 
+    /// Whether the program is known to run on another computer: the last host the shell reported
+    /// was another one, or SSH Integration runs here (iTerm2 0ba18b4ac, which asks only the
+    /// host). It only ever refuses; a host that reads as local grants nothing (14d-G1).
+    pub fn session_is_remote(&self) -> bool {
+        self.ssh_conductor || self.remote_gateway || self.shell().host_local == Some(false)
+    }
+
     /// What an SSH conductor restores when it unhooks (iTerm2's savedState, Decision: the
     /// remote host and the working directory).
     pub fn ssh_saved(&self) -> crate::conductor::SavedState {
-        crate::conductor::SavedState { cwd: self.shell().cwd.clone(), host: self.shell().host.clone(), user: self.shell().user.clone() }
+        crate::conductor::SavedState { cwd: self.shell().cwd.clone(), host: self.shell().host.clone(), user: self.shell().user.clone(), host_local: self.shell().host_local }
     }
 
     /// restoreSavedState (`PS:20183-20185`) for what `ssh_saved` kept.
@@ -3746,6 +3759,7 @@ impl Screen {
         self.shell_mut().cwd = s.cwd.clone();
         self.shell_mut().host = s.host.clone();
         self.shell_mut().user = s.user.clone();
+        self.shell_mut().host_local = s.host_local;
     }
 
     pub fn mouse_modes(&self) -> Modes {
@@ -5557,7 +5571,7 @@ mod tests {
         s.shell_mut().host = Some("laptop".into());
         s.shell_mut().user = Some("me".into());
         let saved = s.ssh_saved();
-        assert_eq!(saved, crate::conductor::SavedState { cwd: Some("/home/me".into()), host: Some("laptop".into()), user: Some("me".into()) });
+        assert_eq!(saved, crate::conductor::SavedState { cwd: Some("/home/me".into()), host: Some("laptop".into()), user: Some("me".into()), ..Default::default() });
         s.shell_mut().cwd = Some("/srv".into());
         s.shell_mut().host = Some("far".into());
         s.shell_mut().user = None;
