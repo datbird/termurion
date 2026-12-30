@@ -615,6 +615,10 @@ fn run(s: &Shared) {
                     return;
                 }
                 q = post_if_due(s, q);
+                // A post unlocks the queue: a stop set meanwhile has sent its only notify.
+                if q.stop {
+                    return;
+                }
                 let held = s.pause.load(Ordering::Acquire) > 0;
                 if !held && let Some(picked) = q.pick(s.leave.load(Ordering::Acquire)) {
                     break picked;

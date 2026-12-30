@@ -1269,6 +1269,47 @@ fn first_output_is_never_lost() {
     }
 }
 
+/// A stop that comes while the thread posts what the gap held back (the queue is unlocked then) is
+/// seen before it waits again: else the drop joins a thread that nothing wakes, and Termurion
+/// hangs as it quits.
+#[test]
+fn a_stop_during_a_post_ends_the_thread() {
+    use std::sync::{OnceLock, Weak};
+    let shared: Arc<OnceLock<Weak<Shared>>> = Arc::default();
+    let (posting, posts) = std::sync::mpsc::channel();
+    let (s, posting) = (shared.clone(), Mutex::new(posting));
+    let count = AtomicUsize::new(0);
+    let t = ParseThread::start_gap(move || {
+        let _ = posting.lock().unwrap().send(());
+        if count.fetch_add(1, Ordering::Relaxed) == 0 {
+            return;
+        }
+        // The held post returns only once the stop is set and its notify has gone by.
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if s.get().and_then(Weak::upgrade).is_some_and(|s| s.lock().stop && s.pause.load(Ordering::Acquire) > 0) {
+                std::thread::sleep(Duration::from_millis(100));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }, Duration::from_millis(500));
+    let _ = shared.set(Arc::downgrade(&t.shared));
+    let mut panes = HashMap::from([(1, Pane::chunked_for_test(1, vec![b"x\r\n".to_vec()]))]);
+    reconcile(&t, &mut panes, &PREP);
+    posts.recv_timeout(Duration::from_secs(10)).expect("the first post, at once");
+    let _ = t.take_parsed();
+    panes.insert(2, Pane::chunked_for_test(2, vec![b"y\r\n".to_vec()]));
+    reconcile(&t, &mut panes, &PREP);
+    posts.recv_timeout(Duration::from_secs(10)).expect("the post at the gap's end");
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(t);
+        let _ = ended.send(());
+    });
+    assert!(end.recv_timeout(Duration::from_secs(20)).is_ok(), "the thread never saw the stop");
+}
+
 #[test]
 fn visible_pane_gets_weighted_fairness_over_hidden_flood() {
     use std::sync::atomic::AtomicBool;
