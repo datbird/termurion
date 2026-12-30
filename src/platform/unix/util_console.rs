@@ -1,5 +1,5 @@
 //! Unix console backend for `termurion-utils`: `/dev/tty`, `termios` raw/cbreak modes,
-//! `poll` timed reads, and signal/panic/Drop restoration.
+//! timed reads (`poll`; `select` on macOS), and signal/panic/Drop restoration.
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
@@ -130,7 +130,52 @@ pub fn test_symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-/// `/dev/tty` handle with saved termios guard and `poll`-backed timed reads.
+/// Waits until `end` (for ever without one) for `fd` to have something to read, a hangup too.
+/// False when the time is up or the wait failed.
+#[cfg(not(target_os = "macos"))]
+fn readable(fd: RawFd, end: Option<Instant>) -> bool {
+    loop {
+        let timeout_ms = end.map_or(-1, |e| e.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128) as libc::c_int);
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if r >= 0 {
+            return r > 0 && (pfd.revents & libc::POLLIN != 0 || pfd.revents & (libc::POLLERR | libc::POLLNVAL) == 0);
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) || end.is_some_and(|e| Instant::now() >= e) {
+            return false;
+        }
+    }
+}
+
+/// Darwin's `poll` refuses `/dev/tty` (POLLNVAL); its `select` takes it. With no end the read
+/// itself waits.
+#[cfg(target_os = "macos")]
+fn readable(fd: RawFd, end: Option<Instant>) -> bool {
+    let Some(end) = end else { return true };
+    // Past it the set has no bit for `fd`.
+    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+        return false;
+    }
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let mut wait = libc::timeval { tv_sec: left.as_secs().min(i32::MAX as u64) as libc::time_t, tv_usec: left.subsec_micros() as libc::suseconds_t };
+        // SAFETY: a plain C struct, emptied and given one descriptor in its range.
+        let r = unsafe {
+            let mut set: libc::fd_set = std::mem::zeroed();
+            libc::FD_ZERO(&mut set);
+            libc::FD_SET(fd, &mut set);
+            libc::select(fd + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut wait)
+        };
+        if r >= 0 {
+            return r > 0;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) || Instant::now() >= end {
+            return false;
+        }
+    }
+}
+
+/// `/dev/tty` handle with saved termios guard and timed reads.
 pub struct Console {
     fd: RawFd,
     owns_fd: bool,
@@ -188,32 +233,7 @@ impl Tty for Console {
         }
         let end = wait.map(|w| Instant::now() + w);
         loop {
-            let timeout_ms = match end {
-                None => -1,
-                Some(e) => {
-                    let rem = e.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        0
-                    } else {
-                        rem.as_millis().min(i32::MAX as u128) as libc::c_int
-                    }
-                }
-            };
-            let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
-            let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if r < 0 {
-                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    if end.is_some_and(|e| Instant::now() >= e) {
-                        return None;
-                    }
-                    continue;
-                }
-                return None;
-            }
-            if r == 0 {
-                return None;
-            }
-            if pfd.revents & libc::POLLIN == 0 && pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            if !readable(self.fd, end) {
                 return None;
             }
             let mut buf = [0u8; 64];
@@ -360,6 +380,114 @@ mod tests {
         assert_eq!(after.c_lflag & lflags, orig.c_lflag & lflags);
         assert_eq!(after.c_iflag, orig.c_iflag);
         assert_eq!(after.c_oflag, orig.c_oflag);
+    }
+
+    const ROLE: &str = "TERMURION_CONSOLE_TEST_CHILD";
+
+    /// The other half of the two tests below, run in a pty that is its controlling terminal.
+    #[test]
+    #[ignore = "a child of the console tests"]
+    fn console_child() {
+        let Ok(role) = std::env::var(ROLE) else { return };
+        if let Some(utility) = role.strip_prefix("run ") {
+            let mut words = utility.split(' ').map(str::to_string);
+            let (name, args) = (words.next().unwrap(), words.collect::<Vec<_>>());
+            let code = crate::util_console::with_console_io(&mut |io| crate::util_cli::run(&name, &args, io));
+            println!("<exit {code}>");
+            return;
+        }
+        let mut c = Console::open();
+        assert!(c.is_console());
+        c.set_mode(Mode::Raw);
+        let start = Instant::now();
+        let none = c.read(Some(Duration::from_millis(300)));
+        let waited = start.elapsed();
+        c.write(format!("<timed out {}>", none.is_none() && waited >= Duration::from_millis(290) && waited < Duration::from_secs(5)).as_bytes());
+        let timed = c.read(Some(Duration::from_secs(20)));
+        c.write(format!("<timed {timed:?}>").as_bytes());
+        let queued = c.read(Some(Duration::ZERO));
+        c.write(format!("<queued {queued:?}>").as_bytes());
+        // This byte comes only after a while.
+        let blocking = c.read(None);
+        c.write(format!("<blocking {blocking:?}>").as_bytes());
+    }
+
+    struct Child {
+        pty: crate::platform::pty::Pty,
+        unread: Vec<u8>,
+    }
+
+    impl Child {
+        /// Whether `what` comes within `wait`; what comes after it stays for the next call.
+        fn says(&mut self, what: &str, wait: Duration) -> bool {
+            let end = Instant::now() + wait;
+            loop {
+                if let Some(at) = self.unread.windows(what.len()).position(|w| w == what.as_bytes()) {
+                    self.unread.drain(..at + what.len());
+                    return true;
+                }
+                if Instant::now() >= end {
+                    return false;
+                }
+                let got = self.pty.read_until(what.as_bytes(), Duration::from_millis(50));
+                self.unread.extend(got.unwrap_or_else(|got| got));
+            }
+        }
+
+        fn wait_for(&mut self, what: &str) {
+            assert!(self.says(what, Duration::from_secs(30)), "no {what}: {:?}", String::from_utf8_lossy(&self.unread));
+        }
+
+        fn answer(&self, bytes: &[u8]) {
+            self.pty.write(bytes).unwrap();
+        }
+    }
+
+    fn child_on_a_pty(role: &str) -> Child {
+        let exe = std::env::current_exe().unwrap();
+        let cmd = format!("'{}' platform::unix::util_console::tests::console_child --exact --ignored --nocapture --test-threads=1", exe.display());
+        let env = [
+            format!("{ROLE}={role}"),
+            "TERM=xterm".into(),
+            // For it2ssh: an ssh that fails at once, and no token of a running Termurion.
+            "SSH=false".into(),
+            format!("{}=console-test-{}", crate::suite::ENV_VAR, std::process::id()),
+            format!("{}={}", crate::util_it2ssh::TRANSPORT_VAR, crate::ssh_transport::label(crate::ssh_transport::CHOSEN)),
+        ];
+        let pty = crate::platform::pty::spawn_notify(&crate::platform::pty::test_api(), &cmd, None, &env, 80, 24, std::sync::Arc::new(|| {})).unwrap();
+        Child { pty, unread: Vec::new() }
+    }
+
+    /// Darwin's `poll` refuses `/dev/tty`, which read as the end of input.
+    #[test]
+    fn the_controlling_terminal_is_read_with_and_without_a_timeout() {
+        let mut pty = child_on_a_pty("reads");
+        pty.wait_for("<timed out true>");
+        pty.answer(b"ab");
+        pty.wait_for("<timed Some(97)>");
+        pty.wait_for("<queued Some(98)>");
+        std::thread::sleep(Duration::from_millis(300));
+        pty.answer(b"c");
+        pty.wait_for("<blocking Some(99)>");
+    }
+
+    /// it2check, it2getvar and it2ssh's wait after ssh read their replies from that terminal.
+    #[test]
+    fn the_utilities_get_their_replies_through_a_pty() {
+        let mut pty = child_on_a_pty("run it2check");
+        pty.wait_for("\x1b[1337n\x1b[5n");
+        pty.answer(b"\x1b[ITERM2 3.7.0n\x1b[0n");
+        pty.wait_for("<exit 0>");
+        let mut pty = child_on_a_pty("run it2getvar session.name");
+        pty.wait_for("ReportVariable=");
+        pty.answer(b"\x1b]1337;ReportVariable=Z290IGl0\x07");
+        pty.wait_for("got it");
+        pty.wait_for("<exit 0>");
+        let mut pty = child_on_a_pty("run it2ssh host");
+        pty.wait_for("EndSSH=");
+        assert!(!pty.says("<exit", Duration::from_millis(700)), "it2ssh waits for the answer");
+        pty.answer(b"\x03");
+        pty.wait_for("<exit 1>");
     }
 
     #[test]
