@@ -254,6 +254,13 @@ fn it2ssh_or_ssh(p: &Proc) -> (bool, bool) {
     (it2ssh, name == "ssh" || arg(0) == "ssh")
 }
 
+/// Whether `p` runs it2ssh, or is the ssh an it2ssh started: that one carries the script it
+/// sends the host. For a process whose parent is not there to tell.
+pub fn is_it2ssh_connection(p: &Proc) -> bool {
+    let (it2ssh, ssh) = it2ssh_or_ssh(p);
+    it2ssh || (ssh && p.cmdline.as_deref().is_some_and(|l| l.contains("-- BEGIN CONDUCTOR --")))
+}
+
 /// Whether only programs of this computer read the terminal of the shell `root`: no ssh or
 /// it2ssh runs in front of it. `wsl` counts as one, since the ssh it may run is in no table of
 /// this computer's. False when `root` is not there. An ended process that is still listed reads
@@ -400,6 +407,22 @@ mod tests {
         deep.push(line(17, 16, "it2ssh", "it2ssh h"));
         assert_eq!(it2ssh_connection_pids(&deep, 10), Vec::<u32>::new());
         assert_eq!(it2ssh_connection_pids(&deep, 11), vec![17], "control: six levels");
+    }
+
+    /// Without a parent to go by, an it2ssh is told by its name or script, and its ssh by the
+    /// line it2ssh sends the host; a plain ssh never is.
+    #[test]
+    fn a_console_process_is_an_it2ssh_connection_by_its_own_line() {
+        for (name, cmdline) in [
+            ("it2ssh.exe", "it2ssh host"),
+            ("bash.exe", "bash /c/u/it2ssh host"),
+            ("ssh.exe", r#"C:\git\usr\bin\ssh.exe -t -- host exec sh -c "x" "read l; [ \"$l\" = \"-- BEGIN CONDUCTOR --\" ]""#),
+        ] {
+            assert!(is_it2ssh_connection(&line(10, 1, name, cmdline)), "{name} {cmdline}");
+        }
+        for (name, cmdline) in [("ssh.exe", "ssh host"), ("bash.exe", "bash -i"), ("vim.exe", "vim it2ssh"), ("less.exe", "less \"-- BEGIN CONDUCTOR --\"")] {
+            assert!(!is_it2ssh_connection(&line(10, 1, name, cmdline)), "{name} {cmdline}");
+        }
     }
 
     #[test]

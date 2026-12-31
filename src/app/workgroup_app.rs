@@ -17,7 +17,15 @@ enum RemotePeerLaunch {
         ssh_guid: String,
         jumps: Vec<crate::ssh_jumps::Reconnection>,
     },
+    Refused,
 }
+
+/// iTerm2's error for a member it will not start (`PTYSession.swift`, 47098c584).
+const PEER_HOST_UNREACHABLE: &str = if cfg!(target_os = "macos") {
+    "This session\u{2019}s SSH connection wasn\u{2019}t made by it2ssh on this Mac, so Termurion can\u{2019}t open another session on its host."
+} else {
+    "This session\u{2019}s SSH connection wasn\u{2019}t made by it2ssh on this computer, so Termurion can\u{2019}t open another session on its host."
+};
 
 /// Live instances at most (a hostile host printing a trigger's text after every exit cannot fan
 /// out sessions without end, P3).
@@ -684,6 +692,8 @@ impl App {
         let mut hosts: HashMap<String, PaneId> = HashMap::from([(root.unique_identifier.clone(), pane)]);
         let mut spawned_tabs: Vec<u64> = Vec::new();
         let mut failed = false;
+        // No member of a leader whose host can't be reached again: it must not run here instead.
+        let refused = self.peers_refused(pane);
         for step in run::spawn_plan(&w) {
             let (config, place) = match &step {
                 SpawnStep::Peer { config } => (config, Place::Peer),
@@ -699,6 +709,13 @@ impl App {
                 }
             };
             let Some(cfg) = w.session(config).cloned() else { continue };
+            if refused {
+                // A peer stays in the switcher, so picking it can say why it is not there.
+                if let SpawnStep::Peer { config } = step {
+                    inst.peers.push((config, None));
+                }
+                continue;
+            }
             // A Diff member starts idle and waits for changes; a Code Review member starts idle and waits for Start.
             match self.spawn_member(&w, &cfg, &instance_id, pane, place, entry_tab, spawned_tabs.len(), &inst.approved) {
                 Made::Pane(id) => {
@@ -774,6 +791,10 @@ impl App {
         self.install_workgroup_browser_bindings(&instance_id);
         self.menus_dirty = true;
         self.relayout();
+        // Only an entry the user asked for: never a trigger's or a restore's.
+        if refused && w.sessions.len() > 1 && matches!(how, Mechanism::Menu | Mechanism::Onboarding) {
+            self.explain_refusal(pane);
+        }
         true
     }
 
@@ -876,6 +897,7 @@ impl App {
             }
         } else if let Some(remote) = self.try_spawn_remote_peer(rect, guid.as_deref(), leader, instance_id, command.as_deref(), &cfg.command, approved) {
             match remote {
+                RemotePeerLaunch::Refused => None,
                 RemotePeerLaunch::FramerPane(remote_id) => Some(remote_id),
                 RemotePeerLaunch::SshJumps { ssh_guid, jumps } => {
                     self.start_command_override = None;
@@ -1041,7 +1063,16 @@ impl App {
         Some((ssh_guid, jumps))
     }
 
+    /// Whether `leader` is on an SSH Integration host where no peer may be made.
+    fn peers_refused(&self, leader: PaneId) -> bool {
+        let conductor = self.panes.get(&leader).and_then(|p| p.conductor.as_deref());
+        conductor.and_then(|c| c.innermost_framing()).is_some_and(run::peer_host_unreachable)
+    }
+
     fn leader_remote_route(&self, leader: PaneId, cmd_str: &str) -> Option<run::PeerLaunchRoute> {
+        if self.peers_refused(leader) {
+            return Some(run::PeerLaunchRoute::Refused);
+        }
         let (host_pane, c_guid, resyncing, dir, remote_host) = {
             let lp = self.panes.get(&leader)?;
             let c = lp.conductor.as_deref()?.innermost_framing()?;
@@ -1081,6 +1112,7 @@ impl App {
             run::PeerLaunchRoute::SshJumps(plan) => {
                 self.prepare_ssh_jumps_launch(leader, &plan).map(|(ssh_guid, jumps)| RemotePeerLaunch::SshJumps { ssh_guid, jumps })
             }
+            run::PeerLaunchRoute::Refused => Some(RemotePeerLaunch::Refused),
             run::PeerLaunchRoute::Local => None,
         }
     }
@@ -1124,6 +1156,10 @@ impl App {
                     self.start_command_override = prev_override;
                 }
                 Some(res)
+            }
+            run::PeerLaunchRoute::Refused => {
+                self.explain_refusal(leader);
+                Some(Err(PEER_HOST_UNREACHABLE.into()))
             }
             run::PeerLaunchRoute::Local => None,
         }
@@ -1652,6 +1688,11 @@ impl App {
             return inst.shown_pane().is_some();
         }
         if !self.peer_activatable(inst, id) {
+            // Picking a refused peer would otherwise seem to do nothing.
+            let leader = inst.leader;
+            if self.peers_refused(leader) {
+                self.explain_refusal(leader);
+            }
             return false;
         }
         let (Some(target), Some(shown)) = (inst.pane_of(id), inst.shown_pane()) else { return false };

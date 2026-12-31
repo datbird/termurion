@@ -1028,6 +1028,8 @@ pub struct Conductor {
     /// The framer's `quit` was written: another would reach the shell before it.
     pub(crate) framer_quit_sent: bool,
     pub(crate) restored: bool,
+    /// The user was told this connection's host won't be reconnected (the outermost hop's).
+    pub(crate) told_unreachable: bool,
 }
 
 /// Flow control telemetry snapshot for one conductor in a pane (`Task 6`).
@@ -1126,6 +1128,7 @@ impl Conductor {
             has_ended: false,
             framer_quit_sent: false,
             restored: false,
+            told_unreachable: false,
         }
     }
 
@@ -2191,6 +2194,9 @@ struct Saved {
     it2_py_path: Option<String>,
     #[serde(default)]
     it2_authorized: Option<bool>,
+    // Only keeps the explanation from showing twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    told_unreachable: bool,
     parent: Option<Box<Saved>>,
 }
 
@@ -2245,6 +2251,7 @@ impl Saved {
         };
         let mut c = Conductor::new(setup, parent, "");
         c.restored = true;
+        c.told_unreachable = self.told_unreachable;
         // Its remote code predates the prefix, so it has none (`CD:484-496`).
         c.line_prefix = String::new();
         c.framed_pid = self.framed_pid;
@@ -2289,6 +2296,7 @@ impl Conductor {
             it2_socket_path: self.it2_proxy.socket_path.clone(),
             it2_py_path: self.it2_proxy.py_path.clone(),
             it2_authorized: self.it2_proxy.authorized,
+            told_unreachable: self.told_unreachable,
             parent: self.parent.as_ref().map(|p| Box::new(p.to_saved())),
         }
     }

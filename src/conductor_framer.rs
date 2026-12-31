@@ -350,6 +350,18 @@ impl Conductor {
         crate::ssh_jumps::safe_hops(&vouched)
     }
 
+    /// The first hop: the only one it2ssh here could have bound.
+    pub fn outermost(&self) -> &Conductor {
+        self.parent.as_deref().map_or(self, Conductor::outermost)
+    }
+
+    pub fn outermost_mut(&mut self) -> &mut Conductor {
+        if self.parent.is_none() {
+            return self;
+        }
+        self.parent.as_mut().expect("checked").outermost_mut()
+    }
+
     /// Whether the chain's first hook was vouched for by Termurion's own origin token: it2ssh
     /// here started the session. Its ssh arguments may still be the host's, so this never
     /// decides what runs locally (that is `reconnect_hops` and `split_identity`).

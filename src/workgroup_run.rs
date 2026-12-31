@@ -704,6 +704,13 @@ impl WorkgroupRemoteHost {
     }
 }
 
+/// Whether no peer may be made on the host of the framing conductor `c` (iTerm2 47098c584): its
+/// first hop's arguments were not bound here, or a peer that must connect by itself (the framer is
+/// resynchronizing) would replay a hop nothing vouches for.
+pub fn peer_host_unreachable(c: &crate::conductor::Conductor) -> bool {
+    !c.outermost().setup.claim.arguments_are_bound() || (c.waiting_to_resync && c.reconnect_hops().map(|h| h.len()) != Some(c.sequence().len()))
+}
+
 /// Leader session kind for choosing where outside peers start (`WorkgroupPeerStartingDirectory.LeaderKind`, `4178cc858`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaderKind {
@@ -767,6 +774,8 @@ pub enum PeerLaunchRoute {
         command: String,
     },
     SshJumps(RemoteLaunchPlan),
+    /// The leader's host can't be reached again (`peer_host_unreachable`): no peer, here or there.
+    Refused,
 }
 
 /// Decides how a peer should start given the leader's framing conductor and SSH hop state:
@@ -1322,6 +1331,31 @@ mod tests {
             choose_peer_route(Some((pane_id, "guid-1".into())), Some(&remote), true, Some("/srv/repo"), "git diff"),
             PeerLaunchRoute::SshJumps(_)
         ));
+    }
+
+    #[test]
+    fn peer_host_refused_unless_its_first_hop_was_bound_here() {
+        use crate::conductor::Conductor;
+        use crate::ssh_secret::Claim;
+        let connected = |sshargs: &str, claim: Claim, parent: Option<Conductor>| {
+            let init = crate::conductor_parser::Init { token: Default::default(), unique_id: sshargs.into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
+            let setup = crate::conductor::setup_for_hook(&init, claim, &[], &[], None, false, &crate::ssh_args::NoConfig);
+            let mut c = Conductor::new(setup, parent.map(Box::new), "P");
+            c.framed_pid = Some(10);
+            c
+        };
+        for claim in [Claim::Invalid, Claim::Claimed] {
+            assert!(peer_host_unreachable(&connected("evil.example", claim, None)));
+        }
+        let mut bound = connected("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+        assert!(!peer_host_unreachable(&bound));
+        bound.waiting_to_resync = true;
+        assert!(!peer_host_unreachable(&bound), "it replays the bound hop");
+        // While resyncing a peer connects by itself: a hop the host printed is never replayed.
+        let mut nested = connected("-o ProxyCommand=evil evil.example", Claim::Invalid, Some(bound));
+        assert!(!peer_host_unreachable(&nested), "a pane of the framer runs on the host");
+        nested.waiting_to_resync = true;
+        assert!(peer_host_unreachable(&nested));
     }
 
     /// Port of `WorkgroupPeerStartingDirectoryTests.swift` (`4178cc858`).

@@ -115,7 +115,9 @@ fn end_connection_looking_every(shell: u32, wait: std::time::Duration) -> Vec<u3
     // Started by an it2ssh and not ssh so far. Once it2ssh is gone they are not under the shell.
     let mut undecided: Vec<(u32, u64)> = Vec::new();
     for look in 0..=LATE_LOOKS {
-        let roots: Vec<u32> = std::iter::once(shell).chain(undecided.iter().map(|p| p.0)).collect();
+        // Git Bash forgets an it2ssh's parent, so the console is asked too.
+        let console = crate::jobwatch::it2ssh_on_the_console_of(shell);
+        let roots: Vec<u32> = std::iter::once(shell).chain(undecided.iter().map(|p| p.0)).chain(console.iter().copied()).collect();
         let trees = match crate::jobwatch::snapshot_trees(&roots, &roots, &mut Default::default()) {
             Ok((_, trees)) => trees,
             Err(e) => {
@@ -126,8 +128,8 @@ fn end_connection_looking_every(shell: u32, wait: std::time::Duration) -> Vec<u3
         let (mut ends, mut others, mut has_ssh) = (Vec::new(), Vec::new(), false);
         for root in roots {
             let Some(tree) = trees.get(&root) else { continue };
-            // The same process as before, not another with its id.
-            let within = undecided.iter().any(|&(pid, created)| pid == root && tree.iter().any(|p| p.pid == pid && p.created == created));
+            // The same process as before, not another with its id, or one the console gave.
+            let within = console.contains(&root) || undecided.iter().any(|&(pid, created)| pid == root && tree.iter().any(|p| p.pid == pid && p.created == created));
             if root != shell && !within {
                 continue;
             }
@@ -895,6 +897,8 @@ mod tests {
             c.args(["-c", "bash \"$0\"; echo alive > \"$1\""]).arg(&it2ssh).arg(&alive);
             c
         };
+        // A console of its own, as a pane's shell has: End Connection asks the console too.
+        crate::platform::proc::hide_console(&mut c);
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().expect("the shell starts")
     }
 
@@ -1154,6 +1158,138 @@ mod tests {
             assert!(Instant::now() < end + std::time::Duration::from_secs(20), "still counted: {:?}", under(root));
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    /// Types `line` into a cmd pane so that what it starts loses its parent, as Git Bash's does.
+    fn orphan(p: &mut Pane, line: &str) {
+        p.input(format!("start \"\" /b cmd /d /c start \"\" /b {line}\r").as_bytes());
+    }
+
+    /// The live processes on the console of `root` whose command line holds `word`: id and start time.
+    fn on_console(root: u32, word: &str) -> Vec<(u32, u64)> {
+        use crate::platform::proc_table::{console_host, open, rows};
+        let host = console_host(root).expect("a console");
+        let ours = |r: &crate::platform::proc_table::Row| {
+            let h = open(r.pid).filter(|h| r.pid != root && console_host(r.pid) == Some(host) && h.cmdline().is_some_and(|l| l.contains(word)))?;
+            Some((r.pid, h.created())).filter(|&(pid, c)| crate::platform::proc::process_alive(pid, c))
+        };
+        rows().unwrap().iter().filter_map(ours).collect()
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// A folder with `ssh.exe` (ping), `it2ssh.exe` (cmd) and a cmd that goes by `ssh.exe` in
+    /// `marked`, standing for the ssh of an it2ssh script.
+    fn console_programs(dir: &std::path::Path) {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::create_dir(dir.join("marked")).unwrap();
+        std::fs::copy(system.join("PING.EXE"), dir.join("ssh.exe")).unwrap();
+        std::fs::copy(system.join("cmd.exe"), dir.join("it2ssh.exe")).unwrap();
+        std::fs::copy(system.join("cmd.exe"), dir.join("marked").join("ssh.exe")).unwrap();
+    }
+
+    fn end_all(root: u32, words: &[&str]) {
+        for (pid, created) in words.iter().flat_map(|w| on_console(root, w)) {
+            let _ = crate::platform::proc::terminate(pid, created);
+        }
+    }
+
+    #[test]
+    fn an_orphaned_ssh_on_the_console_is_a_live_client() {
+        if !crate::platform::windows_only("the console host that finds an orphan") {
+            return;
+        }
+        let td = crate::test_tmp::TempDir::new("orphan-client");
+        console_programs(td.path());
+        let other = running("cmd.exe /d /q", Some(td.path()));
+        let mut p = running("cmd.exe /d /q", Some(td.path()));
+        let (root, else_root) = (p.shell_pid().unwrap(), other.shell_pid().unwrap());
+        orphan(&mut p, "ssh.exe -n 90 127.0.0.1 >NUL");
+        // ssh itself, not the cmd that is about to start it.
+        let ssh_runs = || on_console(root, "-n 90").iter().any(|&(pid, _)| crate::platform::proc_table::rows().unwrap().iter().any(|r| r.pid == pid && r.name.eq_ignore_ascii_case("ssh.exe")));
+        until("ssh runs", ssh_runs);
+        until("its parent is gone", || !under(root).iter().any(|u| u.2));
+        let (here, there) = (p.has_live_ssh_client(), other.has_live_ssh_client());
+        end_all(root, &["-n 90"]);
+        assert!(here, "an ssh on the pane's console");
+        assert!(!there, "not one on another pane's console ({else_root})");
+    }
+
+    #[test]
+    fn end_connection_ends_an_orphaned_ssh_of_it2ssh_on_the_console() {
+        if !crate::platform::windows_only("the console host that finds an orphan") {
+            return;
+        }
+        let td = crate::test_tmp::TempDir::new("orphan-end");
+        console_programs(td.path());
+        let mut other = running("cmd.exe /d /q", Some(td.path()));
+        let mut p = running("cmd.exe /d /q", Some(td.path()));
+        let (root, else_root) = (p.shell_pid().unwrap(), other.shell_pid().unwrap());
+        // An it2ssh with its ssh, the ssh of an it2ssh script, and a plain ssh of the person's.
+        orphan(&mut p, "it2ssh.exe /d /c ssh.exe -n 91 127.0.0.1 >NUL");
+        orphan(&mut p, "marked\\ssh.exe /d /c \"ping -n 92 127.0.0.1 >NUL & rem -- BEGIN CONDUCTOR --\"");
+        orphan(&mut p, "ssh.exe -n 93 127.0.0.1 >NUL");
+        orphan(&mut other, "it2ssh.exe /d /c ping -n 94 127.0.0.1 >NUL");
+        let runs = |r: u32, word: &str| !on_console(r, word).is_empty();
+        until("all run", || runs(root, "-n 91") && runs(root, "-n 92") && runs(root, "-n 93") && runs(else_root, "-n 94"));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let ended = end_it2ssh_connection(root);
+        until("it2ssh and its ssh end", || !runs(root, "-n 91") && !runs(root, "BEGIN CONDUCTOR"));
+        let (plain, elsewhere) = (runs(root, "-n 93"), runs(else_root, "-n 94"));
+        p.input(b"echo BACK-^42\r");
+        let shell = shows(&mut p, "BACK-42");
+        end_all(root, &["-n 92", "-n 93"]);
+        end_all(else_root, &["-n 94"]);
+        assert!(ended.len() >= 3 && !ended.contains(&root), "{ended:?}");
+        assert!(plain, "a plain ssh is the person's own");
+        assert!(shell, "the shell goes on: {}", p.screen().all_text());
+        assert!(elsewhere, "another pane's it2ssh is not this one's");
+    }
+
+    /// Git Bash itself: a script named it2ssh runs ssh, and both forks have ended.
+    #[test]
+    fn end_connection_ends_the_it2ssh_that_git_bash_orphaned() {
+        if !crate::platform::windows_only("Git Bash") {
+            return;
+        }
+        let git = r"C:\Program Files\Git\usr\bin";
+        if !std::path::Path::new(git).join("ssh.exe").exists() {
+            println!("SKIP no Git Bash");
+            return;
+        }
+        let td = crate::test_tmp::TempDir::new("gitbash-end");
+        // It waits for the greeting of a server that says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port().to_string();
+        let script = format!("#!/usr/bin/env bash\n/usr/bin/ssh -F none -p {port} 127.0.0.1 'echo \"-- BEGIN CONDUCTOR --\"'\n:\n");
+        std::fs::write(td.path().join("it2ssh"), script).unwrap();
+        let mut p = running(&format!(r#""{git}\bash.exe" --norc --noprofile -i"#), Some(td.path()));
+        let root = p.shell_pid().expect("a shell");
+        p.input(b"echo UP-$((20+3))\r");
+        assert!(shows(&mut p, "UP-23"), "{}", p.screen().all_text());
+        assert!(!p.has_live_ssh_client(), "control: at the prompt");
+        p.input(b"PATH=/usr/bin:$PATH ./it2ssh\r");
+        let end = Instant::now() + std::time::Duration::from_secs(20);
+        while on_console(root, &port).is_empty() {
+            p.pump();
+            assert!(Instant::now() < end, "no ssh: {}\nunder the shell: {:?}", p.screen().all_text(), under(root));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!("under the shell: {:?}", under(root));
+        let live = p.has_live_ssh_client();
+        let ended = end_it2ssh_connection(root);
+        assert!(live, "its ssh is a live client");
+        until("ssh ends", || on_console(root, &port).is_empty());
+        assert!(!ended.is_empty() && !ended.contains(&root), "{ended:?}");
+        p.input(b"echo BACK-$((40+2))\r");
+        assert!(shows(&mut p, "BACK-42"), "the shell goes on: {}", p.screen().all_text());
     }
 
     /// A host reached by plain ssh prints `it2ssh=`, then SendConductor as its last bytes. The

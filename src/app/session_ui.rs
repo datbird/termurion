@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// `App::profile_for_new_session` for the profile `guid`.
+pub(super) fn new_session_guid(store: &mut crate::store::Store, guid: &str) -> String {
+    let Some(copy) = store.sessions.iter().find(|s| s.profile.guid() == guid) else { return guid.to_string() };
+    let mut copy = copy.clone();
+    let fresh = uuid::Uuid::new_v4().to_string().to_uppercase();
+    copy.profile.set(crate::profile::GUID, toml::Value::String(fresh.clone()));
+    store.sessions.push(copy);
+    fresh
+}
+
 impl App {
     /// The pane's private profile copy, made now if it has none. Its Guid, or None for a
     /// pane that is gone.
@@ -19,12 +29,7 @@ impl App {
     /// is gone.
     pub(super) fn profile_for_new_session(&mut self, pane: PaneId) -> Option<String> {
         let guid = self.panes.get(&pane)?.profile.clone();
-        let Some(copy) = self.store.sessions.iter().find(|s| s.profile.guid() == guid) else { return Some(guid) };
-        let mut copy = copy.clone();
-        let fresh = uuid::Uuid::new_v4().to_string().to_uppercase();
-        copy.profile.set(crate::profile::GUID, toml::Value::String(fresh.clone()));
-        self.store.sessions.push(copy);
-        Some(fresh)
+        Some(new_session_guid(&mut self.store, &guid))
     }
 
     /// Sets or removes (None) values on the pane's own copy of its profile, and redraws. It never

@@ -33,20 +33,21 @@ pub(super) fn focus_new_split(focus_follows_mouse: bool, key: bool, target_is_ac
 /// Where a split's profile comes from (`profileForSplit`, `PS:2915-2953`).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SplitFrom {
-    /// The pane's own copy, local changes and all (UseDivorcedProfileToSplit, tested first).
+    /// The pane's own copy, local changes and all (UseDivorcedProfileToSplit).
     Divorced,
-    /// The saved profile made an SSH one to the pane's host (14b).
+    /// An SSH profile to the pane's host (14b), made from the pane's own copy with
+    /// UseDivorcedProfileToSplit, else from its saved profile.
     Conductor,
     /// The pane's saved profile.
     Saved,
 }
 
-/// The rule behind `ssh_split_profile`: divorced first, then the conductor, then saved.
+/// The rule behind `split_guid`: a host to reconnect to, then the divorced profile, then saved.
 pub(super) fn split_from(use_divorced: bool, is_copy: bool, has_conductor: bool) -> SplitFrom {
-    if use_divorced && is_copy {
-        SplitFrom::Divorced
-    } else if has_conductor {
+    if has_conductor {
         SplitFrom::Conductor
+    } else if use_divorced && is_copy {
+        SplitFrom::Divorced
     } else {
         SplitFrom::Saved
     }
@@ -277,7 +278,7 @@ mod tests {
     fn split_profile_follows_iterm2() {
         // B1: divorced first (PS:2916-2921), then 14b's conductor arm, then the saved profile.
         assert_eq!(split_from(true, true, false), SplitFrom::Divorced);
-        assert_eq!(split_from(true, true, true), SplitFrom::Divorced, "a divorced SSH pane splits with its own profile");
+        assert_eq!(split_from(true, true, true), SplitFrom::Conductor, "a divorced pane still splits to its host");
         assert_eq!(split_from(false, true, true), SplitFrom::Conductor, "key off: the ssh profile");
         assert_eq!(split_from(false, true, false), SplitFrom::Saved);
         assert_eq!(split_from(true, false, true), SplitFrom::Conductor);

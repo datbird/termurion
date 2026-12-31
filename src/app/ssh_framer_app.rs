@@ -3,6 +3,9 @@
 
 use super::pane_nav_ui::{split_from, SplitFrom};
 use super::*;
+use crate::conductor::Conductor;
+use crate::ssh_secret::Claim;
+use crate::store::Store;
 
 /// The Disconnect item's text and whether it is enabled, for the focused session's name
 /// (`TV:155-163`): the identity's description with a conductor, else nothing to disconnect.
@@ -31,24 +34,79 @@ fn split_values(base: &crate::profile::Profile, command_line: &str) -> Vec<(Stri
     ["Custom Command", "Command", crate::ssh_config::KEY].iter().map(|k| (k.to_string(), table.get(*k).cloned())).collect()
 }
 
+/// A session copy of the profile `guid` with `values` on top, its Guid. `from_saved` starts
+/// from the saved profile it came from, else from the copy itself (with what the session changed).
+fn session_copy(store: &mut Store, guid: &str, from_saved: bool, values: &[(String, Option<toml::Value>)]) -> String {
+    let saved = store.shared_guid(guid);
+    let shared = store.profiles.iter().find(|p| p.guid() == saved).unwrap_or_else(|| store.default_profile()).clone();
+    let fresh = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let own = store.sessions.iter().find(|s| s.profile.guid() == guid).cloned();
+    let mut copy = match own {
+        Some(mut c) if !from_saved => {
+            c.profile.set(crate::profile::GUID, toml::Value::String(fresh.clone()));
+            c
+        }
+        _ => crate::session_profile::divorce(&shared, fresh.clone()),
+    };
+    copy.set(values, &shared);
+    store.sessions.push(copy);
+    fresh
+}
+
+/// The Guid a split of a pane on profile `guid` starts with (`PS:2915-2953`).
+pub(super) fn split_guid(store: &mut Store, guid: &str, use_divorced: bool, conductor: Option<&Conductor>) -> String {
+    let identity = conductor.and_then(|c| c.split_identity());
+    let is_copy = store.sessions.iter().any(|s| s.profile.guid() == guid);
+    let from = split_from(use_divorced, is_copy, identity.is_some());
+    match identity {
+        // A title the host set divorces the session, so this comes before the divorced profile.
+        Some(id) if from == SplitFrom::Conductor => {
+            let own = use_divorced && is_copy;
+            let base = if own { guid.to_string() } else { store.shared_guid(guid) };
+            let base = store.get(&base).unwrap_or_else(|| store.default_profile()).clone();
+            session_copy(store, guid, !own, &split_values(&base, &id.command_line()))
+        }
+        _ if from == SplitFrom::Divorced => super::session_ui::new_session_guid(store, guid),
+        _ => store.shared_guid(guid),
+    }
+}
+
+pub(super) const CANT_RECONNECT: &str = "Can\u{2019}t Reconnect to This Host";
+
+// iTerm2's two explanations (47098c584).
+const NOT_LOCAL: &str = if cfg!(target_os = "macos") {
+    "This session\u{2019}s SSH Integration connection wasn\u{2019}t made by an it2ssh on this Mac, so a remote host may have chosen its ssh arguments. Termurion won\u{2019}t run them here, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo open sessions on that host, connect to it with it2ssh on this Mac."
+} else {
+    "This session\u{2019}s SSH Integration connection wasn\u{2019}t made by an it2ssh on this computer, so a remote host may have chosen its ssh arguments. Termurion won\u{2019}t run them here, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo open sessions on that host, connect to it with it2ssh on this computer."
+};
+const UNBOUND_ADVICE: &str = "This session\u{2019}s SSH Integration connection was probably made by an it2ssh from an earlier version of Termurion, or by one run inside tmux, so Termurion can\u{2019}t confirm which ssh arguments it ran. Termurion won\u{2019}t run them again, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo fix this, use the it2ssh that comes with Termurion instead of an older copy such as ~/.iterm2/it2ssh, then connect again. Choosing Termurion > Install Shell Integration and then Internet-Free Install updates that copy. In tmux, turn on allow-passthrough.";
+
+/// Why this connection's ssh will not run again here; None when it may (the same gate as
+/// `split_identity`), or its user already knows.
+pub(super) fn refusal_text(c: &Conductor) -> Option<&'static str> {
+    let first = c.outermost();
+    match first.setup.claim {
+        _ if first.told_unreachable => None,
+        Claim::ClaimedWithBoundArguments => None,
+        Claim::Claimed => Some(UNBOUND_ADVICE),
+        Claim::Invalid => Some(NOT_LOCAL),
+    }
+}
+
+/// The explanation to show now; the connection counts as told. None during a restore.
+pub(super) fn take_refusal(c: &mut Conductor, restoring: bool) -> Option<&'static str> {
+    let text = refusal_text(c).filter(|_| !restoring)?;
+    c.outermost_mut().told_unreachable = true;
+    Some(text)
+}
+
 impl App {
     /// A session copy of `pane`'s profile with `values` on top, its Guid (None for a pane that is
     /// gone). `from_saved` starts from the saved profile the pane's profile came from, else
     /// from the pane's own profile (with what the session changed).
     pub(super) fn ssh_session_copy(&mut self, pane: PaneId, from_saved: bool, values: &[(String, Option<toml::Value>)]) -> Option<String> {
         let guid = self.panes.get(&pane)?.profile.clone();
-        let saved = self.store.shared_guid(&guid);
-        let shared = self.store.profiles.iter().find(|p| p.guid() == saved).unwrap_or_else(|| self.store.default_profile()).clone();
-        let fresh = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let own = self.store.sessions.iter().find(|s| s.profile.guid() == guid).cloned();
-        let copy = match own {
-            Some(mut c) if !from_saved => {
-                c.profile.set(crate::profile::GUID, toml::Value::String(fresh.clone()));
-                c
-            }
-            _ => crate::session_profile::divorce(&shared, fresh.clone()),
-        };
-        Some(self.add_session_copy(copy, &shared, values, fresh))
+        Some(session_copy(&mut self.store, &guid, from_saved, values))
     }
 
     /// Shell > Duplicate Session (`PT:2776-2808`). With no conductor it is a new session of the
@@ -68,7 +126,10 @@ impl App {
             app.new_tab(g.as_deref());
         };
         let sequence = self.panes.get(&pane).and_then(|p| p.conductor.as_deref()).and_then(|c| c.reconnect_hops());
-        let Some(sequence) = sequence else { return plain(self) };
+        let Some(sequence) = sequence else {
+            plain(self);
+            return self.explain_refusal(pane);
+        };
         let Some(guid) = self.panes.get(&pane).map(|p| p.profile.clone()) else { return };
         let is_ssh = crate::profile::is_ssh(&self.profile(Some(&guid)));
         let plan = crate::ssh_jumps::duplicate_plan(is_ssh, &sequence);
@@ -92,28 +153,24 @@ impl App {
         }
     }
 
-    /// The profile a split of `pane` starts with (`PS:2915-2953`): with a conductor, the
-    /// saved profile made an SSH one to the outermost host (`Identity::command_line`), from a
-    /// nested session too; else the pane's saved profile, as before. Only an outermost hop whose
-    /// arguments it2ssh here bound names the host (`Conductor::split_identity`); a restored one
-    /// gives the saved profile.
+    /// Says once why `pane`'s SSH Integration host won't be reconnected. Call it only for
+    /// something the user asked for.
+    pub(super) fn explain_refusal(&mut self, pane: PaneId) {
+        let restoring = self.restoring_windows || self.restoring_session;
+        let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()) else { return };
+        let Some(text) = take_refusal(c, restoring) else { return };
+        crate::rlog!("SSH Integration: said why a connection's host won't be reconnected");
+        let ask = super::scripts_alerts::ask(CANT_RECONNECT, text, &["OK"], None, crate::warnings::Kind::Persistent, super::scripts_alerts::Then::Nothing);
+        self.ask_scripts(ask);
+    }
+
+    /// The profile a split of `pane` starts with (`split_guid`).
     pub(super) fn ssh_split_profile(&mut self, pane: PaneId) -> Option<String> {
-        let identity = self.panes.get(&pane).and_then(|p| p.conductor.as_deref()).and_then(|c| c.split_identity());
-        let is_copy = self.panes.get(&pane).is_some_and(|p| self.store.sessions.iter().any(|s| s.profile.guid() == p.profile));
-        let from = split_from(self.globals.bool("UseDivorcedProfileToSplit"), is_copy, identity.is_some());
-        // iTerm2 tests the divorced profile before the conductor (`PS:2916-2921`): the pane's
-        // own copy, cloned under a fresh Guid.
-        if from == SplitFrom::Divorced {
-            return self.profile_for_new_session(pane);
-        }
-        match identity {
-            Some(id) => {
-                let saved = self.store.shared_guid(&self.panes.get(&pane)?.profile);
-                let base = self.profile(Some(&saved));
-                self.ssh_session_copy(pane, true, &split_values(&base, &id.command_line()))
-            }
-            None => self.panes.get(&pane).map(|p| self.store.shared_guid(&p.profile)),
-        }
+        let p = self.panes.get(&pane)?;
+        let use_divorced = self.globals.bool("UseDivorcedProfileToSplit");
+        let guid = split_guid(&mut self.store, &p.profile, use_divorced, p.conductor.as_deref());
+        self.explain_refusal(pane);
+        Some(guid)
     }
 
     /// Shell > Split Vertically or Horizontally with Current Profile.
@@ -179,15 +236,102 @@ mod tests {
         assert_eq!(v[2], ("SSH".to_string(), Some(toml::Value::Table(toml::Table::new()))));
     }
 
+    /// A connection as its hook makes it: it2ssh's arguments and what claiming its token found.
+    fn connected(sshargs: &str, claim: Claim, parent: Option<Conductor>) -> Conductor {
+        let init = crate::conductor_parser::Init { token: Default::default(), unique_id: sshargs.into(), bool_args: "46".into(), sshargs: sshargs.into(), dcs_id: "D".into() };
+        let setup = crate::conductor::setup_for_hook(&init, claim, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        let mut c = Conductor::new(setup, parent.map(Box::new), "P");
+        c.framed_pid = Some(10);
+        c
+    }
+
+    /// A store with a session whose title the program set, which divorces it from its profile.
+    fn divorced() -> (Store, String, crate::test_tmp::TempDir) {
+        let td = crate::test_tmp::TempDir::new("split-divorced");
+        let mut store = Store::fresh(&td.file("profiles.toml"));
+        let saved = store.profiles[0].guid();
+        let guid = store.divorce(&saved);
+        store.set_session(&guid, &[("Title Components".to_string(), Some(toml::Value::Integer(2)))]);
+        (store, guid, td)
+    }
+
+    fn value(store: &Store, guid: &str, key: &str) -> Option<toml::Value> {
+        store.get(guid).unwrap().values.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v.clone())
+    }
+
     #[test]
-    fn divorced_split_runs_before_the_conductor() {
-        // B1: the one split path tests the divorced profile first, then the conductor.
-        let src = include_str!("ssh_framer_app.rs");
-        let start = src.find("fn ssh_split_profile").unwrap();
-        let body = &src[start..start + src[start..].find("fn split_current").unwrap()];
-        let divorced = body.find("SplitFrom::Divorced").unwrap();
-        assert!(divorced < body.find("Some(id) =>").unwrap(), "the divorced arm comes before the conductor arm");
-        assert!(body.contains("profile_for_new_session(pane)"));
+    fn divorced_ssh_session_splits_to_its_host() {
+        let (mut store, guid, _td) = divorced();
+        let c = connected("-p 2222 me@home.lan", Claim::ClaimedWithBoundArguments, None);
+        let new = split_guid(&mut store, &guid, true, Some(&c));
+        assert_ne!(new, guid);
+        assert!(crate::profile::is_ssh(store.get(&new).unwrap()), "an ssh session");
+        let command = value(&store, &new, "Command").unwrap();
+        assert!(command.as_str().unwrap().contains("home.lan"), "{command}");
+        assert_eq!(value(&store, &new, "Title Components"), Some(toml::Value::Integer(2)), "still the divorced profile");
+        assert!(!crate::profile::is_ssh(store.get(&guid).unwrap()), "the split pane keeps its own");
+    }
+
+    /// With no connection, or one whose arguments a host may have chosen, a title change brings
+    /// no ssh: the split is the divorced profile as it is.
+    #[test]
+    fn divorced_local_session_splits_locally() {
+        let forged = connected("-o ProxyCommand=evil evil.example", Claim::Invalid, None);
+        let unbound = connected("evil.example", Claim::Claimed, None);
+        let under_forged = connected("me@a.lan", Claim::ClaimedWithBoundArguments, Some(connected("evil.example", Claim::Invalid, None)));
+        for c in [None, Some(&forged), Some(&unbound), Some(&under_forged)] {
+            let (mut store, guid, _td) = divorced();
+            let new = split_guid(&mut store, &guid, true, c);
+            let p = store.get(&new).unwrap();
+            assert!(!crate::profile::is_ssh(p), "no ssh");
+            assert_eq!(value(&store, &new, "Command"), value(&store, &guid, "Command"));
+            assert_eq!(value(&store, &new, "Title Components"), Some(toml::Value::Integer(2)));
+        }
+    }
+
+    /// A program that imitates a conductor under a local connection gets no ssh of its choice.
+    #[test]
+    fn divorced_split_never_takes_a_nested_host() {
+        let (mut store, guid, _td) = divorced();
+        let root = connected("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+        let c = connected("-o ProxyCommand=evil evil.example", Claim::Invalid, Some(root));
+        let new = split_guid(&mut store, &guid, true, Some(&c));
+        let command = value(&store, &new, "Command").unwrap();
+        let command = command.as_str().unwrap();
+        assert!(command.contains("a.lan") && !command.contains("evil"), "{command}");
+    }
+
+    #[test]
+    fn refusal_explained_once_per_connection() {
+        let mut c = connected("evil.example", Claim::Invalid, None);
+        let first = take_refusal(&mut c, false).expect("explained");
+        assert!(first.contains("wasn\u{2019}t made by an it2ssh on this"), "{first}");
+        assert_eq!(take_refusal(&mut c, false), None, "once");
+        // A nested hook is the same connection, and Termurion's saved state remembers it.
+        let mut nested = connected("evil.example", Claim::Invalid, Some(c));
+        assert_eq!(take_refusal(&mut nested, false), None);
+        let mut back = Conductor::from_json(&nested.json()).expect("restores");
+        assert_eq!(take_refusal(&mut back, false), None);
+        // A connection that may be run again has nothing to explain, whatever is under it.
+        let root = connected("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+        let mut bound = connected("evil.example", Claim::Invalid, Some(root));
+        assert_eq!(take_refusal(&mut bound, false), None);
+    }
+
+    #[test]
+    fn no_explanation_during_restore() {
+        let mut c = connected("evil.example", Claim::Invalid, None);
+        assert_eq!(take_refusal(&mut c, true), None);
+        assert!(take_refusal(&mut c, false).is_some(), "still owed to the user's first action");
+    }
+
+    #[test]
+    fn unbound_token_gets_the_update_advice() {
+        let c = connected("me@a.lan", Claim::Claimed, None);
+        let text = refusal_text(&c).expect("explained");
+        assert!(text.contains("probably made by an it2ssh from an earlier version of Termurion") && text.contains("allow-passthrough"), "{text}");
+        assert!(!text.contains("iTerm2 ") && text.contains("Termurion > Install Shell Integration and then Internet-Free Install"), "{text}");
+        assert_eq!(CANT_RECONNECT, "Can\u{2019}t Reconnect to This Host");
     }
 
     #[test]

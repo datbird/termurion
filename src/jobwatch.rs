@@ -479,10 +479,27 @@ pub fn only_local_readers(root: u32) -> bool {
 /// Whether an ssh or it2ssh is on the console of the shell `root` with no parent that leads there:
 /// Git Bash, MSYS2 and Cygwin end the fork that started it, and Windows forgets that one.
 fn ssh_on_the_console_of(root: u32) -> bool {
-    let Some(host) = proc_table::console_host(root) else { return false };
-    let named = |r: &&proc_table::Row| ["ssh", "it2ssh"].iter().any(|n| proctree::same_job(n, &r.name));
+    !on_the_console_of(root, &["ssh", "it2ssh"]).is_empty()
+}
+
+/// The running processes named one of `names` on the console of the shell `root`. Unix has no
+/// console host, so none there.
+fn on_the_console_of(root: u32, names: &[&str]) -> Vec<proc_table::Row> {
+    let Some(host) = proc_table::console_host(root) else { return Vec::new() };
+    let named = |r: &proc_table::Row| names.iter().any(|n| proctree::same_job(n, &r.name));
     let running = |pid: u32| proc_table::open(pid).is_some_and(|h| crate::platform::proc::process_alive(pid, h.created()));
-    proc_table::rows().is_ok_and(|rows| rows.iter().filter(named).any(|r| proc_table::console_host(r.pid) == Some(host) && running(r.pid)))
+    let ours = |r: &proc_table::Row| r.pid != root && named(r) && proc_table::console_host(r.pid) == Some(host) && running(r.pid);
+    proc_table::rows().map(|rows| rows.into_iter().filter(ours).collect()).unwrap_or_default()
+}
+
+/// The it2sshes and their sshes on the console of the shell `root`, whoever their parents were.
+/// Never a plain ssh of the person's own.
+pub fn it2ssh_on_the_console_of(root: u32) -> Vec<u32> {
+    let of_it2ssh = |r: &proc_table::Row| {
+        let cmdline = proc_table::open(r.pid).and_then(|h| h.cmdline());
+        proctree::is_it2ssh_connection(&Proc { pid: r.pid, ppid: r.ppid, name: r.name.clone(), created: 0, gui: false, cmdline, background: false })
+    };
+    on_the_console_of(root, &["ssh", "it2ssh", "bash", "sh"]).iter().filter(|r| of_it2ssh(r)).map(|r| r.pid).collect()
 }
 
 /// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.
@@ -493,7 +510,7 @@ pub fn has_ssh_client(root: u32) -> bool {
     let Ok((_, trees)) = snapshot_trees(&[root], &[root], &mut Cache::default()) else {
         return false;
     };
-    trees.get(&root).is_some_and(|procs| proctree::has_ssh_client(procs, root))
+    trees.get(&root).is_some_and(|procs| proctree::has_ssh_client(procs, root)) || ssh_on_the_console_of(root)
 }
 
 #[cfg(test)]
