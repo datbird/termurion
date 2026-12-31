@@ -1111,6 +1111,7 @@ impl Conductor {
         c.state = State::Recovered;
         c.framer_version = u8::try_from(f.version).ok();
         c.waiting_to_resync = true;
+        c.claim_lost = true;
         for &pid in f.panes.iter().take(MAX_PANE_IDS) {
             if pid > 0 {
                 c.flow_known_panes.insert(pid);

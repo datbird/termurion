@@ -493,13 +493,14 @@ fn on_the_console_of(root: u32, names: &[&str]) -> Vec<proc_table::Row> {
 }
 
 /// The it2sshes and their sshes on the console of the shell `root`, whoever their parents were.
-/// Never a plain ssh of the person's own.
-pub fn it2ssh_on_the_console_of(root: u32) -> Vec<u32> {
+/// Never a plain ssh of the person's own. Each with its start time.
+pub fn it2ssh_on_the_console_of(root: u32) -> Vec<(u32, u64)> {
     let of_it2ssh = |r: &proc_table::Row| {
-        let cmdline = proc_table::open(r.pid).and_then(|h| h.cmdline());
-        proctree::is_it2ssh_connection(&Proc { pid: r.pid, ppid: r.ppid, name: r.name.clone(), created: 0, gui: false, cmdline, background: false })
+        let h = proc_table::open(r.pid)?;
+        let p = Proc { pid: r.pid, ppid: r.ppid, name: r.name.clone(), created: h.created(), gui: false, cmdline: h.cmdline(), background: false };
+        proctree::is_it2ssh_connection(&p).then_some((p.pid, p.created))
     };
-    on_the_console_of(root, &["ssh", "it2ssh", "bash", "sh"]).iter().filter(|r| of_it2ssh(r)).map(|r| r.pid).collect()
+    on_the_console_of(root, &["ssh", "it2ssh", "bash", "sh"]).iter().filter_map(of_it2ssh).collect()
 }
 
 /// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.

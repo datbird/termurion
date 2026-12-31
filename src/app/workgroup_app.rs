@@ -1064,7 +1064,7 @@ impl App {
     }
 
     /// Whether `leader` is on an SSH Integration host where no peer may be made.
-    fn peers_refused(&self, leader: PaneId) -> bool {
+    pub(super) fn peers_refused(&self, leader: PaneId) -> bool {
         let conductor = self.panes.get(&leader).and_then(|p| p.conductor.as_deref());
         conductor.and_then(|c| c.innermost_framing()).is_some_and(run::peer_host_unreachable)
     }
@@ -1157,10 +1157,8 @@ impl App {
                 }
                 Some(res)
             }
-            run::PeerLaunchRoute::Refused => {
-                self.explain_refusal(leader);
-                Some(Err(PEER_HOST_UNREACHABLE.into()))
-            }
+            // Timers, git and the API come here too: the clicks explain (`explain_refused_member`).
+            run::PeerLaunchRoute::Refused => Some(Err(PEER_HOST_UNREACHABLE.into())),
             run::PeerLaunchRoute::Local => None,
         }
     }

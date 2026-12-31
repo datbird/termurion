@@ -283,6 +283,7 @@ impl App {
         if g.start.contains(x, y) {
             let text = self.workgroups.get(&instance).and_then(|i| i.review.overlays.get(&config)).map(|o| o.edit.text.clone()).unwrap_or_default();
             self.start_review(pane, &text);
+            self.explain_refused_member(pane);
         } else if g.prompts.contains(x, y) {
             self.open_prompts_menu(pane, super::statusbar_content::MenuAt { x: g.prompts.x, y: g.prompts.y + g.prompts.h, above: false });
         } else if g.field.contains(x, y) {
@@ -320,6 +321,7 @@ impl App {
         if matches!(&ev.logical_key, WKey::Named(NamedKey::Enter)) && mods.shift && !mods.ctrl && !mods.alt && !mods.cmd {
             let text = self.workgroups.get(&instance).and_then(|i| i.review.overlays.get(&config)).map(|o| o.edit.text.clone()).unwrap_or_default();
             self.start_review(pane, &text);
+            self.explain_refused_member(pane);
             return true;
         }
         let Some((key, ctrl, alt)) = super::toolbelt_more_ui::edit_key(&ev.logical_key, ev.text.as_deref(), mods) else { return plain };

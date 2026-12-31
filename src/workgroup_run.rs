@@ -706,9 +706,11 @@ impl WorkgroupRemoteHost {
 
 /// Whether no peer may be made on the host of the framing conductor `c` (iTerm2 47098c584): its
 /// first hop's arguments were not bound here, or a peer that must connect by itself (the framer is
-/// resynchronizing) would replay a hop nothing vouches for.
+/// resynchronizing) would replay a hop nothing vouches for. A restored or recovered connection
+/// keeps framer panes, which run no ssh here.
 pub fn peer_host_unreachable(c: &crate::conductor::Conductor) -> bool {
-    !c.outermost().setup.claim.arguments_are_bound() || (c.waiting_to_resync && c.reconnect_hops().map(|h| h.len()) != Some(c.sequence().len()))
+    let first = c.outermost();
+    (!first.setup.claim.arguments_are_bound() && !first.claim_lost) || (c.waiting_to_resync && c.reconnect_hops().map(|h| h.len()) != Some(c.sequence().len()))
 }
 
 /// Leader session kind for choosing where outside peers start (`WorkgroupPeerStartingDirectory.LeaderKind`, `4178cc858`).
@@ -1356,6 +1358,22 @@ mod tests {
         assert!(!peer_host_unreachable(&nested), "a pane of the framer runs on the host");
         nested.waiting_to_resync = true;
         assert!(peer_host_unreachable(&nested));
+    }
+
+    /// A framer pane runs over the connection that is up, with no ssh here, so a restored or
+    /// recovered leader keeps its peers; anything that needs a local ssh stays refused.
+    #[test]
+    fn peer_host_refused_only_for_a_local_ssh_after_a_restart() {
+        use crate::conductor::Conductor;
+        let finished = crate::ssh_recovery::Finished { login: 10, dcs_id: "D".into(), sshargs: "me@a.lan".into(), bool_args: "46".into(), client_unique_id: "A".into(), version: 2, flow: None, panes: vec![], parentage: vec![] };
+        let mut recovered = Conductor::from_recovery(&finished, None);
+        assert!(peer_host_unreachable(&recovered), "resynchronizing: a peer would have to connect by itself");
+        recovered.waiting_to_resync = false;
+        assert!(!peer_host_unreachable(&recovered), "a framer pane");
+        let mut restored = Conductor::from_json(&Conductor::new(Default::default(), None, "P").json()).expect("restores");
+        assert!(!peer_host_unreachable(&restored), "a framer pane");
+        restored.waiting_to_resync = true;
+        assert!(peer_host_unreachable(&restored));
     }
 
     /// Port of `WorkgroupPeerStartingDirectoryTests.swift` (`4178cc858`).

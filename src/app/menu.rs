@@ -1659,7 +1659,9 @@ impl App {
             // RestartSession never asks.
             "restartSession:" => {
                 if let Some(id) = self.focused_id() {
-                    self.restart_via(id, crate::session_end::Via::Menu);
+                    if self.restart_via(id, crate::session_end::Via::Menu) == crate::session_end::RestartStep::Now {
+                        self.explain_refused_member(id);
+                    }
                 }
             }
             "copy:" => {

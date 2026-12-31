@@ -667,17 +667,21 @@ impl App {
         let mode = self.workgroup_of(pane).and_then(|i| i.config_of(pane).or_else(|| i.non_peers.iter().find(|(_, p)| *p == pane).map(|(c, _)| c.as_str())).and_then(|c| i.workgroup.session(c)).map(|s| s.mode));
         if mode == Some(Mode::Diff) {
             self.diff_reload(pane);
+            self.explain_refused_member(pane);
             return;
         }
         if mode == Some(Mode::CodeReview) {
             self.review_reload(pane);
+            self.explain_refused_member(pane);
             return;
         }
         if mode != Some(Mode::Regular) {
             return;
         }
         if self.restartable(pane) {
-            self.restart_via(pane, crate::session_end::Via::Menu);
+            if self.restart_via(pane, crate::session_end::Via::Menu) == crate::session_end::RestartStep::Now {
+                self.explain_refused_member(pane);
+            }
         } else {
             self.banners.set("workgroup", "This session cannot be restarted.");
         }

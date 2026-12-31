@@ -570,6 +570,7 @@ impl App {
         }
         if let Some(pane) = self.member_pane(instance, owner) {
             self.in_instance_window(instance, |a| a.restart_launching(pane));
+            self.explain_refused_member(pane);
         }
         self.redraw();
     }
@@ -648,6 +649,9 @@ impl App {
             inst.git.as_ref().map(|g| g.selectors.keys().map(|k| (k.clone(), inst.workgroup.session(k).is_some_and(|c| c.mode == Mode::Diff))).collect()).unwrap_or_default()
         };
         for (owner, diff) in owners {
+            if let Some(pane) = self.member_pane(instance, &owner) {
+                self.explain_refused_member(pane);
+            }
             let waiting = self.workgroups.get(instance).and_then(|i| i.git.as_ref()).is_some_and(|g| g.pending.contains_key(&owner));
             if diff && waiting {
                 // State A re-resolves the base when it fires.
@@ -703,6 +707,7 @@ impl App {
         }
         if let Some((instance, config)) = self.member_config(pane) {
             self.launch_diff(&instance, &config);
+            self.explain_refused_member(pane);
         }
     }
 

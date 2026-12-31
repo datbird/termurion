@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn split_profile_follows_iterm2() {
-        // B1: divorced first (PS:2916-2921), then 14b's conductor arm, then the saved profile.
+        // A host to reconnect to (14b), then the divorced profile (iTerm2 47098c584), then saved.
         assert_eq!(split_from(true, true, false), SplitFrom::Divorced);
         assert_eq!(split_from(true, true, true), SplitFrom::Conductor, "a divorced pane still splits to its host");
         assert_eq!(split_from(false, true, true), SplitFrom::Conductor, "key off: the ssh profile");

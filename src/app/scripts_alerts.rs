@@ -773,6 +773,7 @@ impl App {
             Then::Restart(pane, about) => {
                 if index == 0 {
                     self.restart_answered(pane, &about);
+                    self.explain_refused_member(pane);
                 }
             }
             Then::DownloadWhere(pane, d) => self.download_where_answered(pane, d, index),

@@ -1030,6 +1030,9 @@ pub struct Conductor {
     pub(crate) restored: bool,
     /// The user was told this connection's host won't be reconnected (the outermost hop's).
     pub(crate) told_unreachable: bool,
+    /// Restored or recovered: the claim its hook had is not kept. It picks the explanation and
+    /// lets a workgroup use the channel that is up; it never lets ssh run here.
+    pub(crate) claim_lost: bool,
 }
 
 /// Flow control telemetry snapshot for one conductor in a pane (`Task 6`).
@@ -1129,6 +1132,7 @@ impl Conductor {
             framer_quit_sent: false,
             restored: false,
             told_unreachable: false,
+            claim_lost: false,
         }
     }
 
@@ -2251,6 +2255,7 @@ impl Saved {
         };
         let mut c = Conductor::new(setup, parent, "");
         c.restored = true;
+        c.claim_lost = true;
         c.told_unreachable = self.told_unreachable;
         // Its remote code predates the prefix, so it has none (`CD:484-496`).
         c.line_prefix = String::new();

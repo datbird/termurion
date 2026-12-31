@@ -99,6 +99,11 @@ fn announce_it2ssh_off(bars: &mut std::collections::HashMap<PaneId, crate::infob
     }
 }
 
+/// Whether `root` of `tree` is the process seen before, not another one with its id.
+fn was_seen(seen: &[(u32, u64)], root: u32, tree: &[crate::proctree::Proc]) -> bool {
+    seen.iter().any(|&(pid, created)| pid == root && tree.iter().any(|p| p.pid == pid && p.created == created))
+}
+
 /// End Connection: ends the it2ssh connections under the pane's shell, as the process table has
 /// them now. Nothing is typed. The ids it ended.
 pub(crate) fn end_it2ssh_connection(shell: u32) -> Vec<u32> {
@@ -117,7 +122,7 @@ fn end_connection_looking_every(shell: u32, wait: std::time::Duration) -> Vec<u3
     for look in 0..=LATE_LOOKS {
         // Git Bash forgets an it2ssh's parent, so the console is asked too.
         let console = crate::jobwatch::it2ssh_on_the_console_of(shell);
-        let roots: Vec<u32> = std::iter::once(shell).chain(undecided.iter().map(|p| p.0)).chain(console.iter().copied()).collect();
+        let roots: Vec<u32> = std::iter::once(shell).chain(undecided.iter().chain(&console).map(|p| p.0)).collect();
         let trees = match crate::jobwatch::snapshot_trees(&roots, &roots, &mut Default::default()) {
             Ok((_, trees)) => trees,
             Err(e) => {
@@ -129,7 +134,7 @@ fn end_connection_looking_every(shell: u32, wait: std::time::Duration) -> Vec<u3
         for root in roots {
             let Some(tree) = trees.get(&root) else { continue };
             // The same process as before, not another with its id, or one the console gave.
-            let within = console.contains(&root) || undecided.iter().any(|&(pid, created)| pid == root && tree.iter().any(|p| p.pid == pid && p.created == created));
+            let within = was_seen(&undecided, root, tree) || was_seen(&console, root, tree);
             if root != shell && !within {
                 continue;
             }
@@ -1158,6 +1163,15 @@ mod tests {
             assert!(Instant::now() < end + std::time::Duration::from_secs(20), "still counted: {:?}", under(root));
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn end_connection_takes_a_console_process_only_with_its_start_time() {
+        let tree = [crate::proctree::Proc { pid: 7, ppid: 1, name: "ssh".into(), created: 100, gui: false, cmdline: None, background: false }];
+        assert!(was_seen(&[(7, 100)], 7, &tree));
+        assert!(!was_seen(&[(7, 99)], 7, &tree), "the id was reused");
+        assert!(!was_seen(&[(8, 100)], 7, &tree));
+        assert!(!was_seen(&[(7, 100)], 7, &[]), "gone");
     }
 
     /// Types `line` into a cmd pane so that what it starts loses its parent, as Git Bash's does.

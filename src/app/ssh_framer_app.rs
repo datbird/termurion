@@ -73,13 +73,15 @@ pub(super) fn split_guid(store: &mut Store, guid: &str, use_divorced: bool, cond
 
 pub(super) const CANT_RECONNECT: &str = "Can\u{2019}t Reconnect to This Host";
 
-// iTerm2's two explanations (47098c584).
+// iTerm2's two explanations (47098c584), and Termurion's for a claim it did not keep.
 const NOT_LOCAL: &str = if cfg!(target_os = "macos") {
     "This session\u{2019}s SSH Integration connection wasn\u{2019}t made by an it2ssh on this Mac, so a remote host may have chosen its ssh arguments. Termurion won\u{2019}t run them here, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo open sessions on that host, connect to it with it2ssh on this Mac."
 } else {
     "This session\u{2019}s SSH Integration connection wasn\u{2019}t made by an it2ssh on this computer, so a remote host may have chosen its ssh arguments. Termurion won\u{2019}t run them here, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo open sessions on that host, connect to it with it2ssh on this computer."
 };
-const UNBOUND_ADVICE: &str = "This session\u{2019}s SSH Integration connection was probably made by an it2ssh from an earlier version of Termurion, or by one run inside tmux, so Termurion can\u{2019}t confirm which ssh arguments it ran. Termurion won\u{2019}t run them again, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo fix this, use the it2ssh that comes with Termurion instead of an older copy such as ~/.iterm2/it2ssh, then connect again. Choosing Termurion > Install Shell Integration and then Internet-Free Install updates that copy. In tmux, turn on allow-passthrough.";
+const UNBOUND_ADVICE: &str = "This session\u{2019}s SSH Integration connection was probably made by an it2ssh from an earlier version of Termurion, or by one run inside tmux, so Termurion can\u{2019}t confirm which ssh arguments it ran. Termurion won\u{2019}t run them again, so Split Pane, Duplicate Session and workgroup peers won\u{2019}t connect to that host.\n\nTo fix this, use the it2ssh that comes with Termurion instead of an older copy such as ~/.iterm2/it2ssh, then connect again. In tmux, turn on allow-passthrough.";
+
+const CLAIM_LOST: &str = "Termurion can\u{2019}t confirm which ssh arguments this session\u{2019}s SSH Integration connection ran, because Termurion restarted or recovered the connection after it was made. Termurion won\u{2019}t run them again, so Split Pane and Duplicate Session won\u{2019}t connect to that host.\n\nTo open sessions on that host, connect to it with it2ssh again.";
 
 /// Why this connection's ssh will not run again here; None when it may (the same gate as
 /// `split_identity`), or its user already knows.
@@ -89,6 +91,7 @@ pub(super) fn refusal_text(c: &Conductor) -> Option<&'static str> {
         _ if first.told_unreachable => None,
         Claim::ClaimedWithBoundArguments => None,
         Claim::Claimed => Some(UNBOUND_ADVICE),
+        Claim::Invalid if first.claim_lost => Some(CLAIM_LOST),
         Claim::Invalid => Some(NOT_LOCAL),
     }
 }
@@ -162,6 +165,15 @@ impl App {
         crate::rlog!("SSH Integration: said why a connection's host won't be reconnected");
         let ask = super::scripts_alerts::ask(CANT_RECONNECT, text, &["OK"], None, crate::warnings::Kind::Persistent, super::scripts_alerts::Then::Nothing);
         self.ask_scripts(ask);
+    }
+
+    /// `explain_refusal` after a click that starts a member's program again: its leader's host
+    /// may not take it.
+    pub(super) fn explain_refused_member(&mut self, pane: PaneId) {
+        let Some(leader) = self.workgroup_of(pane).map(|i| i.leader).filter(|&l| l != pane) else { return };
+        if self.peers_refused(leader) {
+            self.explain_refusal(leader);
+        }
     }
 
     /// The profile a split of `pane` starts with (`split_guid`).
@@ -330,8 +342,62 @@ mod tests {
         let c = connected("me@a.lan", Claim::Claimed, None);
         let text = refusal_text(&c).expect("explained");
         assert!(text.contains("probably made by an it2ssh from an earlier version of Termurion") && text.contains("allow-passthrough"), "{text}");
-        assert!(!text.contains("iTerm2 ") && text.contains("Termurion > Install Shell Integration and then Internet-Free Install"), "{text}");
+        // Termurion's install carries no it2ssh, so the text does not send anyone there.
+        assert!(!text.contains("iTerm2 ") && !text.contains("Install Shell Integration"), "{text}");
+        assert!(text.contains("then connect again. In tmux, turn on allow-passthrough."), "{text}");
         assert_eq!(CANT_RECONNECT, "Can\u{2019}t Reconnect to This Host");
+    }
+
+    /// A restart or a recovery loses the claim, so no text may say it2ssh here did not make the
+    /// connection; the gates stay shut.
+    #[test]
+    fn restored_and_recovered_connections_get_their_own_reason() {
+        let live = connected("me@a.lan", Claim::ClaimedWithBoundArguments, None);
+        let restored = Conductor::from_json(&live.json()).expect("restores");
+        let finished = crate::ssh_recovery::Finished { login: 10, dcs_id: "D".into(), sshargs: "me@a.lan".into(), bool_args: "46".into(), client_unique_id: "A".into(), version: 2, flow: None, panes: vec![], parentage: vec![] };
+        let recovered = Conductor::from_recovery(&finished, None);
+        let nested = connected("me@b.lan", Claim::Invalid, Some(Conductor::from_json(&live.json()).expect("restores")));
+        for c in [&restored, &recovered, &nested] {
+            let text = refusal_text(c).expect("explained");
+            assert!(text.contains("because Termurion restarted or recovered the connection after it was made"), "{text}");
+            assert!(!text.contains("made by an it2ssh"), "{text}");
+            assert!(c.split_identity().is_none() && c.reconnect_hops().is_none());
+        }
+        // One a host may have made, live, keeps the first reason.
+        assert!(refusal_text(&connected("evil.example", Claim::Invalid, None)).unwrap().contains("wasn\u{2019}t made by an it2ssh"));
+    }
+
+    /// Every function of the app that can open the dialog. Only what a person does may be here:
+    /// an App cannot be built in a test, so the call sites are read.
+    #[test]
+    fn refusal_dialog_is_opened_only_by_clicks() {
+        let mut found = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/app")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+            let mut name = String::new();
+            for line in source.split("\n#[cfg(test)]\nmod tests").next().unwrap().lines() {
+                let code = line.trim_start();
+                if let Some(at) = code.find("fn ").filter(|_| code.starts_with("fn ") || code.starts_with("pub")) {
+                    name = code[at + 3..].split(['(', '<']).next().unwrap().to_string();
+                } else if !code.starts_with("//") && (code.contains(".explain_refusal(") || code.contains(".explain_refused_member(")) {
+                    found.insert(name.clone());
+                }
+            }
+        }
+        let clicks = [
+            // Split Pane, Duplicate Session, a workgroup entry and picking a peer.
+            "ssh_split_profile", "duplicate_session", "enter_workgroup_now", "activate_peer",
+            // Restart Session (menu, its bar, its question), Reload, Start, a file or base pick, Run Anyway.
+            "run_command", "session_end_bar", "scripts_answered", "workgroup_reload", "review_overlay_press",
+            "review_overlay_key", "diff_selected", "git_base_committed", "diff_run_anyway",
+            // The one helper they share.
+            "explain_refused_member",
+        ];
+        assert_eq!(found, clicks.iter().map(|s| s.to_string()).collect());
     }
 
     #[test]

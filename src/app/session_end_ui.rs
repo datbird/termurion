@@ -290,7 +290,9 @@ impl App {
             se::STORM_BAR => {
                 if button == Some(se::RESTART) && self.panes.contains_key(&pane) {
                     self.enter_pane_window(pane);
-                    self.restart_via(pane, se::Via::Bar);
+                    if self.restart_via(pane, se::Via::Bar) == se::RestartStep::Now {
+                        self.explain_refused_member(pane);
+                    }
                 }
                 true
             }
@@ -299,7 +301,9 @@ impl App {
                     Some(b) if b == se::RESTART => {
                         if self.panes.contains_key(&pane) {
                             self.enter_pane_window(pane);
-                            self.restart_via(pane, se::Via::Bar);
+                            if self.restart_via(pane, se::Via::Bar) == se::RestartStep::Now {
+                                self.explain_refused_member(pane);
+                            }
                         }
                     }
                     Some(b) if b == se::DONT_ASK_AGAIN => {
