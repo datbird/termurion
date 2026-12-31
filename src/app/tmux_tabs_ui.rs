@@ -390,7 +390,7 @@ impl App {
         let there = raise_from.is_some_and(|k| self.tabs.iter().any(|t| t.has_pane(k)));
         let keyboard = raise_from.and_then(|k| self.tmux_of(k)).map(|(g, _, _)| g);
         self.select_tab(i);
-        if raises(keyboard, gw, self.globals.bool("FocusFollowsMouse"), there) && let Some(h) = self.hwnd() {
+        if raises(keyboard, gw, self.globals.bool("FocusFollowsMouse"), there) && let Some(h) = self.view() {
             // Not winit's focus_window: on Windows it presses Alt, which opens the menu bar and
             // eats the next keys.
             crate::platform::window::set_foreground(h);
@@ -2319,7 +2319,7 @@ mod tests {
         let src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
         let from = src.find("fn tmux_show_window(").unwrap();
         let show = &src[from..from + src[from..].find("\n    }\n").unwrap()];
-        assert!(show.contains("crate::platform::window::set_foreground(h)") && !show.contains(".focus_window()"), "{show}");
+        assert!(show.contains("let Some(h) = self.view()") && show.contains("crate::platform::window::set_foreground(h)") && !show.contains(".focus_window()"), "{show}");
     }
 
     #[test]
