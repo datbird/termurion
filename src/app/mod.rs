@@ -1031,6 +1031,8 @@ pub struct App {
     anim_due: Option<Instant>,
     /// The animated kitty images this window's last frame drew, by texture id (`swap_live`).
     kitty_drawn: Vec<u64>,
+    /// The panes of that frame that drew one (`swap_live`).
+    kitty_panes: Vec<PaneId>,
     /// The one wake-up for a kitty animation frame that is due later.
     kitty_wake: crate::anim_refresh::Scheduler,
     /// When a kitty animation last showed another frame: the next one waits an active period.
@@ -3119,6 +3121,7 @@ pub fn run() {
         stamp_near: false,
         anim_due: None,
         kitty_drawn: Vec::new(),
+        kitty_panes: Vec::new(),
         kitty_wake: Default::default(),
         kitty_moved_at: None,
         note_win: None,
@@ -8308,6 +8311,7 @@ impl App {
 
     fn build_frame(&mut self) -> Frame {
         self.hdr_first_look();
+        self.kitty_panes.clear();
         let scene_build_id = self.gpu.as_ref().map_or(0, |g| g.scene.next_build());
         // Every pane's face is measured before the frame (`pane_cell` only reads).
         self.ensure_faces();
@@ -8545,6 +8549,7 @@ impl App {
                     let hold_repaint = self.globals.bool("HoldScreenDuringPromptRepaint");
                     // One lock for the whole row read: the helpers above take their own.
                     let mut s = p.screen();
+                    s.refresh_kitty_pictures();
                     if let Some(c) = row_cache.as_mut() {
                         c.follow(s.render_id());
                         c.set_damage(s.take_render_damage());
@@ -8611,6 +8616,9 @@ impl App {
                             s.touch_drawn_kitty(&frame.images_below[from_b..]);
                             s.touch_drawn_kitty(&frame.images[from..]);
                             s.touch_drawn_kitty(&frame.images_over[from_o..]);
+                            if crate::anim_refresh::any_animated([&frame.images_below[from_b..], &frame.images[from..], &frame.images_over[from_o..]]) {
+                                self.kitty_panes.push(id);
+                            }
                             if let Some(c) = cover {
                                 let (o, u, st, g, io) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from), frame.at(images_over_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, &mut frame.images_over, io, c);
@@ -8639,6 +8647,9 @@ impl App {
                                 s.touch_drawn_kitty(&frame.images_below[from_b..]);
                                 s.touch_drawn_kitty(&frame.images[from..]);
                                 s.touch_drawn_kitty(&frame.images_over[from_o..]);
+                                if crate::anim_refresh::any_animated([&frame.images_below[from_b..], &frame.images[from..], &frame.images_over[from_o..]]) {
+                                    self.kitty_panes.push(id);
+                                }
                             }
                             if let Some(c) = cover {
                                 let (o, u, st, g, io) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from), frame.at(images_over_from));
@@ -10094,6 +10105,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.panes.values_mut().fold(false, |d, p| p.take_error_dirty() | d) {
             self.redraw();
         }
+        // A screen kept output for later: the next slice goes on with it.
+        self.parse_owed |= crate::anim_refresh::take_backlog();
         // Unread output: the next slice runs at once, not at the next event.
         if self.parse_owed {
             self.pump_panes(event_loop);

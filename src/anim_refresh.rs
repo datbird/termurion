@@ -30,6 +30,89 @@ pub fn drawn_in(frame: &Frame, out: &mut Vec<u64>) {
     out.dedup();
 }
 
+/// Pixel bytes animation commands process in one hold of a screen's lock, blended ones counted
+/// `BLEND_WEIGHT` times: about 10 ms in a release build. One command may pass it by its own cost.
+pub const HOLD_WORK: usize = 32 << 20;
+
+/// What a blended byte counts for against a copied one.
+pub const BLEND_WEIGHT: usize = 4;
+
+/// The most a screen's animation commands may process at once, and what comes back each second:
+/// past it they are answered with no room, so output cannot ask for work without end.
+pub const ALLOWANCE: u64 = 4 << 30;
+pub const ALLOWANCE_REFILL: f64 = (256u64 << 20) as f64;
+
+/// What animation commands processed, and may still.
+#[derive(Debug)]
+pub struct WorkMeter {
+    /// Every byte so far.
+    pub total: u64,
+    hold: usize,
+    pub allowance: u64,
+    /// Bytes a second.
+    pub refill: f64,
+    at: f64,
+}
+
+impl Default for WorkMeter {
+    fn default() -> Self {
+        Self { total: 0, hold: 0, allowance: ALLOWANCE, refill: ALLOWANCE_REFILL, at: now() }
+    }
+}
+
+impl WorkMeter {
+    /// The lock was taken anew.
+    pub fn start_hold(&mut self) {
+        self.hold = 0;
+    }
+
+    /// What this hold may still process.
+    pub fn left(&self) -> usize {
+        HOLD_WORK.saturating_sub(self.hold)
+    }
+
+    pub fn spend(&mut self, bytes: usize) {
+        self.total += bytes as u64;
+        self.hold = self.hold.saturating_add(bytes);
+        self.allowance = self.allowance.saturating_sub(bytes as u64);
+    }
+
+    /// Whether another command may process pixels at `now`.
+    pub fn allows(&mut self, now: f64) -> bool {
+        let back = ((now - self.at).max(0.0) * self.refill) as u64;
+        if back > 0 {
+            self.allowance = self.allowance.saturating_add(back).min(ALLOWANCE);
+            self.at = now;
+        }
+        self.allowance > 0
+    }
+}
+
+/// Set when a screen keeps output for later, so the app comes back to it.
+static BACKLOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn note_backlog() {
+    BACKLOG.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn take_backlog() -> bool {
+    BACKLOG.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// When to look at the animations again: never sooner than one draw period, whatever their gaps.
+pub fn next_wake(sched: &mut Scheduler, now: Instant, wait: Option<Duration>, period: Duration) -> Option<Instant> {
+    let soonest = now + period;
+    if sched.should_stay_active(wait, period, true) {
+        return Some(soonest);
+    }
+    sched.wake_at().map(|t| t.max(soonest))
+}
+
+/// Whether any of these pictures is an animated image's.
+pub fn any_animated(lists: [&[crate::scene::ImageQuad]; 3]) -> bool {
+    lists.iter().copied().flatten().any(|q| q.key.0 & (ANIMATED_IMAGE_TAG | crate::platform::browser::STREAM_IMAGE_TAG) == ANIMATED_IMAGE_TAG)
+}
+
 /// Holds the one wake-up for a frame that is due later.
 pub struct Scheduler {
     clock: Box<dyn Fn() -> Instant>,
@@ -189,6 +272,32 @@ mod tests {
     }
 
     #[test]
+    fn no_wake_comes_sooner_than_the_draw_interval() {
+        // A 1 ms root and one gapless frame: the animation goes round to the frame it shows.
+        let mut s = animated(-1);
+        send(&mut s, "a=a,i=1,r=1,z=1,s=3", b"");
+        let ids = drawn(&mut s);
+        let (mut sched, start, at) = scheduler();
+        let t = now();
+        let mut ms_now = 0;
+        for _ in 0..100 {
+            let clock = t + ms_now as f64 / 1000.0;
+            let (_, due) = s.advance_kitty_animations(&ids, clock);
+            let wait = due.map(|d| Duration::from_secs_f64((d - clock).max(0.0)));
+            at.set(ms_now);
+            let wake = next_wake(&mut sched, start + ms(ms_now), wait, PERIOD).expect("it goes on");
+            let gap = wake - (start + ms(ms_now));
+            assert!(gap >= PERIOD, "{gap:?}");
+            ms_now += gap.as_millis() as u64;
+        }
+        // Also a wake already set that is nearly due.
+        sched.wake_fired();
+        at.set(0);
+        assert!(!sched.should_stay_active(Some(ms(20)), PERIOD, true));
+        assert!(next_wake(&mut sched, start + ms(19), Some(ms(40)), PERIOD).unwrap() >= start + ms(35));
+    }
+
+    #[test]
     fn hidden_animation_schedules_no_refresh() {
         let mut s = animated(40);
         send(&mut s, "a=a,i=1,s=3", b"");
@@ -219,6 +328,7 @@ mod tests {
         let ids = drawn(&mut s);
         let t = now();
         assert!(s.advance_kitty_animations(&ids, t + 1.5).0);
+        s.refresh_kitty_pictures();
         assert_eq!(s.kitty.images[&1].2[0], 9);
         // Hidden for a long time, then shown: it goes on from the frame it left, to the next.
         assert_eq!(s.advance_kitty_animations(&[], t + 100.0), (false, None));
@@ -226,6 +336,7 @@ mod tests {
         let ids = drawn(&mut s);
         let (changed, next) = s.advance_kitty_animations(&ids, t + 100.0);
         assert!(changed);
+        s.refresh_kitty_pictures();
         assert_eq!(s.kitty.images[&1].2[0], 5);
         assert!(next.is_some_and(|n| (n - (t + 101.0)).abs() < 1e-6), "{next:?}");
     }

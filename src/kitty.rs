@@ -65,8 +65,10 @@ struct ImageMeta {
 #[derive(Clone, Debug)]
 struct Anim {
     animation: Animation,
-    /// The index of the frame `images` holds.
+    /// The index of the frame shown, which `images` holds unless `stale`.
     shown: usize,
+    /// The picture is composed again before the next draw.
+    stale: bool,
     /// Counts the pictures shown, so each has a texture key of its own.
     rendition: usize,
     /// Names the root frame's pixels in the save cache.
@@ -365,6 +367,8 @@ pub struct Kitty {
     pub frame_load: Option<FrameLoad>,
     /// Images with animation frames, by image id.
     anims: HashMap<u32, Anim>,
+    /// Pixel bytes processed, until the screen's meter takes them.
+    work: usize,
     meta: HashMap<u32, ImageMeta>,
     /// Bytes of pixels in `images`, kept as a running total.
     held: usize,
@@ -430,6 +434,7 @@ impl Default for Kitty {
             pending: None,
             frame_load: None,
             anims: HashMap::new(),
+            work: 0,
             meta: HashMap::new(),
             held: 0,
             placed: HashMap::new(),
@@ -639,9 +644,11 @@ impl Kitty {
         self.anims.get(&id).map_or(1, |a| a.animation.frames().len())
     }
 
-    /// The most image `id`'s frames may hold: they share the budget with its picture.
+    /// The most image `id`'s frames may hold: they share the budget with its picture, and with
+    /// a chunked frame still arriving.
     fn frame_byte_limit(&self, id: u32) -> usize {
-        self.budget.saturating_sub(self.images.get(&id).map_or(0, |i| i.2.len()))
+        let arriving = self.frame_load.as_ref().map_or(0, |l| l.data.len());
+        self.budget.saturating_sub(self.images.get(&id).map_or(0, |i| i.2.len())).saturating_sub(arriving)
     }
 
     /// Runs `f` on image `id`'s animation, or on a new one made from its picture, which is kept
@@ -650,9 +657,12 @@ impl Kitty {
     fn with_animation(&mut self, id: u32, now: f64, f: impl FnOnce(&mut Animation, usize) -> Result<Change, String>) -> Option<Result<Change, String>> {
         let limit = self.frame_byte_limit(id);
         if let Some(a) = self.anims.get_mut(&id) {
-            let before = a.animation.bytes();
+            let before = (a.animation.bytes(), a.animation.frames().len());
             let result = f(&mut a.animation, limit);
-            self.held = self.held - before + a.animation.bytes();
+            self.held = self.held - before.0 + a.animation.bytes();
+            self.work += a.animation.take_work();
+            // A new frame changes no picture; anything else may.
+            a.stale |= result.is_ok() && a.animation.frames().len() == before.1;
             return Some(result);
         }
         let (w, h, pixels, _) = self.images.get(&id)?;
@@ -666,10 +676,13 @@ impl Kitty {
             animation.control(&keys, now);
         }
         let result = f(&mut animation, limit);
+        // The root frame's copy, and what the command did.
+        self.work += pixels.len() + animation.take_work();
         if result.is_ok() {
             self.held += animation.bytes();
             let save_key = crate::images::next_uid();
-            self.anims.insert(id, Anim { animation, shown: 0, rendition: 0, save_key });
+            let stale = animation.frames().len() == 1;
+            self.anims.insert(id, Anim { animation, shown: 0, stale, rendition: 0, save_key });
             if let Some(m) = self.meta.get_mut(&id) {
                 m.control = None;
                 m.uid |= ANIMATED_IMAGE_TAG;
@@ -678,38 +691,46 @@ impl Kitty {
         Some(result)
     }
 
-    /// Makes image `id`'s picture the current frame of its animation. A frame that cannot be
-    /// composed leaves the last picture, as in kitty.
+    /// Shows image `id`'s current frame from the next draw on.
     fn show_current_frame(&mut self, id: u32) {
-        let Some(a) = self.anims.get_mut(&id) else { return };
-        let Some(canvas) = a.animation.canvas(a.animation.current()) else { return };
-        let Some(entry) = self.images.get_mut(&id) else { return };
-        entry.2 = std::sync::Arc::new(canvas.pixels.into_owned());
-        a.shown = a.animation.current();
-        a.rendition = a.rendition.wrapping_add(1);
+        if let Some(a) = self.anims.get_mut(&id) {
+            a.shown = a.animation.current();
+            a.stale = true;
+        }
     }
 
-    /// Moves the animations of the drawn images to the frame due at `now`.
-    fn advance(&mut self, drawn: &[u64], now: f64, next: &mut Option<f64>) -> bool {
-        if self.anims.is_empty() {
-            return false;
+    /// Composes the pictures that changed, of the images something shows. A frame that cannot be
+    /// composed leaves the last picture, as in kitty.
+    fn refresh_pictures(&mut self) {
+        let due: Vec<u32> = self.anims.iter().filter(|(_, a)| a.stale).map(|(&id, _)| id).filter(|&id| self.has_any_placement(id)).collect();
+        for id in due {
+            let Some(a) = self.anims.get_mut(&id) else { continue };
+            a.stale = false;
+            let Some(canvas) = a.animation.canvas(a.shown) else { continue };
+            let Some(entry) = self.images.get_mut(&id) else { continue };
+            entry.2 = std::sync::Arc::new(canvas.pixels.into_owned());
+            a.rendition = a.rendition.wrapping_add(1);
         }
-        let mut moved = Vec::new();
+    }
+
+    /// Moves the animations of the drawn images to the frame due at `now`. True when one is to
+    /// be drawn anew.
+    fn advance(&mut self, drawn: &[u64], now: f64, next: &mut Option<f64>) -> bool {
+        let mut changed = false;
         for (id, a) in &mut self.anims {
             if !self.meta.get(id).is_some_and(|m| drawn.binary_search(&m.uid).is_ok()) {
                 continue;
             }
             if a.animation.advance(now) && a.animation.current() != a.shown {
-                moved.push(*id);
+                a.shown = a.animation.current();
+                a.stale = true;
+                changed = true;
             }
             if let Some(due) = a.animation.next_due() {
                 *next = Some(next.map_or(due, |n| n.min(due)));
             }
         }
-        for &id in &moved {
-            self.show_current_frame(id);
-        }
-        !moved.is_empty()
+        changed
     }
 
     /// Clears every stored image, placement, transfer, and held set while keeping the budget.
@@ -3400,6 +3421,7 @@ impl Screen {
         let pic = decode_data(&cmd, Some(data), budget, None, remote)
             .map_err(|e| e.replacen("Insufficient image data: ", "Insufficient image data ", 1))?;
         let (w, h) = (pic.width, pic.height);
+        self.anim_meter.spend(pic.rgba.len());
         // An image a retransmission left without data has no size.
         let Some((id, iw, ih)) = id.and_then(|id| self.active_kitty().images.get(&id).map(|i| (id, i.0, i.1))) else {
             return Err(format!("EINVAL:Frame width {w} larger than image width: 0"));
@@ -3421,12 +3443,63 @@ impl Screen {
         };
         let opaque = cmd.num('f') == Some(24);
         let now = crate::anim_refresh::now();
-        let k = self.active_kitty_mut();
-        let change = k
-            .with_animation(id, now, |a, limit| a.load(pic.rgba, w, h, opaque, &keys, limit, now))
-            .ok_or_else(|| String::from(if number == 1 { "ENOSPC:Failed to cache data for image frame" } else { NO_ROOM_NEW_FRAME }))??;
+        let k = self.active_kitty();
+        let edits = number as usize <= k.frame_count(id);
+        let no_room = String::from(if edits { "ENOSPC:Failed to cache data for image frame" } else { NO_ROOM_NEW_FRAME });
+        if !self.anim_meter.allows(now) {
+            return Err(no_room);
+        }
+        let change = self.active_kitty_mut().with_animation(id, now, |a, limit| a.load(pic.rgba, w, h, opaque, &keys, limit, now));
+        self.charge_anim_work();
+        let change = change.ok_or(if number == 1 { "ENOSPC:Failed to cache data for image frame".into() } else { no_room })??;
         self.kitty_apply(id, change);
         Ok(())
+    }
+
+    fn charge_anim_work(&mut self) {
+        let work = std::mem::take(&mut self.active_kitty_mut().work);
+        self.anim_meter.spend(work);
+    }
+
+    /// Whether the rest of the output waits: this hold of the lock has done its share.
+    pub(crate) fn anim_pauses(&self) -> bool {
+        self.anim_again.is_some() || self.anim_meter.left() == 0
+    }
+
+    /// Output waits for the next hold of the lock. Nothing more is read for the pane until
+    /// `resume_work` has taken it.
+    pub fn work_held(&self) -> bool {
+        self.anim_again.is_some() || !self.anim_backlog.is_empty()
+    }
+
+    /// Goes on with what waits, for one hold's work. Returns the replies.
+    pub fn resume_work(&mut self) -> Vec<u8> {
+        if !self.work_held() {
+            return Vec::new();
+        }
+        self.anim_meter.start_hold();
+        let mut reply = Vec::new();
+        if let Some(cmd) = self.anim_again.take() {
+            self.kitty_delete(&cmd);
+            reply.append(&mut self.replies);
+            if self.anim_pauses() {
+                if self.work_held() {
+                    crate::anim_refresh::note_backlog();
+                }
+                return reply;
+            }
+        }
+        let backlog = std::mem::take(&mut self.anim_backlog);
+        if !backlog.is_empty() {
+            reply.extend(self.feed_held(&backlog));
+        }
+        reply
+    }
+
+    /// Composes the animation pictures that changed since the last draw.
+    pub fn refresh_kitty_pictures(&mut self) {
+        self.kitty.refresh_pictures();
+        self.alt_kitty.refresh_pictures();
     }
 
     /// Frees images over the budget, `keep` aside, with their placements.
@@ -3501,7 +3574,9 @@ impl Screen {
             blend: cmd.num('C').unwrap_or(0),
         };
         let now = crate::anim_refresh::now();
-        let result = match self.active_kitty_mut().with_animation(id, now, |a, limit| a.compose(&keys, id, limit, now)) {
+        let done = if self.anim_meter.allows(now) { self.active_kitty_mut().with_animation(id, now, |a, limit| a.compose(&keys, id, limit, now)) } else { None };
+        self.charge_anim_work();
+        let result = match done {
             None => Err("ENOSPC:Failed to store image data in cache".into()),
             Some(Err(e)) if e.starts_with("ENOENT:") => Err(e + "\n"),
             Some(Err(e)) => Err(e),
@@ -3529,20 +3604,32 @@ impl Screen {
             return;
         };
         let now = crate::anim_refresh::now();
+        let allowed = self.anim_meter.allows(now);
+        let work_limit = self.anim_meter.left().max(1);
         let k = self.active_kitty_mut();
         let limit = k.frame_byte_limit(id);
         let result = k.anims.get_mut(&id).map(|a| {
+            if !allowed && a.animation.frames().len() > 1 {
+                return DeleteResult::Refused;
+            }
             let before = a.animation.bytes();
-            let result = a.animation.delete_frame(cmd.num('r').unwrap_or(0), limit, now);
+            let r = cmd.num('r').unwrap_or(0);
+            let index = (r.max(1) as usize).min(a.animation.frames().len()) - 1;
+            let result = a.animation.delete_frame_within(r, limit, now, work_limit);
             k.held = k.held - before + a.animation.bytes();
-            if let DeleteResult::Deleted(change) = result
-                && !change.current_changed
-            {
-                // The same picture under its new index.
-                a.shown = a.animation.current();
+            k.work += a.animation.take_work();
+            if let DeleteResult::Deleted(change) = result {
+                if change.current_changed || index == a.shown {
+                    a.shown = a.animation.current();
+                    a.stale = true;
+                } else if index < a.shown {
+                    // The same picture under its new index.
+                    a.shown -= 1;
+                }
             }
             result
         });
+        self.charge_anim_work();
         match result {
             None | Some(DeleteResult::OnlyRootFrame) if free => {
                 self.kitty_drop_images(&[id]);
@@ -3553,6 +3640,8 @@ impl Screen {
                 let _ = self.term_mut();
             }
             Some(DeleteResult::Deleted(change)) => self.kitty_apply(id, change),
+            // The rest once the lock has been given back.
+            Some(DeleteResult::More) => self.anim_again = Some(cmd.clone()),
             _ => {}
         }
     }
@@ -6934,12 +7023,12 @@ mod tests {
         let mut s = white_image();
         assert_eq!(send(&mut s, "a=f,i=1,f=32,s=4,v=4", &fill(BLUE, 16)), answer("i=1,r=2;OK"));
         send(&mut s, "a=a,i=1,c=2", b"");
-        assert_eq!(shown(&s, 0, 0), BLUE);
+        assert_eq!(shown(&mut s, 0, 0), BLUE);
         let green = fill(GREEN, 16);
         assert_eq!(send(&mut s, "a=f,i=1,f=32,s=4,v=4,m=1", &green[..32]), "");
         assert_eq!(send(&mut s, "m=0", &green[32..]), answer("i=1,r=3;OK"));
         send(&mut s, "a=a,i=1,c=3", b"");
-        assert_eq!(shown(&s, 0, 0), GREEN);
+        assert_eq!(shown(&mut s, 0, 0), GREEN);
         // t=f takes only a whole PNG by its absolute path, as for an image.
         let red = {
             let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(RED));
@@ -6949,7 +7038,7 @@ mod tests {
         };
         assert_eq!(send(&mut s, "a=f,i=1,t=f,f=100", red.as_bytes()), answer("i=1,r=4;OK"));
         send(&mut s, "a=a,i=1,c=4", b"");
-        assert_eq!(shown(&s, 0, 0), RED);
+        assert_eq!(shown(&mut s, 0, 0), RED);
         let raw = plain(&td, "raw.bin", &fill(BLUE, 16));
         let refused = answer("i=1,r=5;EBADF:Failed to read image file");
         assert_eq!(send(&mut s, "a=f,i=1,t=f,f=32,s=4,v=4", raw.as_bytes()), refused);
@@ -6983,7 +7072,7 @@ mod tests {
         assert_eq!(s.kitty.held, held, "a failed command keeps no copy");
         send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(BLUE, 16));
         assert_eq!(send(&mut s, "a=c,i=1,r=2,c=1,w=2,h=2,x=2,y=2", b""), answer("i=1;OK"));
-        assert_eq!((shown(&s, 0, 0), shown(&s, 2, 2), shown(&s, 1, 2)), (WHITE, BLUE, WHITE));
+        assert_eq!((shown(&mut s, 0, 0), shown(&mut s, 2, 2), shown(&mut s, 1, 2)), (WHITE, BLUE, WHITE));
         assert_eq!(send(&mut s, "a=c,i=1,r=2,c=1,w=4294967295,h=4294967295,x=4294967295,X=4294967295", b""), answer("i=1;EINVAL:The destination rectangle is out of bounds"));
     }
 
@@ -6998,7 +7087,7 @@ mod tests {
         assert!(!changed && next.is_some(), "the root frame has 10 ms");
         for (ms, color) in [(20, BLUE), (70, GREEN), (120, WHITE), (140, BLUE), (190, GREEN)] {
             assert!(at(&mut s, ms).0, "{ms}");
-            assert_eq!(shown(&s, 0, 0), color, "{ms}");
+            assert_eq!(shown(&mut s, 0, 0), color, "{ms}");
         }
         assert_eq!(at(&mut s, 1000), (false, None), "v=3 plays the frames twice");
         send(&mut s, "a=a,i=1,s=3,v=1", b"");
@@ -7010,7 +7099,7 @@ mod tests {
         assert_eq!(at(&mut s, 4000), (false, None));
         send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(RED, 16));
         assert!(at(&mut s, 5000).0);
-        assert_eq!(shown(&s, 0, 0), RED);
+        assert_eq!(shown(&mut s, 0, 0), RED);
     }
 
     #[test]
@@ -7024,7 +7113,7 @@ mod tests {
         let t = crate::anim_refresh::now();
         assert!(!s.advance_kitty_animations(&drawn, t + 0.05).0);
         assert!(s.advance_kitty_animations(&drawn, t + 0.2).0);
-        assert_eq!(shown(&s, 0, 0), BLUE);
+        assert_eq!(shown(&mut s, 0, 0), BLUE);
         // The same during a chunked transmission.
         let mut s = Screen::new(20, 6);
         s.set_cell_px(10, 20);
@@ -7036,7 +7125,7 @@ mod tests {
         let drawn = self::drawn(&mut s);
         let t = crate::anim_refresh::now();
         assert!(s.advance_kitty_animations(&drawn, t + 0.2).0);
-        assert_eq!(shown(&s, 0, 0), BLUE);
+        assert_eq!(shown(&mut s, 0, 0), BLUE);
     }
 
     #[test]
@@ -7059,7 +7148,7 @@ mod tests {
         let mut s = three_frames();
         send(&mut s, "a=d,d=F,i=1,r=1", b"");
         assert!(s.kitty.images.contains_key(&1));
-        assert_eq!(shown(&s, 0, 0), BLUE, "the next frame took the root's place");
+        assert_eq!(shown(&mut s, 0, 0), BLUE, "the next frame took the root's place");
         send(&mut s, "a=t,I=4,f=32,s=1,v=1,q=2", &WHITE);
         let count = s.kitty.images.len();
         send(&mut s, "a=d,d=F,I=4", b"");
@@ -7136,7 +7225,7 @@ mod tests {
     fn the_root_frame_is_what_is_saved() {
         let mut s = three_frames();
         send(&mut s, "a=a,i=1,c=2", b"");
-        assert_eq!(shown(&s, 0, 0), BLUE);
+        assert_eq!(shown(&mut s, 0, 0), BLUE);
         let first = |s: &Screen| {
             let saved = s.kitty.encode_store(0, true).unwrap();
             let k = Kitty::restore_store(saved, 0, (10, 20), &[0; 768], BUDGET);
@@ -7145,6 +7234,180 @@ mod tests {
         assert_eq!(first(&s), WHITE);
         send(&mut s, "a=c,i=1,r=3,c=1,q=2", b"");
         assert_eq!(first(&s), GREEN);
+    }
+
+    // Work limits (fix round 1).
+    use crate::anim_refresh::HOLD_WORK;
+
+    /// Image 1, `side` x `side`, shown, with `frames` whole frames in all.
+    fn big(side: usize, frames: usize) -> Screen {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        // Compressed: one APC string holds at most a megabyte.
+        let px = zlib(&vec![200u8; side * side * 4]);
+        send(&mut s, &format!("a=T,i=1,f=32,o=z,s={side},v={side},q=2,C=1"), &px);
+        for _ in 1..frames {
+            send(&mut s, &format!("a=f,i=1,f=32,o=z,s={side},v={side},q=2"), &px);
+        }
+        s
+    }
+
+    fn apc(keys: &str) -> String {
+        format!("\x1b_G{keys}\x1b\\")
+    }
+
+    /// Feeds `bytes` and then lets the screen go on until nothing is held: the replies, and the
+    /// bytes each hold of the lock processed.
+    fn feed_all(s: &mut Screen, bytes: &[u8]) -> (String, Vec<u64>) {
+        let mut before = s.anim_meter.total;
+        let mut reply = s.feed(bytes);
+        let mut holds = vec![s.anim_meter.total - before];
+        while s.work_held() {
+            before = s.anim_meter.total;
+            reply.extend(s.resume_work());
+            holds.push(s.anim_meter.total - before);
+            assert!(holds.len() < 100_000, "it must finish");
+        }
+        (String::from_utf8(reply).unwrap(), holds)
+    }
+
+    /// One command may pass the hold's budget by its own cost, never more.
+    fn holds_bounded(holds: &[u64], one: usize) {
+        let most = (HOLD_WORK + one) as u64;
+        assert!(holds.iter().all(|&w| w <= most), "{holds:?} over {most}");
+    }
+
+    #[test]
+    fn many_short_compositions_do_bounded_work_per_hold() {
+        let mut s = big(1000, 2);
+        let (reply, holds) = feed_all(&mut s, apc("a=c,i=1,r=2,c=1").repeat(100).as_bytes());
+        assert_eq!(reply, answer("i=1;OK").repeat(100), "every command ran, in order");
+        assert!(holds.len() > 20, "{}", holds.len());
+        holds_bounded(&holds, 24 << 20);
+    }
+
+    #[test]
+    fn output_after_a_held_command_waits_its_turn() {
+        let mut s = big(1000, 2);
+        let cell = |s: &Screen| s.term().grid()[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(0)].c;
+        s.feed(b"\x1b[H");
+        let mut bytes = apc("a=c,i=1,r=2,c=1").repeat(10);
+        bytes.push_str("\x1b[Hx");
+        let mut reply = s.feed(bytes.as_bytes());
+        assert!(s.work_held());
+        assert_ne!(cell(&s), 'x');
+        // More output while held goes behind what waits.
+        reply.extend(s.feed(format!("\x1b[Hy{}", apc("a=c,i=1,r=9,c=1")).as_bytes()));
+        assert_ne!(cell(&s), 'y');
+        while s.work_held() {
+            reply.extend(s.resume_work());
+        }
+        assert_eq!(cell(&s), 'y');
+        let reply = String::from_utf8(reply).unwrap();
+        assert_eq!(reply, answer("i=1;OK").repeat(10) + &answer("i=1;ENOENT:No source frame number 9 exists in image id: 1 "));
+    }
+
+    #[test]
+    fn a_small_rectangle_costs_its_own_area() {
+        let mut s = big(1000, 2);
+        let (reply, holds) = feed_all(&mut s, apc("a=c,i=1,r=2,c=1,w=1,h=1").as_bytes());
+        assert_eq!(reply, answer("i=1;OK"));
+        assert!(holds[0] <= 64, "{holds:?}");
+        let before = s.anim_meter.total;
+        assert_eq!(send(&mut s, "a=f,i=1,r=2,f=32,s=1,v=1", &BLUE), answer("i=1,r=2;OK"));
+        assert!(s.anim_meter.total - before <= 64);
+        // A source drawn over a base is read by its rectangle alone too.
+        send(&mut s, "a=f,i=1,c=1,f=32,s=1,v=1,q=2", &BLUE);
+        let before = s.anim_meter.total;
+        feed_all(&mut s, apc("a=c,i=1,r=3,c=1,w=1,h=1").as_bytes());
+        assert!(s.anim_meter.total - before <= 64);
+    }
+
+    #[test]
+    fn a_changed_picture_is_composed_once_when_it_is_drawn() {
+        let mut s = three_frames();
+        s.refresh_kitty_pictures();
+        let key = s.kitty.image_entry(1).unwrap().3;
+        let (_, holds) = feed_all(&mut s, (apc("a=a,i=1,c=2") + &apc("a=a,i=1,c=3")).repeat(500).as_bytes());
+        assert_eq!(holds, vec![0], "choosing a frame processes no pixels");
+        assert_eq!(s.kitty.image_entry(1).unwrap().3, key, "nothing composed before a draw");
+        assert_eq!(shown(&mut s, 0, 0), GREEN);
+        assert_eq!(s.kitty.image_entry(1).unwrap().3.1, key.1 + 1, "composed once");
+    }
+
+    #[test]
+    fn deleting_a_base_of_many_frames_is_split_over_holds() {
+        let mut s = big(1000, 1);
+        for _ in 0..75 {
+            send(&mut s, "a=f,i=1,c=1,f=32,s=1,v=1,q=2", &BLUE);
+        }
+        let (reply, holds) = feed_all(&mut s, (apc("a=d,d=f,i=1,r=1") + &apc("a=c,i=1,r=75,c=1")).as_bytes());
+        assert_eq!(reply, answer("i=1;OK"));
+        assert!(holds.len() > 5, "{}", holds.len());
+        holds_bounded(&holds, 24 << 20);
+        assert_eq!(shown(&mut s, 0, 0), BLUE);
+        assert_eq!(send(&mut s, "a=c,i=1,r=76,c=1", b""), answer("i=1;ENOENT:No source frame number 76 exists in image id: 1 "));
+    }
+
+    #[test]
+    fn a_spent_allowance_gets_the_no_room_replies() {
+        let mut s = three_frames();
+        s.anim_meter.allowance = 0;
+        s.anim_meter.refill = 0.0;
+        assert_eq!(send(&mut s, "a=c,i=1,r=2,c=1", b""), answer("i=1;ENOSPC:Failed to store image data in cache"));
+        assert_eq!(send(&mut s, "a=f,i=1,r=2,f=32,s=1,v=1", &BLUE), answer("i=1,r=2;ENOSPC:Failed to cache data for image frame"));
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=1,v=1", &BLUE), answer("i=1,r=4;ENOSPC:Cache size exceeded cannot add new frames"));
+        assert_eq!(send(&mut s, "a=d,d=f,i=1,r=2", b""), "");
+        assert_eq!(send(&mut s, "a=c,i=1,r=3,c=1,q=2", b""), "");
+        // Control costs nothing and goes on working.
+        send(&mut s, "a=a,i=1,c=3", b"");
+        assert_eq!(shown(&mut s, 0, 0), GREEN);
+    }
+
+    #[test]
+    fn an_animation_built_by_composition_still_works() {
+        let mut s = big(1000, 1);
+        let mut bytes = String::new();
+        for n in 2..=60 {
+            bytes.push_str(&format!("\x1b_Ga=f,i=1,f=32,s=1,v=1,c=1;{}\x1b\\", b64(&BLUE)));
+            bytes.push_str(&apc(&format!("a=c,i=1,r=1,c={n},w=999,h=999,x=1,y=1")));
+        }
+        let (reply, holds) = feed_all(&mut s, bytes.as_bytes());
+        assert_eq!(reply.matches(";OK").count(), 118, "{}", &reply[..200]);
+        holds_bounded(&holds, 32 << 20);
+    }
+
+    #[test]
+    fn a_chunked_frame_in_progress_counts_against_the_frames() {
+        let mut s = white_image();
+        for _ in 0..8 {
+            send(&mut s, "a=f,i=1,c=1,f=32,s=1,v=1,q=2", &BLUE);
+        }
+        send(&mut s, "a=t,i=2,f=32,s=4,v=4,q=2", &fill(RED, 16));
+        s.kitty.budget = 1000;
+        send(&mut s, "a=f,i=2,f=32,s=4,v=4,m=1", &[0u8; 48]);
+        // Composing onto a frame drawn over another makes it whole, which takes room.
+        for n in 2..=9 {
+            send(&mut s, &format!("a=c,i=1,r=1,c={n},w=1,h=1,q=2"), b"");
+            assert!(s.kitty.held <= s.kitty.budget, "{} over {}", s.kitty.held, s.kitty.budget);
+        }
+    }
+
+    #[test]
+    fn an_edited_frame_is_drawn() {
+        let mut s = white_image();
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,z=-1,q=2", &fill(BLUE, 16));
+        let ids = drawn(&mut s);
+        // Loading: the animation goes from the root onto the gapless frame and waits there.
+        send(&mut s, "a=a,i=1,r=1,z=10,s=2", b"");
+        let t = crate::anim_refresh::now();
+        assert!(!s.advance_kitty_animations(&ids, t + 1.0).0);
+        send(&mut s, "a=f,i=1,r=1,f=32,s=4,v=4,q=2", &fill(GREEN, 16));
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,z=-1,q=2", &fill(RED, 16));
+        s.refresh_kitty_pictures();
+        send(&mut s, "a=a,i=1,s=3", b"");
+        s.advance_kitty_animations(&ids, t + 2.0);
+        assert_eq!(shown(&mut s, 0, 0), GREEN);
     }
 
     fn answer(body: &str) -> String {
@@ -7177,7 +7440,8 @@ mod tests {
     }
 
     /// Image 1's pixel as it is drawn now.
-    fn shown(s: &Screen, x: usize, y: usize) -> [u8; 4] {
+    fn shown(s: &mut Screen, x: usize, y: usize) -> [u8; 4] {
+        s.refresh_kitty_pictures();
         let at = (y * 4 + x) * 4;
         s.kitty.images[&1].2[at..at + 4].try_into().unwrap()
     }

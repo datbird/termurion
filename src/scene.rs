@@ -2984,6 +2984,7 @@ pub fn draw_pane(
     rows: Option<&mut RowCache>,
 ) {
     screen.recolor_indexed_kitty();
+    screen.refresh_kitty_pictures();
     // A mark, not a length: a cut inside the draw settles rows that move this place.
     let from_below = frame.mark(List::ImagesBelow);
     let from = frame.mark(List::Images);
@@ -12289,7 +12290,8 @@ mod tests {
         let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
         let look = CursorLook::shown(false);
         let mut cache = crate::scene_rows::RowCache::new();
-        let mut draw = |s: &Screen| {
+        let mut draw = |s: &mut Screen| {
+            s.refresh_kitty_pictures();
             let mut f = Frame::default();
             pane_with(&mut f, s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, Some(&mut cache));
             cache.end_frame();
@@ -12301,10 +12303,10 @@ mod tests {
             if keys.contains("U=1") {
                 s.feed("\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
             }
-            let ((first, root_key), _) = draw(&s);
+            let ((first, root_key), _) = draw(&mut s);
             send(&mut s, "a=f,i=1,f=32,s=10,v=20", 7);
             send(&mut s, "a=a,i=1,c=2", 0);
-            let ((second, key), f) = draw(&s);
+            let ((second, key), f) = draw(&mut s);
             assert_eq!((first, second), (255, 7), "{keys}");
             assert_ne!(key, root_key, "another frame is another texture");
             let mut ids = Vec::new();
@@ -12312,7 +12314,7 @@ mod tests {
             assert_eq!(ids, vec![key.0]);
             // Every frame shown has a key of its own, under the image's one id.
             send(&mut s, "a=a,i=1,c=1", 0);
-            let ((back, again), _) = draw(&s);
+            let ((back, again), _) = draw(&mut s);
             assert_eq!((back, again.0), (255, key.0));
             assert!(again != key && again != root_key);
         }

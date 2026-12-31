@@ -10,8 +10,9 @@ pub const MAX_CHAIN: usize = 32;
 /// What a frame counts for besides its pixels.
 pub const FRAME_OVERHEAD: usize = std::mem::size_of::<Frame>();
 /// Most frames of one image: its root and 10,000 more. Upstream sets no number, so millions of
-/// 1x1 frames would fit the budget and one deletion would take a tenth of a second. Deleting a
-/// frame that all the others are drawn over takes about 5 ms at this count.
+/// 1x1 frames would fit the budget. Pixel work is bounded apart from this (`work`, and a deletion
+/// is split over holds); the cap bounds what is not counted there: the scans, the moves and the
+/// chain lookups over the frames, a few milliseconds at this count.
 pub const MAX_FRAMES: usize = 10_001;
 
 /// The most an image may be on a side, as `kitty.rs` allows.
@@ -65,6 +66,8 @@ pub struct Animation {
     last_id: u32,
     /// The sum of the gaps. Nothing runs while it is 0.
     duration: u64,
+    /// Pixel bytes commands processed since `take_work`, blended ones weighted.
+    work: usize,
 }
 
 /// The `a=f` keys: `x`, `y`, `z`, `c`, `r`, `Y`, `X`.
@@ -116,6 +119,8 @@ pub enum DeleteResult {
     OnlyRootFrame,
     /// The frames drawn over it could not be kept, so nothing changed.
     Refused,
+    /// The work limit was reached: ask again to go on. Nothing shows differently yet.
+    More,
     Deleted(Change),
 }
 
@@ -158,6 +163,7 @@ impl Animation {
             shown_at: 0.0,
             last_id: 1,
             duration: 0,
+            work: 0,
         })
     }
 
@@ -184,6 +190,11 @@ impl Animation {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// The pixel bytes processed since the last call.
+    pub fn take_work(&mut self) -> usize {
+        std::mem::take(&mut self.work)
     }
 
     /// The frame an `a=f` with `r` goes to: `r` if it exists, else a new one after the last.
@@ -251,11 +262,14 @@ impl Animation {
         if !self.fits(self.whole(), self.frames[index].cost(), byte_limit) {
             return Err(NO_ROOM_EDIT.into());
         }
-        let (pixels, under_opaque) = self.drawn_over(index, &frame).ok_or(NO_ROOM_EDIT)?;
+        self.ensure_whole(index).ok_or(NO_ROOM_EDIT)?;
         if keys.gap != 0 {
             self.set_gap(index, frame.gap);
         }
-        self.make_whole(index, pixels, under_opaque);
+        let (width, height) = (self.width, self.height);
+        let under = &mut self.frames[index];
+        let region = Rect { x: 0, y: 0, w: width, h: height };
+        self.work += draw_region(&mut under.pixels, under.opaque, &frame, width, height, region);
         if index == self.current && valid_time(now) {
             self.shown_at = now;
         }
@@ -275,6 +289,7 @@ impl Animation {
                 if !self.fits(self.whole(), 0, byte_limit) {
                     return Err(NO_ROOM_NEW.into());
                 }
+                self.work += self.canvas_cost(base).ok_or_else(unreadable)? + frame.pixels.len() * weight(frame.blends);
                 let (pixels, opaque) = self.drawn_over(base, &frame).ok_or_else(unreadable)?;
                 frame = Frame { pixels, opaque, x: 0, y: 0, w: self.width, h: self.height, ..frame };
             } else {
@@ -346,24 +361,83 @@ impl Animation {
         if !self.fits(self.whole(), self.frames[dst].cost(), byte_limit) {
             return Err(NO_ROOM_COMPOSE.into());
         }
-        let source = self.canvas(src).ok_or_else(no_src)?;
-        let target = self.canvas(dst).ok_or_else(no_dst)?;
-        let opaque = target.opaque;
-        let mut pixels = target.pixels.into_owned();
-        let blends = keys.blend == 0 && !source.opaque;
+        // A source's pixels are read by its rectangle, and a destination that is whole is written
+        // in place, so a small rectangle costs its own area.
+        let region = Rect { x: sx as u32, y: sy as u32, w: w as u32, h: h as u32 };
+        let (source, source_opaque) = self.region(src, region).ok_or_else(no_src)?;
+        self.ensure_whole(dst).ok_or_else(no_dst)?;
+        let blends = keys.blend == 0 && !source_opaque;
         let stride = self.width as usize * 4;
         let row_len = w as usize * 4;
+        let target = &mut self.frames[dst];
+        let opaque = target.opaque;
         for row in 0..h as usize {
-            let from = (sy as usize + row) * stride + sx as usize * 4;
             let to = (dy as usize + row) * stride + dx as usize * 4;
-            combine_row(&mut pixels[to..to + row_len], &source.pixels[from..from + row_len], blends, opaque);
+            combine_row(&mut target.pixels[to..to + row_len], &source[row * row_len..(row + 1) * row_len], blends, opaque);
         }
-        drop(source);
-        self.make_whole(dst, pixels, opaque);
+        self.work += source.len() * weight(blends);
         if dst == self.current && valid_time(now) {
             self.shown_at = now;
         }
         Ok(self.touched(dst))
+    }
+
+    /// Makes frame `index` hold its whole picture, which changes nothing it shows.
+    fn ensure_whole(&mut self, index: usize) -> Option<()> {
+        let f = &self.frames[index];
+        if f.base == 0 && f.x == 0 && f.y == 0 && f.w == self.width && f.h == self.height {
+            return Some(());
+        }
+        let cost = self.canvas_cost(index)?;
+        let canvas = self.canvas(index)?;
+        let (pixels, opaque) = (canvas.pixels.into_owned(), canvas.opaque);
+        self.work += cost;
+        self.make_whole(index, pixels, opaque);
+        Some(())
+    }
+
+    /// What composing frame `index` processes.
+    fn canvas_cost(&self, index: usize) -> Option<usize> {
+        let area = self.width as usize * self.height as usize * 4;
+        let chain = self.chain(index)?;
+        let above = chain.iter().rev().skip(1).map(|&i| {
+            let f = &self.frames[i];
+            let w = self.width.saturating_sub(f.x).min(f.w) as usize;
+            let h = self.height.saturating_sub(f.y).min(f.h) as usize;
+            w * h * 4 * weight(f.blends && !f.opaque)
+        });
+        Some(above.sum::<usize>() + area)
+    }
+
+    /// The pixels of `region`, inside the image, as frame `index` shows them, and whether they
+    /// are opaque.
+    fn region(&mut self, index: usize, region: Rect) -> Option<(Vec<u8>, bool)> {
+        let chain = self.chain(index)?;
+        let (&bottom, above) = chain.split_last()?;
+        let (width, height) = (self.width, self.height);
+        let f = &self.frames[bottom];
+        let opaque = f.opaque;
+        let row_len = region.w as usize * 4;
+        let mut out = vec![0; row_len * region.h as usize];
+        let mut work = out.len();
+        if f.x == 0 && f.y == 0 && f.w == width && f.h == height {
+            for (row, to) in out.chunks_exact_mut(row_len.max(1)).enumerate() {
+                let from = ((region.y as usize + row) * width as usize + region.x as usize) * 4;
+                to.copy_from_slice(&f.pixels[from..from + row_len]);
+            }
+        } else {
+            if f.bg != 0 || opaque {
+                let [r, g, b, a] = f.bg.to_be_bytes();
+                let color = [r, g, b, if opaque { 255 } else { a }];
+                out.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&color));
+            }
+            work += draw_region(&mut out, opaque, f, width, height, region);
+        }
+        for &i in above.iter().rev() {
+            work += draw_region(&mut out, opaque, &self.frames[i], width, height, region);
+        }
+        self.work += work;
+        Some((out, opaque))
     }
 
     /// Animation control (`a=a`).
@@ -406,6 +480,11 @@ impl Animation {
     /// Deletes frame `r` (`d=f`, `d=F`): 0 is the root and past the end is the last. The frames
     /// drawn over it are made whole first. `byte_limit` as for `load`.
     pub fn delete_frame(&mut self, r: u32, byte_limit: usize, now: f64) -> DeleteResult {
+        self.delete_frame_within(r, byte_limit, now, usize::MAX)
+    }
+
+    /// `delete_frame` that stops with `More` once it has processed `work_limit` pixel bytes.
+    pub fn delete_frame_within(&mut self, r: u32, byte_limit: usize, now: f64, work_limit: usize) -> DeleteResult {
         if self.frames.len() <= 1 {
             return DeleteResult::OnlyRootFrame;
         }
@@ -417,12 +496,14 @@ impl Animation {
         if !self.fits(added, removed, byte_limit) || dependents.iter().any(|&i| self.chain(i).is_none()) {
             return DeleteResult::Refused;
         }
-        let whole: Vec<(usize, Vec<u8>, bool)> = dependents
-            .iter()
-            .filter_map(|&i| self.canvas(i).map(|c| (i, c.pixels.into_owned(), c.opaque)))
-            .collect();
-        for (i, pixels, opaque) in whole {
-            self.make_whole(i, pixels, opaque);
+        // Made whole one by one: no dependent is drawn over another, and each shows the same
+        // before and after, so this can stop anywhere and be asked again.
+        let started = self.work;
+        for i in dependents {
+            if self.work - started >= work_limit {
+                return DeleteResult::More;
+            }
+            self.ensure_whole(i);
         }
         let gone = self.frames.remove(index);
         self.bytes -= gone.cost();
@@ -618,19 +699,41 @@ fn trimmed(mut pixels: Vec<u8>, len: usize, opaque: bool) -> Vec<u8> {
     pixels
 }
 
+/// A rectangle of the image.
+#[derive(Clone, Copy)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+fn weight(blends: bool) -> usize {
+    if blends { crate::anim_refresh::BLEND_WEIGHT } else { 1 }
+}
+
 /// Draws a frame at its offset onto a canvas the size of the image, clipped to it.
 fn draw(under: &mut [u8], under_opaque: bool, frame: &Frame, width: u32, height: u32) {
-    let columns = width.saturating_sub(frame.x).min(frame.w) as usize * 4;
-    let rows = height.saturating_sub(frame.y).min(frame.h) as usize;
-    if columns == 0 {
-        return;
+    draw_region(under, under_opaque, frame, width, height, Rect { x: 0, y: 0, w: width, h: height });
+}
+
+/// `draw` onto a buffer that holds only `region` of the image. Returns the bytes processed.
+fn draw_region(under: &mut [u8], under_opaque: bool, frame: &Frame, width: u32, height: u32, region: Rect) -> usize {
+    let left = frame.x.max(region.x);
+    let right = frame.x.saturating_add(frame.w).min(width).min(region.x + region.w);
+    let top = frame.y.max(region.y);
+    let bottom = frame.y.saturating_add(frame.h).min(height).min(region.y + region.h);
+    if left >= right || top >= bottom {
+        return 0;
     }
+    let columns = (right - left) as usize * 4;
     let blends = frame.blends && !frame.opaque;
-    for row in 0..rows {
-        let to = ((frame.y as usize + row) * width as usize + frame.x as usize) * 4;
-        let from = row * frame.w as usize * 4;
+    for row in top..bottom {
+        let to = ((row - region.y) as usize * region.w as usize + (left - region.x) as usize) * 4;
+        let from = ((row - frame.y) as usize * frame.w as usize + (left - frame.x) as usize) * 4;
         combine_row(&mut under[to..to + columns], &frame.pixels[from..from + columns], blends, under_opaque);
     }
+    columns * (bottom - top) as usize * weight(blends)
 }
 
 /// kitty's COPY_PIXELS. Over an opaque canvas only the color changes.
@@ -642,7 +745,13 @@ fn combine_row(under: &mut [u8], over: &[u8], blends: bool, under_opaque: bool) 
             if under_opaque {
                 u[3] = 255;
             }
+        } else if o[3] == 255 {
+            // What the sums below give, without them.
+            u.copy_from_slice(o);
         } else if under_opaque {
+            if o[3] == 0 {
+                continue;
+            }
             let alpha = f32::from(o[3]) / 255.0;
             for i in 0..3 {
                 u[i] = (f32::from(o[i]) * alpha + f32::from(u[i]) * (1.0 - alpha)) as u8;

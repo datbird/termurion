@@ -312,6 +312,11 @@ pub struct Screen {
     /// after it is held unread in `held_output` (iTerm2 pauses its parser for the question).
     pub(crate) inline_hold: Option<crate::inline_file::InlineHold>,
     pub(crate) held_output: Vec<u8>,
+    pub(crate) anim_meter: crate::anim_refresh::WorkMeter,
+    /// Output read but not yet run, after animation commands used up a hold's work.
+    pub(crate) anim_backlog: Vec<u8>,
+    /// A deletion to go on with, before `anim_backlog`.
+    pub(crate) anim_again: Option<crate::kitty::Command>,
     /// How many inline files have waited: each one's number, so a late answer to a dropped
     /// one never answers the next.
     pub(crate) inline_holds: u64,
@@ -1010,6 +1015,9 @@ impl Screen {
             multipart: None,
             inline_hold: None,
             held_output: Vec::new(),
+            anim_meter: Default::default(),
+            anim_backlog: Vec::new(),
+            anim_again: None,
             inline_holds: 0,
             kitty: crate::kitty::Kitty::default(),
             alt_kitty: crate::kitty::Kitty::default(),
@@ -2120,6 +2128,27 @@ impl Screen {
     /// Feeds app output. Returns the bytes the terminal must send back, such as
     /// answers to device, color, and size queries. An app that gets no answer may hang.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.anim_meter.start_hold();
+        if self.work_held() {
+            // Behind what waits. A feed that goes on without `resume_work` cannot grow it
+            // past the limit for held output: it is all run first.
+            if self.anim_backlog.len() + bytes.len() <= self.limits.held {
+                self.anim_backlog.extend_from_slice(bytes);
+                crate::anim_refresh::note_backlog();
+                return Vec::new();
+            }
+            let mut reply = Vec::new();
+            while self.work_held() {
+                reply.extend(self.resume_work());
+            }
+            reply.extend(self.feed(bytes));
+            return reply;
+        }
+        self.feed_held(bytes)
+    }
+
+    /// `feed` within the current hold.
+    pub(crate) fn feed_held(&mut self, bytes: &[u8]) -> Vec<u8> {
         let before = self.menu_facts();
         let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
         let reply = self.feed_timed(bytes);
@@ -2187,6 +2216,11 @@ impl Screen {
     }
 
     fn feed_chunk(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // A later piece of a read whose animation commands wait.
+        if self.work_held() {
+            self.anim_backlog.extend_from_slice(bytes);
+            return Vec::new();
+        }
         // An inline file waits for the person: nothing after it is read until they answer.
         if self.inline_hold.is_some() {
             if self.held_output.len() + bytes.len() <= self.limits.held {
@@ -2309,10 +2343,16 @@ impl Screen {
                 }
             }
             reply.append(&mut self.replies);
-            if self.inline_hold.is_some() {
+            let waits = self.anim_pauses() && (at < bytes.len() || self.anim_again.is_some());
+            if self.inline_hold.is_some() || waits {
                 // The rest of the chunk is read again when the person answers, by a scanner
                 // back where this sequence left it (between sequences).
-                self.held_output.extend_from_slice(&bytes[at..]);
+                if self.inline_hold.is_some() {
+                    self.held_output.extend_from_slice(&bytes[at..]);
+                } else {
+                    self.anim_backlog.extend_from_slice(&bytes[at..]);
+                    crate::anim_refresh::note_backlog();
+                }
                 let (fast_sgr, c1) = (self.osc.fast_sgr, self.osc.c1_controls());
                 self.osc = Default::default();
                 self.osc.fast_sgr = fast_sgr;
@@ -3807,6 +3847,8 @@ impl Screen {
     pub fn program_ended(&mut self) {
         self.held_output.clear();
         self.inline_hold = None;
+        self.anim_backlog.clear();
+        self.anim_again = None;
         self.multipart = None;
         self.capture = None;
         self.capture_hold.clear();

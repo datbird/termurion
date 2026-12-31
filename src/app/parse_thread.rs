@@ -690,6 +690,17 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
     prep_state(st, prep);
     let mut r = Pump::default();
     let mut replied = false;
+    // Output that waits behind animation work runs first, alone, and nothing more is read.
+    if st.own().work_held() {
+        let asked = st.own().requests.len();
+        let reply = st.own_mut().resume_work();
+        (r.changed, r.more) = (true, true);
+        replied = !reply.is_empty();
+        st.replies.extend_from_slice(&reply);
+        let stop = st.own().requests[asked..].iter().any(must_act);
+        st.handed_back |= stop;
+        return (r, stop, None, replied);
+    }
     loop {
         let mut chunk = match st.source.as_ref().map(|s| (s.try_read(), s)) {
             Some((Read::Data(chunk), _)) => chunk,
@@ -724,7 +735,7 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
             st.handed_back = true;
             return (r, true, None, replied);
         }
-        if Instant::now() >= end || leaving() {
+        if st.own().work_held() || Instant::now() >= end || leaving() {
             r.more = true;
             return (r, false, None, replied);
         }

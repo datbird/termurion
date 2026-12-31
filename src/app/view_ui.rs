@@ -510,9 +510,10 @@ impl App {
         let clock = crate::anim_refresh::now();
         let (mut next, mut moved): (Option<f64>, bool) = (None, false);
         let panes = &self.panes;
-        let mut advance = |drawn: &[u64]| {
+        // Only the panes that drew an animation are locked.
+        let mut advance = |drawn: &[u64], drew: &[PaneId]| {
             let mut changed = false;
-            for p in panes.values() {
+            for p in drew.iter().filter_map(|id| panes.get(id)) {
                 let (c, due) = p.screen().advance_kitty_animations(drawn, clock);
                 changed |= c;
                 next = next.into_iter().chain(due).reduce(f64::min);
@@ -521,12 +522,12 @@ impl App {
             changed
         };
         let shown = !self.resident && self.gpu.as_ref().is_some_and(on_screen) && self.hotkey.as_ref().is_none_or(|h| h.shown);
-        let redraw_here = shown && !self.kitty_drawn.is_empty() && advance(&self.kitty_drawn);
+        let redraw_here = shown && !self.kitty_drawn.is_empty() && advance(&self.kitty_drawn, &self.kitty_panes);
         for (_, s) in self.windows.parked() {
             if let Some(g) = s.gpu.as_ref().filter(|g| on_screen(g))
                 && s.hotkey.as_ref().is_none_or(|h| h.shown)
                 && !s.kitty_drawn.is_empty()
-                && advance(&s.kitty_drawn)
+                && advance(&s.kitty_drawn, &s.kitty_panes)
             {
                 g.redraw();
             }
@@ -538,10 +539,7 @@ impl App {
             self.kitty_moved_at = Some(now);
         }
         let wait = next.map(|due| Duration::try_from_secs_f64(due - clock).unwrap_or_default().max(Duration::from_millis(1)));
-        if self.kitty_wake.should_stay_active(wait, period, true) {
-            return wait.map(|w| now + w);
-        }
-        self.kitty_wake.wake_at()
+        crate::anim_refresh::next_wake(&mut self.kitty_wake, now, wait, period)
     }
 
     /// Draws Find Cursor over the whole window while it is up.

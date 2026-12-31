@@ -1328,6 +1328,11 @@ impl Pane {
         if self.pty.is_none() {
             return Pump::default();
         }
+        // Output that waits behind animation work runs first, one hold a turn, and nothing more
+        // is read until it is gone.
+        if self.resume_screen() {
+            return self.after_reads(true, true);
+        }
         let mut changed = false;
         let mut more = false;
         // What the parse thread left of a read it stopped in comes first (already counted).
@@ -1368,6 +1373,33 @@ impl Pane {
             }
         }
         self.after_reads(changed, more)
+    }
+
+    /// Goes on with output the screen kept for later (`Screen::work_held`). False when it kept
+    /// none.
+    fn resume_screen(&mut self) -> bool {
+        let reply = {
+            let mut st = self.state();
+            if !st.own().work_held() {
+                return false;
+            }
+            st.got_output = true;
+            st.fx_dirty = true;
+            st.own_mut().resume_work()
+        };
+        // As `route_output`: tmux answers its panes itself.
+        let reply = match &self.pty {
+            Some(Io::Tmux(t)) => {
+                let mut answers = if t.answers_osc4.get() { crate::tmux_clients::osc4_answers(&reply) } else { Vec::new() };
+                answers.extend(crate::tmux_clients::program_status_answers(&reply));
+                answers
+            }
+            _ => reply,
+        };
+        if !reply.is_empty() {
+            self.reply(&reply);
+        }
+        true
     }
 
     /// Nothing but the pane's own screen, log and pty takes its output now: no hook, coprocess,
