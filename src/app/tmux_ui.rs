@@ -53,9 +53,7 @@ pub(super) struct TmuxGw {
     /// The tmux window of the tab tmux was last told about, or told us to show.
     pub(super) shown: Option<u32>,
     /// tmux's current window after an attach, until its tab is selected.
-    pub(super) show_after_attach: Option<u32>,
-    /// The pane whose window is taking the keyboard, waited for until then.
-    pub(super) show_waits: Option<(PaneId, Instant)>,
+    pub(super) show_after_attach: Option<super::tmux_tabs_ui::PendingShow>,
     /// When the pause monitor last ran.
     pub(super) pause_tick: Option<Instant>,
     /// AutoHideTmuxClientSession buried the gateway once already.
@@ -107,7 +105,7 @@ impl TmuxGw {
     pub(super) fn new(newline: &str, tolerate_unrecognized: bool, client: String, ctl: crate::tmux_controller::Controller, dcs_id: String) -> TmuxGw {
         let mut gw = Gateway::new(newline);
         gw.tolerate_unrecognized = tolerate_unrecognized;
-        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, shown: None, show_after_attach: None, show_waits: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0, wg_declined: Default::default(), wg_ended_here: Default::default(), wg_told_unmatched: false, wg_pending_adopt_panes: Default::default(), wg_pending_children: Vec::new(), killing_panes: Default::default() }
+        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, shown: None, show_after_attach: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0, wg_declined: Default::default(), wg_ended_here: Default::default(), wg_told_unmatched: false, wg_pending_adopt_panes: Default::default(), wg_pending_children: Vec::new(), killing_panes: Default::default() }
     }
 
     /// A restored gateway starts again (`PS:2109-2115`): the session it was attached to, then

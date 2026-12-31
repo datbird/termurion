@@ -319,10 +319,16 @@ impl App {
                 // Its window may still wait to open: shown once it has.
                 Action::SelectTabQuietly(window) => {
                     if let Some(t) = self.tmux.get_mut(&gw) {
-                        t.show_after_attach = Some(window);
+                        t.show_after_attach = Some(PendingShow::new(window));
                     }
                 }
-                Action::SelectWindow(window) => self.tmux_show_window(gw, window, None),
+                // tmux has moved on since the attach: that is the window to show.
+                Action::SelectWindow(window) => {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.show_after_attach = None;
+                    }
+                    self.tmux_show_window(gw, window, None);
+                }
             }
         }
         self.tmux_forget_pids();
@@ -335,26 +341,34 @@ impl App {
         true
     }
 
-    /// Selects the tab of tmux's current window after an attach, once the windows that were
-    /// waiting have opened. `opened`: the focused pane of the last of them. Its window takes the
-    /// keyboard a moment later (and a window can only be raised once shown), so that is waited
-    /// for, a second at most.
-    pub(super) fn tmux_show_after_attach(&mut self, opened: Option<PaneId>) {
+    /// The person chose something: what an attach has still to show is not shown over it.
+    pub(super) fn tmux_drop_pending_shows(&mut self) {
+        for t in self.tmux.values_mut() {
+            if let Some(s) = t.show_after_attach.as_mut() {
+                s.choose();
+            }
+        }
+    }
+
+    /// Selects the tab of tmux's current window after an attach, or waits (`PendingShow`).
+    /// `opened`: the focused panes of the windows that just opened with the keyboard.
+    pub(super) fn tmux_show_after_attach(&mut self, opened: &[PaneId]) {
+        let opened: Vec<(Option<PaneId>, PaneId)> = opened.iter().map(|id| (self.panes.get(id).and_then(|p| p.tmux_io()).map(|io| io.gateway), *id)).collect();
         let keyboard = self.keyboard_pane();
         let now = Instant::now();
         let mut show = Vec::new();
         for (gw, t) in self.tmux.iter_mut() {
-            let Some(window) = t.show_after_attach else { continue };
-            if let Some(pane) = opened {
-                t.show_waits = Some((pane, now + std::time::Duration::from_secs(1)));
+            let Some(s) = t.show_after_attach.as_mut() else { continue };
+            s.opened(*gw, &opened, now);
+            match s.step(keyboard, now) {
+                ShowStep::Wait => continue,
+                ShowStep::Show { raise } => show.push((*gw, s.window, raise)),
+                ShowStep::Drop => {}
             }
-            if t.show_waits.is_none_or(|(pane, until)| keyboard == Some(pane) || now >= until) {
-                (t.show_after_attach, t.show_waits) = (None, None);
-                show.push((*gw, window));
-            }
+            t.show_after_attach = None;
         }
-        for (gw, window) in show {
-            self.tmux_show_window(gw, window, keyboard);
+        for (gw, window, raise) in show {
+            self.tmux_show_window(gw, window, keyboard.filter(|_| raise));
         }
     }
 
@@ -376,8 +390,10 @@ impl App {
         let there = raise_from.is_some_and(|k| self.tabs.iter().any(|t| t.has_pane(k)));
         let keyboard = raise_from.and_then(|k| self.tmux_of(k)).map(|(g, _, _)| g);
         self.select_tab(i);
-        if raises(keyboard, gw, self.globals.bool("FocusFollowsMouse"), there) && let Some(g) = self.gpu.as_ref() {
-            g.window.focus_window();
+        if raises(keyboard, gw, self.globals.bool("FocusFollowsMouse"), there) && let Some(h) = self.hwnd() {
+            // Not winit's focus_window: on Windows it presses Alt, which opens the menu bar and
+            // eats the next keys.
+            crate::platform::window::set_foreground(h);
             // Until the keyboard has moved, the focus tick must not select the window it leaves.
             let left = raise_from.and_then(|id| self.panes.get(&id)).and_then(|p| p.tmux_io()).map(|io| io.pane);
             if let Some(t) = self.tmux.get_mut(&gw) {
@@ -2176,8 +2192,136 @@ pub(super) fn raises(keyboard: Option<PaneId>, gw: PaneId, focus_follows_mouse: 
     keyboard == Some(gw) && !focus_follows_mouse && !there
 }
 
+/// The tab an attach has still to show. Its window may still wait to open, and a new window
+/// takes the keyboard a moment after it opens (and can only be raised once shown): the newest
+/// window of this gateway to open is waited for, a second from the first at most. A choice by
+/// the person meanwhile drops it, and tmux hears of that choice the usual way.
+pub(super) struct PendingShow {
+    pub(super) window: u32,
+    /// The pane whose window is taking the keyboard, and until when it is waited for.
+    waits: Option<(PaneId, Instant)>,
+    chosen: bool,
+}
+
+/// What to do with a `PendingShow` now.
+#[derive(Debug, PartialEq)]
+pub(super) enum ShowStep {
+    /// `raise`: its window may take the keyboard (`raises` still has its say). Not when the
+    /// wait ran out: whatever has the keyboard then keeps it.
+    Show { raise: bool },
+    Wait,
+    Drop,
+}
+
+impl PendingShow {
+    pub(super) fn new(window: u32) -> PendingShow {
+        PendingShow { window, waits: None, chosen: false }
+    }
+
+    /// `opened`: the windows just opened with the keyboard, oldest first, each as its focused
+    /// pane and that pane's gateway.
+    pub(super) fn opened(&mut self, gw: PaneId, opened: &[(Option<PaneId>, PaneId)], now: Instant) {
+        if let Some((_, pane)) = opened.iter().rev().find(|(g, _)| *g == Some(gw)) {
+            let until = self.waits.map_or(now + std::time::Duration::from_secs(1), |(_, until)| until);
+            self.waits = Some((*pane, until));
+        }
+    }
+
+    /// The person chose something.
+    pub(super) fn choose(&mut self) {
+        self.chosen = true;
+    }
+
+    pub(super) fn step(&self, keyboard: Option<PaneId>, now: Instant) -> ShowStep {
+        match self.waits {
+            _ if self.chosen => ShowStep::Drop,
+            None => ShowStep::Show { raise: true },
+            Some((pane, _)) if keyboard == Some(pane) => ShowStep::Show { raise: true },
+            Some((_, until)) if now >= until => ShowStep::Show { raise: false },
+            Some(_) => ShowStep::Wait,
+        }
+    }
+
+    /// When the loop has to run for it, with or without an event.
+    pub(super) fn due(&self, now: Instant) -> Instant {
+        self.waits.map_or(now, |(_, until)| until)
+    }
+}
+
+/// Whether an event is the person choosing: a key, typed text or a click.
+pub(super) fn chooses(event: &winit::event::WindowEvent) -> bool {
+    use winit::event::{ElementState, Ime, WindowEvent};
+    match event {
+        WindowEvent::KeyboardInput { event, is_synthetic, .. } => !is_synthetic && event.state == ElementState::Pressed,
+        WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
+        WindowEvent::Ime(Ime::Commit(_)) => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn a_second(now: Instant) -> Instant {
+        now + std::time::Duration::from_secs(1)
+    }
+
+    #[test]
+    fn pending_show_has_a_due() {
+        let now = Instant::now();
+        let mut s = PendingShow::new(3);
+        assert_eq!(s.due(now), now, "nothing to wait for: the next pass");
+        s.opened(1, &[(Some(1), 5)], now);
+        assert_eq!(s.due(now), a_second(now), "the loop wakes at the deadline");
+    }
+
+    #[test]
+    fn pending_show_waits_only_for_its_own_gateway() {
+        let now = Instant::now();
+        let mut s = PendingShow::new(3);
+        s.opened(1, &[(Some(2), 7), (None, 8)], now);
+        assert_eq!(s.step(None, now), ShowStep::Show { raise: true }, "none of its own windows opened");
+        s.opened(1, &[(Some(1), 5), (Some(2), 7)], now);
+        assert_eq!(s.step(Some(7), now), ShowStep::Wait);
+        let later = now + std::time::Duration::from_millis(400);
+        s.opened(1, &[(Some(2), 9)], later);
+        assert_eq!(s.due(later), a_second(now), "another window does not restart the second");
+        s.opened(1, &[(Some(1), 6)], later);
+        assert_eq!((s.step(Some(5), later), s.step(Some(6), later)), (ShowStep::Wait, ShowStep::Show { raise: true }), "its own last window");
+        assert_eq!(s.due(later), a_second(now));
+    }
+
+    #[test]
+    fn pending_show_is_dropped_when_the_person_selects() {
+        use winit::event::{DeviceId, ElementState, Ime, MouseButton, WindowEvent};
+        let click = |state| WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button: MouseButton::Left };
+        assert!(chooses(&click(ElementState::Pressed)) && chooses(&WindowEvent::Ime(Ime::Commit("a".into()))));
+        assert!(!chooses(&click(ElementState::Released)) && !chooses(&WindowEvent::Focused(true)) && !chooses(&WindowEvent::RedrawRequested));
+        let now = Instant::now();
+        let mut s = PendingShow::new(3);
+        s.opened(1, &[(Some(1), 5)], now);
+        s.choose();
+        assert_eq!((s.step(Some(5), now), s.step(None, a_second(now))), (ShowStep::Drop, ShowStep::Drop));
+    }
+
+    #[test]
+    fn pending_show_runs_at_the_deadline_without_the_keyboard() {
+        let now = Instant::now();
+        let mut s = PendingShow::new(3);
+        s.opened(1, &[(Some(1), 5)], now);
+        assert_eq!(s.step(Some(9), now), ShowStep::Wait);
+        assert_eq!(s.step(Some(9), a_second(now)), ShowStep::Show { raise: false }, "shown, and the keyboard stays where it is");
+        assert_eq!(s.step(Some(5), now), ShowStep::Show { raise: true });
+    }
+
+    /// winit's focus_window presses Alt on Windows: the menu bar took the next keys typed.
+    #[test]
+    fn an_attach_raises_without_a_synthetic_alt() {
+        let src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let from = src.find("fn tmux_show_window(").unwrap();
+        let show = &src[from..from + src[from..].find("\n    }\n").unwrap()];
+        assert!(show.contains("crate::platform::window::set_foreground(h)") && !show.contains(".focus_window()"), "{show}");
+    }
+
     #[test]
     fn selecting_a_tab_sends_select_window_from_the_app() {
         let (mut shown, mut selected) = (None, None);

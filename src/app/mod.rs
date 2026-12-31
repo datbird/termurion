@@ -9836,19 +9836,19 @@ impl ApplicationHandler<UserEvent> for App {
         self.open_save_pick(event_loop);
         self.flush_dropped();
         self.ssh_suggest_purge();
+        // The focused panes of the windows that open with the keyboard.
+        let mut opened = Vec::new();
         // The queue is taken whole: a wake's index into it means nothing after this.
         self.pending_wake = None;
-        // The focused pane of the last window that opens with the keyboard.
-        let mut opened = None;
         for w in std::mem::take(&mut self.pending_windows) {
             let behind = matches!(&w, windows_ui::NewWindow::Tabs(ts) if ts.first().is_some_and(|t| self.background_windows.contains(&t.id)));
             self.open_pending(event_loop, w);
             self.tmux_apply_geometry();
             if !behind {
-                opened = self.focused_id();
+                opened.extend(self.focused_id());
             }
         }
-        self.tmux_show_after_attach(opened);
+        self.tmux_show_after_attach(&opened);
         // After the last saved window: the restored pages load.
         if self.restoring_windows {
             self.restoring_windows = false;
@@ -10091,7 +10091,10 @@ impl ApplicationHandler<UserEvent> for App {
         // After the output above: the offer that starts a drag arrives in it.
         let kdnd_due = self.kdnd_pump();
         let held_picks_due = (!self.menu_later.is_empty()).then(Instant::now);
-        let other_dues = [held_picks_due, path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        // A tab an attach has still to show: its wait ends without an event.
+        let now = Instant::now();
+        let show_due = self.tmux.values().filter_map(|t| t.show_after_attach.as_ref()).map(|s| s.due(now)).min();
+        let other_dues = [held_picks_due, path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due, show_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -10108,9 +10111,17 @@ impl ApplicationHandler<UserEvent> for App {
         self.fx_only.other();
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
         match event {
-            UserEvent::Hotkey(ids) => self.hotkey_pressed(&ids, event_loop),
+            UserEvent::Hotkey(ids) => {
+                self.tmux_drop_pending_shows();
+                self.hotkey_pressed(&ids, event_loop)
+            }
             UserEvent::Uia(r) => self.uia_request(r),
-            UserEvent::MacInput(view, input) => self.mac_input(view, input, event_loop),
+            UserEvent::MacInput(view, input) => {
+                if !matches!(input, crate::macinput::MacInput::FnChanged) {
+                    self.tmux_drop_pending_shows();
+                }
+                self.mac_input(view, input, event_loop)
+            }
             UserEvent::Menu(id) => {
                 // A pick from a pop-up menu runs in the next pass, out of the callback that ran
                 // the menu (and anything after it, so the order holds). Its tray trace goes with it.
@@ -10125,6 +10136,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // A person's pick tries now, whatever an earlier failure's wait says.
                 self.remake_tried = None;
                 self.remake_if_gone(event_loop);
+                self.tmux_drop_pending_shows();
                 // A menu command ends a peek at the bar: it goes away again.
                 self.menu_peek.clear();
                 let traced = std::mem::take(&mut self.tray_pick);
@@ -10213,6 +10225,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if self.quitting {
             return;
+        }
+        if tmux_tabs_ui::chooses(&event) {
+            self.tmux_drop_pending_shows();
         }
         // Input, a resize, focus: whatever the window hears, its next frame is built anew.
         if !matches!(event, WindowEvent::RedrawRequested) {
