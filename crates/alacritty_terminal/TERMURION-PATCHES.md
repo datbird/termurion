@@ -402,3 +402,9 @@ test data) is left out. Changes:
     restored cursor inside the screen it lands on.
 
 To update alacritty_terminal, copy the new version here and apply these changes again.
+
+66. `grid/mod.rs`, `grid/resize.rs`, `term/mod.rs`: a tmux pane follows tmux's count of scrolled
+    lines (iTerm2 cc651f091). `Grid.pull_cap` limits the rows a grow pulls from history; the rest
+    of the new rows are blank at the bottom and the rows left in history stay, a full history too.
+    `Term.tmux_counts` (whether tmux counts a cell as written; None outside tmux panes) makes
+    ED 2, ED 0 from home, ED 3 and RIS list a `TmuxClear` in `Term.tmux_clears`.

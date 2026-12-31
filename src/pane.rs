@@ -1002,6 +1002,26 @@ impl Pane {
         p
     }
 
+    /// A tmux pane's captures, at the size tmux took them, and its count of scrolled lines. The
+    /// count and `scroll-on-clear` are in place before the output that follows (afa4db31c).
+    pub fn tmux_restore(&mut self, open: &crate::tmux_controller::PaneOpen) {
+        let side = |n: u32| n.clamp(1, u16::MAX as u32) as u16;
+        let size = open.captured.unwrap_or((open.w, open.h));
+        self.set_tmux_size(side(size.0), side(size.1));
+        let mut screen = self.own_mut();
+        screen.feed_tmux_restore(&open.restore);
+        screen.track_tmux_scrolled(&open.scrolled, Some(size));
+    }
+
+    /// Once the restored pane's pending output has run: a window that does not stay zoomed
+    /// is unzoomed in tmux too, so the pane takes `cell`'s size.
+    pub fn tmux_fit(&mut self, open: &crate::tmux_controller::PaneOpen, cell: (u32, u32)) {
+        let side = |n: u32| n.clamp(1, u16::MAX as u32) as u16;
+        if open.captured.is_some() && !open.keep_captured {
+            self.set_tmux_size(side(cell.0), side(cell.1));
+        }
+    }
+
     /// A remote workgroup peer pane running over a conductor's `PANE_CHANNEL` (channel 3).
     pub fn framer_pane(id: PaneId, host_pane: PaneId, conductor_guid: String, launch_token: u64, cols: u16, rows: u16) -> Pane {
         let p = Pane::with_io(id, Io::FramerPane(FramerPaneIo::new(host_pane, conductor_guid, launch_token)), cols.max(1), rows.max(1));
@@ -1129,6 +1149,11 @@ impl Pane {
     pub fn set_tmux_size(&mut self, cols: u16, rows: u16) {
         self.tmux_size = Some((cols, rows));
         self.resize(cols, rows);
+    }
+
+    /// tmux's size of this pane, once tmux has given it.
+    pub fn tmux_size(&self) -> Option<(u16, u16)> {
+        self.tmux_size
     }
 
     /// A tmux pane's own process on this machine (a local server only), while the pane lives.
@@ -7199,7 +7224,7 @@ mod tests {
         assert!(make.contains("pane.follow_gateway(") && make.contains("session_is_remote()"));
         // Before anything the program wrote is fed.
         let at = |what: &str| make.find(what).unwrap_or_else(|| panic!("{what}"));
-        assert!(at("pane.follow_gateway(") < at("feed_tmux_restore(") && at("pane.follow_gateway(") < at("feed_output("));
+        assert!(at("pane.follow_gateway(") < at("tmux_restore(") && at("pane.follow_gateway(") < at("feed_output("));
     }
 
     #[test]

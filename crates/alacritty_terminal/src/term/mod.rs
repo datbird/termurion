@@ -355,6 +355,14 @@ pub enum KittyScreenOp {
     },
 }
 
+/// Termurion patch 66: a clear tmux's count of scrolled lines follows, with the main screen's
+/// `scrolled_off` at the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmuxClear {
+    Screen { before: u64, after: u64, written: bool },
+    History { top: u64 },
+}
+
 pub struct Term<T> {
     /// Terminal focus controlling the cursor shape.
     pub is_focused: bool,
@@ -376,6 +384,13 @@ pub struct Term<T> {
     /// Termurion patch: a tmux pane. DECSC and DECRC use only the main screen's saved cursor
     /// then, as tmux does (iTerm2's `savedCursor` in `_tmuxMode`).
     pub tmux_mode: bool,
+
+    /// Termurion patch 66: set for a tmux pane, whether tmux counts a cell as written. With it,
+    /// the clears tmux's count of scrolled lines follows are listed in `tmux_clears`.
+    pub tmux_counts: Option<fn(&Cell) -> bool>,
+
+    /// Termurion patch 66: those clears, oldest first, until the holder takes them.
+    pub tmux_clears: Vec<TmuxClear>,
 
     /// Cursor for keyboard selection.
     pub vi_mode_cursor: ViModeCursor,
@@ -731,6 +746,8 @@ impl<T> Term<T> {
             line_block: 0,
             soft_resets: 0,
             tmux_mode: false,
+            tmux_counts: None,
+            tmux_clears: Vec::new(),
             inactive_grid,
             scroll_region,
             lr_mode: false,
@@ -1190,6 +1207,11 @@ impl<T> Term<T> {
         &mut self.grid
     }
 
+    /// Termurion patch 66: the shown grid's `pull_cap`, for the next resize.
+    pub fn set_pull_cap(&mut self, cap: Option<usize>) {
+        self.grid.pull_cap = cap;
+    }
+
     /// Termurion patch 34: whether growing the screen keeps the cursor row (see `Grid`).
     pub fn set_grow_keeps_rows(&mut self, on: bool) {
         self.grid.grow_keeps_rows = on;
@@ -1217,6 +1239,10 @@ impl<T> Term<T> {
         let mut delta = num_lines as i32 - old_lines as i32;
         let min_delta = cmp::min(0, num_lines as i32 - self.grid.cursor.point.line.0 - 1);
         delta = cmp::min(cmp::max(delta, min_delta), history_size as i32);
+        // Termurion patch 66: no more rows move than a grow may pull.
+        if let Some(cap) = self.grid.pull_cap.filter(|_| num_lines > old_lines) {
+            delta = cmp::min(delta, cap as i32);
+        }
         // Termurion patch 34: no row is pulled from history, so nothing moves.
         if self.grid.grow_keeps_rows && num_lines > old_lines {
             delta = 0;
@@ -1992,6 +2018,10 @@ impl<T> Term<T> {
     /// Termurion patch: shared ED / DECSED implementation.
     fn erase_in_display(&mut self, mode: ansi::ClearMode, dec: bool) {
         trace!("Clearing screen (dec={dec}): {mode:?}");
+        // Termurion patch 66: ED 2, and ED 0 from home, clear the whole screen.
+        let home = self.grid.cursor.point == Point::new(Line(0), Column(0)) && !self.grid.cursor.input_needs_wrap;
+        let whole = !dec && (matches!(mode, ansi::ClearMode::All) || (matches!(mode, ansi::ClearMode::Below) && home));
+        let tmux_screen = if whole { self.tmux_screen() } else { None };
         let blank = Cell::blank_from(&self.grid.cursor.template);
         let should_honor_protected = match self.screen_protected_mode {
             ProtectedMode::None => false,
@@ -2220,8 +2250,29 @@ impl<T> Term<T> {
             ansi::ClearMode::Saved if !dec => self.erases += 1,
             ansi::ClearMode::Saved => {},
         }
+        self.note_tmux_clear(tmux_screen);
+        if self.tmux_counts.is_some() && !dec && matches!(mode, ansi::ClearMode::Saved) {
+            self.tmux_clears.push(TmuxClear::History { top: self.primary_grid().scrolled_off() });
+        }
 
         self.mark_fully_damaged();
+    }
+
+    /// Termurion patch 66: for a tmux pane about to clear its main screen, the rows scrolled
+    /// off so far and whether tmux counts anything on it.
+    fn tmux_screen(&self) -> Option<(u64, bool)> {
+        let counts = self.tmux_counts?;
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let written = (0..self.screen_lines()).any(|l| (0..self.columns()).any(|c| counts(&self.grid[Line(l as i32)][Column(c)])));
+        Some((self.grid.scrolled_off(), written))
+    }
+
+    fn note_tmux_clear(&mut self, before: Option<(u64, bool)>) {
+        if let Some((before, written)) = before {
+            self.tmux_clears.push(TmuxClear::Screen { before, after: self.grid.scrolled_off(), written });
+        }
     }
 
     /// Termurion patch: shared EL / DECSEL implementation.
@@ -3677,6 +3728,9 @@ impl<T: EventListener> Handler for Term<T> {
             mem::swap(&mut self.grid, &mut self.inactive_grid);
             self.alt_epoch += 1;
         }
+        // Termurion patch 66: tmux clears its screen for RIS as for ED 2.
+        let tmux_screen = self.tmux_screen();
+        self.note_tmux_clear(tmux_screen);
         self.active_charset = Default::default();
         self.cursor_style = None;
         self.grid.reset();

@@ -280,7 +280,8 @@ impl App {
                         if let Some(pane) = self.panes.get_mut(&id) {
                             // iTerm2's resetForTmuxUnpause and clearScrollbackBuffer, then the captures.
                             pane.own_mut().feed_tmux_restore(b"\x1bc\x1b[3J");
-                            pane.own_mut().feed_tmux_restore(&p.restore);
+                            let size = pane.tmux_size().unwrap_or((p.w as u16, p.h as u16));
+                            pane.tmux_restore(&p);
                             // The screen filter starts over and converts the pending bytes too.
                             let pending = match pane.screen_filter.as_mut() {
                                 Some(f) => {
@@ -290,6 +291,7 @@ impl App {
                                 None => p.pending.clone(),
                             };
                             pane.feed_output(&pending);
+                            pane.tmux_fit(&p, (size.0.into(), size.1.into()));
                         }
                     }
                 }
@@ -980,7 +982,7 @@ impl App {
         }
         // The rules go in before the restore is fed (the tab width is for a screen's first byte).
         pane.set_emu(self.emu_rules(), Some(&term));
-        pane.own_mut().feed_tmux_restore(&p.restore);
+        pane.tmux_restore(p);
         // What its shell set while it opened (user variables, host, directory) runs now that the
         // cursor is back.
         if !p.deferred.is_empty() {
@@ -991,6 +993,7 @@ impl App {
             None => p.pending.clone(),
         };
         pane.feed_output(&pending);
+        pane.tmux_fit(p, (p.w, p.h));
         // `@uservars`: the pane's user.* variables (iTerm2's setTmuxController).
         for (k, v) in &p.user_vars {
             if let Some(name) = k.strip_prefix("user.") {

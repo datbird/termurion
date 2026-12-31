@@ -85,9 +85,15 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
         self.lines = target;
 
         let history_size = self.history_size();
-        let from_history = if self.grow_keeps_rows { 0 } else { min(history_size, lines_added) };
+        let mut from_history = if self.grow_keeps_rows { 0 } else { min(history_size, lines_added) };
+        // Termurion patch 66.
+        let capped = self.pull_cap.filter(|&cap| cap < from_history);
+        if let Some(cap) = capped {
+            from_history = cap;
+        }
 
         // Move existing lines up for every line that couldn't be pulled from history.
+        let dropped = self.dropped;
         if from_history != lines_added {
             let delta = lines_added - from_history;
             self.scroll_up(&(Line(0)..Line(target as i32)), delta);
@@ -98,7 +104,14 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
         self.cursor.point.line += from_history;
 
         self.display_offset = self.display_offset.saturating_sub(lines_added);
-        self.decrease_scroll_limit(lines_added);
+        if capped.is_some() {
+            // Termurion patch 66: the rows left in history stay, a full one too: what the
+            // scroll above pushed out there was the blank rows the growth added.
+            self.dropped = dropped;
+            self.decrease_scroll_limit(self.history_size().saturating_sub(history_size - from_history));
+        } else {
+            self.decrease_scroll_limit(lines_added);
+        }
     }
 
     /// Remove lines from the visible area.

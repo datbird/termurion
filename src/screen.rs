@@ -7,7 +7,7 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::{Config, TermDamage, TermMode};
+use alacritty_terminal::term::{Config, TermDamage, TermMode, TmuxClear};
 use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, CursorStyle, Handler, Processor};
 
 use crate::mouse::{Modes, Tracking};
@@ -321,6 +321,8 @@ pub struct Screen {
     pub alt_kitty: crate::kitty::Kitty,
     /// The pane's program runs on another computer by how it is run (`Pane::runs_remotely`).
     pub(crate) runs_remotely: bool,
+    /// A tmux pane's count of the lines tmux scrolled into history (`tmux_scrolled`).
+    tmux_scrolled: Option<crate::tmux_scrolled::Tracker>,
     /// A tmux pane whose gateway's session was remote when the pane was made.
     pub(crate) remote_gateway: bool,
     /// Tokens for kitty placements held inside folded blocks, by fold id.
@@ -1012,6 +1014,7 @@ impl Screen {
             kitty: crate::kitty::Kitty::default(),
             alt_kitty: crate::kitty::Kitty::default(),
             runs_remotely: false,
+            tmux_scrolled: None,
             remote_gateway: false,
             fold_kitty: std::collections::HashMap::new(),
             porthole_kitty: std::collections::HashMap::new(),
@@ -1380,6 +1383,101 @@ impl Screen {
         self.look.ambiguous_wide
     }
 
+    /// Starts tmux's count for a pane just restored, loaded at `tmux_size` if tmux said it.
+    pub fn track_tmux_scrolled(&mut self, from: &crate::tmux_state::Scrolled, tmux_size: Option<(u32, u32)>) {
+        if self.tmux_scrolled.is_none() {
+            return;
+        }
+        let loaded = (self.term.columns() as u16, self.term.screen_lines() as u16);
+        let at_tmux_size = tmux_size == Some((u32::from(loaded.0), u32::from(loaded.1)));
+        let mut t = crate::tmux_scrolled::Tracker::from_attach(from.history_scrolled, at_tmux_size, from.alt, loaded);
+        t.scroll_on_clear = from.scroll_on_clear.unwrap_or(true);
+        t.start_at(self.term.primary_grid().scrolled_off());
+        self.tmux_scrolled = Some(t);
+        self.term.tmux_counts = Some(crate::tmux_scrolled::counter(from.version));
+        // The restore's own clears are not the program's.
+        self.term.tmux_clears.clear();
+    }
+
+    /// Takes the clears the terminal listed since the last call.
+    fn take_tmux_clears(&mut self) {
+        if self.term.tmux_clears.is_empty() {
+            return;
+        }
+        let clears = std::mem::take(&mut self.term.tmux_clears);
+        let Some(t) = &mut self.tmux_scrolled else { return };
+        for clear in clears {
+            match clear {
+                TmuxClear::Screen { before, after, written } => {
+                    t.catch_up(before);
+                    t.on_clear(written);
+                    t.start_at(after);
+                }
+                TmuxClear::History { top } => {
+                    t.on_history_cleared();
+                    t.start_at(top);
+                }
+            }
+        }
+    }
+
+    /// The count as of now; None when unknown or not a tmux pane.
+    #[cfg(test)]
+    pub(crate) fn tmux_scrolled_count(&mut self) -> Option<u64> {
+        self.take_tmux_clears();
+        let top = self.term.primary_grid().scrolled_off();
+        let t = self.tmux_scrolled.as_mut()?;
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            t.catch_up(top);
+        }
+        t.known
+    }
+
+    /// Before the grid resizes: tmux's count goes through the resize, and the grid pulls only
+    /// the rows tmux would.
+    fn tmux_before_resize(&mut self, cols: usize, rows: usize) {
+        use alacritty_terminal::term::cell::Flags;
+        self.take_tmux_clears();
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let (old_cols, old_rows) = (self.term.columns(), self.term.screen_lines());
+        let Some(t) = &mut self.tmux_scrolled else { return };
+        if (old_cols, old_rows) == (cols, rows) {
+            return;
+        }
+        // tmux resizes its main screen when the alternate one is left (iTerm2 forgets too).
+        if alt {
+            t.forget();
+            return;
+        }
+        let grid = self.term.grid();
+        t.catch_up(grid.scrolled_off());
+        let cap = t.cap_for_grow().filter(|_| rows > old_rows);
+        let history = grid.history_size();
+        let row = |i: usize| {
+            let line = i as i64 - history as i64;
+            (line < old_rows as i64).then(|| {
+                let row = &grid[Line(line as i32)];
+                let wrapped = row[Column(old_cols - 1)].flags.contains(Flags::WRAPLINE);
+                let used = if wrapped { old_cols } else { (0..old_cols).rposition(|c| !row[Column(c)].is_unoccupied()).map_or(0, |c| c + 1) };
+                crate::tmux_scrolled::Row { used, wrapped }
+            })
+        };
+        let cursor_row = grid.cursor.point.line.0.max(0) as usize;
+        t.on_resize((old_cols as u16, old_rows as u16), (cols as u16, rows as u16), crate::tmux_scrolled::Reflow { cursor_row, history, row: &row });
+        self.term.set_pull_cap(cap.map(|c| c.min(rows as u64) as usize));
+    }
+
+    fn tmux_after_resize(&mut self) {
+        let Some(t) = &mut self.tmux_scrolled else { return };
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        self.term.set_pull_cap(None);
+        let grid = self.term.grid();
+        t.start_at(grid.scrolled_off());
+        t.clamp(grid.history_size());
+    }
+
     pub fn resize(&mut self, cols: usize, rows: usize) {
         self.bump_ticks();
         let unanchored_prompt = self.unanchored_prompt_flow();
@@ -1389,7 +1487,9 @@ impl Screen {
         self.cut_bar_tail(cols);
         let alt_before = self.alt_screen();
         let old_cols = self.term.columns();
+        self.tmux_before_resize(cols, rows);
         self.term.resize(GridSize { cols, rows });
+        self.tmux_after_resize();
         let reflow_delta = self.term.last_reflow_delta;
         self.kitty_resize(alt_before, old_cols != cols, reflow_delta);
         self.place_unanchored_prompt(unanchored_prompt);
@@ -2326,7 +2426,14 @@ impl Screen {
             }
             Held::Rep(_) if !self.rules.rep => None,
             Held::Rep(n) => Some(self.rep_cell(*n).unwrap_or_else(|| rebuild(held))),
-            Held::ClearHistory => match crate::emu::clear_history_decision(self.rules.clear_history) {
+            Held::ClearHistory => match {
+                // tmux has cleared its history whatever is answered here.
+                if self.term.tmux_counts.is_some() {
+                    let top = self.term.primary_grid().scrolled_off();
+                    self.term.tmux_clears.push(TmuxClear::History { top });
+                }
+                crate::emu::clear_history_decision(self.rules.clear_history)
+            } {
                 decision @ (Decision::Apply | Decision::Deny) => {
                     // The saved answer is listed once per batch (the app limits it to a second).
                     let allowed = decision == Decision::Apply;
@@ -2524,6 +2631,10 @@ impl Screen {
     /// Marks this screen as a tmux pane's (iTerm2's `terminal.tmuxMode`, set for a tmux client).
     pub fn set_tmux_pane(&mut self, on: bool) {
         self.term.tmux_mode = on;
+        self.tmux_scrolled = on.then(Default::default);
+        // The count is unknown until the restore says (`track_tmux_scrolled`).
+        self.term.tmux_counts = on.then(|| crate::tmux_scrolled::counter(0.0));
+        self.term.tmux_clears.clear();
     }
 
     /// Whether DEC mode 2031 (color scheme reports) is on.
@@ -3254,6 +3365,7 @@ impl Screen {
         self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
         self.term.bidi_enabled = self.bidi_rules.enabled;
         self.parser.advance(&mut self.term, bytes);
+        self.take_tmux_clears();
         self.apply_kitty_ops();
         self.recolor_indexed_kitty();
         if self.term.kitty_whole_replaces != self.kitty_replaces_seen {
@@ -3634,6 +3746,7 @@ impl Screen {
             self.term.goto(0, cursor.column.0);
         }
         self.term.clear_screen(ClearMode::Saved);
+        self.take_tmux_clears();
         self.apply_kitty_ops();
         if !scrollback_only {
             let row1 = self.abs_base() + 1;

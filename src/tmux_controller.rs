@@ -141,11 +141,19 @@ pub enum PaneEvent {
 
 /// A pane ready to show: tmux's size, the bytes that rebuild it (fed quietly), and the
 /// output tmux had not finished (fed as output).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct PaneOpen {
     pub pane: u32,
+    /// Its cell in the layout.
     pub w: u32,
     pub h: u32,
+    /// tmux's size of the pane when it differs from the cell (a zoomed window opens unzoomed):
+    /// the captures are restored at it (iTerm2 7eacc6e43).
+    pub captured: Option<(u32, u32)>,
+    /// The window stays zoomed, so the pane keeps `captured`.
+    pub keep_captured: bool,
+    /// What tmux's count of scrolled lines starts from.
+    pub scrolled: tmux_state::Scrolled,
     pub restore: Vec<u8>,
     pub pending: Vec<u8>,
     /// Its `user.*` variables from `@uservars` (tmux 3.1 and later).
@@ -2665,6 +2673,12 @@ impl Controller {
         let mut changed: Vec<(u32, BTreeMap<String, String>)> = Vec::new();
         let sizes: HashMap<u32, (u32, u32)> = tmux_layout::all_sizes_of(&o.node, &o.floats).into_iter().map(|(p, w, h)| (p, (w, h))).collect();
         let tab_bug = self.tab_bug;
+        let version = self.v();
+        // A window that stays zoomed: an open one that tmux said is, or one opening zoomed.
+        let keep = match &o.update {
+            Some((_, _, zoomed, _)) => *zoomed == Some(true),
+            None => self.keeps_zoom(&o.window) || (o.parked && o.window.zoomed()),
+        };
         let panes: Vec<PaneOpen> = o
             .panes
             .iter()
@@ -2703,7 +2717,9 @@ impl Controller {
                     changed.push((p, user_vars.clone()));
                 }
                 self.user_vars.insert(p, user_vars.clone());
-                PaneOpen { pane: p, w, h, restore: tmux_state::restore_bytes(&state, &c.primary, &c.alt, h as usize), pending: c.pending, user_vars, active: state.active(), deferred: kept.bytes }
+                let captured = state.size().filter(|&s| s != (w, h));
+                let scrolled = state.scrolled(version);
+                PaneOpen { pane: p, w, h, captured, keep_captured: captured.is_some() && keep, scrolled, restore: tmux_state::restore_bytes(&state, &c.primary, &c.alt, h as usize), pending: c.pending, user_vars, active: state.active(), deferred: kept.bytes }
             })
             .collect();
         self.dropped.finished(&o.panes);
@@ -4668,6 +4684,74 @@ mod tests {
         r.answer(None);
         r.sent();
         assert_eq!(reorder_sent(&mut r), "swap-window -s @0 -t @1\r");
+    }
+
+    /// The capture replies of panes 1 and 2 with `state` as each pane's line, and what opens.
+    fn open_captured(flags: &str, visible: &str, layout: &str, state: &dyn Fn(u32) -> String) -> Vec<PaneOpen> {
+        let row = format!("main\t@0\tbash\t80\t24\t{layout}\t{flags}\t1\t{visible}\toff");
+        let mut r = Rig::with_version(3.4);
+        r.lines(&["%session-changed $0 main"]);
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &row);
+        let mut actions = Vec::new();
+        while let Some((tag, pane, part)) = r.ctl.tags.iter().find_map(|(t, q)| match q {
+            Req::Capture { pane, part, .. } => Some((*t, *pane, *part)),
+            _ => None,
+        }) {
+            let text = if part == Part::State { state(pane) } else { String::new() };
+            actions.extend(r.ctl.reply(tag, true, &text, text.as_bytes(), &mut r.gw).unwrap_or_default());
+        }
+        actions
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Open { panes, .. } => Some(panes),
+                _ => None,
+            })
+            .expect("the window opened")
+    }
+
+    fn sized(pane: u32, w: u32, h: u32) -> String {
+        format!("pane_id=%{pane}\tpane_width={w}\tpane_height={h}\tcursor_x=2\tcursor_y=1\thistory_scrolled=0")
+    }
+
+    const SPLIT: &str = "b25f,80x24,0,0{40x24,0,0,1,39x24,41,0,2}";
+
+    /// A zoomed window opens unzoomed: tmux's captures are for the zoomed size, and a window
+    /// that stays zoomed keeps the pane at it (iTerm2 7eacc6e43).
+    #[test]
+    fn zoomed_pane_restores_at_the_captured_size() {
+        let panes = open_captured("*Z", "c3d0,80x24,0,0,1", SPLIT, &|p| if p == 1 { sized(p, 80, 24) } else { sized(p, 39, 24) });
+        assert_eq!((panes[0].w, panes[0].h, panes[0].captured, panes[0].keep_captured), (40, 24, Some((80, 24)), true));
+        assert_eq!((panes[1].captured, panes[1].keep_captured), (None, false));
+        assert_eq!(panes[0].scrolled.history_scrolled, Some(0));
+        let mut p = crate::pane::Pane::tmux(5, 1, 1, 40, 24);
+        p.tmux_restore(&panes[0]);
+        p.tmux_fit(&panes[0], (40, 24));
+        assert_eq!(p.tmux_size(), Some((80, 24)));
+        assert_eq!(p.screen().tmux_scrolled_count(), Some(0), "counted at the size it was loaded at");
+    }
+
+    /// A float zoomed in a window that stays zoomed: its cell in the layout is small, and it
+    /// opens at its zoomed size.
+    #[test]
+    fn zoomed_float_in_a_zoomed_window_opens_at_its_zoomed_size() {
+        let layout = r#"{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[{"t":"p","w":80,"h":24,"x":0,"y":0,"I":"%1"},{"t":"p","w":20,"h":6,"x":4,"y":4,"z":0,"I":"%2"}]}}"#;
+        let panes = open_captured("*Z", r#"{"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"z":0,"I":"%2"}}"#, layout, &|p| sized(p, 80, 24));
+        let float = panes.iter().find(|p| p.pane == 2).unwrap();
+        assert_eq!((float.w, float.h, float.captured, float.keep_captured), (20, 6, Some((80, 24)), true));
+    }
+
+    /// Without the zoom (tmux unzooms it, or it was never zoomed there) the pane takes its
+    /// cell's size once restored.
+    #[test]
+    fn unzoomed_window_fits_the_pane_to_its_cell() {
+        let panes = open_captured("*", "", SPLIT, &|p| sized(p, 80, 24));
+        assert_eq!((panes[0].captured, panes[0].keep_captured), (Some((80, 24)), false));
+        let mut p = crate::pane::Pane::tmux(5, 1, 1, 40, 24);
+        p.tmux_restore(&panes[0]);
+        assert_eq!(p.tmux_size(), Some((80, 24)), "restored at tmux's size");
+        p.tmux_fit(&panes[0], (40, 24));
+        assert_eq!(p.tmux_size(), Some((40, 24)));
     }
 
     /// A session whose one window (panes 1 and 2) is listed with `flags` and `visible`; its

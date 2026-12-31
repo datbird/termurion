@@ -3,7 +3,7 @@
 //! the output tmux had not finished sending.
 
 /// iTerm2's list-panes format: `key=#{key}` joined by tabs.
-pub const KEYS: [&str; 22] = [
+pub const KEYS: [&str; 28] = [
     "pane_id",
     "alternate_on",
     "alternate_saved_x",
@@ -24,6 +24,15 @@ pub const KEYS: [&str; 22] = [
     "mouse_utf8_flag",
     "mouse_sgr_flag",
     "bracket_paste_flag",
+    // The size tmux captured the screen and cursor at (7eacc6e43).
+    "pane_width",
+    "pane_height",
+    // A pane option, which formats look up by name (tmux 3.3 and later).
+    "scroll-on-clear",
+    // Proposed tmux formats: a server without them answers empty.
+    "history_scrolled",
+    "alternate_saved_width",
+    "alternate_saved_height",
     "pane_key_mode",
     // Not in iTerm2's list: which pane tmux has active, so a window opens on it.
     "pane_active",
@@ -76,6 +85,35 @@ impl PaneState {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
+
+    /// The pane's size in tmux, which its captures are for.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let side = |k| u32::try_from(self.int(k)).ok().filter(|&n| n > 0 && n <= u32::from(u16::MAX));
+        Some((side("pane_width")?, side("pane_height")?))
+    }
+
+    /// What tmux's count of scrolled lines starts from.
+    pub fn scrolled(&self, version: f64) -> Scrolled {
+        let side = |k| u16::try_from(self.int(k)).unwrap_or(0);
+        Scrolled {
+            version,
+            history_scrolled: self.get("history_scrolled").and_then(|v| v.parse().ok()),
+            alt: (self.int("alternate_on") != 0).then(|| (side("alternate_saved_width"), side("alternate_saved_height"))),
+            scroll_on_clear: self.get("scroll-on-clear").filter(|v| !v.is_empty()).map(|v| v != "0" && v != "off"),
+        }
+    }
+}
+
+/// A restored pane's inputs to `tmux_scrolled::Tracker`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scrolled {
+    pub version: f64,
+    /// `#{history_scrolled}`; None when the server does not say.
+    pub history_scrolled: Option<u64>,
+    /// In the alternate screen: the main screen's saved size, 0 when unsaid.
+    pub alt: Option<(u16, u16)>,
+    /// `scroll-on-clear`; None before tmux 3.3, which acts as on.
+    pub scroll_on_clear: Option<bool>,
 }
 
 fn parse_line(line: &str, tab_bug: bool) -> PaneState {
@@ -144,8 +182,10 @@ fn split_lines(capture: &[u8]) -> Vec<&[u8]> {
 /// The bytes that rebuild a pane of `rows` rows: `primary` is `capture-pane -peqJ` (history
 /// and the current screen), `alternate` is the same with `-a` (tmux's saved grid). With the
 /// alternate screen on, tmux's current screen is the alternate one and its saved grid is
-/// the primary one, so they trade places (iTerm2 swaps the grids).
+/// the primary one, so they trade places (iTerm2 swaps the grids). The screen is as tall as
+/// tmux's when the state says, `rows` otherwise.
 pub fn restore_bytes(state: &PaneState, primary: &[u8], alternate: &[u8], rows: usize) -> Vec<u8> {
+    let rows = state.size().map_or(rows, |(_, h)| h as usize);
     let mut out = Vec::new();
     let alt_on = state.int("alternate_on") != 0;
     let cup = |x: i64, y: i64| format!("\x1b[{};{}H", y.max(0) + 1, x.max(0) + 1).into_bytes();

@@ -167,6 +167,11 @@ pub struct Grid<T> {
     /// another row than the one ConPTY addresses (patch 34).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub grow_keeps_rows: bool,
+
+    /// Termurion patch 66: the most rows the next grow of the screen may pull from history
+    /// (a tmux pane: tmux brings back only the rows it counts). None for no limit.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pull_cap: Option<usize>,
 }
 
 impl<T: GridCell + Default + PartialEq> Grid<T> {
@@ -177,6 +182,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             scrolled_off: 0,
             dropped: 0,
             grow_keeps_rows: false,
+            pull_cap: None,
             display_offset: 0,
             saved_cursor: Cursor::default(),
             cursor: Cursor::default(),
