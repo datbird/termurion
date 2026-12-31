@@ -1802,6 +1802,8 @@ pub struct App {
     /// A side tab bar's preferred width in points: `LeftTabBarWidth` when the window opened,
     /// then the width its drag handle sets.
     side_bar_preferred: f32,
+    /// `LeftTabBarWidth` as the windows last took it, app-wide; None makes them take it again.
+    side_bar_setting: Option<f32>,
     /// A side tab bar's scroll offset in points (`PSM _scrollOffset` on the y axis).
     side_bar_scroll: f32,
     /// Per-window vertical tab bar search query, sort order, and 2-second pointer-hold state.
@@ -3458,6 +3460,7 @@ pub fn run() {
         tab_bar_drawn: None,
         tab_join: None,
         side_bar_preferred,
+        side_bar_setting: Some(side_bar_preferred),
         side_bar_scroll: 0.0,
         tab_bar_order: Default::default(),
         tab_search_focused: false,
@@ -4129,8 +4132,8 @@ impl App {
     }
 
     /// A side tab bar's width in pixels: the window's preferred width (`LeftTabBarWidth` when
-    /// it opened) clamped to the window (`tab_position::side_width`), with Termurion's side
-    /// padding as the side margin.
+    /// it opened or last changed, or as dragged) clamped to the window
+    /// (`tab_position::side_width`), with Termurion's side padding as the side margin.
     pub(super) fn side_bar_width(&self) -> f32 {
         let scale = self.scale();
         let w = self.gpu.as_ref().map_or(800.0, |g| g.win.size().0 as f32);
@@ -6045,6 +6048,8 @@ impl App {
         self.tmux_resend_colors();
         // AllowLiveResize may have changed.
         self.apply_resizable_everywhere();
+        // LeftTabBarWidth may have changed: open windows take it.
+        self.apply_side_bar_width();
         // Title bars, the status bar's height or place, or SplitPaneDividerWidth may have
         // changed (13h P13, P21; 13i S11): panes gain or lose room in every window, parked
         // ones and their tmux reports too.
@@ -7990,6 +7995,8 @@ impl App {
             // The width becomes every new window's (iTerm2 writes it at each move, `RTV:2264-2277`).
             Drag::SideBar { .. } => {
                 self.globals.set("LeftTabBarWidth", toml::Value::Float(self.side_bar_preferred as f64));
+                // Only this window was dragged: the others do not take the width.
+                self.side_bar_setting = Some(self.side_bar_preferred);
                 self.save_globals();
                 self.update_side_handle_hover();
             }

@@ -152,6 +152,20 @@ pub fn workgroup_choices(raw: &str) -> Vec<(String, String)> {
     })
 }
 
+/// The Enter Workgroup pop-up's items as (id, label); an item with no id cannot be picked.
+fn workgroup_items(placeholder: Option<String>, workgroups: &[(String, String)]) -> Vec<(Option<String>, String)> {
+    if workgroups.is_empty() {
+        return placeholder.into_iter().map(|text| (None, text)).collect();
+    }
+    triggers::sorted_workgroups(workgroups)
+        .into_iter()
+        .map(|(id, name)| {
+            let label = crate::inert_files::display_text(if name.is_empty() { "Untitled" } else { &name }, 128, false);
+            (Some(id), label)
+        })
+        .collect()
+}
+
 /// Most alerts one Import raises (a folder of broken files must not queue windows forever).
 const MAX_ALERTS: usize = 8;
 
@@ -649,17 +663,24 @@ fn optional_color(ui: &mut egui::Ui, label: &str, color: &mut Option<Rgb>, defau
 }
 
 /// The parameter widget for an action's kind. True when it changed.
-fn parameter(ui: &mut egui::Ui, info: &ActionInfo, value: &mut String, workgroups: &[(String, String)]) -> bool {
+fn parameter(ui: &mut egui::Ui, info: &ActionInfo, value: &mut String, workgroups: &[(String, String)], placeholder: Option<String>) -> bool {
     match info.kind {
         Kind::Workgroup => {
             // The pop-up of the configured workgroups by name; an empty parameter shows (and
             // enters) the first, as the pop-up does (`EWT:effectiveID`).
-            let shown = triggers::enter_workgroup_label(value, workgroups);
+            let items = workgroup_items(placeholder, workgroups);
+            let shown = match items.first() {
+                Some((None, text)) => text.clone(),
+                _ => triggers::enter_workgroup_label(value, workgroups),
+            };
             let current = triggers::effective_workgroup(value, workgroups);
             let mut changed = false;
             egui::ComboBox::from_id_salt("trigger-workgroup").selected_text(shown).width(360.0).show_ui(ui, |ui| {
-                for (id, name) in triggers::sorted_workgroups(workgroups) {
-                    let label = crate::inert_files::display_text(if name.is_empty() { "Untitled" } else { &name }, 128, false);
+                for (id, label) in items {
+                    let Some(id) = id else {
+                        ui.add_enabled(false, egui::Button::selectable(true, label));
+                        continue;
+                    };
                     if ui.selectable_label(current.as_deref() == Some(id.as_str()), label).clicked() {
                         *value = id;
                         changed = true;
@@ -1094,7 +1115,10 @@ pub fn editor(ui: &mut egui::Ui, profile: &mut Profile, workgroups: &[(String, S
                 ui.end_row();
                 ui.label("Parameters:");
                 match if browser { triggers::browser_action_info(&t.action) } else { triggers::action_info(&t.action) } {
-                    Some(info) => changed |= parameter(ui, info, &mut t.parameter, workgroups),
+                    Some(info) => {
+                        let placeholder = t.empty_popup_placeholder();
+                        changed |= parameter(ui, info, &mut t.parameter, workgroups, placeholder);
+                    }
                     None => changed |= crate::settings_keys::field(ui, egui::TextEdit::singleline(&mut t.parameter).char_limit(triggers::MAX_PARAMETER)).changed(),
                 }
                 ui.end_row();
@@ -1447,5 +1471,22 @@ mod tests {
         assert_eq!(row(&t).detail, "/done/ Set Tab Status\u{2026} Done  Dot: #00d75f  Text: #00d75f");
         let empty = trig("", "x", "iTermSetTabStatusTrigger", "");
         assert_eq!(row(&empty).detail, "/x/ Set Tab Status\u{2026} (no status)");
+    }
+
+    #[test]
+    fn enter_workgroup_empty_menu_says_how_to_add_one() {
+        let text = "No workgroups. Add one in \u{201c}Settings > Arrangements > Workgroups\u{201d}.";
+        for class in ["iTermEnterWorkgroupTrigger", "iTermEnterWorkgroupBrowserTrigger"] {
+            let t = Trigger::from_table(&toml::toml! { action = "x" });
+            let t = Trigger { action: class.into(), ..t };
+            assert_eq!(t.empty_popup_placeholder().as_deref(), Some(text));
+            // The only item, and it cannot be picked.
+            assert_eq!(workgroup_items(t.empty_popup_placeholder(), &[]), vec![(None, text.to_string())]);
+            let one = [("id-1".to_string(), "Why".to_string())];
+            assert_eq!(workgroup_items(t.empty_popup_placeholder(), &one), vec![(Some("id-1".to_string()), "Why".to_string())]);
+        }
+        let other = Trigger::from_table(&toml::toml! { action = "BellTrigger" });
+        assert_eq!(other.empty_popup_placeholder(), None);
+        assert!(workgroup_items(None, &[]).is_empty());
     }
 }

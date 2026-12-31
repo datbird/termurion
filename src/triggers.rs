@@ -29,6 +29,12 @@ pub const NOT_TEXT_KEY: &str = "\u{1}notText";
 const KNOWN: [&str; 8] = ["regex", "action", "parameter", "partial", "disabled", "name", "job", "matchType"];
 
 impl Trigger {
+    /// The only, disabled, item of a parameter pop-up that has no choices; None leaves it empty.
+    pub fn empty_popup_placeholder(&self) -> Option<String> {
+        matches!(self.action.as_str(), "iTermEnterWorkgroupTrigger" | "iTermEnterWorkgroupBrowserTrigger")
+            .then(|| "No workgroups. Add one in \u{201c}Settings > Arrangements > Workgroups\u{201d}.".to_string())
+    }
+
     pub fn from_table(t: &toml::Table) -> Trigger {
         let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let b = |k: &str| t.get(k).and_then(|v| v.as_bool().or_else(|| v.as_integer().map(|i| i != 0))).unwrap_or(false);

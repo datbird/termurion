@@ -289,8 +289,8 @@ pub fn count_text(n: i64) -> String {
 
 /// StatusBarComponentRequest's status (`H:4101-4140`): no request REQUEST_MALFORMED; no such
 /// session SESSION_NOT_FOUND; no component with the identifier in that session's status bar
-/// INVALID_IDENTIFIER; else OK.
-pub fn popover_status(r: &pb::StatusBarComponentRequest, session: bool, component: bool) -> pb::status_bar_component_response::Status {
+/// INVALID_IDENTIFIER; a component not on screen NOT_VISIBLE; else OK.
+pub fn popover_status(r: &pb::StatusBarComponentRequest, session: bool, component: bool, on_screen: bool) -> pb::status_bar_component_response::Status {
     use pb::status_bar_component_response::Status;
     if r.request.is_none() {
         Status::RequestMalformed
@@ -298,6 +298,8 @@ pub fn popover_status(r: &pb::StatusBarComponentRequest, session: bool, componen
         Status::SessionNotFound
     } else if !component {
         Status::InvalidIdentifier
+    } else if !on_screen {
+        Status::NotVisible
     } else {
         Status::Ok
     }
@@ -660,11 +662,11 @@ mod tests {
         use pb::status_bar_component_request::{OpenPopover, Request};
         use pb::status_bar_component_response::Status;
         let none = pb::StatusBarComponentRequest { request: None, identifier: Some("com.ex.clock-1".into()) };
-        assert_eq!(popover_status(&none, true, true), Status::RequestMalformed);
+        assert_eq!(popover_status(&none, true, true, true), Status::RequestMalformed);
         let open = pb::StatusBarComponentRequest { request: Some(Request::OpenPopover(OpenPopover { session_id: Some("7".into()), html: Some("<b>x</b>".into()), size: None })), identifier: Some("com.ex.clock-1".into()) };
-        assert_eq!(popover_status(&open, false, false), Status::SessionNotFound);
-        assert_eq!(popover_status(&open, true, false), Status::InvalidIdentifier);
-        assert_eq!(popover_status(&open, true, true), Status::Ok);
+        assert_eq!(popover_status(&open, false, false, true), Status::SessionNotFound);
+        assert_eq!(popover_status(&open, true, false, true), Status::InvalidIdentifier);
+        assert_eq!(popover_status(&open, true, true, true), Status::Ok);
         // Review finding 6: no identifier matches no component, not even one whose
         // configuration holds no registration.
         let broken = toml::Table::new();
@@ -672,5 +674,48 @@ mod tests {
         assert!(!has_identifier(TEXT_CLASS, &broken, ""));
         assert!(has_identifier(TEXT_CLASS, &config_for(&fixture()), "com.ex.clock-1"));
         assert!(has_identifier("iTermStatusBarClockComponent", &broken, "com.iterm2.iTermStatusBarClockComponent"));
+    }
+
+    fn open_popover() -> pb::StatusBarComponentRequest {
+        use pb::status_bar_component_request::{OpenPopover, Request};
+        pb::StatusBarComponentRequest { request: Some(Request::OpenPopover(OpenPopover { session_id: Some("7".into()), html: Some("<b>x</b>".into()), size: None })), identifier: Some("com.ex.clock-1".into()) }
+    }
+
+    /// The API handler: what it asks before the status, and that only OK opens.
+    fn popover_handler() -> &'static str {
+        let src = include_str!("app/api_requests.rs");
+        let body = &src[src.find("fn api_status_bar_component(").unwrap()..];
+        &body[..body.find("\n    }").unwrap()]
+    }
+
+    #[test]
+    fn popover_for_a_hidden_component_is_not_visible() {
+        use pb::status_bar_component_response::Status;
+        assert_eq!(popover_status(&open_popover(), true, true, false), Status::NotVisible);
+        assert_eq!(Status::NotVisible as i32, 4);
+        // The earlier answers come first.
+        assert_eq!(popover_status(&open_popover(), true, false, false), Status::InvalidIdentifier);
+        assert_eq!(popover_status(&open_popover(), false, false, false), Status::SessionNotFound);
+        let handler = popover_handler();
+        assert!(handler.contains("self.component_on_screen(p, &id)"), "a component the layout dropped is not on screen");
+        assert!(handler.contains("if let (pb::status_bar_component_response::Status::Ok, Some(pane)) = (status, pane)"), "nothing opens for NOT_VISIBLE");
+    }
+
+    #[test]
+    fn popover_in_an_unselected_tab_is_not_visible() {
+        use pb::status_bar_component_response::Status;
+        assert_eq!(popover_status(&open_popover(), true, true, false), Status::NotVisible);
+        let src = include_str!("app/statusbar_ui.rs");
+        let on_screen = &src[src.find("fn component_on_screen(").unwrap()..];
+        let on_screen = &on_screen[..on_screen.find("\n    }").unwrap()];
+        assert!(on_screen.contains("enter_pane_window(pane)") && on_screen.contains("self.component_anchor(pane, id).is_some()"), "asked in the session's own window");
+        let anchor = &src[src.find("fn component_anchor(").unwrap()..];
+        assert!(anchor[..anchor.find("\n    }").unwrap()].contains("self.tabs.get(self.active)?"), "only the selected tab's bars");
+    }
+
+    #[test]
+    fn popover_on_screen_is_ok() {
+        use pb::status_bar_component_response::Status;
+        assert_eq!(popover_status(&open_popover(), true, true, true), Status::Ok);
     }
 }

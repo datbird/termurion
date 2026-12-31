@@ -1575,6 +1575,18 @@ impl BrowserUrlBinding {
     }
 }
 
+/// Why a workgroup browser would ignore `value`, or None: it shows only http and https URLs,
+/// and an empty value leaves the page alone.
+pub fn browser_url_refusal(value: &str) -> Option<String> {
+    if value.trim().is_empty() || BrowserUrlBinding::acceptable_url(value).is_some() {
+        return None;
+    }
+    let computer = if crate::platform::OS_NAME == "macOS" { "Mac" } else { "computer" };
+    // Cut, so a pasted file is not echoed whole.
+    let shown = crate::inert_files::shown_name(value);
+    Some(format!("\u{201c}{shown}\u{201d} can\u{2019}t be shown in the workgroup browser, which shows only http and https URLs. To show a local file, serve its folder from this {computer} with a command like python3 -m http.server --bind 127.0.0.1 and use the http://127.0.0.1 URL it prints."))
+}
+
 /// Whether `session` resolves to a browser profile: its own `profile_guid` when found,
 /// otherwise the default profile (`WorkgroupBrowserNavigation.swift:resolvedProfileIsBrowser`).
 pub fn resolved_profile_is_browser(session: &SessionConfig, profile_is_browser: impl Fn(&str) -> Option<bool>, default_is_browser: bool) -> bool {

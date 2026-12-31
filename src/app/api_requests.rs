@@ -992,6 +992,10 @@ impl App {
                             }
                             PrefStep::Store => {
                                 self.globals.set(key, v);
+                                // A script's set reaches every window, also with the value already stored.
+                                if key == "LeftTabBarWidth" {
+                                    self.side_bar_setting = None;
+                                }
                                 globals_changed = true;
                                 Status::Ok
                             }
@@ -1433,12 +1437,13 @@ impl App {
         use pb::status_bar_component_request::Request;
         let id = r.identifier.clone().unwrap_or_default();
         let Some(Request::OpenPopover(open)) = &r.request else {
-            let status = crate::script_statusbar::popover_status(r, false, false);
+            let status = crate::script_statusbar::popover_status(r, false, false, false);
             return reply(req, Resp::StatusBarComponentResponse(pb::StatusBarComponentResponse { status: Some(status as i32) }));
         };
         let pane = self.api_ids().pane(open.session_id.as_deref().unwrap_or_default());
         let component = pane.is_some_and(|p| self.bar_has_component(p, &id));
-        let status = crate::script_statusbar::popover_status(r, pane.is_some(), component);
+        let on_screen = component && pane.is_some_and(|p| self.component_on_screen(p, &id));
+        let status = crate::script_statusbar::popover_status(r, pane.is_some(), component, on_screen);
         if let (pb::status_bar_component_response::Status::Ok, Some(pane)) = (status, pane) {
             let size = open.size.as_ref().map_or((0.0, 0.0), |s| (f64::from(s.width.unwrap_or_default()), f64::from(s.height.unwrap_or_default())));
             self.open_html_popover(pane, &id, open.html.as_deref().unwrap_or_default(), size, event_loop);

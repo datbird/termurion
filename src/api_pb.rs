@@ -505,6 +505,8 @@ pub mod status_bar_component_response {
         SessionNotFound = 1,
         RequestMalformed = 2,
         InvalidIdentifier = 3,
+        /// The component is not on screen (hidden by the layout, in an unselected tab, or in a buried session).
+        NotVisible = 4,
     }
     impl Status {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -517,6 +519,7 @@ pub mod status_bar_component_response {
                 Self::SessionNotFound => "SESSION_NOT_FOUND",
                 Self::RequestMalformed => "REQUEST_MALFORMED",
                 Self::InvalidIdentifier => "INVALID_IDENTIFIER",
+                Self::NotVisible => "NOT_VISIBLE",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -526,6 +529,7 @@ pub mod status_bar_component_response {
                 "SESSION_NOT_FOUND" => Some(Self::SessionNotFound),
                 "REQUEST_MALFORMED" => Some(Self::RequestMalformed),
                 "INVALID_IDENTIFIER" => Some(Self::InvalidIdentifier),
+                "NOT_VISIBLE" => Some(Self::NotVisible),
                 _ => None,
             }
         }

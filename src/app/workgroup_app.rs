@@ -249,10 +249,11 @@ impl Instance {
         variable: &str,
         value: serde_json::Value,
         is_browser: &dyn Fn(PaneId) -> bool,
+        starting_is_browser: &dyn Fn(&SessionConfig) -> bool,
         api_vars: &mut crate::api_vars::Store,
         globals: &mut crate::globals::Globals,
         navigations: &mut Vec<(PaneId, String)>,
-    ) -> (usize, usize, usize, Vec<PaneId>, bool) {
+    ) -> Result<(usize, usize, usize, Vec<PaneId>, bool), String> {
         let want = name.to_lowercase();
         let mut set = 0usize;
         let mut failed = 0usize;
@@ -268,15 +269,6 @@ impl Instance {
                 (!cfg.display_name.is_empty() && cfg.display_name.to_lowercase() == want).then_some(pane)
             })
             .collect();
-        for pane in live {
-            if api_vars.set_user(crate::api_vars::Scope::Session, &pane.to_string(), variable, value.clone()).is_ok() {
-                set += 1;
-                changed_panes.push(pane);
-                memory_changed |= self.notify_browser_var_changed(pane, is_browser(pane), api_vars, globals, navigations);
-            } else {
-                failed += 1;
-            }
-        }
 
         let root_id = self.workgroup.root().map(|r| r.unique_identifier.as_str()).unwrap_or("");
         let pending_ids: Vec<String> = self
@@ -292,13 +284,44 @@ impl Instance {
             })
             .map(|cfg| cfg.unique_identifier.clone())
             .collect();
+
+        // A page that is only this variable would ignore a value that is no web address:
+        // refuse it before anything is set. A live member is judged by the binding it has,
+        // one still starting by its configured URL.
+        let live_follows = live.iter().any(|p| {
+            self.browser_bindings.get(p).is_some_and(|b| matches!(b.binding.template().pieces.as_slice(), [crate::workgroup::UrlPiece::Variable(v)] if v == variable))
+        });
+        let starting_follows = pending_ids.iter().filter_map(|id| self.workgroup.session(id)).any(|cfg| {
+            crate::workgroup::BrowserUrlBinding::sole_variable(&cfg.url_string).as_deref() == Some(variable) && starting_is_browser(cfg)
+        });
+        if live_follows || starting_follows {
+            let refusal = match &value {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => crate::workgroup::browser_url_refusal(s),
+                other => crate::workgroup::browser_url_refusal(&other.to_string()),
+            };
+            if let Some(why) = refusal {
+                return Err(why);
+            }
+        }
+
+        for pane in live {
+            if api_vars.set_user(crate::api_vars::Scope::Session, &pane.to_string(), variable, value.clone()).is_ok() {
+                set += 1;
+                changed_panes.push(pane);
+                memory_changed |= self.notify_browser_var_changed(pane, is_browser(pane), api_vars, globals, navigations);
+            } else {
+                failed += 1;
+            }
+        }
+
         for id in pending_ids {
             let list = self.pending_variables.entry(id).or_default();
             list.retain(|(n, _)| n != variable);
             list.push((variable.to_string(), value.clone()));
             pending += 1;
         }
-        (set, failed, pending, changed_panes, memory_changed)
+        Ok((set, failed, pending, changed_panes, memory_changed))
     }
 
     pub fn agent_conversation_did_start(
@@ -1200,6 +1223,15 @@ impl App {
         let value = crate::api_vars::set_value(json_value);
         let browser_panes: std::collections::HashSet<PaneId> = self.browser_views.keys().copied().filter(|p| self.is_browser_pane(*p)).collect();
         let mut navigations = Vec::new();
+        let default_is_browser = self.is_browser_profile(self.store.default_profile());
+        let browser_members: std::collections::HashSet<String> = self.workgroups.get(&inst_id).map_or_else(Default::default, |inst| {
+            inst.workgroup
+                .sessions
+                .iter()
+                .filter(|c| crate::workgroup::resolved_profile_is_browser(c, |g| self.store.get(g).map(|p| self.is_browser_profile(p)), default_is_browser))
+                .map(|c| c.unique_identifier.clone())
+                .collect()
+        });
         let (set, failed, pending, changed_panes, memory_changed, existing) = {
             let Some(inst) = self.workgroups.get_mut(&inst_id) else {
                 return Err(crate::builtin_fns::WORKGROUP_MEMBER_NOT_IN_WORKGROUP.to_string());
@@ -1209,10 +1241,11 @@ impl App {
                 variable,
                 value,
                 &|p| browser_panes.contains(&p),
+                &|c| browser_members.contains(&c.unique_identifier),
                 &mut self.api_vars,
                 &mut self.globals,
                 &mut navigations,
-            );
+            )?;
             let existing = if set + failed + pending == 0 { inst.live_member_names() } else { Vec::new() };
             (set, failed, pending, changed_panes, memory_changed, existing)
         };
@@ -2666,17 +2699,20 @@ mod tests {
 
         // Rejects non-http/https and missing host.
         for bad in ["javascript:alert(1)", "file:///etc/passwd", "iterm2-about:history", "https://", "http:///path"] {
-            let (set, _, _, _, _) = inst.set_member_variable("Browser", "user.browserURL", serde_json::json!(bad), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
-            assert_eq!(set, 1);
+            let got = inst.set_member_variable("Browser", "user.browserURL", serde_json::json!(bad), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs);
+            assert!(got.is_err(), "refused {bad}");
+            // The binding ignores it too, however the variable came to hold it.
+            api_vars.set_user(crate::api_vars::Scope::Session, "11", "user.browserURL", serde_json::json!(bad)).unwrap();
+            inst.notify_browser_var_changed(11, true, &api_vars, &mut globals, &mut navs);
             assert!(navs.is_empty(), "rejected {bad}");
         }
 
         // Valid URL navigates once, and repeating the same URL does not re-navigate.
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/one"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/one"), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert_eq!(navs, vec![(11, "https://example.com/one".to_string())]);
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/one"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/one"), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert_eq!(navs.len(), 1, "same URL does not reload");
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/two"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/two"), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert_eq!(navs, vec![(11, "https://example.com/one".to_string()), (11, "https://example.com/two".to_string())]);
     }
 
@@ -2690,13 +2726,13 @@ mod tests {
         let mut navs = Vec::new();
         inst.install_browser_binding(11, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs);
         assert!(navs.is_empty());
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!(""), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!(""), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert!(navs.is_empty());
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::Value::Null, &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::Value::Null, &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert!(navs.is_empty());
         // Setting null after a valid page leaves the page alone rather than blanking it.
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/kept"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::Value::Null, &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/kept"), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::Value::Null, &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert_eq!(navs, vec![(11, "https://example.com/kept".to_string())]);
     }
 
@@ -2710,7 +2746,7 @@ mod tests {
         let mut api_vars = crate::api_vars::Store::default();
         let mut globals = Globals::empty(std::path::Path::new("wg-peer-test.toml"));
         let mut navs = Vec::new();
-        let (set, failed, pending, _, _) = inst.set_member_variable("bRoWsEr", "user.browserURL", serde_json::json!("https://example.com/pending"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        let (set, failed, pending, _, _) = inst.set_member_variable("bRoWsEr", "user.browserURL", serde_json::json!("https://example.com/pending"), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         assert_eq!((set, failed, pending), (0, 0, 1));
         assert!(navs.is_empty());
         // Peer joins and receives pending variable, navigating and recording into conversation memory.
@@ -2768,7 +2804,7 @@ mod tests {
         }
         let is_browser = avail.is_ok();
         inst.install_browser_binding(11, &peer_cfg, is_browser, &mut api_vars, &mut globals, &mut navs);
-        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/ok"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/ok"), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs).unwrap();
         if is_browser {
             assert_eq!(navs, vec![(11, "https://example.com/ok".to_string())]);
         } else {
@@ -3200,5 +3236,72 @@ mod tests {
         assert!(spawn_fn.contains("workgroup_peer_start_path(leader, kind)"));
         let mod_rs = include_str!("mod.rs");
         assert!(mod_rs.contains("Some(crate::arrangement::Folder::Home) => (profile::home(), None)"));
+    }
+
+    fn file_url_refusal() -> String {
+        let computer = if crate::platform::OS_NAME == "macOS" { "Mac" } else { "computer" };
+        format!("\u{201c}file:///x\u{201d} can\u{2019}t be shown in the workgroup browser, which shows only http and https URLs. To show a local file, serve its folder from this {computer} with a command like python3 -m http.server --bind 127.0.0.1 and use the http://127.0.0.1 URL it prints.")
+    }
+
+    #[test]
+    fn workgroup_browser_refuses_a_file_url() {
+        let (w, _) = browser_wg();
+        let peer_cfg = w.sessions[1].clone();
+        let mut globals = Globals::empty(std::path::Path::new("wg-refuse-test.toml"));
+        let mut navs = Vec::new();
+        let value = serde_json::json!("file:///x");
+
+        // A live member is judged by the binding it has: nothing is set.
+        let mut inst = browser_inst(w.clone(), 10, Some(11));
+        let mut api_vars = crate::api_vars::Store::default();
+        inst.install_browser_binding(11, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs);
+        let got = inst.set_member_variable("Browser", "user.browserURL", value.clone(), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(got.unwrap_err(), file_url_refusal());
+        assert_eq!(lookup_user_var(&api_vars, 11, "user.browserURL"), None);
+        // A variable the page does not follow takes anything.
+        let got = inst.set_member_variable("Browser", "user.other", value.clone(), &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(got.unwrap().0, 1);
+        // So does a live member with no binding (a terminal).
+        let mut inst = browser_inst(w.clone(), 10, Some(12));
+        let got = inst.set_member_variable("Browser", "user.browserURL", value.clone(), &|_| false, &|_| true, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(got.unwrap().0, 1);
+
+        // A member still starting is judged by its configured URL: nothing is queued.
+        let mut inst = browser_inst(w.clone(), 10, None);
+        let got = inst.set_member_variable("Browser", "user.browserURL", value.clone(), &|_| false, &|c| c.url_string == "\\(user.browserURL)", &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(got.unwrap_err(), file_url_refusal());
+        assert!(inst.pending_variables.is_empty());
+        // Unless it will not be a browser.
+        let got = inst.set_member_variable("Browser", "user.browserURL", value.clone(), &|_| false, &|_| false, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(got.unwrap().2, 1);
+        // A URL the variable is only part of takes a path.
+        let mut part = w;
+        part.sessions[1].url_string = "https://github.com/\\(user.browserURL)".into();
+        let mut inst = browser_inst(part, 10, None);
+        let got = inst.set_member_variable("Browser", "user.browserURL", value, &|_| false, &|_| true, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(got.unwrap().2, 1);
+        assert!(navs.is_empty());
+    }
+
+    #[test]
+    fn empty_value_still_unsets() {
+        let (w, _) = browser_wg();
+        let peer_cfg = w.sessions[1].clone();
+        let mut inst = browser_inst(w, 10, Some(11));
+        let mut api_vars = crate::api_vars::Store::default();
+        let mut globals = Globals::empty(std::path::Path::new("wg-empty-value-test.toml"));
+        let mut navs = Vec::new();
+        inst.install_browser_binding(11, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs);
+        for value in [serde_json::json!(""), serde_json::json!("  \n"), serde_json::Value::Null] {
+            let got = inst.set_member_variable("Browser", "user.browserURL", value, &|p| p == 11, &|_| true, &mut api_vars, &mut globals, &mut navs);
+            assert_eq!(got.unwrap().0, 1);
+        }
+        assert!(navs.is_empty());
+        assert!(crate::workgroup::browser_url_refusal("https://example.com/").is_none());
+        assert!(crate::workgroup::browser_url_refusal("http://127.0.0.1:8000/a.html").is_none());
+        assert!(crate::workgroup::browser_url_refusal("/Users/me/a.html").is_some());
+        // A large value is not repeated whole.
+        let long = crate::workgroup::browser_url_refusal(&format!("file:///{}", "a".repeat(5000))).unwrap();
+        assert!(long.contains("file:///aaa") && long.chars().count() < 600, "{long}");
     }
 }

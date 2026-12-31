@@ -338,6 +338,19 @@ impl App {
         tab
     }
 
+    /// A changed `LeftTabBarWidth` reaches every open window's side bar.
+    pub(super) fn apply_side_bar_width(&mut self) {
+        let stored = super::side_bar_default(&self.globals);
+        if !side_bar_width_changed(&mut self.side_bar_setting, stored) {
+            return;
+        }
+        let side = crate::tab_position::vertical(self.tab_position());
+        take_side_bar_width(stored, side, &mut self.side_bar_preferred, &mut self.laid_out);
+        for (_, s) in self.windows.parked_mut() {
+            take_side_bar_width(stored, side, &mut s.side_bar_preferred, &mut s.laid_out);
+        }
+    }
+
     /// Swaps a slot's fields with the live ones.
     pub(super) fn swap_live(&mut self, s: &mut WinSlot) {
         use std::mem::swap;
@@ -2784,6 +2797,19 @@ fn split_for_merge(tabs: Vec<Tab>, active: usize, stays: impl Fn(&Tab) -> bool) 
     (moved, kept, now)
 }
 
+fn side_bar_width_changed(seen: &mut Option<f32>, stored: f32) -> bool {
+    seen.replace(stored) != Some(stored)
+}
+
+/// The width is kept as given (layout clamps what is drawn). A window with a side bar is
+/// marked to be laid out again.
+fn take_side_bar_width(width: f32, side: bool, preferred: &mut f32, laid_out: &mut Option<crate::statusbar_layout::Room>) {
+    *preferred = width;
+    if side {
+        *laid_out = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2988,5 +3014,61 @@ mod tests {
             assert!(win.matches(&format!("{field}: ")).count() >= 2, "WinSlot::new and new_empty must init {field}");
             assert!(swap_fn.contains(&format!("swap(&mut self.{field}, &mut s.{field});")), "swap_live must swap {field}");
         }
+    }
+
+    fn room() -> crate::statusbar_layout::Room {
+        crate::statusbar_layout::Room { area: crate::layout::Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, panes: Vec::new(), rooms: Vec::new(), margins: (0.0, 0.0) }
+    }
+
+    #[test]
+    fn left_tab_bar_width_reaches_open_windows() {
+        let mut slots = [WinSlot::new_empty(), WinSlot::new_empty()];
+        for s in &mut slots {
+            s.laid_out = Some(room());
+            take_side_bar_width(300.0, true, &mut s.side_bar_preferred, &mut s.laid_out);
+            assert_eq!(s.side_bar_preferred, 300.0);
+            assert!(s.laid_out.is_none(), "laid out again");
+        }
+        // A window too narrow keeps the width and draws the clamp.
+        let s = &slots[0];
+        assert_eq!(crate::tab_position::side_width(s.side_bar_preferred, 200.0, 4.0, 50.0), 182.0);
+        assert_eq!(s.side_bar_preferred, 300.0);
+        // A script's set applies even when the stored value is the last one seen.
+        let mut seen = Some(150.0);
+        assert!(!side_bar_width_changed(&mut seen, 150.0));
+        assert!(side_bar_width_changed(&mut seen, 300.0));
+        assert_eq!(seen, Some(300.0));
+        let api = include_str!("api_requests.rs");
+        assert!(api.contains("if key == \"LeftTabBarWidth\" {\n                                    self.side_bar_setting = None;"));
+        let changed = include_str!("mod.rs");
+        let changed = &changed[changed.find("pub(super) fn globals_changed(").unwrap()..];
+        let changed = &changed[..changed.find("\n    }").unwrap()];
+        assert!(changed.find("self.apply_side_bar_width();").unwrap() < changed.find("self.relayout_changed_windows();").unwrap());
+        let apply = include_str!("windows_ui.rs");
+        let apply = &apply[apply.find("pub(super) fn apply_side_bar_width(").unwrap()..];
+        assert!(apply[..apply.find("\n    }").unwrap()].contains("self.windows.parked_mut()"));
+    }
+
+    #[test]
+    fn top_tab_bar_only_stores_the_width() {
+        let mut s = WinSlot::new_empty();
+        s.laid_out = Some(room());
+        take_side_bar_width(300.0, false, &mut s.side_bar_preferred, &mut s.laid_out);
+        assert_eq!(s.side_bar_preferred, 300.0);
+        assert!(s.laid_out.is_some(), "nothing to lay out again");
+    }
+
+    #[test]
+    fn dragging_the_edge_changes_only_that_window() {
+        // The drag's release records what it stored, so a later settings change does not
+        // hand this window's width to the others.
+        let src = include_str!("mod.rs");
+        let release = &src[src.find("Drag::SideBar { .. } => {").unwrap()..];
+        let release = &release[..release.find("Drag::Tab {").unwrap()];
+        assert!(release.contains("self.side_bar_setting = Some(self.side_bar_preferred);"));
+        assert!(!release.contains("globals_changed") && !release.contains("apply_side_bar_width"));
+        let mut seen = Some(220.0);
+        assert!(!side_bar_width_changed(&mut seen, 220.0));
+        assert!(include_str!("mod.rs").contains("self.drag = Drag::SideBar { start_x: x, start_width: self.side_bar_width() / self.scale() };"), "from the drawn width");
     }
 }

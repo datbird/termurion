@@ -860,6 +860,20 @@ impl App {
         self.shows_status_bar(pane) && self.bar_layout(pane).0.components.iter().any(|c| crate::script_statusbar::has_identifier(&c.class, &c.config, id))
     }
 
+    /// The component is drawn now: its session's tab is in front in its window and the layout
+    /// placed it (a buried session has no window).
+    pub(super) fn component_on_screen(&mut self, pane: PaneId, id: &str) -> bool {
+        let back = self.current_window();
+        if !self.enter_pane_window(pane) {
+            return false;
+        }
+        let shown = self.component_anchor(pane, id).is_some();
+        if let Some(w) = back {
+            self.enter(w);
+        }
+        shown
+    }
+
     /// Where a component's popover points, in window pixels: the middle of the component's
     /// top edge on its session's bar in the current tab; None when it is not on screen there.
     fn component_anchor(&mut self, pane: PaneId, id: &str) -> Option<(f32, f32)> {
