@@ -1,5 +1,5 @@
 //! Kitty animation frames and their checks, as iTerm2's KittyAnimation.swift (kitty's graphics.c).
-//! Every key and pixel here comes from program output. Not wired into `kitty.rs` yet.
+//! Every key and pixel here comes from program output.
 
 use std::borrow::Cow;
 
@@ -9,6 +9,10 @@ pub const DEFAULT_GAP_MS: u32 = 40;
 pub const MAX_CHAIN: usize = 32;
 /// What a frame counts for besides its pixels.
 pub const FRAME_OVERHEAD: usize = std::mem::size_of::<Frame>();
+/// Most frames of one image: its root and 10,000 more. Upstream sets no number, so millions of
+/// 1x1 frames would fit the budget and one deletion would take a tenth of a second. Deleting a
+/// frame that all the others are drawn over takes about 5 ms at this count.
+pub const MAX_FRAMES: usize = 10_001;
 
 /// The most an image may be on a side, as `kitty.rs` allows.
 const MAX_SIDE: u32 = 10_000;
@@ -217,7 +221,7 @@ impl Animation {
         }
         let number = self.resolved_frame_number(keys.frame);
         let new = number as usize > self.frames.len();
-        if new && !self.fits(needed + FRAME_OVERHEAD, 0, byte_limit) {
+        if new && (self.frames.len() >= MAX_FRAMES || !self.fits(needed + FRAME_OVERHEAD, 0, byte_limit)) {
             return Err(NO_ROOM_NEW.into());
         }
         let frame = Frame {

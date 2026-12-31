@@ -161,6 +161,8 @@ pub(super) struct WinSlot {
     pub(super) unreported_focus_click: Option<mouse::FocusClick>,
     /// When this window may draw after pane output (13l: `cadence::Pacer`).
     pub(super) pacer: crate::cadence::Pacer,
+    /// The animated kitty images this window's last frame drew.
+    pub(super) kitty_drawn: Vec<u64>,
     /// The FPS meter's average and frame count for this window (13l).
     pub(super) fps: crate::perf_stats::MovingAverage,
     pub(super) frame_number: u64,
@@ -285,6 +287,7 @@ impl WinSlot {
             caps_lock: Default::default(),
             unreported_focus_click: None,
             pacer: Default::default(),
+            kitty_drawn: Vec::new(),
             fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
             frame_number: 0,
             tab_content_profile: Default::default(),
@@ -455,6 +458,7 @@ impl App {
         swap(&mut self.caps_lock, &mut s.caps_lock);
         swap(&mut self.unreported_focus_click, &mut s.unreported_focus_click);
         swap(&mut self.pacer, &mut s.pacer);
+        swap(&mut self.kitty_drawn, &mut s.kitty_drawn);
         swap(&mut self.fps, &mut s.fps);
         swap(&mut self.frame_number, &mut s.frame_number);
         swap(&mut self.tab_content_profile, &mut s.tab_content_profile);
@@ -1367,6 +1371,7 @@ impl WinSlot {
             caps_lock: Default::default(),
             unreported_focus_click: None,
             pacer: Default::default(),
+            kitty_drawn: Vec::new(),
             fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
             frame_number: 0,
             tab_content_profile: Default::default(),

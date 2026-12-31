@@ -91,6 +91,7 @@ impl ImagePipeline {
             let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w as usize, height: h as usize, depth: 1 } };
             // SAFETY: `pixels` holds exactly w * h RGBA texels (checked above).
             unsafe { texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, std::ptr::NonNull::new(q.pixels.as_ptr() as *mut _).expect("a non-empty picture"), w as usize * 4) };
+            self.cache.retain(|&(k, _), _| !crate::draw_list::stale_picture(k, q.key));
             self.cache.insert((q.key, q.repeat), (texture, self.frames));
             self.uploads += 1;
         }

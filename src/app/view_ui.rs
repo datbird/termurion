@@ -489,6 +489,61 @@ impl App {
         Some(due)
     }
 
+    /// Kitty animations run while a window on screen draws their image: redraws the window
+    /// whose image shows another frame, and says when to look again.
+    pub(super) fn tick_kitty_animations(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        if self.kitty_wake.wake_at().is_some_and(|t| now >= t) {
+            self.kitty_wake.wake_fired();
+        }
+        // Nothing animated is on screen: no lock is taken.
+        if self.kitty_drawn.is_empty() && self.windows.parked().all(|(_, s)| s.kitty_drawn.is_empty()) {
+            self.kitty_wake.wake_fired();
+            return None;
+        }
+        let hz = self.gpu.as_ref().and_then(|g| g.display_hz);
+        let period = crate::cadence::shortest_interval(&self.cadence_prefs(), hz);
+        if let Some(t) = self.kitty_moved_at.map(|t| t + period).filter(|&t| now < t) {
+            return Some(t);
+        }
+        let on_screen = |g: &Gpu| frames_ui::window_on_screen(g.window.is_visible(), g.window.is_minimized(), None);
+        let clock = crate::anim_refresh::now();
+        let (mut next, mut moved): (Option<f64>, bool) = (None, false);
+        let panes = &self.panes;
+        let mut advance = |drawn: &[u64]| {
+            let mut changed = false;
+            for p in panes.values() {
+                let (c, due) = p.screen().advance_kitty_animations(drawn, clock);
+                changed |= c;
+                next = next.into_iter().chain(due).reduce(f64::min);
+            }
+            moved |= changed;
+            changed
+        };
+        let shown = !self.resident && self.gpu.as_ref().is_some_and(on_screen) && self.hotkey.as_ref().is_none_or(|h| h.shown);
+        let redraw_here = shown && !self.kitty_drawn.is_empty() && advance(&self.kitty_drawn);
+        for (_, s) in self.windows.parked() {
+            if let Some(g) = s.gpu.as_ref().filter(|g| on_screen(g))
+                && s.hotkey.as_ref().is_none_or(|h| h.shown)
+                && !s.kitty_drawn.is_empty()
+                && advance(&s.kitty_drawn)
+            {
+                g.redraw();
+            }
+        }
+        if redraw_here {
+            self.redraw();
+        }
+        if moved {
+            self.kitty_moved_at = Some(now);
+        }
+        let wait = next.map(|due| Duration::try_from_secs_f64(due - clock).unwrap_or_default().max(Duration::from_millis(1)));
+        if self.kitty_wake.should_stay_active(wait, period, true) {
+            return wait.map(|w| now + w);
+        }
+        self.kitty_wake.wake_at()
+    }
+
     /// Draws Find Cursor over the whole window while it is up.
     pub(super) fn draw_find_cursor(&self, frame: &mut Frame, area: Rect, cell: (f32, f32)) {
         if self.find_cursor_until.is_none() {

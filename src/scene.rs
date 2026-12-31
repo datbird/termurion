@@ -608,7 +608,7 @@ pub fn placeholder_quad_span(kitty: &crate::kitty::Kitty, cell_rect: Rect, image
         return None;
     }
     let vp = kitty.virtual_placement(image_id, placement_id)?;
-    let (img_w, img_h, pixels, uid) = kitty.image_entry(vp.image_id)?;
+    let (img_w, img_h, pixels, key) = kitty.image_entry(vp.image_id)?;
     let (p_cols, p_rows) = (
         vp.columns_req.map_or_else(|| (img_w as f32 / cell_rect.w.max(1e-6)).ceil().max(1.0), |c| c as f32),
         vp.rows_req.map_or_else(|| (img_h as f32 / cell_rect.h.max(1e-6)).ceil().max(1.0), |r| r as f32),
@@ -667,7 +667,7 @@ pub fn placeholder_quad_span(kitty: &crate::kitty::Kitty, cell_rect: Rect, image
             h: (clip_y1 - clip_y0) * y_scale,
         },
         uv: [clip_x0 / iw, clip_y0 / ih, clip_x1 / iw, clip_y1 / ih],
-        key: (uid, 0),
+        key,
         pixels: pixels.clone(),
         size: (img_w, img_h),
         repeat: false,
@@ -12275,6 +12275,47 @@ mod tests {
         assert_eq!(frame_at(&frames, 120), 1);
         assert_eq!(frame_at(&frames, 160), 0);
         assert_eq!(frame_at(&[f(0)], 999), 0);
+    }
+
+    #[test]
+    fn current_frame_is_drawn() {
+        use base64::Engine;
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let send = |s: &mut Screen, keys: &str, px: u8| {
+            let data = base64::engine::general_purpose::STANDARD.encode([px; 800]);
+            s.feed(format!("\x1b_G{keys},q=2;{data}\x1b\\").as_bytes());
+        };
+        let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let look = CursorLook::shown(false);
+        let mut cache = crate::scene_rows::RowCache::new();
+        let mut draw = |s: &Screen| {
+            let mut f = Frame::default();
+            pane_with(&mut f, s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, Some(&mut cache));
+            cache.end_frame();
+            (f.images_over.first().or(f.images.first()).map(|q| (q.pixels[0], q.key)).unwrap(), f)
+        };
+        for keys in ["a=T,i=1,f=32,s=10,v=20,C=1", "a=T,i=1,f=32,s=10,v=20,U=1,c=1,r=1"] {
+            s.feed(b"\x1bc");
+            send(&mut s, keys, 255);
+            if keys.contains("U=1") {
+                s.feed("\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+            }
+            let ((first, root_key), _) = draw(&s);
+            send(&mut s, "a=f,i=1,f=32,s=10,v=20", 7);
+            send(&mut s, "a=a,i=1,c=2", 0);
+            let ((second, key), f) = draw(&s);
+            assert_eq!((first, second), (255, 7), "{keys}");
+            assert_ne!(key, root_key, "another frame is another texture");
+            let mut ids = Vec::new();
+            crate::anim_refresh::drawn_in(&f, &mut ids);
+            assert_eq!(ids, vec![key.0]);
+            // Every frame shown has a key of its own, under the image's one id.
+            send(&mut s, "a=a,i=1,c=1", 0);
+            let ((back, again), _) = draw(&s);
+            assert_eq!((back, again.0), (255, key.0));
+            assert!(again != key && again != root_key);
+        }
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! The kitty graphics protocol: `ESC _ G <keys> ; <base64 payload> ESC \`. iTerm2 carries
-//! transmit, display, delete, and query (animation is answered but not run); so does Termurion.
+//! transmit, display, delete, query and animation; so does Termurion.
 
 use std::collections::HashMap;
 
+use crate::anim_refresh::ANIMATED_IMAGE_TAG;
+use crate::kitty_anim::{Animation, Change, ComposeKeys, ControlKeys, DeleteResult, FrameKeys};
 use crate::screen::Screen;
 
 /// A parsed command: its keys (one letter each) and its payload (still base64).
@@ -53,6 +55,22 @@ struct ImageMeta {
     uid: u64,
     /// Sent with neither an id nor a number: no later command can name it.
     idless: bool,
+    /// Sent as RGB without alpha (`f=24`).
+    opaque: bool,
+    /// What animation control commands set while the image had no frames.
+    control: Option<ControlKeys>,
+}
+
+/// The frames of an animated image. Its entry in `Kitty::images` holds the frame it shows.
+#[derive(Clone, Debug)]
+struct Anim {
+    animation: Animation,
+    /// The index of the frame `images` holds.
+    shown: usize,
+    /// Counts the pictures shown, so each has a texture key of its own.
+    rendition: usize,
+    /// Names the root frame's pixels in the save cache.
+    save_key: u64,
 }
 
 /// A Kitty Unicode placeholder virtual placement (`U=1`).
@@ -263,18 +281,19 @@ pub struct Pending {
     query: bool,
     /// True when the first chunk itself was `a=q`.
     started_by_query: bool,
+    /// What animation control commands set during the transmission, for the image it makes.
+    control: Option<ControlKeys>,
 }
 
-/// In-flight chunked animation frame (`a=f` with `m=1`): discarded until final chunk or error.
+/// In-flight chunked animation frame (`a=f` with `m=1`): stored when its last chunk arrives.
 #[derive(Clone, Debug)]
-pub struct RefusedFrameLoad {
-    id: Option<u32>,
-    num: Option<u32>,
+pub struct FrameLoad {
+    /// The first chunk's command, whose keys describe the frame.
+    first: Command,
     frame_number: u32,
-    q: u32,
-    placement: Option<u32>,
     image_seq: u64,
-    received: usize,
+    /// The decoded data so far (counted in the store's `held`), and the most it may be.
+    data: Vec<u8>,
     capacity: usize,
 }
 
@@ -343,7 +362,9 @@ pub struct Kitty {
     /// The first chunk's command and accumulated data while `m=1` chunks arrive.
     pub pending: Option<Pending>,
     /// Pending chunked animation frame (`a=f` with `m=1`) waiting for its final chunk.
-    pub refused_frame: Option<RefusedFrameLoad>,
+    pub frame_load: Option<FrameLoad>,
+    /// Images with animation frames, by image id.
+    anims: HashMap<u32, Anim>,
     meta: HashMap<u32, ImageMeta>,
     /// Bytes of pixels in `images`, kept as a running total.
     held: usize,
@@ -377,7 +398,8 @@ pub struct Kitty {
     save_cache_cap: usize,
 }
 
-/// Each image's compressed save bytes by its uid (a recolor or new data gets a new uid).
+/// Each image's compressed save bytes by its uid (a recolor or new data gets a new uid), or an
+/// animation's by its root frame's `save_key`.
 #[derive(Debug, Default)]
 struct SavedZlib(std::sync::Mutex<HashMap<u64, Zlib>>);
 
@@ -406,7 +428,8 @@ impl Default for Kitty {
             placement_parents: HashMap::new(),
             virtual_placements: Vec::new(),
             pending: None,
-            refused_frame: None,
+            frame_load: None,
+            anims: HashMap::new(),
             meta: HashMap::new(),
             held: 0,
             placed: HashMap::new(),
@@ -559,7 +582,134 @@ impl Kitty {
         if let Some(idx) = self.indexed.remove(&id) {
             self.held -= idx.indices.len();
         }
+        if let Some(a) = self.anims.remove(&id) {
+            self.held -= a.animation.bytes();
+        }
         self.drop_held_where(|pl| pl.image_id == id);
+    }
+
+    /// Abandons a chunked animation frame, and lets go of the bytes it held.
+    pub(crate) fn drop_frame_load(&mut self) -> Option<FrameLoad> {
+        let load = self.frame_load.take()?;
+        self.held -= load.data.len();
+        Some(load)
+    }
+
+    fn keep_frame_load(&mut self, load: FrameLoad) {
+        self.held += load.data.len();
+        self.frame_load = Some(load);
+    }
+
+    /// Frees images other than `keep` until the store fits its budget, and returns them. Their
+    /// placements are the caller's business.
+    fn evict_to_budget(&mut self, keep: u32) -> Vec<u32> {
+        let mut gone = Vec::new();
+        if self.held <= self.budget {
+            return gone;
+        }
+        // As kitty does over its quota, images with no placement go first, even ones with an id.
+        let mut free: Vec<(u64, u32)> = self
+            .images
+            .iter()
+            .filter(|(i, _)| **i != keep && !self.has_any_placement(**i))
+            .map(|(i, img)| (img.3, *i))
+            .collect();
+        free.sort_unstable();
+        for (_, i) in free {
+            self.free_image(i);
+            gone.push(i);
+        }
+        // Then the least recently displayed, oldest first, until the rest fits.
+        if self.held > self.budget {
+            let mut rest: Vec<(u64, u32)> = self.images.iter().filter(|(i, _)| **i != keep).map(|(i, img)| (img.3, *i)).collect();
+            rest.sort_unstable();
+            for (_, i) in rest {
+                if self.held <= self.budget {
+                    break;
+                }
+                self.free_image(i);
+                gone.push(i);
+            }
+        }
+        gone
+    }
+
+    /// The number of frames of image `id`, its root frame included.
+    fn frame_count(&self, id: u32) -> usize {
+        self.anims.get(&id).map_or(1, |a| a.animation.frames().len())
+    }
+
+    /// The most image `id`'s frames may hold: they share the budget with its picture.
+    fn frame_byte_limit(&self, id: u32) -> usize {
+        self.budget.saturating_sub(self.images.get(&id).map_or(0, |i| i.2.len()))
+    }
+
+    /// Runs `f` on image `id`'s animation, or on a new one made from its picture, which is kept
+    /// only when `f` succeeds, so a failed command leaves the image as it was. None when a copy of
+    /// the picture has no room.
+    fn with_animation(&mut self, id: u32, now: f64, f: impl FnOnce(&mut Animation, usize) -> Result<Change, String>) -> Option<Result<Change, String>> {
+        let limit = self.frame_byte_limit(id);
+        if let Some(a) = self.anims.get_mut(&id) {
+            let before = a.animation.bytes();
+            let result = f(&mut a.animation, limit);
+            self.held = self.held - before + a.animation.bytes();
+            return Some(result);
+        }
+        let (w, h, pixels, _) = self.images.get(&id)?;
+        // Checked before the copy is made.
+        if pixels.len().checked_add(crate::kitty_anim::FRAME_OVERHEAD)? > limit {
+            return None;
+        }
+        let meta = self.meta.get(&id)?;
+        let mut animation = Animation::new(pixels.to_vec(), *w, *h, meta.opaque, limit)?;
+        if let Some(keys) = meta.control {
+            animation.control(&keys, now);
+        }
+        let result = f(&mut animation, limit);
+        if result.is_ok() {
+            self.held += animation.bytes();
+            let save_key = crate::images::next_uid();
+            self.anims.insert(id, Anim { animation, shown: 0, rendition: 0, save_key });
+            if let Some(m) = self.meta.get_mut(&id) {
+                m.control = None;
+                m.uid |= ANIMATED_IMAGE_TAG;
+            }
+        }
+        Some(result)
+    }
+
+    /// Makes image `id`'s picture the current frame of its animation. A frame that cannot be
+    /// composed leaves the last picture, as in kitty.
+    fn show_current_frame(&mut self, id: u32) {
+        let Some(a) = self.anims.get_mut(&id) else { return };
+        let Some(canvas) = a.animation.canvas(a.animation.current()) else { return };
+        let Some(entry) = self.images.get_mut(&id) else { return };
+        entry.2 = std::sync::Arc::new(canvas.pixels.into_owned());
+        a.shown = a.animation.current();
+        a.rendition = a.rendition.wrapping_add(1);
+    }
+
+    /// Moves the animations of the drawn images to the frame due at `now`.
+    fn advance(&mut self, drawn: &[u64], now: f64, next: &mut Option<f64>) -> bool {
+        if self.anims.is_empty() {
+            return false;
+        }
+        let mut moved = Vec::new();
+        for (id, a) in &mut self.anims {
+            if !self.meta.get(id).is_some_and(|m| drawn.binary_search(&m.uid).is_ok()) {
+                continue;
+            }
+            if a.animation.advance(now) && a.animation.current() != a.shown {
+                moved.push(*id);
+            }
+            if let Some(due) = a.animation.next_due() {
+                *next = Some(next.map_or(due, |n| n.min(due)));
+            }
+        }
+        for &id in &moved {
+            self.show_current_frame(id);
+        }
+        !moved.is_empty()
     }
 
     /// Clears every stored image, placement, transfer, and held set while keeping the budget.
@@ -1024,11 +1174,12 @@ impl Kitty {
         }
     }
 
-    /// Returns `(width, height, rgba, texture_uid)` for a stored kitty image without altering LRU order.
-    pub fn image_entry(&self, id: u32) -> Option<(u32, u32, &std::sync::Arc<Vec<u8>>, u64)> {
+    /// Returns `(width, height, rgba, texture key)` for a stored kitty image without altering LRU
+    /// order. An animated image keeps its id and counts its pictures.
+    pub fn image_entry(&self, id: u32) -> Option<(u32, u32, &std::sync::Arc<Vec<u8>>, (u64, usize))> {
         let img = self.images.get(&id)?;
         let uid = self.meta.get(&id).map_or(0, |m| m.uid);
-        Some((img.0, img.1, &img.2, uid))
+        Some((img.0, img.1, &img.2, (uid, self.anims.get(&id).map_or(0, |a| a.rendition))))
     }
 
     /// Resolves a direct placement's top-left cell `(abs_line, col)`, or `None` when unresolvable
@@ -1130,7 +1281,7 @@ impl Kitty {
             if dw <= 0.0 || dh <= 0.0 {
                 continue;
             }
-            let Some((img_w, img_h, pixels, uid)) = self.image_entry(pl.image_id) else {
+            let Some((img_w, img_h, pixels, key)) = self.image_entry(pl.image_id) else {
                 continue;
             };
             if img_w == 0 || img_h == 0 {
@@ -1175,7 +1326,7 @@ impl Kitty {
             let quad = crate::scene::ImageQuad {
                 rect: crate::layout::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
                 uv: clipped_uv,
-                key: (uid, 0),
+                key,
                 pixels: pixels.clone(),
                 size: (img_w, img_h),
                 repeat: false,
@@ -1403,11 +1554,16 @@ impl Kitty {
                 continue;
             }
             let idx = self.indexed.get(&id);
-            let z = match cache.remove(&meta.uid) {
+            // Only the root frame of an animation is saved.
+            let anim = self.anims.get(&id);
+            let key = anim.map_or(meta.uid, |a| a.save_key);
+            let z = match cache.remove(&key) {
                 Some(z) => z,
                 None => {
                     let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-                    if enc.write_all(idx.map_or(&rgba[..], |i| &i.indices[..])).is_err() {
+                    let root = anim.and_then(|a| a.animation.canvas(0));
+                    let pixels = root.as_ref().map_or(&rgba[..], |c| &c.pixels[..]);
+                    if enc.write_all(idx.map_or(pixels, |i| &i.indices[..])).is_err() {
                         continue;
                     }
                     let Ok(z) = enc.finish() else { continue };
@@ -1418,7 +1574,7 @@ impl Kitty {
             // copy of them all between saves.
             if fresh_bytes + z.len() <= self.save_cache_cap {
                 fresh_bytes += z.len();
-                fresh.insert(meta.uid, z.clone());
+                fresh.insert(key, z.clone());
             }
             let (pixels_zlib, indexed) = match idx {
                 Some(i) => (Zlib::from(Vec::new()), Some((z, i.has_alpha))),
@@ -1505,7 +1661,7 @@ impl Kitty {
                 k.indexed.insert(simg.id, idx);
             }
             k.seq = k.seq.max(simg.seq);
-            k.meta.insert(simg.id, ImageMeta { number: simg.number, seq: simg.seq, uid: crate::images::next_uid(), idless: simg.idless });
+            k.meta.insert(simg.id, ImageMeta { number: simg.number, seq: simg.seq, uid: crate::images::next_uid(), idless: simg.idless, opaque: false, control: None });
         }
         let valid_rect = |(sx, sy, sw, sh): (u32, u32, u32, u32), img_w: u32, img_h: u32| -> bool {
             sx.checked_add(sw).is_some_and(|e| e <= img_w) && sy.checked_add(sh).is_some_and(|e| e <= img_h)
@@ -1964,7 +2120,7 @@ const DATA_TOO_LARGE: &str = "ENOSPC:Image data exceeds the storage quota";
 const CHUNK_DATA_TOO_LARGE: &str = "EFBIG:Too much data";
 const BOTH_ID_AND_NUM: &str = "EINVAL:Must not specify both image id and image number";
 const FREED_IMAGE_CHUNK_ERROR: &str = "EILSEQ:More payload loading refers to non-existent image";
-const ANIMATION_NOT_SUPPORTED: &str = "EINVAL:Animation is not supported";
+const NO_ROOM_NEW_FRAME: &str = "ENOSPC:Cache size exceeded cannot add new frames";
 const PNG_TOO_LARGE: &str = "ENOMEM:PNG image is too large";
 const TRUNCATED_PNG: &str = "EBADPNG:PNG data is truncated: not enough bytes to satisfy read request";
 const NOT_ENOUGH_IMAGE_DATA: &str = "EBADPNG:Not enough image data";
@@ -1979,6 +2135,36 @@ fn nonzero_num(cmd: &Command) -> Option<u32> {
 
 fn resolved_frame_number(r: u32) -> u32 {
     if r == 1 { 1 } else { 2 }
+}
+
+/// The frame number an `a=f` with `r` goes to in an image of `frames` frames.
+fn frame_number_in(r: u32, frames: usize) -> u32 {
+    let new = u32::try_from(frames).unwrap_or(u32::MAX).saturating_add(1);
+    if r == 0 || r > new { new } else { r }
+}
+
+fn control_keys(cmd: &Command) -> ControlKeys {
+    ControlKeys {
+        state: cmd.num('s'),
+        loops: cmd.num('v'),
+        current: cmd.num('c'),
+        gap_frame: cmd.num('r'),
+        gap: cmd.signed('z').map(i64::from),
+    }
+}
+
+/// Upstream's `combined`: what to keep of the control keys for an image with no frames yet.
+fn combined(earlier: Option<ControlKeys>, later: ControlKeys) -> ControlKeys {
+    let earlier = earlier.unwrap_or_default();
+    let sets_state = later.state.is_some_and(|s| (1..=3).contains(&s));
+    let sets_root_gap = later.gap_frame == Some(1) && later.gap.is_some_and(|z| z != 0);
+    ControlKeys {
+        state: if sets_state { later.state } else { earlier.state },
+        loops: later.loops.filter(|&v| v != 0).or(earlier.loops),
+        current: None,
+        gap_frame: if sets_root_gap { Some(1) } else { earlier.gap_frame },
+        gap: if sets_root_gap { later.gap } else { earlier.gap },
+    }
 }
 
 fn is_known_delete_letter(d: char) -> bool {
@@ -2048,11 +2234,50 @@ const PLACEMENT_FEATURE_RULES: &[FeatureRule] = &[
 ];
 
 const DELETION_FEATURE_RULES: &[FeatureRule] = &[
-    FeatureRule::Flag('d', "aAiInNpPqQrRxXyYzZcC"),
+    FeatureRule::Flag('d', "aAiInNpPqQrRxXyYzZcCfF"),
     FeatureRule::Unsigned('p', u32::MAX),
     FeatureRule::Unsigned('x', u32::MAX),
     FeatureRule::Unsigned('y', u32::MAX),
     FeatureRule::Signed('z'),
+];
+
+// `t=s` is left out, and N (kitty's usage hint) has no effect here.
+const FRAME_FEATURE_RULES: &[FeatureRule] = &[
+    FeatureRule::Flag('t', "dft"),
+    FeatureRule::Flag('o', "z"),
+    FeatureRule::Format(&[24, 32, 100]),
+    FeatureRule::Unsigned('s', MAX_SIDE),
+    FeatureRule::Unsigned('v', MAX_SIDE),
+    FeatureRule::Unsigned('S', u32::MAX),
+    FeatureRule::Unsigned('O', u32::MAX),
+    FeatureRule::Unsigned('x', u32::MAX),
+    FeatureRule::Unsigned('y', u32::MAX),
+    FeatureRule::Unsigned('c', u32::MAX),
+    FeatureRule::Unsigned('r', u32::MAX),
+    FeatureRule::Signed('z'),
+    FeatureRule::One('X'),
+    FeatureRule::Unsigned('Y', u32::MAX),
+];
+
+const CONTROL_FEATURE_RULES: &[FeatureRule] = &[
+    // kitty echoes s only when it names a state.
+    FeatureRule::Unsigned('s', 3),
+    FeatureRule::Unsigned('v', u32::MAX),
+    FeatureRule::Unsigned('r', u32::MAX),
+    FeatureRule::Unsigned('c', u32::MAX),
+    FeatureRule::Signed('z'),
+];
+
+const COMPOSITION_FEATURE_RULES: &[FeatureRule] = &[
+    FeatureRule::Unsigned('r', u32::MAX),
+    FeatureRule::Unsigned('c', u32::MAX),
+    FeatureRule::Unsigned('x', u32::MAX),
+    FeatureRule::Unsigned('y', u32::MAX),
+    FeatureRule::Unsigned('w', u32::MAX),
+    FeatureRule::Unsigned('h', u32::MAX),
+    FeatureRule::Unsigned('X', u32::MAX),
+    FeatureRule::Unsigned('Y', u32::MAX),
+    FeatureRule::One('C'),
 ];
 
 fn feature_reported_keys(cmd: &Command) -> String {
@@ -2062,6 +2287,9 @@ fn feature_reported_keys(cmd: &Command) -> String {
         Some('T') => Box::new(TRANSMISSION_FEATURE_RULES.iter().chain(PLACEMENT_FEATURE_RULES.iter())),
         Some('p') => Box::new(PLACEMENT_FEATURE_RULES.iter()),
         Some('d') => Box::new(DELETION_FEATURE_RULES.iter()),
+        Some('f') => Box::new(FRAME_FEATURE_RULES.iter()),
+        Some('a') => Box::new(CONTROL_FEATURE_RULES.iter()),
+        Some('c') => Box::new(COMPOSITION_FEATURE_RULES.iter()),
         _ => return String::new(),
     };
     let mut out = format!(",e={}", action.unwrap());
@@ -2169,7 +2397,7 @@ fn frame_data_capacity(cmd: &Command, budget: usize) -> usize {
     };
     let (w, h) = (cmd.num('s').unwrap_or(0) as usize, cmd.num('v').unwrap_or(0) as usize);
     let slack = if cmd.char('o', ' ') == 'z' { 1024 } else { 10 };
-    w.checked_mul(h).and_then(|p| p.checked_mul(bpp)).and_then(|n| n.checked_add(slack)).unwrap_or(budget)
+    w.checked_mul(h).and_then(|p| p.checked_mul(bpp)).and_then(|n| n.checked_add(slack)).map_or(budget, |n| n.min(budget))
 }
 
 fn sync_numbers(k: &mut Kitty) {
@@ -2676,7 +2904,7 @@ impl Screen {
             match op {
                 alacritty_terminal::term::KittyScreenOp::EnteredAlt { .. } => {
                     self.alt_kitty.pending = None;
-                    self.alt_kitty.refused_frame = None;
+                    self.alt_kitty.drop_frame_load();
                     self.alt_kitty.clear_on_screen_only(i64::MIN);
                 }
                 alacritty_terminal::term::KittyScreenOp::ExitedAlt {
@@ -2735,7 +2963,7 @@ impl Screen {
                     }
                     self.alt_kitty.clear_on_screen_only(i64::MIN);
                     self.alt_kitty.pending = None;
-                    self.alt_kitty.refused_frame = None;
+                    self.alt_kitty.drop_frame_load();
                 }
                 alacritty_terminal::term::KittyScreenOp::EraseDisplayAll {
                     alt_screen,
@@ -3050,8 +3278,8 @@ impl Screen {
         self.active_kitty_mut().pending = Some(pend);
     }
 
-    fn kitty_continue_refused_frame(&mut self, cmd: &Command, chunk_bytes: &[u8]) -> bool {
-        let Some(mut pending) = self.active_kitty_mut().refused_frame.take() else {
+    fn kitty_continue_frame_load(&mut self, cmd: &Command, chunk_bytes: &[u8]) -> bool {
+        let Some(mut load) = self.active_kitty_mut().drop_frame_load() else {
             return false;
         };
         let action = cmd.char('a', 't');
@@ -3060,32 +3288,33 @@ impl Screen {
             't' | 'f' if direct => {}
             't' | 'T' | 'q' | 'f' => return false,
             'a' if nonzero_id(cmd).is_none() || nonzero_num(cmd).is_none() => {
-                self.active_kitty_mut().refused_frame = Some(pending);
+                // As in kitty, it acts on the image whose frame is loading.
+                let seq = load.image_seq;
+                self.active_kitty_mut().keep_frame_load(load);
+                if let Some(id) = self.stored_id_by_seq(seq) {
+                    self.kitty_control(id, control_keys(cmd));
+                }
                 return true;
             }
             _ => {
-                self.active_kitty_mut().refused_frame = Some(pending);
+                self.active_kitty_mut().keep_frame_load(load);
                 return false;
             }
         }
         let is_frame = action == 'f';
         let has_action_key = cmd.keys.contains_key(&'a');
-        if !self.image_exists_by_seq(pending.image_seq) {
+        let first = &load.first;
+        let (first_id, first_num, first_p, first_q) =
+            (nonzero_id(first), nonzero_num(first), first.num('p').filter(|&v| v != 0), first.num('q').unwrap_or(0));
+        if !self.image_exists_by_seq(load.image_seq) {
             if has_action_key && !is_frame {
-                let q = cmd.num('q').filter(|&v| v != 0).unwrap_or(pending.q);
-                self.kitty_reply_raw(
-                    pending.id,
-                    pending.num,
-                    pending.placement,
-                    Some(pending.frame_number),
-                    q,
-                    Err(FREED_IMAGE_CHUNK_ERROR.into()),
-                );
+                let q = cmd.num('q').filter(|&v| v != 0).unwrap_or(first_q);
+                self.kitty_reply_raw(first_id, first_num, first_p, Some(load.frame_number), q, Err(FREED_IMAGE_CHUNK_ERROR.into()));
                 return true;
             }
             let id_val = nonzero_id(cmd).unwrap_or(0);
             let num_val = nonzero_num(cmd).unwrap_or(0);
-            self.active_kitty_mut().refused_frame = Some(pending);
+            self.active_kitty_mut().keep_frame_load(load);
             self.kitty_reply(
                 cmd,
                 Err(format!("ENOENT:Animation command refers to non-existent image with id: {id_val} and number: {num_val}")),
@@ -3093,25 +3322,247 @@ impl Screen {
             );
             return true;
         }
-        let received = pending.received.saturating_add(chunk_bytes.len());
-        let too_much = received > pending.capacity;
+        let too_much = load.data.len().saturating_add(chunk_bytes.len()) > load.capacity;
         let more = cmd.num('m') == Some(1);
-        if more && !too_much {
-            pending.received = received;
-            self.active_kitty_mut().refused_frame = Some(pending);
-            return true;
-        }
         let cmd_id = nonzero_id(cmd);
         let cmd_num = nonzero_num(cmd);
         let names_image = cmd_id.is_some() || cmd_num.is_some();
-        let id = if names_image { cmd_id } else { pending.id };
-        let num = if names_image { cmd_num } else { pending.num };
+        let id = if names_image { cmd_id } else { first_id };
+        let num = if names_image { cmd_num } else { first_num };
         let p = cmd.num('p').filter(|&v| v != 0);
-        let r = cmd.num('r').filter(|&v| v != 0).unwrap_or(pending.frame_number);
-        let q = cmd.num('q').filter(|&v| v != 0).unwrap_or(pending.q);
-        let err = if too_much { CHUNK_DATA_TOO_LARGE } else { ANIMATION_NOT_SUPPORTED };
-        self.kitty_reply_raw(id, num, p, Some(r), q, Err(err.into()));
+        let q = cmd.num('q').filter(|&v| v != 0).unwrap_or(first_q);
+        let cmd_r = cmd.num('r').filter(|&v| v != 0);
+        let (result, frame_number) = if too_much {
+            (Err(CHUNK_DATA_TOO_LARGE.into()), load.frame_number)
+        } else {
+            load.data.extend_from_slice(chunk_bytes);
+            if more {
+                let frame_number = load.frame_number;
+                if self.kitty_keep_frame_load(load) {
+                    return true;
+                }
+                (Err(NO_ROOM_NEW_FRAME.into()), frame_number)
+            } else {
+                self.kitty_load_frame(&load.first, load.frame_number, load.data, load.image_seq)
+            }
+        };
+        self.kitty_reply_raw(id, num, p, Some(cmd_r.unwrap_or(frame_number)), q, result);
         true
+    }
+
+    /// Holds a chunked frame, whose data counts against the budget: other images give way. False,
+    /// and nothing held, when its image and it alone are over.
+    fn kitty_keep_frame_load(&mut self, load: FrameLoad) -> bool {
+        let keep = self.stored_id_by_seq(load.image_seq).unwrap_or(0);
+        self.active_kitty_mut().keep_frame_load(load);
+        self.kitty_evict(keep);
+        let k = self.active_kitty_mut();
+        if k.held > k.budget {
+            k.drop_frame_load();
+            return false;
+        }
+        true
+    }
+
+    /// The stored image with this sequence number.
+    fn stored_id_by_seq(&self, seq: u64) -> Option<u32> {
+        let k = self.active_kitty();
+        k.meta.iter().find(|(id, m)| m.seq == seq && k.images.contains_key(id)).map(|(&id, _)| id)
+    }
+
+    /// The stored image a command names by its id or, without one, its number.
+    fn stored_named_id(&self, id: Option<u32>, num: Option<u32>) -> Option<u32> {
+        match id {
+            Some(id) => self.active_kitty().images.contains_key(&id).then_some(id),
+            None => self.resolve_by_number(num).filter(|r| r.1).map(|r| r.0),
+        }
+    }
+
+    /// Reads, decodes and stores the frame `first` describes. `data` is its decoded payload.
+    /// Returns the reply and the frame number it names.
+    fn kitty_load_frame(&mut self, first: &Command, r: u32, data: Vec<u8>, seq: u64) -> (Result<(), String>, u32) {
+        let id = self.stored_id_by_seq(seq);
+        let number = frame_number_in(r, id.map_or(1, |id| self.active_kitty().frame_count(id)));
+        let result = self.kitty_store_frame(first, number, data, id);
+        // A t=f frame fails alike however it fails, as an image does.
+        let result = result.map_err(|e| if first.char('t', 'd') == 'f' { bad_file() } else { e });
+        (result, number)
+    }
+
+    fn kitty_store_frame(&mut self, first: &Command, number: u32, data: Vec<u8>, id: Option<u32>) -> Result<(), String> {
+        let mut cmd = first.clone();
+        if cmd.num('f') == Some(0) {
+            cmd.keys.insert('f', "32".into());
+        }
+        let budget = self.active_kitty().budget;
+        // The frame goes through the same reading rules as an image (`read_media`).
+        let remote = self.session_is_remote();
+        let pic = decode_data(&cmd, Some(data), budget, None, remote)
+            .map_err(|e| e.replacen("Insufficient image data: ", "Insufficient image data ", 1))?;
+        let (w, h) = (pic.width, pic.height);
+        // An image a retransmission left without data has no size.
+        let Some((id, iw, ih)) = id.and_then(|id| self.active_kitty().images.get(&id).map(|i| (id, i.0, i.1))) else {
+            return Err(format!("EINVAL:Frame width {w} larger than image width: 0"));
+        };
+        if w > iw {
+            return Err(format!("EINVAL:Frame width {w} larger than image width: {iw}"));
+        }
+        if h > ih {
+            return Err(format!("EINVAL:Frame height {h} larger than image height: {ih}"));
+        }
+        let keys = FrameKeys {
+            x: cmd.num('x').unwrap_or(0),
+            y: cmd.num('y').unwrap_or(0),
+            gap: cmd.signed('z').map_or(0, i64::from),
+            base_frame: cmd.num('c').unwrap_or(0),
+            frame: number,
+            bg: cmd.num('Y').unwrap_or(0),
+            blend: cmd.num('X').unwrap_or(0),
+        };
+        let opaque = cmd.num('f') == Some(24);
+        let now = crate::anim_refresh::now();
+        let k = self.active_kitty_mut();
+        let change = k
+            .with_animation(id, now, |a, limit| a.load(pic.rgba, w, h, opaque, &keys, limit, now))
+            .ok_or_else(|| String::from(if number == 1 { "ENOSPC:Failed to cache data for image frame" } else { NO_ROOM_NEW_FRAME }))??;
+        self.kitty_apply(id, change);
+        Ok(())
+    }
+
+    /// Frees images over the budget, `keep` aside, with their placements.
+    fn kitty_evict(&mut self, keep: u32) {
+        let gone = self.active_kitty_mut().evict_to_budget(keep);
+        if !gone.is_empty() {
+            sync_numbers(self.active_kitty_mut());
+            self.kitty_drop_images(&gone);
+            self.sync_kitty_term_flags();
+        }
+    }
+
+    /// After a command changed image `id`'s animation: what it shows and what it holds.
+    fn kitty_apply(&mut self, id: u32, change: Change) {
+        let k = self.active_kitty_mut();
+        if change.root_changed
+            && let Some(a) = k.anims.get_mut(&id)
+        {
+            a.save_key = crate::images::next_uid();
+        }
+        if change.current_changed {
+            k.show_current_frame(id);
+        }
+        self.kitty_evict(id);
+        if change.current_changed {
+            let _ = self.term_mut();
+        }
+    }
+
+    /// Animation control (`a=a`) for a stored image.
+    fn kitty_control(&mut self, id: u32, keys: ControlKeys) {
+        let now = crate::anim_refresh::now();
+        let k = self.active_kitty_mut();
+        if k.indexed.contains_key(&id) {
+            return;
+        }
+        if let Some(a) = k.anims.get_mut(&id) {
+            let change = a.animation.control(&keys, now);
+            self.kitty_apply(id, change);
+        } else if let Some(m) = k.meta.get_mut(&id) {
+            m.control = Some(combined(m.control, keys));
+        }
+    }
+
+    /// Composition (`a=c`).
+    fn kitty_compose(&mut self, cmd: &Command) {
+        let (id_key, num_key) = (nonzero_id(cmd), nonzero_num(cmd));
+        let id = self.stored_named_id(id_key, num_key);
+        let k = self.active_kitty();
+        let (src, dst) = (cmd.num('r').unwrap_or(0), cmd.num('c').unwrap_or(0));
+        let still = id.is_none_or(|id| !k.anims.contains_key(&id));
+        if still && (src != 1 || dst != 1) {
+            // Only the root frame: refused without a copy of the pixels.
+            let named = id.or(id_key).or_else(|| self.resolve_by_number(num_key).map(|r| r.0)).unwrap_or(0);
+            let (which, n) = if src != 1 { ("source", src) } else { ("destination", dst) };
+            self.kitty_reply(cmd, Err(format!("ENOENT:No {which} frame number {n} exists in image id: {named}\n")), None);
+            return;
+        }
+        let Some(id) = id else {
+            self.kitty_reply(cmd, Err("EINVAL:Failed to get data for src frame: 0".into()), None);
+            return;
+        };
+        let keys = ComposeKeys {
+            src_frame: src,
+            dst_frame: dst,
+            src_x: cmd.num('X').unwrap_or(0),
+            src_y: cmd.num('Y').unwrap_or(0),
+            w: cmd.num('w').unwrap_or(0),
+            h: cmd.num('h').unwrap_or(0),
+            dst_x: cmd.num('x').unwrap_or(0),
+            dst_y: cmd.num('y').unwrap_or(0),
+            blend: cmd.num('C').unwrap_or(0),
+        };
+        let now = crate::anim_refresh::now();
+        let result = match self.active_kitty_mut().with_animation(id, now, |a, limit| a.compose(&keys, id, limit, now)) {
+            None => Err("ENOSPC:Failed to store image data in cache".into()),
+            Some(Err(e)) if e.starts_with("ENOENT:") => Err(e + "\n"),
+            Some(Err(e)) => Err(e),
+            Some(Ok(change)) => {
+                self.kitty_apply(id, change);
+                Ok(())
+            }
+        };
+        self.kitty_reply(cmd, result, None);
+    }
+
+    /// Frame deletion (`d=f`, `d=F`). `d=F` frees an image that has only its root frame.
+    fn kitty_delete_frame(&mut self, cmd: &Command, free: bool) {
+        let (id_key, num_key) = (nonzero_id(cmd), nonzero_num(cmd));
+        if id_key.is_none() && num_key.is_none() {
+            return;
+        }
+        let Some(id) = self.stored_named_id(id_key, num_key) else {
+            if free {
+                let unloaded = id_key.or_else(|| self.resolve_by_number(num_key).map(|r| r.0));
+                if let Some(id) = unloaded {
+                    self.active_kitty_mut().unloaded.remove(&id);
+                }
+            }
+            return;
+        };
+        let now = crate::anim_refresh::now();
+        let k = self.active_kitty_mut();
+        let limit = k.frame_byte_limit(id);
+        let result = k.anims.get_mut(&id).map(|a| {
+            let before = a.animation.bytes();
+            let result = a.animation.delete_frame(cmd.num('r').unwrap_or(0), limit, now);
+            k.held = k.held - before + a.animation.bytes();
+            if let DeleteResult::Deleted(change) = result
+                && !change.current_changed
+            {
+                // The same picture under its new index.
+                a.shown = a.animation.current();
+            }
+            result
+        });
+        match result {
+            None | Some(DeleteResult::OnlyRootFrame) if free => {
+                self.kitty_drop_images(&[id]);
+                let k = self.active_kitty_mut();
+                k.free_image(id);
+                sync_numbers(k);
+                self.sync_kitty_term_flags();
+                let _ = self.term_mut();
+            }
+            Some(DeleteResult::Deleted(change)) => self.kitty_apply(id, change),
+            _ => {}
+        }
+    }
+
+    /// Moves the animations of the images in `drawn` (their texture ids) to the frame due at `now`.
+    /// Returns whether an image shows another frame, and when the next frame is due.
+    pub fn advance_kitty_animations(&mut self, drawn: &[u64], now: f64) -> (bool, Option<f64>) {
+        let mut next = None;
+        let changed = self.kitty.advance(drawn, now, &mut next) | self.alt_kitty.advance(drawn, now, &mut next);
+        (changed, next)
     }
 
     /// Runs one kitty graphics command (the APC body after `G`); any reply goes to the
@@ -3131,7 +3582,7 @@ impl Screen {
             return;
         }
         let chunk_bytes = decoded_prefix(&cmd.payload);
-        if self.active_kitty().refused_frame.is_some() && self.kitty_continue_refused_frame(&cmd, &chunk_bytes) {
+        if self.active_kitty().frame_load.is_some() && self.kitty_continue_frame_load(&cmd, &chunk_bytes) {
             return;
         }
         // A query that names no image id is ignored, even during an upload: it neither replies
@@ -3144,7 +3595,9 @@ impl Screen {
                 'p' => self.kitty_execute_put(&cmd),
                 'd' => self.kitty_delete(&cmd),
                 'a' if self.active_kitty().pending.is_some() => {
-                    if self.active_kitty().pending.as_ref().is_some_and(|p| p.query) {
+                    if let Some(p) = self.active_kitty_mut().pending.as_mut().filter(|p| !p.query) {
+                        p.control = Some(combined(p.control, control_keys(&cmd)));
+                    } else {
                         let id_val = nonzero_id(&cmd).unwrap_or(0);
                         let num_val = nonzero_num(&cmd).unwrap_or(0);
                         self.kitty_reply(
@@ -3171,6 +3624,7 @@ impl Screen {
         let more = cmd.num('m') == Some(1) && direct;
         let is_query = action == 'q';
         let mut reply_with_query: Option<Command> = None;
+        let mut control = None;
         let active_budget = self.active_kitty().budget;
         let (cmd, predecoded) = match self.active_kitty_mut().pending.take() {
             Some(mut pend) if direct => {
@@ -3216,6 +3670,7 @@ impl Screen {
                         self.active_kitty_mut().pending = Some(pend);
                         return;
                     }
+                    control = pend.control;
                     if is_query {
                         reply_with_query = Some(cmd);
                         (pend.first, Some(pend.decoded))
@@ -3249,6 +3704,7 @@ impl Screen {
                     raw_len,
                     query: is_query,
                     started_by_query: is_query,
+                    control: None,
                 });
                 return;
             }
@@ -3273,6 +3729,9 @@ impl Screen {
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
                     resolved_id = Some(id);
+                    if let Some(m) = self.active_kitty_mut().meta.get_mut(&id) {
+                        m.control = control;
+                    }
                     if a == 'T'
                         && let Err(e) = self.kitty_display(id, &cmd)
                         && e.starts_with("ENOSPC")
@@ -3432,20 +3891,23 @@ impl Screen {
             return;
         };
         match cmd.char('a', 't') {
-            'a' => {}
+            'a' => {
+                if let Some(id) = self.stored_named_id(id_key, num_key) {
+                    self.kitty_control(id, control_keys(cmd));
+                }
+            }
             'c' => {
-                let msg = if self.named_image_is_indexed(id_key, num_key) {
-                    "EINVAL:Composition is not supported for indexed color images"
+                if self.named_image_is_indexed(id_key, num_key) {
+                    self.kitty_reply(cmd, Err("EINVAL:Composition is not supported for indexed color images".into()), None);
                 } else {
-                    ANIMATION_NOT_SUPPORTED
-                };
-                self.kitty_reply(cmd, Err(msg.into()), None);
+                    self.kitty_compose(cmd);
+                }
             }
             'f' => {
+                let p = cmd.num('p').filter(|&v| v != 0);
+                let q = cmd.num('q').unwrap_or(0);
                 if matches!(cmd.num('f'), Some(8 | 16)) || self.named_image_is_indexed(id_key, num_key) {
-                    let p = cmd.num('p').filter(|&v| v != 0);
                     let r = cmd.num('r').filter(|&v| v != 0);
-                    let q = cmd.num('q').unwrap_or(0);
                     self.kitty_reply_raw(
                         id_key,
                         num_key,
@@ -3456,30 +3918,27 @@ impl Screen {
                     );
                     return;
                 }
-                let r = resolved_frame_number(cmd.num('r').unwrap_or(0));
-                let p = cmd.num('p').filter(|&v| v != 0);
-                let q = cmd.num('q').unwrap_or(0);
+                let r = cmd.num('r').unwrap_or(0);
+                let frames = self.stored_id_by_seq(seq).map_or(1, |id| self.active_kitty().frame_count(id));
+                let number = frame_number_in(r, frames);
                 let direct = cmd.char('t', 'd') == 'd';
                 let start_err = frame_load_start_error(cmd);
                 let cap = if start_err.is_none() { frame_data_capacity(cmd, self.active_kitty().budget) } else { 0 };
                 if let Some(err) = start_err.or_else(|| (direct && chunk_bytes.len() > cap).then(|| CHUNK_DATA_TOO_LARGE.into())) {
-                    self.kitty_reply_raw(id_key, num_key, p, Some(r), q, Err(err));
+                    self.kitty_reply_raw(id_key, num_key, p, Some(number), q, Err(err));
                     return;
                 }
+                let mut first = cmd.clone();
+                first.payload.clear();
                 if direct && cmd.num('m') == Some(1) {
-                    self.active_kitty_mut().refused_frame = Some(RefusedFrameLoad {
-                        id: id_key,
-                        num: num_key,
-                        frame_number: r,
-                        q,
-                        placement: p,
-                        image_seq: seq,
-                        received: chunk_bytes.len(),
-                        capacity: cap,
-                    });
+                    let load = FrameLoad { first, frame_number: number, image_seq: seq, data: chunk_bytes.to_vec(), capacity: cap };
+                    if !self.kitty_keep_frame_load(load) {
+                        self.kitty_reply_raw(id_key, num_key, p, Some(number), q, Err(NO_ROOM_NEW_FRAME.into()));
+                    }
                     return;
                 }
-                self.kitty_reply_raw(id_key, num_key, p, Some(r), q, Err(ANIMATION_NOT_SUPPORTED.into()));
+                let (result, number) = self.kitty_load_frame(&first, r, chunk_bytes.to_vec(), seq);
+                self.kitty_reply_raw(id_key, num_key, p, Some(number), q, result);
             }
             _ => {}
         }
@@ -3527,37 +3986,12 @@ impl Screen {
         if let Some(idx) = indexed {
             k.indexed.insert(id, idx);
         }
-        k.meta.insert(id, ImageMeta { number: kept_num, seq, uid: crate::images::next_uid(), idless });
+        let opaque = cmd.num('f') == Some(24);
+        k.meta.insert(id, ImageMeta { number: kept_num, seq, uid: crate::images::next_uid(), idless, opaque, control: None });
         if idless && !k.placed.contains_key(&id) {
             k.idless_free.insert(id);
         }
-        let mut gone_images: Vec<u32> = Vec::new();
-        if k.held > k.budget {
-            // As kitty does over its quota, images with no placement go first, even ones with an id.
-            let mut free: Vec<(u64, u32)> = k
-                .images
-                .iter()
-                .filter(|(i, _)| **i != id && !k.has_any_placement(**i))
-                .map(|(i, img)| (img.3, *i))
-                .collect();
-            free.sort_unstable();
-            for (_, i) in free {
-                k.free_image(i);
-                gone_images.push(i);
-            }
-            // Then the least recently displayed, oldest first, until the rest fits.
-            if k.held > k.budget {
-                let mut rest: Vec<(u64, u32)> = k.images.iter().filter(|(i, _)| **i != id).map(|(i, img)| (img.3, *i)).collect();
-                rest.sort_unstable();
-                for (_, i) in rest {
-                    if k.held <= k.budget {
-                        break;
-                    }
-                    k.free_image(i);
-                    gone_images.push(i);
-                }
-            }
-        }
+        let gone_images = k.evict_to_budget(id);
         if !gone_images.is_empty() || kept_num.is_some() {
             sync_numbers(k);
         }
@@ -3939,10 +4373,14 @@ impl Screen {
         {
             let k = if alt_screen { &mut self.alt_kitty } else { &mut self.kitty };
             k.pending = None;
-            k.refused_frame = None;
+            k.drop_frame_load();
         }
         let which = raw_d.to_ascii_lowercase();
         let free_images = raw_d.is_ascii_uppercase();
+        if which == 'f' {
+            self.kitty_delete_frame(cmd, free_images);
+            return;
+        }
         let g = self.term().grid();
         let screen_cols = g.columns() as i64;
         let screen_lines = g.screen_lines() as i64;
@@ -4305,6 +4743,8 @@ impl Screen {
         if let Some(r) = r {
             head.push(format!("r={r}"));
         }
+        // kitty ends some messages with a newline, which a reply carries as a space.
+        let text = text.replace('\n', " ");
         self.replies.extend_from_slice(format!("\x1b_G{};{text}\x1b\\", head.join(",")).as_bytes());
     }
 }
@@ -6284,16 +6724,30 @@ mod tests {
         loads(&mut s, "a=q,t=f,f=100,i=1", image.as_bytes());
     }
 
-    /// An animation frame from a file reads nothing on any session.
+    /// An animation frame reads a file only where an image would: never on a session on another
+    /// computer, and no other animation command reads one anywhere.
     #[test]
-    fn animation_frame_from_a_file_reads_nothing() {
+    fn animation_frame_from_a_file_reads_only_on_this_computer() {
         let td = TempDir::new("kfa");
         let image = plain(&td, "frame.png", &png(1, 2, 3));
-        for mut s in [Screen::new(20, 6), shell_on("elsewhere")] {
+        for remote in [false, true] {
+            let mut s = if remote { shell_on("elsewhere") } else { Screen::new(20, 6) };
             send(&mut s, "a=t,f=32,s=2,v=2,i=1,q=2", &pixels(9, 9, 9));
-            for keys in ["a=f,i=1,t=f,f=100", "a=f,i=1,t=t,f=100", "a=f,i=1,t=f,f=100,m=1", "a=a,i=1,t=f", "a=c,i=1,t=f", "a=p,i=1,t=f,q=2"] {
+            for keys in ["a=a,i=1,t=f", "a=c,i=1,t=f", "a=p,i=1,t=f,q=2"] {
                 let (_, judged, opened) = probed(&mut s, keys, image.as_bytes());
                 assert_eq!((judged, opened), (0, 0), "{keys}");
+            }
+            for keys in ["a=f,i=1,t=f,f=100", "a=f,i=1,t=t,f=100", "a=f,i=1,t=f,f=100,m=1"] {
+                let (reply, judged, opened) = probed(&mut s, keys, image.as_bytes());
+                if remote {
+                    assert_eq!((judged, opened), (0, 0), "{keys}");
+                    assert!(reply.ends_with(";EBADF:Failed to read image file\x1b\\"), "{keys}: {reply}");
+                } else if keys.contains("t=t") {
+                    assert!(reply.contains("EBADF"), "no marker in its name: {reply}");
+                    assert!(std::path::Path::new(&image).exists());
+                } else {
+                    assert!(reply.ends_with(";OK\x1b\\") && opened > 0, "{keys}: {reply}");
+                }
             }
         }
     }
@@ -6451,52 +6905,292 @@ mod tests {
     }
 
     #[test]
-    fn kitty_still_refuses_animation_until_wired() {
+    fn kitty_answers_animation() {
         let mut s = Screen::new(20, 6);
         s.set_cell_px(10, 20);
         let px = [1u8, 2, 3, 4];
         assert_eq!(send(&mut s, "a=T,f=32,s=1,v=1,i=5,c=1,r=1,q=2", &px), "");
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,I=7,q=2", &px), "");
-        let (held_images, held_bytes) = (s.kitty.images.len(), s.kitty.held);
-        let frame = [0u8; 16];
-        assert_eq!(
-            send(&mut s, "a=f,i=5,f=32,s=2,v=2", &frame),
-            "\x1b_Gi=5,r=2;EINVAL:Animation is not supported\x1b\\"
-        );
-        assert_eq!(
-            send(&mut s, "a=f,i=5,p=3,r=1,f=32,s=2,v=2", &frame),
-            "\x1b_Gi=5,p=3,r=1;EINVAL:Animation is not supported\x1b\\"
-        );
-        assert_eq!(
-            send(&mut s, "a=f,i=5,r=7,f=32,s=2,v=2", &frame),
-            "\x1b_Gi=5,r=2;EINVAL:Animation is not supported\x1b\\"
-        );
-        assert_eq!(
-            send(&mut s, "a=f,I=7,f=32,s=2,v=2", &frame),
-            "\x1b_GI=7,r=2;EINVAL:Animation is not supported\x1b\\"
-        );
-        assert_eq!(
-            send(&mut s, "a=c,i=5,r=1,c=2", b""),
-            "\x1b_Gi=5;EINVAL:Animation is not supported\x1b\\"
-        );
-        assert_eq!(
-            send(&mut s, "a=c,i=5,r=1,c=2,q=1", b""),
-            "\x1b_Gi=5;EINVAL:Animation is not supported\x1b\\"
-        );
-        assert_eq!(send(&mut s, "a=f,i=5,f=32,s=2,v=2,q=2", &frame), "");
-        assert_eq!(send(&mut s, "a=c,i=5,r=1,c=2,q=2", b""), "");
-        // Chunked frame replies once on the final chunk.
-        let half = b64(&frame[..8]);
-        let rest = b64(&frame[8..]);
-        assert!(s.feed(format!("\x1b_Ga=f,i=5,f=32,s=2,v=2,m=1;{half}\x1b\\").as_bytes()).is_empty());
-        assert_eq!(
-            String::from_utf8(s.feed(format!("\x1b_Gm=0;{rest}\x1b\\").as_bytes())).unwrap(),
-            "\x1b_Gi=5,r=2;EINVAL:Animation is not supported\x1b\\"
-        );
-        // Control command on existing image still gets no reply.
+        assert_eq!(send(&mut s, "a=f,i=5,f=32,s=2,v=2", &[0u8; 16]), answer("i=5,r=2;EINVAL:Frame width 2 larger than image width: 1"));
+        assert_eq!(send(&mut s, "a=f,i=5,f=32,s=1,v=1", &px), answer("i=5,r=2;OK"));
+        assert_eq!(send(&mut s, "a=f,i=5,p=3,r=1,f=32,s=1,v=1", &px), answer("i=5,p=3,r=1;OK"));
+        assert_eq!(send(&mut s, "a=f,i=5,r=7,f=32,s=1,v=1", &px), answer("i=5,r=3;OK"));
+        assert_eq!(send(&mut s, "a=f,I=7,f=32,s=1,v=1", &px), answer("I=7,r=2;OK"));
+        assert_eq!(send(&mut s, "a=c,i=5,r=1,c=2", b""), answer("i=5;OK"));
+        assert_eq!(send(&mut s, "a=c,i=5,r=1,c=2,q=1", b""), "");
+        assert_eq!(send(&mut s, "a=c,i=5,r=9,c=2,q=1", b""), answer("i=5;ENOENT:No source frame number 9 exists in image id: 5 "));
+        assert_eq!(send(&mut s, "a=c,i=5,r=9,c=2,q=2", b""), "");
+        assert_eq!(send(&mut s, "a=f,i=5,f=32,s=1,v=1,q=2", &px), "");
+        // A chunked frame replies once, on the final chunk.
+        assert_eq!(send(&mut s, "a=f,i=5,f=32,s=1,v=1,m=1", &px[..2]), "");
+        assert_eq!(send(&mut s, "m=0", &px[2..]), answer("i=5,r=5;OK"));
+        // A control command on an existing image gets no reply.
         assert_eq!(send(&mut s, "a=a,i=5,s=3", b""), "");
-        // src/kitty_anim.rs is not wired: no refused command stored anything.
-        assert_eq!((s.kitty.images.len(), s.kitty.held), (held_images, held_bytes));
+    }
+
+    #[test]
+    fn frame_load_direct_chunked_file_and_temp() {
+        let td = TempDir::new("kanim");
+        let mut s = white_image();
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=4,v=4", &fill(BLUE, 16)), answer("i=1,r=2;OK"));
+        send(&mut s, "a=a,i=1,c=2", b"");
+        assert_eq!(shown(&s, 0, 0), BLUE);
+        let green = fill(GREEN, 16);
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=4,v=4,m=1", &green[..32]), "");
+        assert_eq!(send(&mut s, "m=0", &green[32..]), answer("i=1,r=3;OK"));
+        send(&mut s, "a=a,i=1,c=3", b"");
+        assert_eq!(shown(&s, 0, 0), GREEN);
+        // t=f takes only a whole PNG by its absolute path, as for an image.
+        let red = {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(RED));
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            plain(&td, "red.png", &buf.into_inner())
+        };
+        assert_eq!(send(&mut s, "a=f,i=1,t=f,f=100", red.as_bytes()), answer("i=1,r=4;OK"));
+        send(&mut s, "a=a,i=1,c=4", b"");
+        assert_eq!(shown(&s, 0, 0), RED);
+        let raw = plain(&td, "raw.bin", &fill(BLUE, 16));
+        let refused = answer("i=1,r=5;EBADF:Failed to read image file");
+        assert_eq!(send(&mut s, "a=f,i=1,t=f,f=32,s=4,v=4", raw.as_bytes()), refused);
+        assert_eq!(send(&mut s, "a=f,i=1,t=f,f=100", b"red.png"), refused);
+        assert_eq!(send(&mut s, "a=f,i=1,t=f,f=100,S=8", red.as_bytes()), refused);
+        // A temporary file holds raw pixels and is deleted once read; too little data tells nothing.
+        let short = marked(&td, "short", &[0u8; 10]);
+        assert_eq!(send(&mut s, "a=f,i=1,t=t,f=32,s=4,v=4", short.as_bytes()), refused);
+        let tmp = marked(&td, "frame", &fill(BLUE, 16));
+        assert_eq!(send(&mut s, "a=f,i=1,t=t,f=32,s=4,v=4", tmp.as_bytes()), answer("i=1,r=5;OK"));
+        assert!(!std::path::Path::new(&tmp).exists());
+        // Compressed RGB, and too little direct data.
+        assert_eq!(send(&mut s, "a=f,i=1,f=24,s=4,v=4,o=z", &zlib(&[7u8; 48])), answer("i=1,r=6;OK"));
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=4,v=4", &[0u8; 8]), answer("i=1,r=7;ENODATA:Insufficient image data 8 < 64"));
+    }
+
+    #[test]
+    fn shared_memory_frames_stay_refused() {
+        let mut s = white_image();
+        assert_eq!(send(&mut s, "a=f,i=1,t=s,f=32,s=4,v=4", b"/name"), answer("i=1,r=2;EINVAL:Shared memory is not supported"));
+    }
+
+    #[test]
+    fn compose_copies_a_rect_between_frames() {
+        let mut s = white_image();
+        // A still image has only its root frame: nothing is copied to answer this.
+        let held = s.kitty.held;
+        assert_eq!(send(&mut s, "a=c,i=1,r=2,c=1", b""), answer("i=1;ENOENT:No source frame number 2 exists in image id: 1 "));
+        assert_eq!(send(&mut s, "a=c,i=1,r=1,c=2", b""), answer("i=1;ENOENT:No destination frame number 2 exists in image id: 1 "));
+        assert_eq!(send(&mut s, "a=c,i=1,r=1,c=1,x=3,w=2,h=1", b""), answer("i=1;EINVAL:The destination rectangle is out of bounds"));
+        assert_eq!(s.kitty.held, held, "a failed command keeps no copy");
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(BLUE, 16));
+        assert_eq!(send(&mut s, "a=c,i=1,r=2,c=1,w=2,h=2,x=2,y=2", b""), answer("i=1;OK"));
+        assert_eq!((shown(&s, 0, 0), shown(&s, 2, 2), shown(&s, 1, 2)), (WHITE, BLUE, WHITE));
+        assert_eq!(send(&mut s, "a=c,i=1,r=2,c=1,w=4294967295,h=4294967295,x=4294967295,X=4294967295", b""), answer("i=1;EINVAL:The destination rectangle is out of bounds"));
+    }
+
+    #[test]
+    fn control_starts_stops_and_loops() {
+        let mut s = three_frames();
+        let drawn = drawn(&mut s);
+        send(&mut s, "a=a,i=1,r=1,z=10,s=3,v=3", b"");
+        let t = crate::anim_refresh::now();
+        let at = |s: &mut Screen, ms: u32| s.advance_kitty_animations(&drawn, t + f64::from(ms) / 1000.0);
+        let (changed, next) = at(&mut s, 0);
+        assert!(!changed && next.is_some(), "the root frame has 10 ms");
+        for (ms, color) in [(20, BLUE), (70, GREEN), (120, WHITE), (140, BLUE), (190, GREEN)] {
+            assert!(at(&mut s, ms).0, "{ms}");
+            assert_eq!(shown(&s, 0, 0), color, "{ms}");
+        }
+        assert_eq!(at(&mut s, 1000), (false, None), "v=3 plays the frames twice");
+        send(&mut s, "a=a,i=1,s=3,v=1", b"");
+        assert!(at(&mut s, 2000).0);
+        send(&mut s, "a=a,i=1,s=1", b"");
+        assert_eq!(at(&mut s, 3000), (false, None), "s=1 stops it");
+        // Loading waits at the last frame for more.
+        send(&mut s, "a=a,i=1,c=3,s=2", b"");
+        assert_eq!(at(&mut s, 4000), (false, None));
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(RED, 16));
+        assert!(at(&mut s, 5000).0);
+        assert_eq!(shown(&s, 0, 0), RED);
+    }
+
+    #[test]
+    fn control_before_the_frames_is_kept() {
+        let mut s = white_image();
+        let held = s.kitty.held;
+        send(&mut s, "a=a,i=1,s=3,r=1,z=100,c=1", b"");
+        assert_eq!(s.kitty.held, held, "a still image gets no copy");
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(BLUE, 16));
+        let drawn = drawn(&mut s);
+        let t = crate::anim_refresh::now();
+        assert!(!s.advance_kitty_animations(&drawn, t + 0.05).0);
+        assert!(s.advance_kitty_animations(&drawn, t + 0.2).0);
+        assert_eq!(shown(&s, 0, 0), BLUE);
+        // The same during a chunked transmission.
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let white = fill(WHITE, 16);
+        send(&mut s, "a=T,i=1,f=32,s=4,v=4,q=2,C=1,m=1", &white[..32]);
+        assert_eq!(send(&mut s, "a=a,s=3,r=1,z=100", b""), "");
+        send(&mut s, "m=0", &white[32..]);
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(BLUE, 16));
+        let drawn = self::drawn(&mut s);
+        let t = crate::anim_refresh::now();
+        assert!(s.advance_kitty_animations(&drawn, t + 0.2).0);
+        assert_eq!(shown(&s, 0, 0), BLUE);
+    }
+
+    #[test]
+    fn delete_frames_lowercase_keeps_data_uppercase_frees() {
+        let mut s = three_frames();
+        let three = s.kitty.held;
+        let no_third = answer("i=1;ENOENT:No source frame number 3 exists in image id: 1 ");
+        assert_eq!(send(&mut s, "a=d,d=f,i=1,r=3", b""), "");
+        assert_eq!(send(&mut s, "a=c,i=1,r=3,c=1", b""), no_third);
+        assert!(s.kitty.held < three);
+        send(&mut s, "a=d,d=f,i=1,r=2", b"");
+        send(&mut s, "a=d,d=f,i=1", b"");
+        assert!(s.kitty.images.contains_key(&1), "d=f leaves the root frame");
+        assert_eq!(s.kitty.direct_placements.len(), 1);
+        send(&mut s, "a=d,d=F,i=1", b"");
+        assert!(!s.kitty.images.contains_key(&1));
+        assert!(s.kitty.direct_placements.is_empty());
+        assert_eq!(s.kitty.held, 0);
+        // d=F with frames left deletes one frame; a still image is freed; by number too.
+        let mut s = three_frames();
+        send(&mut s, "a=d,d=F,i=1,r=1", b"");
+        assert!(s.kitty.images.contains_key(&1));
+        assert_eq!(shown(&s, 0, 0), BLUE, "the next frame took the root's place");
+        send(&mut s, "a=t,I=4,f=32,s=1,v=1,q=2", &WHITE);
+        let count = s.kitty.images.len();
+        send(&mut s, "a=d,d=F,I=4", b"");
+        assert_eq!(s.kitty.images.len(), count - 1);
+    }
+
+    #[test]
+    fn feature_query_reports_animation_actions() {
+        let one = |cmd: &str| -> String {
+            let mut s = Screen::new(20, 6);
+            send(&mut s, cmd, b"")
+        };
+        assert_eq!(
+            one("a=q,i=1,e=f,t=f,o=z,f=32,s=10,v=20,S=30,O=40,N=1,x=3,y=4,c=9,r=10,z=-3,X=1,Y=8,w=5,h=6"),
+            answer("i=1,e=f,t=f,o=z,f=32,s=10,v=20,S=30,O=40,x=3,y=4,c=9,r=10,z=-3,X=1,Y=8;OK")
+        );
+        assert_eq!(one("a=q,i=1,e=a,s=3,v=4,r=10,c=9,z=-3,x=1"), answer("i=1,e=a,s=3,v=4,r=10,c=9,z=-3;OK"));
+        assert_eq!(one("a=q,i=1,e=a,s=4"), answer("i=1,e=a;OK"));
+        assert_eq!(one("a=q,i=1,e=c,r=10,c=9,x=3,y=4,w=5,h=6,X=7,Y=8,C=1,z=1"), answer("i=1,e=c,r=10,c=9,x=3,y=4,w=5,h=6,X=7,Y=8,C=1;OK"));
+        assert_eq!(one("a=q,i=81,e=f,r=1"), answer("i=81,e=f,r=1;OK"));
+        assert_eq!(one("a=q,i=1,e=f,f=8"), answer("i=1,e=f;OK"));
+        assert_eq!(one("a=q,i=1,e=f,t=s"), answer("i=1,e=f;OK"));
+        assert_eq!(one("a=q,i=1,e=d,d=f"), answer("i=1,e=d,d=f;OK"));
+        assert_eq!(one("a=q,i=1,e=d,d=F"), answer("i=1,e=d,d=F;OK"));
+    }
+
+    #[test]
+    fn frames_count_against_the_store_budget() {
+        let frame = 4 + crate::kitty_anim::FRAME_OVERHEAD;
+        let root = 64 + crate::kitty_anim::FRAME_OVERHEAD;
+        let mut s = white_image();
+        s.kitty.budget = 64 + root + 10 * frame;
+        for _ in 0..10 {
+            assert_eq!(send(&mut s, "a=f,i=1,f=32,s=1,v=1,q=1", &BLUE), "");
+        }
+        assert_eq!(s.kitty.held, s.kitty.budget);
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=1,v=1,q=1", &BLUE), answer("i=1,r=12;ENOSPC:Cache size exceeded cannot add new frames"));
+        // A frame still coming in chunks counts, and makes another image give way.
+        let mut s = white_image();
+        s.kitty.budget = 300;
+        send(&mut s, "a=t,i=2,f=32,s=4,v=4,q=2", &fill(RED, 16));
+        let held = s.kitty.held;
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=4,v=4,m=1", &[0u8; 32]), "");
+        assert_eq!(s.kitty.held, held + 32);
+        send(&mut s, "a=d,d=i,i=9", b"");
+        assert_eq!(s.kitty.held, held, "an abandoned frame is let go");
+        s.kitty.budget = 140;
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,m=1", &[0u8; 32]);
+        assert!(!s.kitty.images.contains_key(&2) && s.kitty.held <= 140);
+        // No room for the root frame's copy.
+        let mut s = white_image();
+        s.kitty.budget = 100;
+        assert_eq!(send(&mut s, "a=f,i=1,r=1,f=32,s=1,v=1", &BLUE), answer("i=1,r=1;ENOSPC:Failed to cache data for image frame"));
+        assert_eq!(send(&mut s, "a=f,i=1,f=32,s=1,v=1", &BLUE), answer("i=1,r=2;ENOSPC:Cache size exceeded cannot add new frames"));
+        assert_eq!(send(&mut s, "a=c,i=1,r=1,c=1,x=1,w=1,h=1", b""), answer("i=1;ENOSPC:Failed to store image data in cache"));
+        assert_eq!(s.kitty.held, 64);
+    }
+
+    #[test]
+    fn frames_above_the_cap_get_enospc() {
+        let mut s = white_image();
+        for _ in 1..crate::kitty_anim::MAX_FRAMES {
+            assert_eq!(send(&mut s, "a=f,i=1,f=32,s=1,v=1,q=1", &BLUE), "");
+        }
+        assert_eq!(
+            send(&mut s, "a=f,i=1,f=32,s=1,v=1,q=1", &BLUE),
+            answer(&format!("i=1,r={};ENOSPC:Cache size exceeded cannot add new frames", crate::kitty_anim::MAX_FRAMES + 1))
+        );
+        // A frame it already has can still be drawn on.
+        assert_eq!(send(&mut s, "a=f,i=1,r=2,f=32,s=1,v=1", &RED), answer("i=1,r=2;OK"));
+    }
+
+    #[test]
+    fn the_root_frame_is_what_is_saved() {
+        let mut s = three_frames();
+        send(&mut s, "a=a,i=1,c=2", b"");
+        assert_eq!(shown(&s, 0, 0), BLUE);
+        let first = |s: &Screen| {
+            let saved = s.kitty.encode_store(0, true).unwrap();
+            let k = Kitty::restore_store(saved, 0, (10, 20), &[0; 768], BUDGET);
+            k.images[&1].2[..4].to_vec()
+        };
+        assert_eq!(first(&s), WHITE);
+        send(&mut s, "a=c,i=1,r=3,c=1,q=2", b"");
+        assert_eq!(first(&s), GREEN);
+    }
+
+    fn answer(body: &str) -> String {
+        format!("\x1b_G{body}\x1b\\")
+    }
+
+    const WHITE: [u8; 4] = [255, 255, 255, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
+    fn fill(color: [u8; 4], count: usize) -> Vec<u8> {
+        color.repeat(count)
+    }
+
+    /// A screen with image 1, a 4x4 white square, placed at the top left.
+    fn white_image() -> Screen {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        send(&mut s, "a=T,i=1,f=32,s=4,v=4,q=2,C=1", &fill(WHITE, 16));
+        s
+    }
+
+    /// `white_image` with a blue frame 2 and a green frame 3, 40 ms each.
+    fn three_frames() -> Screen {
+        let mut s = white_image();
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(BLUE, 16));
+        send(&mut s, "a=f,i=1,f=32,s=4,v=4,q=2", &fill(GREEN, 16));
+        s
+    }
+
+    /// Image 1's pixel as it is drawn now.
+    fn shown(s: &Screen, x: usize, y: usize) -> [u8; 4] {
+        let at = (y * 4 + x) * 4;
+        s.kitty.images[&1].2[at..at + 4].try_into().unwrap()
+    }
+
+    /// The animated images a frame of the screen draws.
+    fn drawn(s: &mut Screen) -> Vec<u64> {
+        let mut frame = crate::scene::Frame::default();
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let look = crate::cursor_look::CursorLook::shown(false);
+        crate::scene::draw_pane(&mut frame, s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        let mut out = Vec::new();
+        crate::anim_refresh::drawn_in(&frame, &mut out);
+        out
     }
 
     #[test]
@@ -6726,7 +7420,7 @@ mod tests {
         // a=d abandons a pending chunked animation frame without a reply (bf904c0ff).
         assert_eq!(send(&mut s, "a=f,i=5,f=32,s=2,v=2,m=1", &px[..8]), "");
         send(&mut s, "a=d,d=i,i=5,p=4", b"");
-        assert!(s.kitty.refused_frame.is_none());
+        assert!(s.kitty.frame_load.is_none());
         assert_eq!(send(&mut s, "m=0", &px[8..]), "");
 
         // Image freed outside a=d between frame chunks (786be555c): implicit chunks stay in progress
@@ -6746,7 +7440,7 @@ mod tests {
             send(&mut s2, "a=t,m=1", &px[8..]),
             "\x1b_Gi=5,r=2;EILSEQ:More payload loading refers to non-existent image\x1b\\"
         );
-        assert!(s2.kitty.refused_frame.is_none());
+        assert!(s2.kitty.frame_load.is_none());
     }
 
     #[test]
@@ -6773,21 +7467,16 @@ mod tests {
         assert_eq!(one("a=q,i=1,e=t,f=8"), "\x1b_Gi=1,e=t,f=8;OK\x1b\\");
         assert_eq!(one("a=q,i=1,e=T,f=16"), "\x1b_Gi=1,e=T,f=16;OK\x1b\\");
         assert_eq!(one("a=q,i=1,e=q,f=8"), "\x1b_Gi=1,e=q,f=8;OK\x1b\\");
-        assert_eq!(one("a=q,i=1,e=f,f=8"), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(one("a=q,i=1,e=f,f=8"), "\x1b_Gi=1,e=f;OK\x1b\\");
         assert_eq!(
             one("a=q,i=1,e=d,d=I,p=2,x=3,y=4,z=-5,w=5,h=6,c=9,r=10"),
             "\x1b_Gi=1,e=d,d=I,p=2,x=3,y=4,z=-5;OK\x1b\\"
         );
-        for d in "aAiInNpPqQrRxXyYzZcC".chars() {
+        for d in "aAiInNpPqQrRxXyYzZcCfF".chars() {
             assert_eq!(one(&format!("a=q,i=1,e=d,d={d}")), format!("\x1b_Gi=1,e=d,d={d};OK\x1b\\"));
         }
-        assert_eq!(one("a=q,i=1,e=d,d=f"), "\x1b_Gi=1,e=d;OK\x1b\\");
-        assert_eq!(one("a=q,i=1,e=d,d=F"), "\x1b_Gi=1,e=d;OK\x1b\\");
         assert_eq!(one("a=q,i=31,e=z,U=1"), "\x1b_Gi=31;OK\x1b\\");
         assert_eq!(one("a=q,i=31,e=Q"), "\x1b_Gi=31;OK\x1b\\");
-        assert_eq!(one("a=q,i=1,e=f,t=f,o=z,f=32,s=10,v=20,r=10"), "\x1b_Gi=1;OK\x1b\\");
-        assert_eq!(one("a=q,i=1,e=a,s=3,v=4,r=10"), "\x1b_Gi=1;OK\x1b\\");
-        assert_eq!(one("a=q,i=1,e=c,r=10,c=9,C=1"), "\x1b_Gi=1;OK\x1b\\");
         assert_eq!(one("a=q,i=1,e=T,C=2,U=2,N=2"), "\x1b_Gi=1,e=T;OK\x1b\\");
         assert_eq!(one("a=q,i=1,e=t,f=99"), "\x1b_Gi=1,e=t;OK\x1b\\");
         assert_eq!(one("a=q,i=1,e=t,f=0"), "\x1b_Gi=1,e=t;OK\x1b\\");
@@ -6822,8 +7511,8 @@ mod tests {
         assert_eq!(send(&mut u, "m=0", &px[6..]), "\x1b_Gi=40;OK\x1b\\");
         assert_eq!(send(&mut u, "a=p,i=40,q=0,c=1,r=1", b""), "\x1b_Gi=40;OK\x1b\\");
         assert_eq!(send(&mut u, "a=f,i=40,f=32,s=1,v=1,m=1", &[1, 2]), "");
-        assert_eq!(send(&mut u, "a=q,i=81,e=f,r=1", b""), "\x1b_Gi=81;OK\x1b\\");
-        assert_eq!(send(&mut u, "a=f,m=0", &[3, 4]), "\x1b_Gi=40,r=2;EINVAL:Animation is not supported\x1b\\");
+        assert_eq!(send(&mut u, "a=q,i=81,e=f,r=1", b""), "\x1b_Gi=81,e=f,r=1;OK\x1b\\");
+        assert_eq!(send(&mut u, "a=f,m=0", &[3, 4]), "\x1b_Gi=40,r=2;OK\x1b\\");
     }
 
     #[test]
@@ -6941,7 +7630,7 @@ mod tests {
         s.set_cell_px(10, 20);
         assert_eq!(send(&mut s, "a=T,i=1,f=32,s=2,v=1", &[1, 2, 3, 255, 4, 5, 6, 255]), "\x1b_Gi=1;OK\x1b\\");
         let first = s.kitty.encode_store(0, true).expect("saved");
-        let uid = s.kitty.image_entry(1).unwrap().3;
+        let uid = s.kitty.image_entry(1).unwrap().3.0;
         assert_eq!(s.kitty.saved_zlib.0.lock().unwrap().keys().copied().collect::<Vec<_>>(), vec![uid]);
         // A cached entry is what the next save writes, so a planted one shows it was not compressed again.
         s.kitty.saved_zlib.0.lock().unwrap().insert(uid, Zlib::from(&b"cached"[..]));
@@ -7162,12 +7851,12 @@ mod tests {
             send(&mut s, "a=c,I=9,r=1,c=1", b""),
             "\x1b_GI=9;EINVAL:Composition is not supported for indexed color images\x1b\\"
         );
-        // Chunked frame on indexed image replies on chunk 1 and does not leave refused_frame.
+        // Chunked frame on indexed image replies on chunk 1 and does not leave a frame load.
         assert_eq!(
             send(&mut s, "a=f,I=9,f=24,s=1,v=1,m=1", &[1]),
             "\x1b_GI=9;EINVAL:Animation is not supported for indexed color images\x1b\\"
         );
-        assert!(s.kitty.refused_frame.is_none());
+        assert!(s.kitty.frame_load.is_none());
         // The frame was refused at its first chunk and nothing is in progress, so this chunk
         // starts a new transmission; it names no image, so it gets no reply.
         assert_eq!(send(&mut s, "m=0", &[2, 3]), "");

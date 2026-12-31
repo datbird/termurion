@@ -1029,6 +1029,12 @@ pub struct App {
     stamp_near: bool,
     /// When an animated image next changes frame.
     anim_due: Option<Instant>,
+    /// The animated kitty images this window's last frame drew, by texture id (`swap_live`).
+    kitty_drawn: Vec<u64>,
+    /// The one wake-up for a kitty animation frame that is due later.
+    kitty_wake: crate::anim_refresh::Scheduler,
+    /// When a kitty animation last showed another frame: the next one waits an active period.
+    kitty_moved_at: Option<Instant>,
     /// Copy Mode, per pane.
     copy_modes: HashMap<PaneId, crate::copymode::State>,
     /// Labels on results (Find URLs and the like), waiting for a key.
@@ -3112,6 +3118,9 @@ pub fn run() {
         find_cursor_until: None,
         stamp_near: false,
         anim_due: None,
+        kitty_drawn: Vec::new(),
+        kitty_wake: Default::default(),
+        kitty_moved_at: None,
         note_win: None,
         session_notes: Default::default(),
         note_pos: HashMap::new(),
@@ -8955,6 +8964,9 @@ impl App {
         }
         self.offscreen_hits = offscreen_hits;
         self.overlay_drawn = out.overlay_drawn;
+        // Last, so an image that something covers is not counted.
+        self.kitty_drawn.clear();
+        crate::anim_refresh::drawn_in(&frame, &mut self.kitty_drawn);
         frame
     }
 
@@ -9915,6 +9927,7 @@ impl ApplicationHandler<UserEvent> for App {
         let find_due = self.run_due_searches();
         let spotlight = self.tick_find_cursor();
         let animation = self.next_animation_frame();
+        let kitty_animation = self.tick_kitty_animations();
         let sync = self.flush_due_syncs();
         let toast = self.toast_due();
         let scrollbars = self.tick_scrollbars();
@@ -10094,7 +10107,7 @@ impl ApplicationHandler<UserEvent> for App {
         // A tab an attach has still to show: its wait ends without an event.
         let now = Instant::now();
         let show_due = self.tmux.values().filter_map(|t| t.show_after_attach.as_ref()).map(|s| s.due(now)).min();
-        let other_dues = [held_picks_due, path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due, show_due];
+        let other_dues = [held_picks_due, path_wait_due, cascade_due, fx_due, layout_due, esc_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, kitty_animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, flow_monitor_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.open_timers.values().copied().min(), self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, kdnd_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due, show_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();

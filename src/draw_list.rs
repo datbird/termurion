@@ -84,6 +84,13 @@ impl Uploads {
     }
 }
 
+/// Whether a texture kept under `old` is stale once `new` is made: a browser stream and an
+/// animated image keep only their newest picture, so their frames do not pile up on the card.
+pub fn stale_picture(old: (u64, usize), new: (u64, usize)) -> bool {
+    let newest_only = crate::platform::browser::STREAM_IMAGE_TAG | crate::anim_refresh::ANIMATED_IMAGE_TAG;
+    new.0 & newest_only != 0 && old.0 == new.0 && old.1 != new.1
+}
+
 /// One picture: the texture it samples (kept by the backend by `key` and `repeat`) and its six
 /// vertices in the `Picture` or `Backdrop` buffer.
 #[derive(Clone, Debug)]
