@@ -1410,7 +1410,7 @@ impl App {
 
     /// `pane_area_for` with the tab's content area already computed.
     fn pane_area_in(&self, tab: &Tab, area: Rect) -> Rect {
-        let Some(node) = tab.tmux_node.as_ref().filter(|n| tab.tiled_zoom().is_none() && !tmux_layout::is_floats_only(n)) else {
+        let Some(node) = tab.tmux_node.as_ref().filter(|n| tab.zoomed.is_none() && !tmux_layout::is_floats_only(n)) else {
             return area;
         };
         // The inverse of the size report: tmux's cells plus what the report took off.
@@ -1427,7 +1427,7 @@ impl App {
     /// The strips of a tmux tab's area that its panes do not cover (the filler's): drawn every
     /// frame, so a tab that is not tmux returns at once and nothing is allocated.
     pub(super) fn tmux_filler(&self, tab: &Tab) -> [Option<Rect>; 2] {
-        if tab.tmux_node.is_none() || tab.tiled_zoom().is_some() || tab.tmux_floats_only() {
+        if tab.tmux_node.is_none() || tab.zoomed.is_some() || tab.tmux_floats_only() {
             return [None, None];
         }
         let area = self.content_area_for(tab);
@@ -2453,6 +2453,11 @@ mod tests {
         for (name, src) in [("menu.rs", include_str!("menu.rs")), ("mod.rs", include_str!("mod.rs")), ("pane_title_ui.rs", include_str!("pane_title_ui.rs"))] {
             assert!(!src.contains(skip), "{name} still leaves the tiled panes out under a zoomed float");
         }
+        // Their dividers reach past the float, so none are drawn under it.
+        assert!(include_str!("mod.rs").contains("!skip_tiled && tab.zoomed.is_none()"));
+        // Like a zoomed tiled pane it takes the whole area, with no filler left beside it.
+        let code = include_str!("tmux_tabs_ui.rs").split("\nmod tests {").next().unwrap();
+        assert!(code.contains("tab.zoomed.is_none() && !tmux_layout::is_floats_only(n)") && code.contains("tab.tmux_node.is_none() || tab.zoomed.is_some()"));
     }
 
     #[test]

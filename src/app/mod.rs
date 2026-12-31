@@ -8776,7 +8776,7 @@ impl App {
             self.find_mode_rect = out.browser_find_drawn.map(|d| d.1);
             self.find_old_buttons = out.browser_find_drawn.and_then(|d| d.2);
             if let Some(tab) = self.tabs.get(self.active) {
-                if !skip_tiled && tab.tiled_zoom().is_none() {
+                if !skip_tiled && tab.zoomed.is_none() {
                     scene::dividers(&mut frame, &tab.layout.dividers(area, self.gap()), self.divider_color());
                 }
                 // A pane whose status bar shows its find (a Search or Filter Tool) has no find bar; a

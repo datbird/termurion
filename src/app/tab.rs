@@ -194,12 +194,6 @@ impl Tab {
         self.tmux_node.is_some()
     }
 
-    /// The maximized tiled pane. None while a zoomed tmux float covers the tiled panes, which
-    /// stay as they are behind it.
-    pub(super) fn tiled_zoom(&self) -> Option<PaneId> {
-        self.zoomed.filter(|z| !self.floats.contains(*z))
-    }
-
     /// Every pane in the tab: tiled panes first, then floating panes back-to-front.
     pub(super) fn all_panes(&self) -> Vec<PaneId> {
         if self.tmux_floats_only() {
