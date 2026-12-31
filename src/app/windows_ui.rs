@@ -92,7 +92,7 @@ pub(super) struct WinSlot {
     inline_hits: Vec<inline_chat_ui::PanelHit>,
     /// The AI indicators' rectangles this window drew, for a press on them (`chat_session_app`).
     chat_indicator_hits: Vec<(PaneId, Rect, crate::scene::IndicatorKind)>,
-    focused: bool,
+    pub(super) focused: bool,
     font_sig: String,
     /// The faces of this window's panes (`fonts_ui::PaneFaces`): the renderer is per window.
     pane_faces: fonts_ui::PaneFaces,

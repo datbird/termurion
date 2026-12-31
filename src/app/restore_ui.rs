@@ -496,18 +496,41 @@ mod tests {
     }
     use crate::arrangement::{ADOPT_REF_KEY, SESSION_REF_KEY};
 
-    /// Quit detaches every tmux gateway once the state is saved, whether the jobs are kept or
-    /// not (`iTermApplicationWillTerminate`, `PTYSession tmuxDetach`).
+    fn detach_for_quit() -> &'static str {
+        let ui = include_str!("tmux_tabs_ui.rs");
+        let from = ui.find("pub(super) fn tmux_detach_for_quit(").expect("tmux_detach_for_quit");
+        &ui[from..from + ui[from..].find("\n    }\n").unwrap()]
+    }
+
+    /// Quit detaches tmux once the state is saved, unless the jobs stay for the next launch
+    /// (`applicationWillTerminateLeavingSessionsRunning:`).
     #[test]
-    fn quit_detaches_tmux() {
+    fn quit_without_keeping_jobs_detaches_tmux() {
+        use super::super::tmux_tabs_ui::stays_attached_on_quit;
+        assert!(!stays_attached_on_quit(false, true, true));
         let src = include_str!("restore_ui.rs").split("#[cfg(test)]").next().unwrap();
         let from = src.find("pub(super) fn save_state_for_quit(").unwrap();
         let quit = &src[from..from + src[from..].find("\n    }\n").unwrap()];
         assert!(quit.find("self.state_frozen = true;").unwrap() < quit.find("self.tmux_detach_for_quit();").expect("quit detaches tmux"));
-        let ui = include_str!("tmux_tabs_ui.rs");
-        let from = ui.find("pub(super) fn tmux_detach_for_quit(").expect("tmux_detach_for_quit");
-        let detach = &ui[from..from + ui[from..].find("\n    }\n").unwrap()];
+        let detach = detach_for_quit();
         assert!(detach.contains("self.tmux_print(gw, \"Detaching...\")") && detach.contains("t.gw.detach();") && detach.contains("self.tmux_flush(gw);"), "{detach}");
+    }
+
+    #[test]
+    fn quit_keeping_jobs_leaves_tmux_attached() {
+        use super::super::tmux_tabs_ui::stays_attached_on_quit;
+        assert!(stays_attached_on_quit(true, true, true), "a gateway saved as a gateway");
+        assert!(!stays_attached_on_quit(true, true, false), "a buried gateway is not saved");
+        let detach = detach_for_quit();
+        let ask = detach.find("stays_attached_on_quit(keep, t.ctl.session.is_some(), in_a_tab)").expect("quit asks");
+        assert!(detach.contains("self.keep_jobs_on_quit()") && ask < detach.find("t.gw.detach();").unwrap(), "{detach}");
+    }
+
+    #[test]
+    fn quit_detaches_an_attaching_gateway() {
+        use super::super::tmux_tabs_ui::stays_attached_on_quit;
+        // tmux has not named its session: it is restored as a plain session.
+        assert!(!stays_attached_on_quit(true, false, true));
     }
 
     #[test]

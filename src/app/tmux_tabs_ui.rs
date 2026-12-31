@@ -316,18 +316,8 @@ impl App {
                         self.redraw_all();
                     }
                 }
-                Action::SelectWindow(window) => {
-                    if let Some(first) = self.tmux_window_panes(gw, window).first().copied()
-                        && self.enter_pane_window(first) {
-                            // The person may be working in another tmux session's tab here: keys
-                            // would go to that session, maybe on another host.
-                            let selected = self.tabs.get(self.active).and_then(|t| self.tmux_of(t.focused())).map(|(g, _, _)| g);
-                            if crate::tmux_windows::select_follows_tmux(selected, gw)
-                                && let Some(i) = self.tabs.iter().position(|t| t.has_pane(first)) {
-                                    self.select_tab(i);
-                                }
-                        }
-                }
+                Action::SelectTabQuietly(window) => self.tmux_show_window(gw, window, true),
+                Action::SelectWindow(window) => self.tmux_show_window(gw, window, false),
             }
         }
         self.tmux_forget_pids();
@@ -338,6 +328,37 @@ impl App {
             self.tmux_watch_status(gw);
         }
         true
+    }
+
+    /// Selects the tab of a window that is current in tmux, telling tmux nothing. `raise`: its
+    /// native window also takes the keyboard when another of ours has it (after an attach, where
+    /// the last window opened holds it).
+    fn tmux_show_window(&mut self, gw: PaneId, window: u32, raise: bool) {
+        let Some(first) = self.tmux_window_panes(gw, window).first().copied() else { return };
+        if !self.enter_pane_window(first) {
+            return;
+        }
+        // The person may be working in another tmux session's tab here: keys would go to that
+        // session, maybe on another host.
+        let selected = self.tabs.get(self.active).and_then(|t| self.tmux_of(t.focused())).map(|(g, _, _)| g);
+        if !crate::tmux_windows::select_follows_tmux(selected, gw) {
+            return;
+        }
+        let Some(i) = self.tabs.iter().position(|t| t.has_pane(first)) else { return };
+        self.select_tab(i);
+        let elsewhere = !self.focused && self.windows.parked().any(|(_, s)| s.focused);
+        if raise && elsewhere && let Some(g) = self.gpu.as_ref() {
+            g.window.focus_window();
+        }
+        // In the window with the keyboard the focus tick must not send this back. Another window
+        // says it when it takes the keyboard, as iTerm2's does on becoming key.
+        if self.focused {
+            let pane = self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.tmux_io()).map(|io| io.pane);
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.selected = pane;
+                t.shown = Some(window);
+            }
+        }
     }
 
     /// The tmux status bar (`PTYSession.m:10077-10091`, `PTYSession.m:6272`): each tmux
@@ -1645,12 +1666,14 @@ impl App {
         self.tmux_new_at(pane, window)
     }
 
-    /// Quit, once the state is saved: every tmux gateway detaches, jobs kept or not
-    /// (`PTYSession applicationWillTerminate:` -> `tmuxDetach`, `PS:8669-8671`, `PS:10958-10967`).
+    /// Quit, once the state is saved: every tmux gateway detaches, unless it stays attached for
+    /// the next launch (`applicationWillTerminateLeavingSessionsRunning:`).
     pub(super) fn tmux_detach_for_quit(&mut self) {
+        let keep = self.keep_jobs_on_quit();
         for gw in self.tmux_gateways() {
+            let in_a_tab = self.tabs.iter().chain(self.windows.parked().flat_map(|(_, s)| s.tabs.iter())).any(|t| t.has_pane(gw));
             let Some(t) = self.tmux.get(&gw) else { continue };
-            if t.gw.detach_sent() {
+            if t.gw.detach_sent() || stays_attached_on_quit(keep, t.ctl.session.is_some(), in_a_tab) {
                 continue;
             }
             self.tmux_print(gw, "Detaching...");
@@ -1859,21 +1882,35 @@ impl App {
         true
     }
 
-    /// A tmux pane that takes focus (the window focused, the pane current) tells tmux with
-    /// select-pane; losing window focus lets the next gain tell it again.
+    /// A tmux pane that takes focus (the window focused, the pane current) tells tmux: the window
+    /// with select-window when its tab is newly shown, the pane with select-pane. Losing window
+    /// focus lets the next gain tell it again.
     pub(super) fn tmux_focus_tick(&mut self) {
-        let focused = if self.focused { self.focused_id() } else { None };
+        // The window with the keyboard: tmux's actions can leave another one current.
+        let focused = if self.focused {
+            self.focused_id()
+        } else {
+            self.windows.parked().find(|(_, s)| s.focused).and_then(|(_, s)| s.tabs.get(s.active)).map(|t| t.focused())
+        };
         let now = focused.and_then(|id| self.panes.get(&id)).and_then(|p| p.tmux_io()).map(|io| (io.gateway, io.pane));
         for (gw, t) in self.tmux.iter_mut() {
             let mine = now.filter(|(g, _)| g == gw).map(|(_, p)| p);
+            let window = mine.and_then(|p| t.panes.get(&p)).map(|(_, w)| *w);
             if mine.is_none() {
                 t.selected = None;
+                t.shown = None;
                 continue;
+            }
+            if t.shown != window {
+                t.shown = window;
+                if let Some(w) = window {
+                    t.ctl.select_window(w, &mut t.gw);
+                }
             }
             if t.selected != mine {
                 t.selected = mine;
                 if let Some(p) = mine {
-                    t.ctl.select_pane(p, crate::tmux_windows::select_pane_command(p, t.hs.min), &mut t.gw);
+                    t.ctl.select_pane(crate::tmux_windows::select_pane_command(p, t.hs.min), &mut t.gw);
                 }
             }
         }
@@ -2089,8 +2126,33 @@ fn is_active_tab_focused(tabs: &[Tab], active: usize, id: PaneId) -> bool {
     tabs.get(active).is_some_and(|t| t.focused() == id)
 }
 
+/// Whether Quit leaves a gateway attached: its jobs stay for the next launch and it is saved as
+/// a gateway there (tmux has named its session, and it is in a tab; a buried one is not saved).
+/// A detached client would leave the restored gateway with nothing to talk to.
+pub(super) fn stays_attached_on_quit(keep_jobs: bool, session_named: bool, in_a_tab: bool) -> bool {
+    keep_jobs && session_named && in_a_tab
+}
+
 #[cfg(test)]
 mod tests {
+    /// iTerm2 tells tmux the window when the tab changes or its window takes the keyboard, never
+    /// for a change tmux made.
+    #[test]
+    fn selecting_a_tab_sends_select_window_from_the_app() {
+        let src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let body = |head: &str| {
+            let from = src.find(head).unwrap();
+            &src[from..from + src[from..].find("\n    }\n").unwrap()]
+        };
+        let tick = body("pub(super) fn tmux_focus_tick(");
+        assert!(tick.find("t.ctl.select_window(").expect("the window") < tick.find("t.ctl.select_pane(").unwrap(), "{tick}");
+        assert!(tick.contains("s.focused"), "the window with the keyboard, not the one being worked on");
+        let show = body("fn tmux_show_window(");
+        assert!(show.contains("t.shown = Some(window);") && show.contains("focus_window()"), "{show}");
+        assert!(src.contains("Action::SelectWindow(window) => self.tmux_show_window(gw, window, false),"));
+        assert!(src.contains("Action::SelectTabQuietly(window) => self.tmux_show_window(gw, window, true),"));
+    }
+
     /// Use Default Profile opens the tab New Tab would have opened without tmux, where it
     /// would and in the group it would join (`AD newTabAtIndex:didMakeSession:` runs the
     /// same launch with the same index and group, `iTermController.m:366-390`).

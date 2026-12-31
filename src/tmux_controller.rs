@@ -184,6 +184,8 @@ pub enum Action {
     Unpaused(Vec<PaneOpen>),
     /// The pause warning bar of a pane.
     PauseWarning(u32, crate::tmux_pause::Bar),
+    /// The attach's windows are open: show the tab of tmux's current window, telling tmux nothing.
+    SelectTabQuietly(u32),
     /// Every window of the attach has opened (iTerm2's tmuxDidOpenInitialWindows).
     InitialWindowsOpened,
     /// The attach found hidden windows or too many (the Dashboard may open).
@@ -402,6 +404,12 @@ pub struct Controller {
     /// Lists waiting their 1.5 s: sessions (after %sessions-changed) and one session's windows.
     sessions_due: Option<f64>,
     windows_due: Vec<(u32, f64)>,
+    /// From the attach's window list until those windows have all opened.
+    opening_initial: bool,
+    /// tmux's current window as the attach found it, until its tab is selected.
+    pub current_window_at_attach: Option<u32>,
+    /// The window of the last `select_window` (iTerm2's _currentWindowID).
+    selected_window: Option<u32>,
     /// Initial windows still capturing.
     initial_pending: usize,
     /// Option monitors, and their subscriptions by id.
@@ -490,7 +498,7 @@ pub struct Controller {
     pane_border_lines_subscribed: bool,
     /// Floating panes in each open window (updated alongside `nodes`).
     window_floats: HashMap<u32, Vec<FloatingLeaf>>,
-    /// Attach-time client size deferred on tmux >= 3.8 + variable sizes until existing windows
+    /// Attach-time client size deferred on tmux >= 3.4 + variable sizes until existing windows
     /// are pinned to at least their current sizes (`4da67fc7b`).
     deferred_client_size: Option<(u32, u32)>,
     /// Whether `pin_window_sizes_then_set_deferred_client_size` grows split windows to client size.
@@ -556,6 +564,9 @@ impl Controller {
             session_windows: HashMap::new(),
             sessions_due: None,
             windows_due: Vec::new(),
+            opening_initial: false,
+            current_window_at_attach: None,
+            selected_window: None,
             initial_pending: 0,
             monitors: HashMap::new(),
             subscriptions: HashMap::new(),
@@ -1095,21 +1106,30 @@ impl Controller {
         }
     }
 
-    /// Termurion selects `pane` (its tab or pane took focus). The current window is read in the same
-    /// command list, which tmux runs without other clients' commands in between, and an echo is
-    /// expected only when the select moves tmux there. None sent when `command` is None (tmux 2.9).
-    pub fn select_pane(&mut self, pane: u32, command: Option<String>, gw: &mut Gateway) {
-        let Some(command) = command else { return };
-        let Some(window) = self.window_of(pane) else {
+    /// A tmux pane took focus in Termurion. This does not move tmux's current window
+    /// (`select_window` does).
+    pub fn select_pane(&mut self, command: Option<String>, gw: &mut Gateway) {
+        if let Some(command) = command {
             gw.send(&command, None, Flags::default());
+        }
+    }
+
+    /// Termurion shows `window` (its tab was selected, or its window took the keyboard):
+    /// iTerm2's setCurrentWindow. Not while the attach's windows open, when tabs are selected by
+    /// opening. The current window is read in the same command list, which tmux runs without
+    /// other clients' commands in between, and an echo is expected only when the select moves
+    /// tmux there.
+    pub fn select_window(&mut self, window: u32, gw: &mut Gateway) {
+        self.selected_window = Some(window);
+        if self.opening_initial {
             return;
-        };
+        }
         let id = self.next_select;
         self.next_select += 1;
         let tolerate = Flags { tolerate: true, ..Default::default() };
         let d = self.tag(Req::CurrentBeforeSelect { window, id });
         let s = self.tag(Req::Selected { id, window });
-        gw.send_list(vec![("display -p \"#{window_id}\"".to_string(), Some(d), tolerate), (command, Some(s), tolerate)], false);
+        self.send_list_or_each(vec![("display -p \"#{window_id}\"".to_string(), Some(d), tolerate), (format!("select-window -t @{window}"), Some(s), tolerate)], gw);
     }
 
     pub fn kill_window(&mut self, window: u32, gw: &mut Gateway) {
@@ -1801,8 +1821,11 @@ impl Controller {
         self.borderless_panes.contains(&pane)
     }
 
+    /// Whether each window gets its own size before the client size on attach, so attaching does
+    /// not shrink it and grow it back: tmux then pulls back only what scrolled off since the last
+    /// clear. Needs `refresh-client -C @W:WxH` (tmux 3.4; psmux takes it too).
     fn can_pin_window_sizes(&self) -> bool {
-        self.variable_sizes() && self.v() >= 3.8
+        self.variable_sizes() && self.v() >= 3.4
     }
 
     fn pin_window_sizes_then_set_deferred_client_size(&mut self, windows: &[Window], gw: &mut Gateway) -> bool {
@@ -1837,7 +1860,7 @@ impl Controller {
             }
         }
         cmds.push((format!("refresh-client -C {cw},{ch}"), None, tolerate));
-        gw.send_list(cmds, false);
+        self.send_list_or_each(cmds, gw);
         any_grows
     }
 
@@ -1921,6 +1944,10 @@ impl Controller {
         self.per_tab_loaded = false;
         self.groups_loaded = false;
         self.initial_opened = false;
+        self.opening_initial = false;
+        self.initial_pending = 0;
+        self.current_window_at_attach = None;
+        self.selected_window = None;
         self.killed_window = false;
         self.attach_read = false;
         self.ignore_window_changes = 0;
@@ -2192,6 +2219,10 @@ impl Controller {
                         (c, (i == 0).then_some(t), flags)
                     });
                     self.send_list_or_each(list.collect(), gw);
+                    // A swap moves tmux's current window: ask for ours again, as iTerm2 does.
+                    if let Some(w) = self.selected_window {
+                        self.select_window(w, gw);
+                    }
                 }
             }
             Req::MovedDivider(window) => {
@@ -2264,7 +2295,9 @@ impl Controller {
                 self.tab_group_parents = crate::tmux_persist::prune_parents(&self.tab_group_parents, &self.tab_groups);
                 for w in &windows {
                     self.note_layout_format(w.id, &w.layout, gw);
+                    self.note_current_from_display(w);
                 }
+                self.current_window_at_attach = windows.iter().find(|w| w.active).map(|w| w.id);
                 let mut open_candidates = Vec::with_capacity(windows.len());
                 let mut parked_to_open = Vec::new();
                 for w in windows {
@@ -2283,13 +2316,12 @@ impl Controller {
                     out.push(Action::Notify(t, x));
                     out.push(Action::Attached { too_many: !initial.hide.is_empty(), hidden: initial.hide.is_empty() });
                 }
+                self.initial_pending = initial.open.len();
+                self.opening_initial = !initial.open.is_empty();
                 if initial.open.is_empty() {
                     gw.accept_notifications();
-                    self.initial_opened = true;
-                    out.push(Action::InitialWindowsOpened);
-                    self.start_workgroup_attacher(gw);
+                    self.initial_windows_opened(gw, &mut out);
                 }
-                self.initial_pending = initial.open.len();
                 // Too many: they are saved hidden, so the next attach says so.
                 if !initial.hide.is_empty() {
                     self.hidden.extend(initial.hide.iter().copied());
@@ -2362,13 +2394,8 @@ impl Controller {
                         self.focus_after.remove(&window);
                         out.push(Action::SelectPane(window, pane));
                     }
-                    if initial && self.initial_pending > 0 {
-                        self.initial_pending -= 1;
-                        if self.initial_pending == 0 {
-                            self.initial_opened = true;
-                            out.push(Action::InitialWindowsOpened);
-                            self.start_workgroup_attacher(gw);
-                        }
+                    if initial {
+                        self.initial_window_done(gw, &mut out);
                     }
                 }
             }
@@ -2471,6 +2498,28 @@ impl Controller {
 
     /// Sends the capture list for `panes` of `window` under `opener`; its last command is
     /// `initial`.
+    /// One of the attach's windows opened, or closed before it could.
+    fn initial_window_done(&mut self, gw: &mut Gateway, out: &mut Vec<Action>) {
+        if self.initial_pending > 0 {
+            self.initial_pending -= 1;
+            if self.initial_pending == 0 {
+                self.initial_windows_opened(gw, out);
+            }
+        }
+    }
+
+    /// The attach's windows are open. Each tab was selected as it opened, so tmux's current one
+    /// is selected now (unless it is hidden or gone).
+    fn initial_windows_opened(&mut self, gw: &mut Gateway, out: &mut Vec<Action>) {
+        self.opening_initial = false;
+        self.initial_opened = true;
+        if let Some(w) = self.current_window_at_attach.take().filter(|w| self.windows.contains_key(w)) {
+            out.push(Action::SelectTabQuietly(w));
+        }
+        out.push(Action::InitialWindowsOpened);
+        self.start_workgroup_attacher(gw);
+    }
+
     fn capture(&mut self, opener: u64, window: u32, panes: &[u32], initial: bool, zoomed: bool, gw: &mut Gateway) -> usize {
         let format = tmux_state::format();
         let mut list = Vec::new();
@@ -2805,6 +2854,9 @@ impl Controller {
                     // tmux's own word on its current window, before anything can ignore it. When it
                     // makes a window without -d this comes just before %window-add.
                     self.tmux_current = Some(window);
+                    if self.opening_initial {
+                        self.current_window_at_attach = Some(window);
+                    }
                     // The echo of a select we sent: the UI has moved on since, so it is not acted on.
                     if self.ignore_window_changes > 0 {
                         self.ignore_window_changes -= 1;
@@ -2922,6 +2974,7 @@ impl Controller {
     /// tmux's window is gone: its tab closes (or its open was still waiting).
     fn window_closed(&mut self, window: u32, gw: &mut Gateway) -> Vec<Action> {
         self.windows_changed();
+        let was_initial = self.openers.values().any(|o| o.window.id == window && o.initial && o.update.is_none() && !o.unpause);
         self.drop_openers_of(window);
         // Its title and group are forgotten, and a tab still going away must not save them back.
         self.per_tab.remove(&window);
@@ -2938,7 +2991,11 @@ impl Controller {
             return vec![Action::Close(window)];
         }
         // Never opened (or never will): no tab to close, but the app may be waiting.
-        vec![Action::Abandoned(window)]
+        let mut out = vec![Action::Abandoned(window)];
+        if was_initial {
+            self.initial_window_done(gw, &mut out);
+        }
+        out
     }
 
     /// A display reply's `window_active`, trusted only when it describes our session (a window
@@ -3098,7 +3155,7 @@ mod tests {
         r.answer(Some("pane_id=%0\tcursor_x=5\tcursor_y=1"));
         r.answer(Some("early"));
         let a = r.answer(Some(""));
-        let [Action::Open { window, panes, place, .. }, Action::InitialWindowsOpened] = &a[..] else { panic!("{a:?}") };
+        let [Action::Open { window, panes, place, .. }, Action::SelectTabQuietly(0), Action::InitialWindowsOpened] = &a[..] else { panic!("{a:?}") };
         assert_eq!((window.id, place), (0, &Place::NewWindow));
         assert_eq!(panes[0].pending, b"early", "once, from the capture");
         assert_eq!((panes[0].w, panes[0].h), (80, 24));
@@ -3380,11 +3437,16 @@ mod tests {
         let mut r = Rig::with_version(v);
         r.lines(&["%session-changed $0 main"]);
         r.answer(Some(""));
-        for _ in 0..13 {
+        // From 3.4 the client size leaves the list and follows the pins.
+        let pins = v >= 3.4;
+        for _ in 0..if pins { 12 } else { 13 } {
             r.answer(Some(""));
         }
         r.answer(Some(ONE_PANE));
         r.answer(Some(""));
+        for _ in 0..if pins { 3 } else { 0 } {
+            r.answer(Some(""));
+        }
         let caps = r.sent();
         assert!(caps.contains("refresh-client -A '%0:continue'"), "pause mode adds continue: {caps}");
         for _ in 0..6 {
@@ -3669,14 +3731,13 @@ mod tests {
     /// and no select goes back to tmux. A select that fails leaves no echo to ignore (iTerm2 94a40e856).
     #[test]
     fn quick_selects_ignore_their_stale_echoes() {
-        let sel = |p: u32| crate::tmux_windows::select_pane_command(p, Some(3.1));
         let mut r = opened();
         r.ctl.windows.insert(1, vec![5]);
         r.sent();
-        r.ctl.select_pane(0, sel(0), &mut r.gw);
-        r.ctl.select_pane(5, sel(5), &mut r.gw);
+        r.ctl.select_window(0, &mut r.gw);
+        r.ctl.select_window(1, &mut r.gw);
         let sent = r.sent();
-        assert_eq!(sent.matches("select-pane").count(), 2, "{sent}");
+        assert_eq!(sent.matches("select-window").count(), 2, "{sent}");
         // tmux was in @9, then @0 after the first select: both moves echo (Rig answers in FIFO order).
         for reply in ["@9", "", "@0", ""] {
             r.answer(Some(reply));
@@ -3688,12 +3749,12 @@ mod tests {
         // A later change, from another client, is acted on.
         assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
         // Already current: no echo is expected. A failed select takes back the one it counted.
-        r.ctl.select_pane(0, sel(0), &mut r.gw);
+        r.ctl.select_window(0, &mut r.gw);
         r.sent();
         r.answer(Some("@0"));
         r.answer(Some(""));
         assert_eq!(r.ctl.ignore_window_changes, 0);
-        r.ctl.select_pane(5, sel(5), &mut r.gw);
+        r.ctl.select_window(1, &mut r.gw);
         r.sent();
         r.answer(Some("@0"));
         assert_eq!(r.ctl.ignore_window_changes, 1);
@@ -4326,6 +4387,179 @@ mod tests {
     fn reply_where(r: &mut Rig, kind: impl Fn(&Req) -> bool, text: &str) -> Vec<Action> {
         let tag = *r.ctl.tags.iter().find(|(_, q)| kind(q)).map(|(t, _)| t).expect("the command is waiting");
         r.ctl.reply(tag, true, text, text.as_bytes(), &mut r.gw).unwrap_or_default()
+    }
+
+    #[test]
+    fn pins_window_sizes_on_tmux_3_4_to_3_7() {
+        for v in [3.4, 3.5, 3.7] {
+            let mut r = Rig::with_version(v);
+            r.ctl.client = (120, 40);
+            r.lines(&["%session-changed $0 main"]);
+            r.sent();
+            reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+            let list = r.sent();
+            assert!(!list.contains("refresh-client -C 120,40"), "{v}: the client size waits: {list}");
+            reply_where(&mut r, |q| matches!(q, Req::ListWindows), ONE_PANE);
+            let pin = r.sent();
+            let at = |s: &str| pin.find(s).unwrap_or_else(|| panic!("{v}: no {s} in {pin}"));
+            // The first `-C 120,40` is the largest pinned size, the last the client's own.
+            let client = pin.rfind("refresh-client -C 120,40").expect("the client size");
+            assert!(at("refresh-client -C @0:120x40") < client && client < at("list-windows -F"), "{v}: {pin}");
+        }
+        let (_, sent, _) = attach_window(3.3, "*", "");
+        assert!(sent.contains("refresh-client -C 80,24; "), "3.3 keeps the size in the list: {sent}");
+        assert!(!sent.contains("refresh-client -C @"), "3.3 pins nothing: {sent}");
+    }
+
+    /// psmux takes `refresh-client -C @W:WxH`; its commands go one a line.
+    #[test]
+    fn psmux_3_4_pins_window_sizes_too() {
+        let mut r = Rig::with_version(3.4);
+        r.ctl.psmux = true;
+        r.ctl.client = (120, 40);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        assert!(!r.sent().contains("refresh-client -C 120,40"));
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), ONE_PANE);
+        let pin = r.sent();
+        assert!(pin.starts_with("refresh-client -C 120,40\rrefresh-client -C @0:120x40\rrefresh-client -C 120,40\rlist-windows -F "), "{pin}");
+    }
+
+    /// Two windows of `session`, `first` (active) and `first + 1`, listed and not yet captured.
+    fn list_two(r: &mut Rig, session: &str, id: u32, first: u32) {
+        r.lines(&[&format!("%session-changed ${id} {session}")]);
+        reply_where(r, |q| matches!(q, Req::ShowSize), "");
+        let row = |w: u32, active: u8| format!("{session}\t@{w}\tsh\t80\t24\tb25d,80x24,0,0,{w}\t\t{active}\tb25d,80x24,0,0,{w}\toff");
+        reply_where(r, |q| matches!(q, Req::ListWindows), &format!("{}\n{}", row(first, 1), row(first + 1, 0)));
+        r.sent();
+    }
+
+    /// Answers the captures of `window`, or of every window.
+    fn capture_answers(r: &mut Rig, window: Option<u32>) -> Vec<Action> {
+        let mut out = Vec::new();
+        loop {
+            let waiting = |q: &Req| matches!(q, Req::Capture { opener, .. } if window.is_none_or(|w| r.ctl.openers.get(opener).is_some_and(|o| o.window.id == w)));
+            let Some(tag) = r.ctl.tags.iter().filter(|(_, q)| waiting(q)).map(|(t, _)| *t).min() else { return out };
+            out.extend(r.ctl.reply(tag, true, "", b"", &mut r.gw).unwrap_or_default());
+        }
+    }
+
+    /// The actions that are not the windows' own opening.
+    fn after_opens(actions: Vec<Action>) -> Vec<Action> {
+        actions.into_iter().filter(|a| !matches!(a, Action::Open { .. })).collect()
+    }
+
+    fn two_open() -> Rig {
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        capture_answers(&mut r, None);
+        r.gw = Gateway::new("\r");
+        for l in ["%begin 1 1 0", "%end 1 1 0"] {
+            r.gw.line(l.as_bytes());
+        }
+        r.gw.accept_notifications();
+        r.gw.enable_writes();
+        r.ctl.tags.clear();
+        r.sent();
+        r
+    }
+
+    #[test]
+    fn attach_selects_tmux_current_window() {
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        assert_eq!(r.ctl.current_window_at_attach, Some(0));
+        let a = after_opens(capture_answers(&mut r, None));
+        assert_eq!(a, vec![Action::SelectTabQuietly(0), Action::InitialWindowsOpened]);
+        // Another client moves while the windows open: that window is the one shown.
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        r.gw.accept_notifications();
+        r.lines(&["%session-window-changed $0 @1"]);
+        let a = after_opens(capture_answers(&mut r, None));
+        assert_eq!(a, vec![Action::SelectTabQuietly(1), Action::InitialWindowsOpened]);
+    }
+
+    #[test]
+    fn no_select_window_while_initial_windows_open() {
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        capture_answers(&mut r, Some(1));
+        r.sent();
+        r.ctl.select_window(1, &mut r.gw);
+        r.ctl.select_pane(crate::tmux_windows::select_pane_command(1, Some(3.4)), &mut r.gw);
+        assert_eq!(r.sent(), "select-pane -t \"%1\"\r");
+        assert_eq!(r.ctl.ignore_window_changes, 0);
+        capture_answers(&mut r, None);
+        r.sent();
+        r.ctl.select_window(1, &mut r.gw);
+        assert_eq!(r.sent(), "display -p \"#{window_id}\"; select-window -t @1\r", "open: tmux is told again");
+    }
+
+    #[test]
+    fn window_closed_during_attach_is_skipped() {
+        // tmux's current window goes while it opens: nothing to select, and the attach ends.
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        r.gw.accept_notifications();
+        assert_eq!(r.ctl.note(Note::WindowClose(0), &mut r.gw), vec![Action::Abandoned(0)]);
+        assert_eq!(after_opens(capture_answers(&mut r, None)), vec![Action::InitialWindowsOpened]);
+        // The last one still opening goes: the attach ends there.
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        r.gw.accept_notifications();
+        capture_answers(&mut r, Some(0));
+        assert_eq!(r.ctl.note(Note::WindowClose(1), &mut r.gw), vec![Action::Abandoned(1), Action::SelectTabQuietly(0), Action::InitialWindowsOpened]);
+    }
+
+    #[test]
+    fn session_change_selects_its_current_window() {
+        let mut r = two_open();
+        list_two(&mut r, "other", 2, 4);
+        let a = after_opens(capture_answers(&mut r, None));
+        assert_eq!(a, vec![Action::SelectTabQuietly(4), Action::InitialWindowsOpened]);
+    }
+
+    #[test]
+    fn selecting_a_tab_sends_select_window() {
+        let mut r = two_open();
+        r.ctl.select_window(1, &mut r.gw);
+        assert_eq!(r.sent(), "display -p \"#{window_id}\"; select-window -t @1\r");
+        r.answer(Some("@0"));
+        r.answer(Some(""));
+        assert!(r.lines(&["%session-window-changed $0 @1"]).is_empty(), "its own echo");
+        // Moving tabs can move tmux's current window: it is selected again (setPartialWindowIdOrder:).
+        r.ctl.reorder(vec![1, 0], &mut r.gw);
+        r.sent();
+        r.answer(Some("@0\n@1"));
+        assert_eq!(r.sent(), "swap-window -s @0 -t @1\rdisplay -p \"#{window_id}\"; select-window -t @1\r");
+    }
+
+    #[test]
+    fn selecting_the_current_window_counts_no_echo() {
+        let mut r = two_open();
+        r.ctl.select_window(1, &mut r.gw);
+        r.answer(Some("@1"));
+        r.answer(Some(""));
+        assert_eq!(r.ctl.ignore_window_changes, 0);
+        assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
+    }
+
+    #[test]
+    fn a_change_from_another_client_after_a_selection_is_followed() {
+        let mut r = two_open();
+        r.ctl.select_window(1, &mut r.gw);
+        r.answer(Some("@0"));
+        r.answer(Some(""));
+        assert!(r.lines(&["%session-window-changed $0 @1"]).is_empty());
+        assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
+        // The window closed just before the select: no echo comes, none is waited for.
+        r.ctl.select_window(1, &mut r.gw);
+        r.answer(Some("@0"));
+        r.answer(None);
+        assert_eq!(r.ctl.ignore_window_changes, 0);
+        assert_eq!(r.lines(&["%session-window-changed $0 @1"]), vec![Action::SelectWindow(1)]);
     }
 
     /// A session whose one window (panes 1 and 2) is listed with `flags` and `visible`; its
@@ -5024,7 +5258,7 @@ mod tests {
         r.sent();
         r.ctl.tmux_current = Some(7);
         r.ctl.windows.insert(7, vec![3]);
-        r.ctl.select_pane(3, Some("select-pane -t %3".into()), &mut r.gw);
+        r.ctl.select_window(7, &mut r.gw);
         let sel_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Selected { .. })).map(|(t, _)| *t).unwrap();
         r.ctl.reply(sel_tag, false, "can't find pane: %3", b"", &mut r.gw);
         assert_eq!(r.ctl.tmux_current, None, "failed select clears tmux_current so a later select is not suppressed");
