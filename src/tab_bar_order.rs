@@ -1279,6 +1279,8 @@ pub struct BarOrderState {
     last_pointer_activity: Option<Instant>,
     pointer_inside_bar: bool,
     pointer_down: bool,
+    /// A tab or group is being dragged: tabs keep their places wherever the pointer is.
+    drag_hold: bool,
     held_back: bool,
     /// Pre-built buffers reused across frames so `BarCache` probes allocate zero bytes.
     pub cached_display_order: Vec<usize>,
@@ -1314,6 +1316,17 @@ impl BarOrderState {
         self.mode = mode;
         self.reset_applied();
         true
+    }
+
+    /// A tab drag began or ended. True when it released held changes.
+    pub fn set_drag_hold(&mut self, on: bool) -> bool {
+        let ended = self.drag_hold && !on;
+        self.drag_hold = on;
+        if ended && self.held_back && !self.is_holding(Instant::now()) {
+            self.held_back = false;
+            return true;
+        }
+        false
     }
 
     /// Sets Sort By and its direction. True when either changed.
@@ -1417,14 +1430,15 @@ impl BarOrderState {
         self.selection_hold_until.is_some_and(|t| now < t)
     }
 
-    /// Whether tabs should keep their places: the pointer holds the bar, or a tab was just selected.
+    /// Whether tabs should keep their places: a drag is under way, the pointer holds the bar, or
+    /// a tab was just selected.
     pub fn is_holding(&self, now: Instant) -> bool {
-        self.is_holding_for_selection(now) || self.pointer_is_holding(now)
+        self.drag_hold || self.is_holding_for_selection(now) || self.pointer_is_holding(now)
     }
 
     /// Next deadline to wake and unfreeze a held snapshot, or `None` when idle (zero idle wakeups).
     pub fn hold_deadline(&self) -> Option<Instant> {
-        if !self.held_back {
+        if !self.held_back || self.drag_hold {
             return None;
         }
         let pointer = (self.pointer_inside_bar && !self.pointer_down)
@@ -1444,7 +1458,7 @@ impl BarOrderState {
             self.last_pointer_activity = Some(now);
             return false;
         }
-        if self.held_back && !self.pointer_down && !self.is_holding_for_selection(now) {
+        if self.held_back && !self.drag_hold && !self.pointer_down && !self.is_holding_for_selection(now) {
             self.held_back = false;
             return true;
         }
@@ -1473,7 +1487,7 @@ impl BarOrderState {
     pub fn on_pointer_left(&mut self) -> bool {
         self.pointer_inside_bar = false;
         self.pointer_down = false;
-        if self.held_back && !self.is_holding_for_selection(Instant::now()) {
+        if self.held_back && !self.drag_hold && !self.is_holding_for_selection(Instant::now()) {
             self.held_back = false;
             return true;
         }
@@ -1717,6 +1731,43 @@ impl BarOrderState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_bar_keeps_its_display_order_during_a_drag() {
+        let t0 = Instant::now();
+        let mut state = BarOrderState { sort: TabSortBy::Name, ..Default::default() };
+        let tab = |key: u64, title: &str| OrderTab { key, title: title.into(), ..Default::default() };
+        let before = [tab(1, "a"), tab(2, "b")];
+        state.resolve_order(&before, &[], None, false, true);
+        state.set_drag_hold(true);
+        // The pointer leaves the bar and the window, the button comes up, time passes.
+        state.set_pointer_down(true, t0);
+        state.on_pointer_activity(false, t0);
+        let renamed = [tab(1, "z"), tab(2, "b")];
+        let shown = state.resolve_order(&renamed, &[], None, state.is_holding(t0), true);
+        assert_eq!(shown.order, vec![0, 1], "the rename waits");
+        assert!(!state.on_pointer_left());
+        assert!(!state.on_pointer_activity(false, t0));
+        assert!(!state.set_pointer_down(false, t0));
+        assert!(!state.tick_hold(t0 + Duration::from_secs(60)));
+        assert_eq!(state.hold_deadline(), None, "no wakeups while it lasts");
+        assert!(state.is_holding(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn resort_runs_once_the_drag_ends() {
+        let t0 = Instant::now();
+        let mut state = BarOrderState { sort: TabSortBy::Name, ..Default::default() };
+        let tab = |key: u64, title: &str| OrderTab { key, title: title.into(), ..Default::default() };
+        state.resolve_order(&[tab(1, "a"), tab(2, "b")], &[], None, false, true);
+        state.set_drag_hold(true);
+        let renamed = [tab(1, "z"), tab(2, "b")];
+        state.resolve_order(&renamed, &[], None, state.is_holding(t0), true);
+        assert!(state.set_drag_hold(false), "the end of the drag releases the change");
+        assert!(!state.is_holding(t0));
+        assert_eq!(state.resolve_order(&renamed, &[], None, state.is_holding(t0), true).order, vec![1, 0]);
+        assert!(!state.set_drag_hold(false), "once");
+    }
 
     /// M6: a button's tip waits as a tab's does, then stays while the pointer is on its button.
     #[test]

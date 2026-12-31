@@ -338,6 +338,8 @@ impl App {
     /// `Bar` geometry stay in sync on the very first frame after `set_mode` or re-sorting.
     pub(super) fn refresh_tab_bar_view_for_frame(&mut self) {
         let now = Instant::now();
+        let dragging = self.any_tab_drag();
+        self.tab_bar_order.set_drag_hold(dragging);
         let searching = self.tab_bar_order.is_searching();
         let (live_texts, search_tabs) = if searching {
             self.collect_live_search_inputs()

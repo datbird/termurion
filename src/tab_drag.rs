@@ -72,16 +72,18 @@ pub fn lock_distance(vertical: bool, can_lock: bool) -> f32 {
 /// (`updateDragThresholdForMouseLocation`: `_dragThresholdExceeded` stays set, so coming back
 /// does not lock it again). `was` is the drag's flag so far. A bar with one tab has nothing to
 /// reorder with and a pinned tab never leaves, so neither exceeds. Positions are in pixels,
-/// `scale` pixels a point.
-pub fn exceeded(was: bool, can_lock: bool, pinned: bool, start: (f32, f32), now: (f32, f32), scale: f32, vertical: bool) -> bool {
+/// `scale` pixels a point; `window` is the window's length along the bar (`exceeded_along`).
+pub fn exceeded(was: bool, can_lock: bool, pinned: bool, start: (f32, f32), now: (f32, f32), scale: f32, vertical: bool, window: f32) -> bool {
     if was {
         return true;
     }
     if !can_lock || pinned {
         return false;
     }
+    let scale = scale.max(f32::EPSILON);
     let across = if vertical { now.0 - start.0 } else { now.1 - start.1 };
-    across.abs() / scale.max(f32::EPSILON) > lock_distance(vertical, can_lock)
+    let (from, to) = if vertical { (start.1, now.1) } else { (start.0, now.0) };
+    across.abs() / scale > lock_distance(vertical, can_lock) || exceeded_along(from / scale, to / scale, (0.0, window / scale))
 }
 
 /// Whether a tab drag is locked to its own bar (`dragIsLockedToSourceTabBar`): while it is, the
@@ -241,6 +243,111 @@ pub fn on_pill(p: &Pill, x: f32, y: f32, vertical: bool) -> OnPill {
     }
 }
 
+/// A tab group's id.
+pub type GroupId = String;
+
+/// A bar shown out of the window's order (sorted or in sections) that a drag is over.
+#[derive(Clone, Copy, Debug)]
+pub struct BarOrder {
+    /// It is the dragged tab's own bar.
+    pub own: bool,
+    /// Sections take the place of the window's tab groups.
+    pub sections: bool,
+}
+
+/// The point of a drop in such a bar, with its tabs as drawn (each in window order).
+#[derive(Clone, Copy, Debug)]
+pub struct DropPoint<'a> {
+    pub rects: &'a [Rect],
+    pub groups: &'a [Option<&'a str>],
+    pub parents: &'a [Option<&'a str>],
+    pub x: f32,
+    pub y: f32,
+    pub vertical: bool,
+}
+
+/// What a drop in a bar shown out of the window's order does (`d1d2690bb`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SortedDrop {
+    /// Last in the window's order, in no group.
+    Last,
+    /// Last in this group, which the bar shows.
+    IntoGroup(GroupId),
+    /// Nothing: a tab cannot be reordered among tabs shown out of the window's order.
+    Refused,
+}
+
+/// Where a drop at `at` in the bar `target` goes. A bar without sections shows the window's tab
+/// groups, so a drop between two members as they are shown joins their group.
+pub fn sorted_drop(target: &BarOrder, at: DropPoint) -> SortedDrop {
+    if target.own {
+        return SortedDrop::Refused;
+    }
+    if target.sections {
+        return SortedDrop::Last;
+    }
+    let along = |i: &usize| if at.vertical { at.rects[*i].y } else { at.rects[*i].x };
+    let mut shown: Vec<usize> = (0..at.rects.len().min(at.groups.len()).min(at.parents.len())).filter(|&i| at.rects[i].w > 0.0 && at.rects[i].h > 0.0).collect();
+    shown.sort_by(|a, b| along(a).total_cmp(&along(b)));
+    let rects: Vec<Rect> = shown.iter().map(|&i| at.rects[i]).collect();
+    let slot = drop_index(&rects, at.x, at.y, at.vertical);
+    let (Some(&before), Some(&after)) = (slot.checked_sub(1).and_then(|k| shown.get(k)), shown.get(slot)) else { return SortedDrop::Last };
+    let groups = [at.groups[before], None, at.groups[after]];
+    let parents = [at.parents[before], None, at.parents[after]];
+    crate::tab_groups::resolved_group_nested(1, &groups, &parents).map_or(SortedDrop::Last, SortedDrop::IntoGroup)
+}
+
+/// Where a tab dragged from this bar drops in it: a point on the bar, or off it while the drag
+/// is `locked` to it; None once away. A bar that `refuses` a reorder (sorted, or searching)
+/// snaps the tab back.
+pub fn own_bar_drop(bar: Rect, rects: &[Rect], pills: &[Pill], at: (f32, f32), locked: bool, refuses: bool, vertical: bool) -> Option<Drop> {
+    let (x, y) = if bar.contains(at.0, at.1) {
+        at
+    } else if locked {
+        tracked_point(bar, at.0, at.1)
+    } else {
+        return None;
+    };
+    Some(if refuses { Drop::Sorted(SortedDrop::Refused) } else { tab_drop(rects, pills, x, y, vertical) })
+}
+
+/// Where a tab dragged from another window drops in this bar. `sorted` is set for a bar shown
+/// out of the window's order: there only a collapsed group's chip is a join of its own, and the
+/// rest follows `sorted_drop`.
+pub fn window_drop(sorted: Option<&BarOrder>, pills: &[Pill], at: DropPoint) -> Drop {
+    let Some(target) = sorted else { return tab_drop(at.rects, pills, at.x, at.y, at.vertical) };
+    let chip = pills.iter().find(|p| !target.own && !target.sections && p.rect.contains(at.x, at.y));
+    match chip {
+        Some(p) if on_pill(p, at.x, at.y, at.vertical) == OnPill::Join => Drop::Join(p.group.clone()),
+        Some(_) => Drop::Sorted(SortedDrop::Last),
+        None => Drop::Sorted(sorted_drop(target, at)),
+    }
+}
+
+/// Where a tab arriving in a bar shown out of the window's order goes among the window's tabs:
+/// last, or last in the group it `joined` (with its sub-groups); a pinned one last of the
+/// pinned.
+pub fn arrival_index(pinned: &[bool], groups: &[Option<&str>], parents: &[Option<&str>], tab_pinned: bool, joined: Option<&str>) -> usize {
+    if tab_pinned {
+        return clamp_new_to_zone(0, pinned);
+    }
+    let member = |i: &usize| groups.get(*i).copied().flatten() == joined || parents.get(*i).copied().flatten() == joined;
+    let last = joined.and_then(|_| (0..pinned.len()).rev().find(member));
+    clamp_new_to_zone(last.map_or(pinned.len(), |i| i + 1), pinned)
+}
+
+/// How far, in points, past its window's edge along the bar a drag stays a reorder.
+const PAST_EDGE: f32 = 40.0;
+
+/// Whether the pointer went well past the window's edge along the bar, so a tab can be dragged
+/// straight up or down out of a window with a side bar (`d1d2690bb`). All three are positions
+/// along the bar in points; `bar_edge` is the window's two edges there, and the one in the
+/// direction moved from `start` counts.
+pub fn exceeded_along(start: f32, now: f32, bar_edge: (f32, f32)) -> bool {
+    let past = if now < start { bar_edge.0 - now } else { now - bar_edge.1 };
+    past > PAST_EDGE
+}
+
 /// Where a dragged tab drops in a bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Drop {
@@ -248,6 +355,18 @@ pub enum Drop {
     Slot(usize),
     /// Into this collapsed group.
     Join(String),
+    /// In a bar shown out of the window's order.
+    Sorted(SortedDrop),
+}
+
+impl Drop {
+    /// The group the dropped tab joins.
+    pub fn joins(self) -> Option<GroupId> {
+        match self {
+            Drop::Join(group) | Drop::Sorted(SortedDrop::IntoGroup(group)) => Some(group),
+            _ => None,
+        }
+    }
 }
 
 /// A dragged tab over a bar whose tabs are `rects` and whose pills are `pills`: over a pill
@@ -393,9 +512,8 @@ pub fn can_drag_selection(
     pinned: &[bool],
     layout_locked: bool,
     searching: bool,
-    sorted: bool,
 ) -> bool {
-    if layout_locked || searching || sorted || !selected.contains(&clicked) {
+    if layout_locked || searching || !selected.contains(&clicked) {
         return false;
     }
     let mut count = 0usize;
@@ -517,6 +635,113 @@ pub fn remaining_tab_on_move(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tab_layout::Hit;
+
+    /// A side bar sorted by name: the window holds a, b, c (b and c grouped), shown c over b.
+    fn sorted_bar() -> ([Rect; 4], [Option<&'static str>; 4], [Option<&'static str>; 4]) {
+        let rects = [r(0.0, 0.0, 100.0, 20.0), r(0.0, 60.0, 100.0, 20.0), r(0.0, 40.0, 100.0, 20.0), r(0.0, 20.0, 100.0, 20.0)];
+        (rects, [None, Some("g"), Some("g"), Some("g")], [None; 4])
+    }
+
+    const SIDE: Rect = Rect { x: 0.0, y: 0.0, w: 100.0, h: 200.0 };
+
+    #[test]
+    fn drag_out_of_a_sorted_bar_to_another_window() {
+        // A sorted bar arms the drag of the tab and of a multiple selection.
+        assert_eq!(press_arm(Hit::Tab(0), true, false), Arm::Tab);
+        assert!(can_drag_selection(&[1, 2], 1, &[1, 2, 3], &[false; 3], false, false), "a sorted bar drags a selection out");
+        // Off the bar and free of it, the drop is the other window's.
+        let (rects, ..) = sorted_bar();
+        assert_eq!(own_bar_drop(SIDE, &rects, &[], (400.0, 50.0), false, true, true), None);
+        assert_eq!(target(None, Some((7, 1)), 4, false, true), Target::OtherWindow(7, 1));
+    }
+
+    #[test]
+    fn drag_out_of_a_sorted_bar_to_a_new_window() {
+        // Straight down out of the window, which a vertical bar could not be left by.
+        let free = exceeded(false, true, false, (50.0, 190.0), (50.0, 300.0), 1.0, true, 200.0);
+        assert!(free);
+        let (rects, ..) = sorted_bar();
+        assert_eq!(own_bar_drop(SIDE, &rects, &[], (50.0, 300.0), locked_to_bar(true, false, free), true, true), None);
+        assert_eq!(target(None, None, 4, false, true), Target::NewWindow);
+    }
+
+    #[test]
+    fn reorder_within_a_sorted_bar_is_still_refused() {
+        let (rects, groups, parents) = sorted_bar();
+        let refused = Some(Drop::Sorted(SortedDrop::Refused));
+        assert_eq!(own_bar_drop(SIDE, &rects, &[], (50.0, 5.0), false, true, true), refused, "on its own bar");
+        assert_eq!(own_bar_drop(SIDE, &rects, &[], (400.0, 50.0), true, true, true), refused, "held to its bar, off it");
+        let own = BarOrder { own: true, sections: false };
+        let at = DropPoint { rects: &rects, groups: &groups, parents: &parents, x: 50.0, y: 50.0, vertical: true };
+        assert_eq!(sorted_drop(&own, at), SortedDrop::Refused);
+    }
+
+    #[test]
+    fn drop_into_a_sorted_bar_goes_last_in_window_order() {
+        let (rects, groups, parents) = sorted_bar();
+        let other = BarOrder { own: false, sections: false };
+        let at = DropPoint { rects: &rects, groups: &groups, parents: &parents, x: 50.0, y: 5.0, vertical: true };
+        assert_eq!(window_drop(Some(&other), &[], at), Drop::Sorted(SortedDrop::Last));
+        assert_eq!(arrival_index(&[false; 3], &[None; 3], &[None; 3], false, None), 3);
+        // Joining a group it goes last in that group; a pinned tab last of the pinned ones.
+        assert_eq!(arrival_index(&[false; 4], &[Some("g"), Some("g"), None, None], &[None; 4], false, Some("g")), 2);
+        assert_eq!(arrival_index(&[true, false, false], &[None; 3], &[None; 3], true, None), 1);
+    }
+
+    #[test]
+    fn drop_into_a_sections_bar_joins_no_group() {
+        let (rects, groups, parents) = sorted_bar();
+        let sections = BarOrder { own: false, sections: true };
+        let at = DropPoint { rects: &rects, groups: &groups, parents: &parents, x: 50.0, y: 45.0, vertical: true };
+        assert_eq!(sorted_drop(&sections, at), SortedDrop::Last);
+        // A chip drawn there is no join target either.
+        let pill = Pill { rect: r(0.0, 100.0, 100.0, 20.0), group: "h".into(), run: 0..1, left_pill: false, right_pill: false };
+        let on_chip = DropPoint { y: 110.0, ..at };
+        assert_eq!(window_drop(Some(&sections), &[pill], on_chip), Drop::Sorted(SortedDrop::Last));
+    }
+
+    #[test]
+    fn drop_inside_a_group_joins_it_when_not_grouping() {
+        let (rects, groups, parents) = sorted_bar();
+        let other = BarOrder { own: false, sections: false };
+        // Between two members as shown, though they are not neighbors in the window's order there.
+        let at = |y| DropPoint { rects: &rects, groups: &groups, parents: &parents, x: 50.0, y, vertical: true };
+        assert_eq!(sorted_drop(&other, at(35.0)), SortedDrop::IntoGroup("g".into()));
+        assert_eq!(sorted_drop(&other, at(55.0)), SortedDrop::IntoGroup("g".into()));
+        assert_eq!(sorted_drop(&other, at(25.0)), SortedDrop::Last, "before the group's first tab");
+        assert_eq!(sorted_drop(&other, at(75.0)), SortedDrop::Last, "after its last");
+        // A collapsed group's chip joins it.
+        let pill = Pill { rect: r(0.0, 100.0, 100.0, 20.0), group: "h".into(), run: 0..1, left_pill: false, right_pill: false };
+        assert_eq!(window_drop(Some(&other), &[pill], at(110.0)), Drop::Join("h".into()));
+    }
+
+    #[test]
+    fn dropped_group_nests() {
+        let (rects, groups, parents) = sorted_bar();
+        let other = BarOrder { own: false, sections: false };
+        let at = DropPoint { rects: &rects, groups: &groups, parents: &parents, x: 50.0, y: 45.0, vertical: true };
+        assert_eq!(sorted_drop(&other, at), SortedDrop::IntoGroup("g".into()));
+        // Last in the parent: after its own tabs and its sub-groups'.
+        let groups = [Some("p"), Some("s"), None];
+        let parents = [None, Some("p"), None];
+        assert_eq!(arrival_index(&[false; 3], &groups, &parents, false, Some("p")), 2);
+    }
+
+    #[test]
+    fn forty_points_past_the_edge_along_the_bar_unlocks() {
+        let edge = (0.0, 600.0);
+        assert!(!exceeded_along(100.0, 640.0, edge));
+        assert!(exceeded_along(100.0, 641.0, edge));
+        assert!(!exceeded_along(100.0, -40.0, edge));
+        assert!(exceeded_along(100.0, -41.0, edge));
+        // Pixels at 2 a point, on a top bar: only past the window's side, and only for a
+        // drag that was locked.
+        assert!(!exceeded(false, true, false, (100.0, 10.0), (1280.0, 10.0), 2.0, false, 1200.0));
+        assert!(exceeded(false, true, false, (100.0, 10.0), (1282.0, 10.0), 2.0, false, 1200.0));
+        assert!(!exceeded(false, true, true, (100.0, 10.0), (1282.0, 10.0), 2.0, false, 1200.0), "a pinned tab stays");
+        assert!(!exceeded(false, false, false, (100.0, 10.0), (1282.0, 10.0), 2.0, false, 1200.0), "a lone tab has nothing to free");
+    }
 
     /// What a left press on the bar arms (`PSM mouseDragged:`, `PSM:3788-3796`): the window
     /// drag conversion is asked before any cell is looked up, so a press on the empty bar, on a
@@ -524,7 +749,6 @@ mod tests {
     /// drag (Alt, the edge strip, a solitary tab); only a group chip never does.
     #[test]
     fn bar_press_arms_the_window_drag_anywhere() {
-        use crate::tab_layout::Hit;
         assert_eq!(press_arm(Hit::Tab(0), true, false), Arm::Tab);
         assert_eq!(press_arm(Hit::Tab(0), false, false), Arm::Window, "a layout lock keeps the tab in place");
         assert_eq!(press_arm(Hit::Close(0), true, false), Arm::Window);
@@ -598,7 +822,7 @@ mod tests {
         let bar = r(0.0, 0.0, 400.0, 26.0);
         let start = (150.0, 13.0);
         // Horizontal bar, one pixel a point: sloppy up to 40 points above or below the press.
-        let ex = |was, can, pinned, now, scale, vertical| exceeded(was, can, pinned, start, now, scale, vertical);
+        let ex = |was, can, pinned, now, scale, vertical| exceeded(was, can, pinned, start, now, scale, vertical, f32::MAX);
         assert!(!ex(false, true, false, (150.0, 13.0), 1.0, false));
         assert!(!ex(false, true, false, (390.0, 53.0), 1.0, false), "40 points below, any distance along");
         assert!(ex(false, true, false, (150.0, 53.5), 1.0, false));
@@ -607,8 +831,8 @@ mod tests {
         assert!(!ex(false, true, false, (150.0, 93.0), 2.0, false));
         assert!(ex(false, true, false, (150.0, 94.0), 2.0, false));
         // A side bar measures sideways, 40 points too.
-        assert!(!exceeded(false, true, false, (10.0, 100.0), (50.0, 400.0), 1.0, true));
-        assert!(exceeded(false, true, false, (10.0, 100.0), (51.0, 100.0), 1.0, true));
+        assert!(!exceeded(false, true, false, (10.0, 100.0), (50.0, 400.0), 1.0, true, f32::MAX));
+        assert!(exceeded(false, true, false, (10.0, 100.0), (51.0, 100.0), 1.0, true, f32::MAX));
         // Once exceeded it stays: coming back to the bar does not lock the drag again.
         let far = ex(false, true, false, (150.0, 80.0), 1.0, false);
         assert!(far && !locked_to_bar(true, false, far));
@@ -748,12 +972,11 @@ mod tests {
     fn dragging_a_selected_tab_moves_the_selection() {
         let ids = [10u64, 20, 30, 40, 50];
         let pinned = [false; 5];
-        assert!(can_drag_selection(&[20, 40], 40, &ids, &pinned, false, false, false));
-        assert!(!can_drag_selection(&[20, 40], 30, &ids, &pinned, false, false, false), "unselected tab drags alone");
-        assert!(!can_drag_selection(&[10, 40], 40, &ids, &[true, false, false, false, false], false, false, false), "pinned in selection");
-        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, false, true, false), "searching");
-        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, false, false, true), "sorted");
-        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, true, false, false), "layout locked");
+        assert!(can_drag_selection(&[20, 40], 40, &ids, &pinned, false, false));
+        assert!(!can_drag_selection(&[20, 40], 30, &ids, &pinned, false, false), "unselected tab drags alone");
+        assert!(!can_drag_selection(&[10, 40], 40, &ids, &[true, false, false, false, false], false, false), "pinned in selection");
+        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, false, true), "searching");
+        assert!(!can_drag_selection(&[20, 40], 40, &ids, &pinned, true, false), "layout locked");
 
         // Dragging [1, 3] before slot 5 (the end) places them side by side at the end: [0, 2, 4, 1, 3].
         assert_eq!(selection_order(5, &[1, 3], 5), vec![0, 2, 4, 1, 3]);

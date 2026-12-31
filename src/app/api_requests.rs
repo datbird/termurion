@@ -1169,7 +1169,7 @@ impl App {
                 self.clear_multi_selection();
                 let active = self.tabs.get(self.active).map(|t| t.id);
                 let moving = self.tabs.remove(from);
-                self.tabs.insert(index.min(self.tabs.len()), moving);
+                api_layout::reorder_insert(&mut self.tabs, moving, index);
                 if let Some(a) = active.and_then(|a| self.tabs.iter().position(|t| t.id == a)) {
                     self.active = a;
                 }
@@ -1197,9 +1197,7 @@ impl App {
             // `dest` is known to exist, so the tab always lands there.
             self.enter(dest_id);
             self.clear_multi_selection();
-            let to = index.min(self.tabs.len());
-            self.tabs.insert(to, moving);
-            self.active = to;
+            self.active = api_layout::reorder_insert(&mut self.tabs, moving, index);
         }
         for k in touched {
             if self.window_id_of_key(k).is_some_and(|id| self.enter(id)) {

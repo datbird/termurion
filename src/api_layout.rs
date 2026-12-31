@@ -164,6 +164,14 @@ pub fn ratios(req: &pb::SplitTreeNode, tree: &Tree<u64>) -> Vec<(Vec<bool>, f32)
     out
 }
 
+/// ReorderTabs puts a tab at the index the script names in the window's own order: the rules of
+/// a drop in a sorted bar are not for scripts (`de5418311`). Answers where it went.
+pub fn reorder_insert<T>(tabs: &mut Vec<T>, tab: T, index: usize) -> usize {
+    let at = index.min(tabs.len());
+    tabs.insert(at, tab);
+    at
+}
+
 /// `validateReorderTabsRequest:` (`H:3731-3757`), per assignment in order: its window
 /// repeated INVALID_ASSIGNMENT, then unknown INVALID_WINDOW_ID; then per tab: unknown
 /// INVALID_TAB_ID, then repeated (in any assignment so far) INVALID_ASSIGNMENT.
@@ -267,6 +275,15 @@ mod tests {
         assert_eq!(ratios(&node(true, vec![session("1", 80, 24)]), &leaf(1)), vec![]);
         // No cells requested: the split is left alone.
         assert_eq!(ratios(&node(false, vec![session("1", 0, 0), session("2", 0, 0)]), &split(Axis::Column, leaf(1), leaf(2))), vec![]);
+    }
+
+    #[test]
+    fn api_reorder_tabs_ignores_the_sorted_bar_rules() {
+        // A sorted bar would send an arriving tab last; a script's index stands.
+        let mut tabs = vec![10, 11, 12];
+        assert_eq!(reorder_insert(&mut tabs, 99, 1), 1);
+        assert_eq!(tabs, [10, 99, 11, 12]);
+        assert_eq!(reorder_insert(&mut tabs, 98, 40), 4, "past the end is the end");
     }
 
     #[test]

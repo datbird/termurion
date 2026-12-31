@@ -24,12 +24,6 @@ impl App {
     pub(super) fn tab_drag_press(&mut self, hit: tab_layout::Hit) {
         let start = self.cursor;
         self.tab_drop_marker = None;
-        if self.tab_bar_is_sorted() && matches!(hit, tab_layout::Hit::Tab(_) | tab_layout::Hit::Chip(_)) {
-            if self.tab_drag_moves_window(start) {
-                self.drag = Drag::Window { start };
-            }
-            return;
-        }
         if self.is_searching_tab_bar() && matches!(hit, tab_layout::Hit::Chip(_)) {
             return;
         }
@@ -43,7 +37,7 @@ impl App {
                 let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
                 let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
                 let moving = if let Some(pid) = ids.get(from).copied()
-                    && tab_drag::can_drag_selection(&selected_ids, pid, &ids, &pinned, self.win_locks.layout, self.is_searching_tab_bar(), self.tab_bar_is_sorted())
+                    && tab_drag::can_drag_selection(&selected_ids, pid, &ids, &pinned, self.win_locks.layout, self.is_searching_tab_bar())
                 {
                     ids.into_iter().filter(|id| selected_ids.contains(id)).collect()
                 } else {
@@ -152,6 +146,7 @@ impl App {
             if let Drag::Tab { began, .. } | Drag::Chip { began, .. } = &mut self.drag {
                 *began = true;
             }
+            self.tab_bar_order.set_drag_hold(true);
             if !matches!(&self.drag, Drag::Tab { moving, .. } if moving.len() >= 2) {
                 self.clear_multi_selection();
             }
@@ -185,6 +180,10 @@ impl App {
                     Some(Drop::Join(group)) => {
                         self.tab_drop_marker = None;
                         self.current_window().map(|w| (w, group))
+                    }
+                    Some(Drop::Sorted(_)) => {
+                        self.tab_drop_marker = None;
+                        None
                     }
                     None => {
                         self.tab_drop_marker = None;
@@ -237,20 +236,19 @@ impl App {
         // A join has no slot of its own; the target rules only need where the pointer is.
         let slot_of = |d: &Drop| match d {
             Drop::Slot(slot) => *slot,
-            Drop::Join(_) => from,
+            Drop::Join(_) | Drop::Sorted(_) => from,
         };
+        let refused = matches!(own, Some(Drop::Sorted(_)));
         let own_slot = own.as_ref().map(slot_of);
         let other_slot = other.as_ref().map(|(k, d)| (*k, slot_of(d)));
         match tab_drag::target(own_slot, other_slot, self.tabs.len(), self.tabs[from].pinned, self.globals.bool("AllowDragOfTabIntoNewWindow")) {
+            Target::OwnBar(_) if refused => {}
             Target::OwnBar(slot) => match own {
                 Some(Drop::Join(group)) => self.join_in_own_bar(from, group, before),
                 _ => self.drop_in_own_bar(from, slot),
             },
             Target::OtherWindow(window, slot) => {
-                let join = match other {
-                    Some((_, Drop::Join(group))) => Some(group),
-                    _ => None,
-                };
+                let join = other.and_then(|(_, d)| d.joins());
                 self.drop_in_window(from, window, slot, join, before);
             }
             Target::NewWindow => {
@@ -276,7 +274,7 @@ impl App {
         let surviving_ids: Vec<u64> = moving_indices.iter().map(|&i| self.tabs[i].id).collect();
         let from_live = moving_indices.contains(&from).then_some(from).unwrap_or(moving_indices[0]);
         let from_id = all_ids[from_live];
-        if !tab_drag::can_drag_selection(&surviving_ids, from_id, &all_ids, &pinned, self.win_locks.layout, self.is_searching_tab_bar(), self.tab_bar_is_sorted()) {
+        if !tab_drag::can_drag_selection(&surviving_ids, from_id, &all_ids, &pinned, self.win_locks.layout, self.is_searching_tab_bar()) {
             return;
         }
         let (x, y) = self.cursor;
@@ -286,12 +284,14 @@ impl App {
         let other = if own.is_none() { screen.and_then(|p| self.window_bar_drop(p)) } else { None };
         let slot_of = |d: &Drop| match d {
             Drop::Slot(slot) => *slot,
-            Drop::Join(_) => from_live,
+            Drop::Join(_) | Drop::Sorted(_) => from_live,
         };
+        let refused = matches!(own, Some(Drop::Sorted(_)));
         let own_slot = own.as_ref().map(slot_of);
         let other_slot = other.as_ref().map(|(k, d)| (*k, slot_of(d)));
         let allow_new_window = self.globals.bool("AllowDragOfTabIntoNewWindow");
         match tab_drag::target(own_slot, other_slot, self.tabs.len(), false, allow_new_window) {
+            Target::OwnBar(_) if refused => {}
             Target::OwnBar(slot) => {
                 if tab_drag::dragged_selection_is_whole_bar(moving_indices.len(), self.tabs.len()) {
                     return;
@@ -319,10 +319,7 @@ impl App {
                 }
             }
             Target::OtherWindow(window, slot) => {
-                let join = match other {
-                    Some((_, Drop::Join(group))) => Some(group),
-                    _ => None,
-                };
+                let join = other.and_then(|(_, d)| d.joins());
                 self.drop_selection_in_window(&moving_indices, &surviving_ids, window, slot, join, before);
             }
             Target::NewWindow => {
@@ -469,8 +466,13 @@ impl App {
         self.clear_tab_bar_search(false);
         let dest_selected = self.tabs.get(self.active).map(|t| t.id);
         let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let sorted = self.tab_bar_is_sorted();
         let join_at = join.as_ref().and_then(|g| self.members(g).first().map(|&at| (g.clone(), at)));
-        let ins = join_at.as_ref().map_or_else(|| slot.clamp(pinned_count, self.tabs.len()), |(_, at)| *at);
+        let ins = if sorted {
+            self.arrival_at(false, join_at.as_ref().map(|(g, _)| g.as_str()))
+        } else {
+            join_at.as_ref().map_or_else(|| slot.clamp(pinned_count, self.tabs.len()), |(_, at)| *at)
+        };
         let enclosing = join_at.as_ref().map(|(g, _)| g.clone()).or_else(|| {
             if ins > 0 && ins < self.tabs.len() {
                 let b = self.tabs[ins - 1].group.as_ref()?;
@@ -522,7 +524,7 @@ impl App {
     /// and the slot a tab dropped there takes; None over no other window's bar.
     pub(super) fn window_bar_hit(&self, screen: (i32, i32)) -> Option<(u64, usize)> {
         let vertical = tab_position::vertical(self.tab_position());
-        let (k, x, y) = self.window_bar_point(screen)?;
+        let (k, x, y) = self.window_bar_point(screen, false)?;
         let (_, rects, _) = self.parked_bar(k)?;
         Some((k, tab_drag::drop_index(rects, x, y, vertical)))
     }
@@ -531,9 +533,17 @@ impl App {
     /// there: a slot, or the collapsed group whose chip is under it (`tab_drag::tab_drop`).
     fn window_bar_drop(&self, screen: (i32, i32)) -> Option<(u64, Drop)> {
         let vertical = tab_position::vertical(self.tab_position());
-        let (k, x, y) = self.window_bar_point(screen)?;
+        let (k, x, y) = self.window_bar_point(screen, true)?;
         let (_, rects, pills) = self.parked_bar(k)?;
-        Some((k, tab_drag::tab_drop(rects, pills, x, y, vertical)))
+        let s = self.windows.parked().find(|(key, _)| **key == k).map(|(_, s)| s)?;
+        let sorted = (s.tab_bar.vertical && s.tab_bar_order.reorders_tabs()).then(|| tab_drag::BarOrder { own: false, sections: s.tab_bar_order.hides_tab_groups() });
+        let (tabs, _) = self.window_tabs(k)?;
+        let groups: Vec<Option<&str>> = tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
+        let parents: Vec<Option<&str>> = tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect();
+        // A sorted bar is a side bar, whatever this window's is.
+        let vertical = vertical || sorted.is_some();
+        let at = tab_drag::DropPoint { rects, groups: &groups, parents: &parents, x, y, vertical };
+        Some((k, tab_drag::window_drop(sorted.as_ref(), pills, at)))
     }
 
     /// The parked window `k`'s tab bar as last drawn.
@@ -543,10 +553,12 @@ impl App {
 
     /// Another window's tab bar under the screen point `screen` (the topmost window there):
     /// its registry key and the point in its client pixels; None over no other window's bar.
-    fn window_bar_point(&self, screen: (i32, i32)) -> Option<(u64, f32, f32)> {
+    /// A bar shown out of its window's order counts only with `sorted`: a tab or group may
+    /// drop there, a pane may not.
+    fn window_bar_point(&self, screen: (i32, i32), sorted: bool) -> Option<(u64, f32, f32)> {
         let under = crate::platform::window::root_at(screen.0, screen.1)?;
         self.windows.parked().find_map(|(k, s)| {
-            if s.tab_bar.vertical && s.tab_bar_order.reorders_tabs() {
+            if !sorted && s.tab_bar.vertical && s.tab_bar_order.reorders_tabs() {
                 return None;
             }
             if matches!(self.drag, Drag::Chip { .. }) && s.tab_bar.vertical && s.tab_bar_order.is_searching() {
@@ -568,6 +580,30 @@ impl App {
         }
         self.tab_drop_marker = None;
         self.set_tab_join(None);
+        self.release_drag_holds();
+    }
+
+    /// A tab or group is being dragged from some window.
+    pub(super) fn any_tab_drag(&self) -> bool {
+        self.tab_drag_began() || self.windows.parked().any(|(_, s)| matches!(s.drag, Drag::Tab { began: true, .. } | Drag::Chip { began: true, .. }))
+    }
+
+    /// The drag ended: every bar that held a change back through it re-sorts now.
+    fn release_drag_holds(&mut self) {
+        if self.tab_bar_order.set_drag_hold(false) {
+            self.tab_bar_cache = None;
+            self.invalidate_tab_bar_scene();
+            self.redraw();
+        }
+        for (_, s) in self.windows.parked_mut() {
+            if s.tab_bar_order.set_drag_hold(false) {
+                s.tab_bar_cache = None;
+                if let Some(g) = &mut s.gpu {
+                    g.scene.invalidate();
+                    g.redraw();
+                }
+            }
+        }
     }
 
     /// The collapsed group a dragged tab would join changes: the windows showing the old and
@@ -617,26 +653,22 @@ impl App {
 
     /// Multi-tab variant of `own_bar_drop` treating every index in `moving` as a gap between pills.
     fn own_bar_drop_multi(&self, x: f32, y: f32, from: usize, moving: &[usize], exceeded: bool) -> Option<Drop> {
-        if self.tab_bar_is_sorted() || self.is_searching_tab_bar() {
-            return None;
-        }
         let bar = self.tab_bar_rect()?;
         let vertical = tab_position::vertical(self.tab_position());
-        let (x, y) = if bar.contains(x, y) {
-            (x, y)
-        } else if self.tabs.get(from).is_some_and(|t| tab_drag::locked_to_bar(self.tabs.len() > 1, t.pinned, exceeded)) {
-            tab_drag::tracked_point(bar, x, y)
-        } else {
-            return None;
-        };
-        Some(tab_drag::tab_drop(&self.bar_tab_rects(), &self.bar_pills_multi(moving), x, y, vertical))
+        let locked = self.tabs.get(from).is_some_and(|t| tab_drag::locked_to_bar(self.tabs.len() > 1, t.pinned, exceeded));
+        let refuses = self.tab_bar_is_sorted() || self.is_searching_tab_bar();
+        tab_drag::own_bar_drop(bar, &self.bar_tab_rects(), &self.bar_pills_multi(moving), (x, y), locked, refuses, vertical)
     }
 
     /// The drag's sticky "strayed far enough" flag after the pointer moved to `now`
     /// (`tab_drag::exceeded`).
     fn drag_exceeded(&self, from: usize, start: (f32, f32), was: bool, now: (f32, f32)) -> bool {
         let vertical = tab_position::vertical(self.tab_position());
-        self.tabs.get(from).is_some_and(|t| tab_drag::exceeded(was, self.tabs.len() > 1, t.pinned, start, now, self.scale(), vertical))
+        let window = self.gpu.as_ref().map_or(f32::MAX, |g| {
+            let size = g.window.inner_size();
+            (if vertical { size.height } else { size.width }) as f32
+        });
+        self.tabs.get(from).is_some_and(|t| tab_drag::exceeded(was, self.tabs.len() > 1, t.pinned, start, now, self.scale(), vertical, window))
     }
 
     /// The slot and optional parent group the group `group` dragged by its chip drops at under
@@ -720,6 +752,29 @@ impl App {
         id
     }
 
+    /// Where a tab arriving in this window's sorted bar goes (`tab_drag::arrival_index`).
+    fn arrival_at(&self, pinned: bool, joined: Option<&str>) -> usize {
+        let flags: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+        tab_drag::arrival_index(&flags, &self.group_order(), &self.parent_order(), pinned, joined)
+    }
+
+    /// Puts a tab from another window into this window's sorted bar: last in the window's
+    /// order, or in the group it `joined`, else in none (where it was dropped among tabs shown
+    /// out of order means nothing here). The selected tab stays selected. Returns the tab's id.
+    fn place_arriving_tab(&mut self, tab: Tab, joined: Option<&str>) -> u64 {
+        self.clear_multi_selection();
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        let at = self.arrival_at(tab.pinned, joined);
+        let id = tab.id;
+        self.tabs.insert(at, tab);
+        self.set_tab_group(at, joined.map(str::to_string));
+        if let Some(a) = active.and_then(|a| self.tabs.iter().position(|t| t.id == a)) {
+            self.active = a;
+        }
+        self.settle_tabs();
+        id
+    }
+
     /// The group of the tab just dropped at `at` follows from its neighbors
     /// (`tab_groups::resolved_group_nested`): strictly inside a group's run it joins the deepest
     /// enclosing group (parent if between parent and sub-group, sub-group if inside a sub-group),
@@ -774,8 +829,12 @@ impl App {
         let dest_selected = self.tabs.get(self.active).map(|t| t.id);
         let join = join.and_then(|g| self.members(&g).first().map(|&at| (g, at)));
         let slot = join.as_ref().map_or(slot, |(_, at)| *at);
-        self.tabs.push(moving);
-        let id = self.place_dropped_tab(self.tabs.len() - 1, slot);
+        let id = if self.tab_bar_is_sorted() {
+            self.place_arriving_tab(moving, join.as_ref().map(|(g, _)| g.as_str()))
+        } else {
+            self.tabs.push(moving);
+            self.place_dropped_tab(self.tabs.len() - 1, slot)
+        };
         let mut kept = None;
         if let Some((group, _)) = join {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
@@ -841,9 +900,13 @@ impl App {
         let members = self.members(group);
         let Some(&first) = members.first() else { return };
         let (x, y) = self.cursor;
+        // Like a tab, a group snaps back to a bar it cannot be reordered in.
+        if (self.tab_bar_is_sorted() || self.is_searching_tab_bar()) && self.tab_bar_rect().is_some_and(|b| b.contains(x, y)) {
+            return;
+        }
         let own_drop = self.own_bar_group_drop(group, x, y);
         let screen = cursor_screen();
-        let other = if own_drop.is_none() { screen.and_then(|p| self.window_bar_point(p)) } else { None };
+        let other = if own_drop.is_none() { screen.and_then(|p| self.window_bar_point(p, true)) } else { None };
         let first_pinned = self.tabs[first].pinned;
         match tab_drag::group_target(own_drop.as_ref().map(|(s, _)| *s), other.map(|(k, _, _)| (k, 0)), self.tabs.len(), first_pinned, self.globals.bool("AllowDragOfTabIntoNewWindow")) {
             Target::OwnBar(slot) => {
@@ -949,9 +1012,22 @@ impl App {
         self.enter(dest);
         let vertical = tab_position::vertical(self.tab_position());
         let rects = self.tab_bar_drawn.as_ref().map(|(_, r, _)| r.clone()).unwrap_or_default();
-        let slot = tab_drag::drop_index(&rects, at.0, at.1, vertical);
-        let dest_collapsed: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
-        let (slot, new_parent) = tab_drag::group_drop_slot_nested(&self.group_order(), &self.parent_order(), &dest_collapsed, group, can_nest, &rects, slot, at.0, at.1, vertical);
+        let (slot, new_parent) = if self.tab_bar_is_sorted() {
+            // It goes last, or last in the group shown around the drop, nesting there.
+            let target = tab_drag::BarOrder { own: false, sections: self.tab_bar_hides_groups() };
+            let point = tab_drag::DropPoint { rects: &rects, groups: &self.group_order(), parents: &self.parent_order(), x: at.0, y: at.1, vertical };
+            let parent = match tab_drag::sorted_drop(&target, point) {
+                tab_drag::SortedDrop::IntoGroup(p) if can_nest => Some(p),
+                _ => None,
+            };
+            // A nest goes into the top-level group.
+            let parent = parent.map(|p| self.tabs.iter().find_map(|t| t.group.as_ref().filter(|g| g.id == p).and_then(|g| g.parent_id()).map(str::to_string)).unwrap_or(p));
+            (self.arrival_at(moving.first().is_some_and(|t| t.pinned), parent.as_deref()), parent)
+        } else {
+            let slot = tab_drag::drop_index(&rects, at.0, at.1, vertical);
+            let dest_collapsed: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
+            tab_drag::group_drop_slot_nested(&self.group_order(), &self.parent_order(), &dest_collapsed, group, can_nest, &rects, slot, at.0, at.1, vertical)
+        };
         let slot = slot.min(self.tabs.len());
         let parent_def = new_parent
             .as_deref()

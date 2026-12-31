@@ -12,7 +12,7 @@ pub(super) struct WinSlot {
     pub(super) active: usize,
     menu_bar: Option<menu::MenuBar>,
     cursor: (f32, f32),
-    drag: Drag,
+    pub(super) drag: Drag,
     pointer_down: Option<PointerDown>,
     hover: Option<(PaneId, crate::find::Match)>,
     /// A Win-click target is under the pointer (the hand shows even with the underline off).
