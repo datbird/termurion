@@ -1096,7 +1096,7 @@ impl App {
         }
         let zoomed_pane = tab.zoomed;
         self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), zoomed_pane);
-        let covered = zoomed_float_focus(tab.focused(), &tab.floats.list, tab.zoomed, visible_floats.as_deref(), &|p| ids.get(&p).copied());
+        let covered = zoomed_float_focus(tab.focused(), &tab.floats, tab.zoomed, visible_floats.as_deref(), &|p| ids.get(&p).copied());
         tab.set_focused(covered);
         if let Some(t) = self.tmux.get_mut(&gw) {
             t.window_names.insert(window.id, window.name.clone());
@@ -1316,6 +1316,7 @@ impl App {
                 let mut prev_focused = anchor;
                 let mut next_zoomed = None;
                 let mut had_floats = Vec::new();
+                let mut floats_hidden = false;
                 self.with_tab_of(anchor, |t| {
                     prev_focused = t.focused();
                     next_zoomed = match zoomed {
@@ -1324,6 +1325,7 @@ impl App {
                         None => t.zoomed,
                     };
                     had_floats = t.floats.list.clone();
+                    floats_hidden = t.floats.hidden;
                 });
                 tmp.floats.list = had_floats;
                 self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), next_zoomed);
@@ -1331,11 +1333,10 @@ impl App {
                 let next_tmux_floats = tmp.tmux_floats;
                 let fallback = kept_ids.first().copied().unwrap_or_else(|| layout.panes()[0]);
                 // A float that stays on screen keeps the focus too.
-                let mut on_screen = layout.panes();
-                on_screen.extend(next_floats.iter().filter(|f| !f.hidden_by_tmux).map(|f| f.pane));
+                let shown = on_screen(layout.panes(), &crate::floating::Floats { list: next_floats.clone(), hidden: floats_hidden });
                 let slot_focus = crate::workgroup_peers::focus_after_peer_relayout(
                     prev_focused,
-                    &on_screen,
+                    &shown,
                     &new_ids,
                     fallback,
                     &|a, b| self.same_peer_group(a, b),
@@ -1352,7 +1353,7 @@ impl App {
                         prev_focused,
                         slot_focus,
                     );
-                    let covered = zoomed_float_focus(t.focused(), &t.floats.list, t.zoomed, visible_floats.as_deref(), &|p| ids.get(&p).copied());
+                    let covered = zoomed_float_focus(t.focused(), &t.floats, t.zoomed, visible_floats.as_deref(), &|p| ids.get(&p).copied());
                     t.set_focused(covered);
                 });
             }
@@ -1366,7 +1367,7 @@ impl App {
                 }
                 let zoomed_pane = tab.zoomed;
                 self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), zoomed_pane);
-                let covered = zoomed_float_focus(tab.focused(), &tab.floats.list, tab.zoomed, visible_floats.as_deref(), &|p| ids.get(&p).copied());
+                let covered = zoomed_float_focus(tab.focused(), &tab.floats, tab.zoomed, visible_floats.as_deref(), &|p| ids.get(&p).copied());
                 tab.set_focused(covered);
                 reconciled = Some(tab);
             }
@@ -1602,6 +1603,9 @@ impl App {
 
     /// Maximize Active Pane in a tmux tab: tmux zooms.
     pub(super) fn tmux_zoom(&mut self, pane: PaneId) -> bool {
+        if self.panes.get(&pane).and_then(live_tmux_io).is_none() {
+            return false;
+        }
         let Some((gw, p, _)) = self.tmux_of(pane) else { return false };
         let Some(t) = self.tmux.get_mut(&gw) else { return false };
         t.ctl.zoom(p, &mut t.gw);
@@ -1619,7 +1623,8 @@ impl App {
     /// setActiveSessionPreservingMaximization). False for any other tab, which is left alone.
     pub(super) fn tmux_move_zoom(&mut self, tab: usize, to: PaneId) -> bool {
         let Some(t) = self.tabs.get(tab) else { return false };
-        let Some(zoomed) = t.zoomed.filter(|z| self.tmux_of(*z).is_some()) else { return false };
+        let live = |id: PaneId| self.panes.get(&id).and_then(live_tmux_io).is_some();
+        let Some(zoomed) = t.zoomed.filter(|z| live(*z) && live(to)) else { return false };
         let (after, toggles) = zoom_after_move(zoomed, to, t.floats.contains(to));
         if let Some((from, to)) = toggles {
             self.tmux_zoom(from);
@@ -2223,16 +2228,23 @@ fn zoom_after_move(zoomed: PaneId, to: PaneId, to_is_float: bool) -> (Option<Pan
     }
 }
 
+/// The panes of a relaid-out tab that can keep the focus: the tiled ones and the floats on
+/// screen.
+fn on_screen(mut tiled: Vec<PaneId>, floats: &crate::floating::Floats) -> Vec<PaneId> {
+    tiled.extend(floats.list.iter().map(|f| f.pane).filter(|p| floats.shows(*p)));
+    tiled
+}
+
 /// The pane to focus in a tab whose zoomed float tmux shows: a covered pane would take typing
 /// unseen, so the focus goes to the float tmux has active.
 fn zoomed_float_focus(
     focused: PaneId,
-    floats: &[crate::floating::Float],
+    floats: &crate::floating::Floats,
     zoomed: Option<PaneId>,
     visible_floats: Option<&[crate::tmux_layout::FloatingLeaf]>,
     id_of: &dyn Fn(u32) -> Option<PaneId>,
 ) -> PaneId {
-    let shown = |id: PaneId| floats.iter().any(|f| f.pane == id && !f.hidden_by_tmux);
+    let shown = |id: PaneId| floats.shows(id);
     let Some(float) = zoomed.filter(|z| shown(*z)) else { return focused };
     if shown(focused) {
         return focused;
@@ -2247,10 +2259,16 @@ pub(super) fn maximize_checked(tab: &Tab) -> bool {
     tab.floats.get(tab.focused()).map_or(tab.zoomed.is_some(), |f| f.is_maximized())
 }
 
+/// The pane's tie to tmux, for a command that names its `%N`.
+fn live_tmux_io(p: &crate::pane::Pane) -> Option<&crate::pane::TmuxIo> {
+    // An ended pane keeps its gateway and `%N`, which a new session there gives to another pane.
+    p.tmux_io().filter(|io| !io.has_ended())
+}
+
 /// Clears tmux's history of the pane `p` shows, through its gateway's session. The gateway,
 /// whose writes want flushing; None for a pane that is not a tmux pane.
 pub(super) fn send_clear_history<'a>(p: &crate::pane::Pane, session: impl FnOnce(PaneId) -> Option<(&'a mut crate::tmux_controller::Controller, &'a mut crate::tmux_gateway::Gateway)>) -> Option<PaneId> {
-    let io = p.tmux_io()?;
+    let io = live_tmux_io(p)?;
     let (ctl, gw) = session(io.gateway)?;
     ctl.clear_history(io.pane, gw);
     Some(io.gateway)
@@ -2479,6 +2497,39 @@ mod tests {
         assert_eq!(shown(&list), vec![102, 103], "back to front");
     }
 
+    fn float(pane: PaneId, hidden_by_tmux: bool) -> Float {
+        let mut f = Float::new(pane, CellRect { x: 0.0, y: 0.0, cols: 20, rows: 5 });
+        f.hidden_by_tmux = hidden_by_tmux;
+        f
+    }
+
+    #[test]
+    fn clear_buffer_in_an_ended_tmux_pane_sends_nothing() {
+        let (mut ctl, mut gw) = ready();
+        let p = crate::pane::Pane::tmux(105, 1, 5, 80, 24);
+        p.tmux_io().unwrap().end();
+        assert_eq!(send_clear_history(&p, |_| Some((&mut ctl, &mut gw))), None);
+        assert!(gw.take_writes().is_empty(), "%5 may be another pane in a new session");
+        assert!(live_tmux_io(&p).is_none(), "nor does a zoom name it");
+    }
+
+    #[test]
+    fn a_hidden_float_never_takes_the_focus_after_a_relayout() {
+        let same_group = |_, _| false;
+        let after = |prev, floats: &Floats| crate::workgroup_peers::focus_after_peer_relayout(prev, &on_screen(vec![100, 101], floats), &[], 100, &same_group);
+        let mut floats = Floats { list: vec![float(102, true), float(103, false)], hidden: false };
+        assert_eq!(after(103, &floats), 103, "a float on screen keeps it");
+        assert_eq!(after(102, &floats), 100, "tmux hid it");
+        floats.hidden = true;
+        assert_eq!(after(103, &floats), 100, "the person hid the floats");
+    }
+
+    #[test]
+    fn zoomed_float_hidden_by_the_person_does_not_take_the_focus() {
+        let floats = Floats { list: vec![float(102, false)], hidden: true };
+        assert_eq!(zoomed_float_focus(100, &floats, Some(102), None, &|_| None), 100);
+    }
+
     #[test]
     fn maximize_with_a_float_in_front_unzooms_the_zoomed_pane() {
         assert_eq!(zoom_target(Some(100), 103), 100, "a zoomed tiled pane");
@@ -2506,10 +2557,11 @@ mod tests {
         let id_of = |p: u32| Some(u64::from(p) + 100);
         let visible = [leaf(3, 18, 3, 0, true)];
         let list = floats_of(&[leaf(3, 18, 3, 1, true), leaf(2, 26, 6, 0, false)], &visible, Some(102), false);
-        assert_eq!(zoomed_float_focus(100, &list, Some(102), Some(&visible), &id_of), 103);
-        assert_eq!(zoomed_float_focus(100, &list, Some(102), Some(&[]), &id_of), 102);
-        assert_eq!(zoomed_float_focus(103, &list, Some(102), Some(&visible), &id_of), 103, "a float in front stays");
-        assert_eq!(zoomed_float_focus(100, &list, Some(101), Some(&visible), &id_of), 100, "a zoomed tiled pane is not this");
+        let floats = Floats { list, hidden: false };
+        assert_eq!(zoomed_float_focus(100, &floats, Some(102), Some(&visible), &id_of), 103);
+        assert_eq!(zoomed_float_focus(100, &floats, Some(102), Some(&[]), &id_of), 102);
+        assert_eq!(zoomed_float_focus(103, &floats, Some(102), Some(&visible), &id_of), 103, "a float in front stays");
+        assert_eq!(zoomed_float_focus(100, &floats, Some(101), Some(&visible), &id_of), 100, "a zoomed tiled pane is not this");
     }
 
     #[test]

@@ -373,6 +373,17 @@ pub struct Floats {
 }
 
 impl Floats {
+    /// Whether float `pane` is on screen: neither the person nor tmux hid it.
+    pub fn shows(&self, pane: PaneId) -> bool {
+        !self.hidden && self.shows_once_focused(pane)
+    }
+
+    /// Whether float `pane` would be on screen once it had the focus, which shows floats the
+    /// person hid. One tmux hid stays hidden.
+    pub fn shows_once_focused(&self, pane: PaneId) -> bool {
+        self.list.iter().any(|f| f.pane == pane && !f.hidden_by_tmux)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }

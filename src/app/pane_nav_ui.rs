@@ -66,6 +66,13 @@ pub(super) fn divider_rgb(custom: &str, theme: crate::palette::Rgb) -> crate::pa
     crate::hexcolor::parse(custom).filter(|_| custom.starts_with('#')).unwrap_or(theme)
 }
 
+/// The panes of `order` a step or a number key may go to from `focused`.
+pub(super) fn reachable(mut order: Vec<PaneId>, floats: &crate::floating::Floats, focused: PaneId) -> Vec<PaneId> {
+    // iTerm2 orders every session, but typing must not go to a float that stays hidden.
+    order.retain(|&p| p == focused || !floats.contains(p) || floats.shows_once_focused(p));
+    order
+}
+
 /// Which order the key picks: reading order with NavigatePanesInReadingOrder, else last use.
 pub(super) fn order_source(reading: bool) -> &'static str {
     if reading { "reading" } else { "activity" }
@@ -81,7 +88,7 @@ impl App {
     /// The tab's panes in the order Next Pane, Previous Pane, pane numbers, swap with next
     /// and the Status tool's ordinals share (`PTYTab orderedSessions`).
     pub(super) fn ordered_panes(&self, tab: &Tab) -> Vec<PaneId> {
-        if order_source(self.globals.bool("NavigatePanesInReadingOrder")) == "reading" {
+        let order = if order_source(self.globals.bool("NavigatePanesInReadingOrder")) == "reading" {
             let side_by_side = matches!(tab.layout.tree(), Tree::Split { axis: Axis::Row, .. });
             let mut order = pane_order::reading_order(&tab.layout.rects(self.pane_area_for(tab), self.gap()), side_by_side, self.scale());
             if !tab.floats.is_empty() {
@@ -90,7 +97,8 @@ impl App {
             order
         } else {
             pane_order::activity_order(&tab.all_panes(), &|id| self.panes.get(&id).map_or(0, |p| p.activity))
-        }
+        };
+        reachable(order, &tab.floats, tab.focused())
     }
 
     /// The pane `offset` places from the tab's focus in the one order, wrapping.
@@ -274,6 +282,31 @@ mod tests {
         assert_eq!(split_from(false, true, false), SplitFrom::Saved);
         assert_eq!(split_from(true, false, true), SplitFrom::Conductor);
         assert_eq!(split_from(true, false, false), SplitFrom::Saved);
+    }
+
+    #[test]
+    fn next_pane_never_lands_on_a_float_that_is_not_on_screen() {
+        use crate::floating::{CellRect, Float, Floats};
+        let float = |pane, hidden_by_tmux| {
+            let mut f = Float::new(pane, CellRect { x: 0.0, y: 0.0, cols: 20, rows: 5 });
+            f.hidden_by_tmux = hidden_by_tmux;
+            f
+        };
+        let mut floats = Floats { list: vec![float(102, true), float(103, false), float(104, false)], hidden: false };
+        let all = vec![100, 101, 102, 103, 104];
+        for offset in [1, -1] {
+            let mut at = 100;
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..10 {
+                at = crate::pane_order::step(&reachable(all.clone(), &floats, at), at, offset).unwrap();
+                seen.insert(at);
+            }
+            assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![100, 101, 103, 104]);
+        }
+        // Floats the person hid stay in reach: taking the focus shows them again.
+        floats.hidden = true;
+        assert_eq!(reachable(all, &floats, 100), vec![100, 101, 103, 104]);
+        assert!(!floats.shows(103));
     }
 
     #[test]
