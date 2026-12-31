@@ -802,13 +802,14 @@ mod tests {
 
     #[test]
     fn ssh_command_line_follows_iterm2() {
-        let u = std::path::Path::new(r"C:\T\utilities\it2ssh.exe");
+        let u = std::path::Path::new(crate::platform::w(r"C:\T\utilities\it2ssh.exe"));
         let s = |v: &str| toml::Value::String(v.into());
         let mut p = Profile::default();
         p.set("Custom Command", s("SSH"));
         p.set("Command", s("user@host -p 2222"));
         assert!(is_ssh(&p));
-        let exe = if crate::platform::IS_WINDOWS { "\"C:\\T\\utilities\\it2ssh.exe\"" } else { "'C:\\T\\utilities\\it2ssh.exe'" };
+        // Windows quotes the path; a login shell gets a plain one bare.
+        let exe = crate::platform::by_os("\"C:\\T\\utilities\\it2ssh.exe\"", "/c/T/utilities/it2ssh.exe");
         // "Load Shell Integration Automatically" defaults to false: SSH profile passes --no-shell-integration.
         assert_eq!(command_line(&p, "pwsh.exe", Some(u)), format!("{exe} --no-shell-integration user@host -p 2222"));
         p.set("Load Shell Integration Automatically", toml::Value::Boolean(true));

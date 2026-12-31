@@ -281,7 +281,6 @@ pub const TEXT_ONLY: &[(&str, &str, usize)] = &[
     ("proctree.rs", "end_connection_targets_it2ssh_and_its_ssh_deepest_first", 1),
     ("proctree.rs", "programs_under_a_gui_program_are_not_the_job", 1),
     ("profile.rs", "recycle_falls_back_home", 1),
-    ("profile.rs", "ssh_command_line_follows_iterm2", 1),
     ("prompted.rs", "a_program_cannot_set_a_network_start_folder", 1),
     ("prompted.rs", "background_image_file_lists", 2),
     ("prompted.rs", "network_path_is_the_one_rule", 2),

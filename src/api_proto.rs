@@ -79,7 +79,7 @@ pub const MALFORMED: &str = "Invalid request. Upgrade Termurion to a newer versi
 
 /// Lowercase hex SHA-256 of the vendored `proto/api.proto`. `proto_is_vendored_unchanged` checks
 /// this against the file itself, so a forgotten regeneration after an edit fails the test suite.
-pub const PROTO_SHA256: &str = "0720ee384709e9c641f412320295f9243841e62b0af9cf3f83d9282a0133a77e";
+pub const PROTO_SHA256: &str = "27bcda02719d358d24e5472f5d48529d2ae604e548f6e8d8faee0bbeea86060e";
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn proto_sha256(bytes: &[u8]) -> String {
