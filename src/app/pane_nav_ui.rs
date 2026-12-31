@@ -147,14 +147,18 @@ impl App {
     }
 
     /// Focuses a pane without a stamp (iTerm2's `updateActivityCounter:NO`): the tab's focus
-    /// changes, a zoomed tab unzooms, and the pane is recorded as seen.
+    /// changes, a zoomed tab unzooms (a tmux one moves its zoom), and the pane is recorded as
+    /// seen.
     pub(super) fn focus_quietly(&mut self, tab: usize, pane: PaneId) {
+        let moved = self.tmux_move_zoom(tab, pane);
         let Some(t) = self.tabs.get_mut(tab) else { return };
         if t.focused() != pane {
             self.dead_key.clear();
         }
         t.set_focused(pane);
-        t.zoomed = None;
+        if !moved {
+            t.zoomed = None;
+        }
         let id = t.id;
         self.pane_seen.insert(id, pane);
         self.refresh_route();

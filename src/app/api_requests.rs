@@ -344,12 +344,10 @@ impl App {
                     }
         if plan.select_session
             && let Some(pane) = plan.pane.filter(|p| self.enter_pane_window(*p)) {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.has_pane(pane)) {
+                if let Some(i) = self.tabs.iter().position(|t| t.has_pane(pane)) {
                     // A maximized tab stays maximized, on the new session.
-                    if t.zoomed.is_some() {
-                        t.zoomed = Some(pane);
-                    }
-                    t.set_focused(pane);
+                    self.keep_maximized_on(i, pane);
+                    self.tabs[i].set_focused(pane);
                 }
                 self.relayout();
             }

@@ -821,11 +821,9 @@ impl App {
             if t.floats.contains(pane) && !is_tmux {
                 t.floats.bring_to_front(pane);
             }
-            // A maximized tab stays maximized, on this session.
-            if t.zoomed.is_some() {
-                t.zoomed = Some(pane);
-            }
             t.set_focused(pane);
+            // A maximized tab stays maximized, on this session.
+            self.keep_maximized_on(i, pane);
         }
         if let Some(w) = self.current_window() {
             self.focus_terminal_window(w);

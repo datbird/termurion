@@ -2650,15 +2650,12 @@ impl Controller {
         gw.send(&crate::tmux_sizes::short_display(self.v(), window), Some(t), Flags { tolerate: true, ..Default::default() });
     }
 
-    /// The pane tmux's visible layout shows alone, with its size: the zoomed one. None when tmux
-    /// sent no visible layout (before 2.2, or empty from 3.8) or it shows more than one pane.
+    /// The zoomed pane in tmux's visible layout, with its size. None when tmux sent no visible
+    /// layout (before 2.2, or empty from 3.8) or it does not show which pane is zoomed.
     fn zoom_of(&self, window: u32, visible: Option<&str>) -> Option<(u32, u32, u32)> {
         let parsed = tmux_layout::parse_full(visible?)?;
         let node = self.adjusted(window, parsed.root);
-        match tmux_layout::all_sizes_of(&node, &parsed.floats).as_slice() {
-            [(p, w, h)] => Some((*p, *w, *h)),
-            _ => None,
-        }
+        tmux_layout::zoomed_leaf(&node, &parsed.floats)
     }
 
     fn adjusted(&self, window: u32, node: Node) -> Node {
@@ -2990,11 +2987,13 @@ impl Controller {
         self.windows.insert(window, now.clone());
         self.nodes.insert(window, node.clone());
         self.window_floats.insert(window, floats.clone());
-        // tmux zooms its active pane, but the tab may not know which that is yet (right after
-        // attaching to a zoomed window): follow tmux. It already has the pane selected.
+        // The tab may not know tmux's active pane yet (right after attaching to a zoomed window):
+        // follow tmux, to a float it has active in front of the zoomed pane, else to that pane.
+        // It already has the pane selected.
         let zoom = if zoomed == Some(true) { self.zoom_of(window, visible) } else { None };
+        let in_front = visible_floats.as_deref().and_then(|v| v.iter().find(|f| f.active)).map(|f| f.pane);
         let mut out = Vec::new();
-        if let Some((p, ..)) = zoom.filter(|(p, ..)| now.contains(p) && !added.contains(p)) {
+        if let Some(p) = zoom.map(|(p, ..)| in_front.unwrap_or(p)).filter(|p| now.contains(p) && !added.contains(p)) {
             out.push(Action::SelectPane(window, p));
         }
         if added.is_empty() {
@@ -5084,6 +5083,63 @@ mod tests {
         assert!(cmds.contains("break-pane -W -s \"%0\""));
         assert!(cmds.contains("move-pane -t \"%1\" -z 0"));
         assert!(cmds.contains("move-pane -t \"%1\" -z 9999"));
+    }
+
+    /// Layouts as tmux 3.8b sends them: a tiled %1 and a float %2, and with %3 (`new-pane -A`,
+    /// kept in front). The zoomed float has no z-index in the visible layout.
+    const FLOAT_ONE: &str = r#"{"V":2,"L":{"t":"h","w":100,"h":40,"x":0,"y":0,"c":[{"t":"p","I":"%1","w":100,"h":40,"x":0,"y":0},{"t":"p","I":"%2","w":26,"h":6,"x":12,"y":7,"a":true,"z":0}]}}"#;
+    const FLOAT_ONE_ZOOMED: &str = r#"{"V":2,"L":{"t":"p","I":"%2","w":100,"h":40,"x":0,"y":0,"a":true}}"#;
+    const FLOAT_TWO: &str = r#"{"V":2,"L":{"t":"h","w":100,"h":40,"x":0,"y":0,"c":[{"t":"p","I":"%1","w":100,"h":40,"x":0,"y":0},{"t":"p","I":"%3","w":18,"h":3,"x":51,"y":21,"a":true,"z":0},{"t":"p","I":"%2","w":26,"h":6,"x":12,"y":7,"z":1}]}}"#;
+    const FLOAT_TWO_ZOOMED: &str = r#"{"V":2,"L":{"t":"v","w":100,"h":40,"x":0,"y":0,"c":[{"t":"p","I":"%2","w":100,"h":40,"x":0,"y":0},{"t":"p","I":"%3","w":18,"h":3,"x":51,"y":21,"a":true,"z":0}]}}"#;
+
+    /// Answers every capture, and what that did.
+    fn answer_captures(r: &mut Rig) -> Vec<Action> {
+        let mut a = Vec::new();
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { .. })).map(|(t, _)| *t) {
+            a.extend(r.ctl.reply(tag, true, "", b"", &mut r.gw).unwrap_or_default());
+        }
+        a
+    }
+
+    /// A 3.8 session whose one window is listed with `flags` and these layouts, opened.
+    fn open_floats(flags: &str, layout: &str, visible: &str) -> Rig {
+        let row = format!("main\t@0\tbash\t100\t40\t{layout}\t{flags}\t1\t{visible}\toff");
+        let mut r = Rig::with_version(3.8);
+        r.ctl.client = (100, 40);
+        r.lines(&["%session-changed $0 main"]);
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &row);
+        answer_captures(&mut r);
+        r.gw.accept_notifications();
+        r
+    }
+
+    #[test]
+    fn tab_follows_tmux_to_its_active_float_after_attach() {
+        let mut r = open_floats("*Z", FLOAT_TWO, FLOAT_TWO_ZOOMED);
+        r.sent();
+        let a = relist_reply(&mut r, &format!("@0 {FLOAT_TWO} *Z {FLOAT_TWO_ZOOMED} off"));
+        assert_eq!(a.first(), Some(&Action::SelectPane(0, 3)), "the float in front is active, not the zoomed one: {a:?}");
+        assert!(matches!(a.get(1), Some(Action::Relayout { zoomed: Some(true), zoom: Some((2, 100, 40)), .. })), "{a:?}");
+        assert!(!r.sent().contains("select-pane"), "tmux already has it selected");
+    }
+
+    #[test]
+    fn layout_change_adding_panes_keeps_the_zoom_flag() {
+        let mut r = open_floats("*", FLOAT_ONE, FLOAT_ONE);
+        let mut a = r.lines(&[&format!("%layout-change @0 {FLOAT_TWO} {FLOAT_TWO_ZOOMED} *Z")]);
+        a.extend(answer_captures(&mut r));
+        let Some(Action::Relayout { added, zoomed, zoom, .. }) = a.iter().find(|a| matches!(a, Action::Relayout { .. })) else { panic!("{a:?}") };
+        assert_eq!(added.iter().map(|p| p.pane).collect::<Vec<_>>(), vec![3]);
+        assert_eq!((*zoomed, *zoom), (Some(true), Some((2, 100, 40))));
+    }
+
+    /// The zoomed float alone, as tmux 3.8b shows it: its size is the window's.
+    #[test]
+    fn zoomed_float_alone_is_the_zoomed_pane() {
+        let mut r = open_floats("*", FLOAT_ONE, FLOAT_ONE);
+        let a = r.lines(&[&format!("%layout-change @0 {FLOAT_ONE} {FLOAT_ONE_ZOOMED} *Z")]);
+        assert!(a.iter().any(|a| matches!(a, Action::Relayout { zoom: Some((2, 100, 40)), .. })), "{a:?}");
     }
 
     #[test]

@@ -6947,7 +6947,7 @@ impl App {
                 return Some(self.gutter_split(id, self.pane_bar_split(tab, id, inner).0).0);
             }
         }
-        if tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+        if tab.tmux_floats_only() {
             return None;
         }
         self.visible(tab).into_iter().find(|(p, _)| *p == id).map(|(_, r)| r)
@@ -6968,7 +6968,7 @@ impl App {
                 }
             }
         }
-        if tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+        if tab.tmux_floats_only() {
             return None;
         }
         crate::layout::only_live(crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()), |id| self.panes.contains_key(&id))
@@ -8755,7 +8755,7 @@ impl App {
             }};
         }
         if let Some(tab) = self.tabs.get(self.active) {
-            let skip_tiled = tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z));
+            let skip_tiled = tab.tmux_floats_only();
             let tiled: Vec<(PaneId, Rect)> = if skip_tiled {
                 Vec::new()
             } else {
@@ -8776,7 +8776,7 @@ impl App {
             self.find_mode_rect = out.browser_find_drawn.map(|d| d.1);
             self.find_old_buttons = out.browser_find_drawn.and_then(|d| d.2);
             if let Some(tab) = self.tabs.get(self.active) {
-                if !skip_tiled && tab.zoomed.is_none() {
+                if !skip_tiled && tab.tiled_zoom().is_none() {
                     scene::dividers(&mut frame, &tab.layout.dividers(area, self.gap()), self.divider_color());
                 }
                 // A pane whose status bar shows its find (a Search or Filter Tool) has no find bar; a

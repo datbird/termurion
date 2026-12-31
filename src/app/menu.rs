@@ -1057,6 +1057,16 @@ impl App {
         item.set_enabled(windows_ui::cascade_item_enabled(crate::platform::window_place::session(), || self.cascadable_windows()));
     }
 
+    /// The Maximize Active Pane check mark, after tmux's own change.
+    pub(super) fn sync_maximize_check(&self) {
+        let Some(bar) = &self.menu_bar else { return };
+        if let Some(item) = crate::menus::items().iter().find(|i| i.selector == "maximizePane:")
+            && let Some(c) = bar.checks.get(item.label())
+        {
+            c.set_checked(self.is_checked("maximizePane:"));
+        }
+    }
+
     /// A window moved or resized: the item is checked once the burst settles.
     pub(super) fn cascade_sync_soon(&mut self) {
         self.cascade_sync_due.get_or_insert_with(|| Instant::now() + CASCADE_SYNC_WAIT);
@@ -2038,7 +2048,7 @@ impl App {
     /// Each shown pane's terminal rectangle (Clippings and the inline chat take the right of it).
     pub(super) fn visible(&self, tab: &Tab) -> Vec<(PaneId, Rect)> {
         let area = self.pane_area_for(tab);
-        let mut out: Vec<(PaneId, Rect)> = if tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+        let mut out: Vec<(PaneId, Rect)> = if tab.tmux_floats_only() {
             Vec::new()
         } else {
             crate::layout::only_live(visible_rects(&tab.layout, tab.zoomed, area, self.gap()), |id| self.panes.contains_key(&id))

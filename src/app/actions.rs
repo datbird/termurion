@@ -149,9 +149,13 @@ impl App {
     /// activity pass sees the focus change).
     pub(super) fn select_pane_dir(&mut self, dir: Dir) {
         let next = self.tabs.get(self.active).and_then(|t| self.pane_in_direction(t, dir));
-        if let (Some(id), Some(t)) = (next, self.tabs.get_mut(self.active)) {
+        let Some(id) = next else { return };
+        let moved = self.tmux_move_zoom(self.active, id);
+        if let Some(t) = self.tabs.get_mut(self.active) {
             t.set_focused(id);
-            t.zoomed = None;
+            if !moved {
+                t.zoomed = None;
+            }
             self.ffm_freeze();
         }
     }

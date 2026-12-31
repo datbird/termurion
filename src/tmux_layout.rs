@@ -24,6 +24,8 @@ pub struct FloatingLeaf {
     pub y: i32,
     pub pane: u32,
     pub z: u32,
+    /// tmux's active pane (`"a"`).
+    pub active: bool,
 }
 
 /// A parsed tmux layout: the tiled tree and floating panes ordered back-to-front (`z` descending).
@@ -141,7 +143,8 @@ fn json_node(cell: &Map<String, Value>, floats: &mut Vec<FloatingLeaf>) -> Resul
             let y = json_offset(cell, "y").ok_or(())?;
             if let Some(zv) = cell.get("z").filter(|v| !v.is_null()) {
                 let z = json_int(Some(zv)).and_then(|n| u32::try_from(n).ok()).ok_or(())?;
-                floats.push(FloatingLeaf { w, h, x, y, pane, z });
+                let active = cell.get("a").and_then(Value::as_bool).unwrap_or(false);
+                floats.push(FloatingLeaf { w, h, x, y, pane, z, active });
                 return Ok(None);
             }
             Ok(Some(Node::Leaf { w, h, x: x.max(0) as u32, y: y.max(0) as u32, pane: Some(pane) }))
@@ -523,6 +526,17 @@ pub fn all_sizes_of(node: &Node, floats: &[FloatingLeaf]) -> Vec<(u32, u32, u32)
     out
 }
 
+/// The pane a zoomed window's visible layout shows at the window's size, with that size: its one
+/// tiled leaf (tmux shows a zoomed float so, with no z-index), though floats it keeps in front
+/// may show too. Else its one float.
+pub fn zoomed_leaf(node: &Node, floats: &[FloatingLeaf]) -> Option<(u32, u32, u32)> {
+    match (sizes(node).as_slice(), floats) {
+        ([one], _) => Some(*one),
+        ([], [f]) => Some((f.pane, f.w, f.h)),
+        _ => None,
+    }
+}
+
 /// All tiled leaves with their `(pane, col, row, cols, rows)` in tmux's coordinates.
 pub fn tiled_leaves(node: &Node) -> Vec<(u32, i32, i32, u32, u32)> {
     fn walk(n: &Node, out: &mut Vec<(u32, i32, i32, u32, u32)>) {
@@ -776,8 +790,8 @@ mod tests {
         assert_eq!(
             parsed.floats,
             vec![
-                FloatingLeaf { w: 30, h: 10, x: -2, y: 3, pane: 3, z: 2 },
-                FloatingLeaf { w: 40, h: 12, x: 10, y: 5, pane: 2, z: 0 },
+                FloatingLeaf { w: 30, h: 10, x: -2, y: 3, pane: 3, z: 2, active: false },
+                FloatingLeaf { w: 40, h: 12, x: 10, y: 5, pane: 2, z: 0, active: true },
             ],
             "sorted back-to-front (highest z first, z=0 last)"
         );
@@ -796,14 +810,14 @@ mod tests {
         let parsed_fo = parse_full(floats_only).unwrap();
         assert!(is_floats_only(&parsed_fo.root));
         assert_eq!((parsed_fo.root.w(), parsed_fo.root.h()), (120, 40));
-        assert_eq!(parsed_fo.floats, vec![FloatingLeaf { w: 50, h: 15, x: 10, y: 5, pane: 4, z: 0 }]);
+        assert_eq!(parsed_fo.floats, vec![FloatingLeaf { w: 50, h: 15, x: 10, y: 5, pane: 4, z: 0, active: false }]);
 
         // A floating root cell produces an empty tiled tree and 0x0 root dimensions.
         let floating_root = r#"{"V":2,"L":{"t":"p","w":40,"h":12,"x":3,"y":2,"z":0,"I":"%8"}}"#;
         let parsed_fr = parse_full(floating_root).unwrap();
         assert!(is_floats_only(&parsed_fr.root));
         assert_eq!((parsed_fr.root.w(), parsed_fr.root.h()), (0, 0));
-        assert_eq!(parsed_fr.floats, vec![FloatingLeaf { w: 40, h: 12, x: 3, y: 2, pane: 8, z: 0 }]);
+        assert_eq!(parsed_fr.floats, vec![FloatingLeaf { w: 40, h: 12, x: 3, y: 2, pane: 8, z: 0, active: false }]);
 
         // 0x0 cell is accepted without aborting.
         let zero_cell = r#"{"V":2,"L":{"t":"p","w":0,"h":0,"x":0,"y":0,"I":"%0"}}"#;

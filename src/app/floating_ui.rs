@@ -297,6 +297,13 @@ impl App {
             && !self.pane_locked(pane)
             && !self.tmux.contains_key(&pane)
             && (self.tmux_of(pane).is_none() || self.tmux_allows_float_ops(pane))
+            // tmux places the float it zoomed.
+            && !self.is_zoomed_by_tmux(pane)
+    }
+
+    /// Whether float `pane` fills its tab because tmux zoomed it.
+    fn is_zoomed_by_tmux(&self, pane: PaneId) -> bool {
+        self.tabs.iter().any(|t| t.zoomed == Some(pane) && t.floats.contains(pane))
     }
 
     /// Whether the user may resize or escalate float `pane` (`PTYTab floatingPaneCanResize:`).
@@ -313,7 +320,8 @@ impl App {
         if let Some((fp, edges)) = self.float_resize_at(x, y) {
             let is_front = self.tabs.get(self.active).and_then(|t| t.floats.list.last()).is_some_and(|f| f.pane == fp);
             if let Some((gw, wp, _)) = self.tmux_of(fp) {
-                if !is_front && self.tmux_allows_float_ops(fp) {
+                // Raising the zoomed float would put it over what tmux keeps in front.
+                if !is_front && self.tmux_allows_float_ops(fp) && !self.is_zoomed_by_tmux(fp) {
                     if let Some(t) = self.tmux.get_mut(&gw) {
                         t.ctl.raise_floating_pane(wp, true, &mut t.gw);
                     }
@@ -340,7 +348,8 @@ impl App {
         if let Some((fp, _)) = self.float_at(x, y) {
             let is_front = self.tabs.get(self.active).and_then(|t| t.floats.list.last()).is_some_and(|f| f.pane == fp);
             if let Some((gw, wp, _)) = self.tmux_of(fp) {
-                if !is_front && self.tmux_allows_float_ops(fp) {
+                // Raising the zoomed float would put it over what tmux keeps in front.
+                if !is_front && self.tmux_allows_float_ops(fp) && !self.is_zoomed_by_tmux(fp) {
                     if let Some(t) = self.tmux.get_mut(&gw) {
                         t.ctl.raise_floating_pane(wp, true, &mut t.gw);
                     }
@@ -614,7 +623,7 @@ impl App {
     pub(super) fn select_next_floating_pane(&mut self) {
         let Some(next) = self.next_floating_pane() else { return };
         if let Some((gw, wp, _)) = self.tmux_of(next) {
-            if self.tmux_allows_float_ops(next) {
+            if self.tmux_allows_float_ops(next) && !self.is_zoomed_by_tmux(next) {
                 if let Some(t) = self.tmux.get_mut(&gw) {
                     t.ctl.raise_floating_pane(wp, true, &mut t.gw);
                 }

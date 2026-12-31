@@ -159,7 +159,7 @@ impl App {
         let bview = self.broadcast_view();
         let alphas = if self.frame_alpha { self.pane_alphas(tab) } else { Vec::new() };
         let mut drawn = Vec::new();
-        if !tab.tmux_floats_only() && !tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+        if !tab.tmux_floats_only() {
             for (id, rect) in visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()) {
                 if let Some(entry) = self.draw_one_title_bar(frame, tab, id, rect, cell, &panes, distinct, &alphas, &bview) {
                     drawn.push(entry);
@@ -312,7 +312,7 @@ impl App {
     pub(super) fn toggle_maximize(&mut self) {
         let Some(focused) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         if self.tmux_of(focused).is_some() {
-            self.tmux_zoom(focused);
+            self.tmux_toggle_maximize(focused);
             return;
         }
         let is_float = self.tabs.get(self.active).is_some_and(|t| t.floats.contains(focused));
