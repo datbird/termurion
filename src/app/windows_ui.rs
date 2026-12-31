@@ -93,6 +93,7 @@ pub(super) struct WinSlot {
     /// The AI indicators' rectangles this window drew, for a press on them (`chat_session_app`).
     chat_indicator_hits: Vec<(PaneId, Rect, crate::scene::IndicatorKind)>,
     pub(super) focused: bool,
+    pub(super) had_focus: Option<WindowId>,
     font_sig: String,
     /// The faces of this window's panes (`fonts_ui::PaneFaces`): the renderer is per window.
     pane_faces: fonts_ui::PaneFaces,
@@ -238,6 +239,7 @@ impl WinSlot {
             inline_hits: Vec::new(),
             chat_indicator_hits: Vec::new(),
             focused: false,
+            had_focus: None,
             font_sig: String::new(),
             pane_faces: Default::default(),
             win_style: 0,
@@ -409,6 +411,7 @@ impl App {
         swap(&mut self.inline_hits, &mut s.inline_hits);
         swap(&mut self.chat_indicator_hits, &mut s.chat_indicator_hits);
         swap(&mut self.focused, &mut s.focused);
+        swap(&mut self.had_focus, &mut s.had_focus);
         swap(&mut self.font_sig, &mut s.font_sig);
         swap(&mut self.pane_faces, &mut s.pane_faces);
         swap(&mut self.win_style, &mut s.win_style);
@@ -1322,6 +1325,7 @@ impl WinSlot {
             inline_hits: Vec::new(),
             chat_indicator_hits: Vec::new(),
             focused: false,
+            had_focus: None,
             font_sig: String::new(),
             pane_faces: Default::default(),
             win_style: 0,

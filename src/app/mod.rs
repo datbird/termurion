@@ -1756,6 +1756,8 @@ pub struct App {
     drag: Drag,
     clicks: Clicks,
     focused: bool,
+    /// The window (by winit's id) that was told a focus gain: a loss before one is winit's own.
+    had_focus: Option<WindowId>,
     /// The tab bar as last laid out, in points, not scrolled (`build_frame`).
     tab_bar: tab_layout::Bar,
     /// Cached tab-bar layout for the current window (per window: `swap_live`).
@@ -3448,6 +3450,7 @@ pub fn run() {
         selection_paste: Arc::new(Mutex::new(None)),
         clicks: Clicks::default(),
         focused: true,
+        had_focus: None,
         tab_bar: tab_layout::Bar::default(),
         tab_bar_cache: None,
         tab_content_profile: Default::default(),
@@ -11273,9 +11276,12 @@ impl App {
         }
         let held = self.web_focus_held == Some(id);
         let step = match win_view {
-            Some(view) => crate::webhost::focus_step(f, view, crate::platform::browser::foreground_root(), held, crate::platform::browser::CHILD_TAKES_FOCUS),
+            Some(view) => crate::webhost::focus_step(f, view, crate::platform::browser::foreground_root(), held, crate::platform::browser::CHILD_TAKES_FOCUS, self.had_focus == Some(id)),
             None => crate::webhost::FocusStep::Normal,
         };
+        if f {
+            self.had_focus = Some(id);
+        }
         match step {
             crate::webhost::FocusStep::IntoOwnChild => self.web_focus_held = Some(id),
             // A real event (either way) ends the hold: the loss or gain it carries is reported now.
@@ -12230,7 +12236,7 @@ mod tests {
         use crate::webhost::{focus_step, FocusStep::*};
         let (mut focused, mut held) = (false, false);
         for gained in [false, true] {
-            let step = focus_step(gained, 100, Some(100), held, false);
+            let step = focus_step(gained, 100, Some(100), held, false, false);
             match step {
                 IntoOwnChild => held = true,
                 ReturnFromChild | Normal => held = false,
@@ -12242,7 +12248,21 @@ mod tests {
         }
         assert!(focused && !held);
         // Where a child does take the focus (a click into a web view on Windows), as before.
-        assert_eq!(focus_step(false, 100, Some(100), false, true), IntoOwnChild);
+        assert_eq!(focus_step(false, 100, Some(100), false, true, false), IntoOwnChild);
+    }
+
+    /// A loss can wait until its window is key again (the main loop was busy). The window had the
+    /// focus, so it is a real one: the pane is told, and no held key stays stuck.
+    #[test]
+    fn a_real_loss_read_late_still_runs_its_steps() {
+        use crate::webhost::{focus_step, FocusStep::*};
+        let step = focus_step(false, 100, Some(100), false, false, true);
+        let a = super::focus_actions(step, false);
+        assert_eq!((step, a.flag, a.report), (Normal, Some(false), Some(false)));
+        assert!(a.clear_keys && a.mouse_cancel && a.drop_leader && a.api_lost && a.save);
+        // The record is the window's own, and only a gain sets it.
+        assert!(include_str!("windows_ui.rs").contains("swap(&mut self.had_focus, &mut s.had_focus);"));
+        assert!(fn_body(include_str!("mod.rs"), "fn window_focus(", "    ").contains("if f {\n            self.had_focus = Some(id);"));
     }
 
     /// 13x Task 1a fix: the DECSET 1004 report runs BEFORE the password manager's hold is released
