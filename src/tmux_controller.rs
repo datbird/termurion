@@ -408,7 +408,8 @@ pub struct Controller {
     opening_initial: bool,
     /// tmux's current window as the attach found it, until its tab is selected.
     pub current_window_at_attach: Option<u32>,
-    /// The window of the last `select_window` (iTerm2's _currentWindowID).
+    /// The window a tab reorder selects again (iTerm2's _currentWindowID): the last one selected
+    /// here, or the one tmux made current since.
     selected_window: Option<u32>,
     /// Initial windows still capturing.
     initial_pending: usize,
@@ -2038,6 +2039,9 @@ impl Controller {
                 if !ok && self.tmux_current == Some(window) {
                     self.tmux_current = None;
                 }
+                if !ok && self.selected_window == Some(window) {
+                    self.selected_window = None;
+                }
             }
             Req::ClientName => {
                 let me = text.trim();
@@ -2496,8 +2500,6 @@ impl Controller {
         Some(out)
     }
 
-    /// Sends the capture list for `panes` of `window` under `opener`; its last command is
-    /// `initial`.
     /// One of the attach's windows opened, or closed before it could.
     fn initial_window_done(&mut self, gw: &mut Gateway, out: &mut Vec<Action>) {
         if self.initial_pending > 0 {
@@ -2513,13 +2515,19 @@ impl Controller {
     fn initial_windows_opened(&mut self, gw: &mut Gateway, out: &mut Vec<Action>) {
         self.opening_initial = false;
         self.initial_opened = true;
-        if let Some(w) = self.current_window_at_attach.take().filter(|w| self.windows.contains_key(w)) {
-            out.push(Action::SelectTabQuietly(w));
+        if let Some(w) = self.current_window_at_attach.take() {
+            // Tabs were selected as they opened: this is the window tmux has.
+            self.selected_window = Some(w);
+            if self.windows.contains_key(&w) {
+                out.push(Action::SelectTabQuietly(w));
+            }
         }
         out.push(Action::InitialWindowsOpened);
         self.start_workgroup_attacher(gw);
     }
 
+    /// Sends the capture list for `panes` of `window` under `opener`; its last command is
+    /// `initial`.
     fn capture(&mut self, opener: u64, window: u32, panes: &[u32], initial: bool, zoomed: bool, gw: &mut Gateway) -> usize {
         let format = tmux_state::format();
         let mut list = Vec::new();
@@ -2862,6 +2870,7 @@ impl Controller {
                         self.ignore_window_changes -= 1;
                         return Vec::new();
                     }
+                    self.selected_window = Some(window);
                     if self.windows.contains_key(&window) {
                         return vec![Action::SelectWindow(window)];
                     }
@@ -3324,7 +3333,8 @@ mod tests {
         r.ctl.reorder(vec![2, 0], &mut r.gw);
         assert_eq!(r.sent(), "list-windows -F \"#{window_id}\"\r");
         r.answer(Some("@0\n@2"));
-        assert_eq!(r.sent(), "swap-window -s @0 -t @2\r");
+        // The swap can move tmux's current window: the attach's is selected again.
+        assert_eq!(r.sent(), "swap-window -s @0 -t @2\rdisplay -p \"#{window_id}\"; select-window -t @0\r");
     }
 
     #[test]
@@ -4560,6 +4570,56 @@ mod tests {
         r.answer(None);
         assert_eq!(r.ctl.ignore_window_changes, 0);
         assert_eq!(r.lines(&["%session-window-changed $0 @1"]), vec![Action::SelectWindow(1)]);
+    }
+
+    /// The tabs are moved, and tmux answers with its order: what goes out after the swap.
+    fn reorder_sent(r: &mut Rig) -> String {
+        r.ctl.reorder(vec![1, 0], &mut r.gw);
+        r.sent();
+        r.answer(Some("@0\n@1"));
+        r.sent()
+    }
+
+    #[test]
+    fn reorder_after_an_attach_keeps_tmux_current_window() {
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        // Each tab is selected as it opens, the last one last.
+        r.ctl.select_window(0, &mut r.gw);
+        r.ctl.select_window(1, &mut r.gw);
+        capture_answers(&mut r, None);
+        r.gw = Gateway::new("\r");
+        for l in ["%begin 1 1 0", "%end 1 1 0"] {
+            r.gw.line(l.as_bytes());
+        }
+        r.gw.enable_writes();
+        r.ctl.tags.clear();
+        r.sent();
+        let sent = reorder_sent(&mut r);
+        assert!(sent.ends_with("select-window -t @0\r"), "{sent}");
+    }
+
+    #[test]
+    fn reorder_after_an_external_change_keeps_it() {
+        let mut r = two_open();
+        r.ctl.select_window(1, &mut r.gw);
+        r.answer(Some("@1"));
+        r.answer(Some(""));
+        assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
+        r.sent();
+        let sent = reorder_sent(&mut r);
+        assert!(sent.ends_with("select-window -t @0\r"), "{sent}");
+    }
+
+    /// iTerm2's didSelectWindow: a window that could not be selected is not selected again.
+    #[test]
+    fn reorder_after_a_failed_select_selects_nothing() {
+        let mut r = two_open();
+        r.ctl.select_window(1, &mut r.gw);
+        r.answer(Some("@0"));
+        r.answer(None);
+        r.sent();
+        assert_eq!(reorder_sent(&mut r), "swap-window -s @0 -t @1\r");
     }
 
     /// A session whose one window (panes 1 and 2) is listed with `flags` and `visible`; its

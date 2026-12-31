@@ -316,8 +316,13 @@ impl App {
                         self.redraw_all();
                     }
                 }
-                Action::SelectTabQuietly(window) => self.tmux_show_window(gw, window, true),
-                Action::SelectWindow(window) => self.tmux_show_window(gw, window, false),
+                // Its window may still wait to open: shown once it has.
+                Action::SelectTabQuietly(window) => {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.show_after_attach = Some(window);
+                    }
+                }
+                Action::SelectWindow(window) => self.tmux_show_window(gw, window, None),
             }
         }
         self.tmux_forget_pids();
@@ -330,10 +335,32 @@ impl App {
         true
     }
 
-    /// Selects the tab of a window that is current in tmux, telling tmux nothing. `raise`: its
-    /// native window also takes the keyboard when another of ours has it (after an attach, where
-    /// the last window opened holds it).
-    fn tmux_show_window(&mut self, gw: PaneId, window: u32, raise: bool) {
+    /// Selects the tab of tmux's current window after an attach, once the windows that were
+    /// waiting have opened. `opened`: the focused pane of the last of them. Its window takes the
+    /// keyboard a moment later (and a window can only be raised once shown), so that is waited
+    /// for, a second at most.
+    pub(super) fn tmux_show_after_attach(&mut self, opened: Option<PaneId>) {
+        let keyboard = self.keyboard_pane();
+        let now = Instant::now();
+        let mut show = Vec::new();
+        for (gw, t) in self.tmux.iter_mut() {
+            let Some(window) = t.show_after_attach else { continue };
+            if let Some(pane) = opened {
+                t.show_waits = Some((pane, now + std::time::Duration::from_secs(1)));
+            }
+            if t.show_waits.is_none_or(|(pane, until)| keyboard == Some(pane) || now >= until) {
+                (t.show_after_attach, t.show_waits) = (None, None);
+                show.push((*gw, window));
+            }
+        }
+        for (gw, window) in show {
+            self.tmux_show_window(gw, window, keyboard);
+        }
+    }
+
+    /// Selects the tab of a window that is current in tmux, telling tmux nothing. `raise_from`:
+    /// the pane with the keyboard, when the window may take it over (after an attach).
+    fn tmux_show_window(&mut self, gw: PaneId, window: u32, raise_from: Option<PaneId>) {
         let Some(first) = self.tmux_window_panes(gw, window).first().copied() else { return };
         if !self.enter_pane_window(first) {
             return;
@@ -345,10 +372,18 @@ impl App {
             return;
         }
         let Some(i) = self.tabs.iter().position(|t| t.has_pane(first)) else { return };
+        // Asked before the tab changes: the pane with the keyboard may be in this window.
+        let there = raise_from.is_some_and(|k| self.tabs.iter().any(|t| t.has_pane(k)));
+        let keyboard = raise_from.and_then(|k| self.tmux_of(k)).map(|(g, _, _)| g);
         self.select_tab(i);
-        let elsewhere = !self.focused && self.windows.parked().any(|(_, s)| s.focused);
-        if raise && elsewhere && let Some(g) = self.gpu.as_ref() {
+        if raises(keyboard, gw, self.globals.bool("FocusFollowsMouse"), there) && let Some(g) = self.gpu.as_ref() {
             g.window.focus_window();
+            // Until the keyboard has moved, the focus tick must not select the window it leaves.
+            let left = raise_from.and_then(|id| self.panes.get(&id)).and_then(|p| p.tmux_io()).map(|io| io.pane);
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.selected = left;
+                t.shown = left.and_then(|p| t.panes.get(&p)).map(|(_, w)| *w);
+            }
         }
         // In the window with the keyboard the focus tick must not send this back. Another window
         // says it when it takes the keyboard, as iTerm2's does on becoming key.
@@ -1882,36 +1917,28 @@ impl App {
         true
     }
 
+    /// The focused pane of the window with the keyboard (tmux's actions can leave another window
+    /// current).
+    fn keyboard_pane(&self) -> Option<PaneId> {
+        if self.focused {
+            return self.focused_id();
+        }
+        self.windows.parked().find(|(_, s)| s.focused).and_then(|(_, s)| s.tabs.get(s.active)).map(|t| t.focused())
+    }
+
     /// A tmux pane that takes focus (the window focused, the pane current) tells tmux: the window
     /// with select-window when its tab is newly shown, the pane with select-pane. Losing window
     /// focus lets the next gain tell it again.
     pub(super) fn tmux_focus_tick(&mut self) {
-        // The window with the keyboard: tmux's actions can leave another one current.
-        let focused = if self.focused {
-            self.focused_id()
-        } else {
-            self.windows.parked().find(|(_, s)| s.focused).and_then(|(_, s)| s.tabs.get(s.active)).map(|t| t.focused())
-        };
-        let now = focused.and_then(|id| self.panes.get(&id)).and_then(|p| p.tmux_io()).map(|io| (io.gateway, io.pane));
+        let now = self.keyboard_pane().and_then(|id| self.panes.get(&id)).and_then(|p| p.tmux_io()).map(|io| (io.gateway, io.pane));
         for (gw, t) in self.tmux.iter_mut() {
-            let mine = now.filter(|(g, _)| g == gw).map(|(_, p)| p);
-            let window = mine.and_then(|p| t.panes.get(&p)).map(|(_, w)| *w);
-            if mine.is_none() {
-                t.selected = None;
-                t.shown = None;
-                continue;
+            let mine = now.filter(|(g, _)| g == gw).and_then(|(_, p)| Some((p, t.panes.get(&p)?.1)));
+            let (window, pane) = focus_news(&mut t.shown, &mut t.selected, mine);
+            if let Some(w) = window {
+                t.ctl.select_window(w, &mut t.gw);
             }
-            if t.shown != window {
-                t.shown = window;
-                if let Some(w) = window {
-                    t.ctl.select_window(w, &mut t.gw);
-                }
-            }
-            if t.selected != mine {
-                t.selected = mine;
-                if let Some(p) = mine {
-                    t.ctl.select_pane(crate::tmux_windows::select_pane_command(p, t.hs.min), &mut t.gw);
-                }
+            if let Some(p) = pane {
+                t.ctl.select_pane(crate::tmux_windows::select_pane_command(p, t.hs.min), &mut t.gw);
             }
         }
         let gws: Vec<PaneId> = self.tmux.keys().copied().collect();
@@ -2133,24 +2160,47 @@ pub(super) fn stays_attached_on_quit(keep_jobs: bool, session_named: bool, in_a_
     keep_jobs && session_named && in_a_tab
 }
 
+/// What the focus tick tells tmux, for the gateway's (pane, window) with the keyboard: the
+/// window when it is newly shown, the pane when it changed. Losing the keyboard forgets both.
+pub(super) fn focus_news(shown: &mut Option<u32>, selected: &mut Option<u32>, mine: Option<(u32, u32)>) -> (Option<u32>, Option<u32>) {
+    let (pane, window) = (mine.map(|m| m.0), mine.map(|m| m.1));
+    let news = (window.filter(|_| *shown != window), pane.filter(|_| *selected != pane));
+    (*shown, *selected) = (window, pane);
+    news
+}
+
+/// Whether the window shown for gateway `gw` takes the keyboard from another of ours: only from a
+/// pane of the same gateway (`keyboard`: the gateway of the pane that has it), or typing could go
+/// to another host, and never with focus follows mouse (`shouldMakeWindowKeyOnActiveWindowChange`).
+pub(super) fn raises(keyboard: Option<PaneId>, gw: PaneId, focus_follows_mouse: bool, there: bool) -> bool {
+    keyboard == Some(gw) && !focus_follows_mouse && !there
+}
+
 #[cfg(test)]
 mod tests {
-    /// iTerm2 tells tmux the window when the tab changes or its window takes the keyboard, never
-    /// for a change tmux made.
     #[test]
     fn selecting_a_tab_sends_select_window_from_the_app() {
-        let src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
-        let body = |head: &str| {
-            let from = src.find(head).unwrap();
-            &src[from..from + src[from..].find("\n    }\n").unwrap()]
-        };
-        let tick = body("pub(super) fn tmux_focus_tick(");
-        assert!(tick.find("t.ctl.select_window(").expect("the window") < tick.find("t.ctl.select_pane(").unwrap(), "{tick}");
-        assert!(tick.contains("s.focused"), "the window with the keyboard, not the one being worked on");
-        let show = body("fn tmux_show_window(");
-        assert!(show.contains("t.shown = Some(window);") && show.contains("focus_window()"), "{show}");
-        assert!(src.contains("Action::SelectWindow(window) => self.tmux_show_window(gw, window, false),"));
-        assert!(src.contains("Action::SelectTabQuietly(window) => self.tmux_show_window(gw, window, true),"));
+        let (mut shown, mut selected) = (None, None);
+        let mut tick = |mine| focus_news(&mut shown, &mut selected, mine);
+        assert_eq!(tick(Some((1, 10))), (Some(10), Some(1)), "a tab newly shown: the window and the pane");
+        assert_eq!(tick(Some((1, 10))), (None, None), "a redraw sends nothing");
+        assert_eq!(tick(Some((2, 10))), (None, Some(2)), "another pane of the same tab: the pane only");
+        assert_eq!(tick(None), (None, None), "the keyboard is elsewhere");
+        assert_eq!(tick(Some((2, 10))), (Some(10), Some(2)), "it comes back: both again");
+    }
+
+    #[test]
+    fn raise_only_from_a_pane_of_the_same_controller() {
+        let (gw, other) = (1, 2);
+        assert!(raises(Some(gw), gw, false, false));
+        assert!(!raises(Some(other), gw, false, false), "another host's tmux");
+        assert!(!raises(None, gw, false, false), "a local shell, a gateway, or another program");
+        assert!(!raises(Some(gw), gw, false, true), "the window has the keyboard already");
+    }
+
+    #[test]
+    fn no_raise_with_focus_follows_mouse() {
+        assert!(!raises(Some(1), 1, true, false));
     }
 
     /// Use Default Profile opens the tab New Tab would have opened without tmux, where it

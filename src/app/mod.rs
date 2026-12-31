@@ -9838,10 +9838,17 @@ impl ApplicationHandler<UserEvent> for App {
         self.ssh_suggest_purge();
         // The queue is taken whole: a wake's index into it means nothing after this.
         self.pending_wake = None;
+        // The focused pane of the last window that opens with the keyboard.
+        let mut opened = None;
         for w in std::mem::take(&mut self.pending_windows) {
+            let behind = matches!(&w, windows_ui::NewWindow::Tabs(ts) if ts.first().is_some_and(|t| self.background_windows.contains(&t.id)));
             self.open_pending(event_loop, w);
             self.tmux_apply_geometry();
+            if !behind {
+                opened = self.focused_id();
+            }
         }
+        self.tmux_show_after_attach(opened);
         // After the last saved window: the restored pages load.
         if self.restoring_windows {
             self.restoring_windows = false;
