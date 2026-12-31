@@ -268,6 +268,9 @@ impl App {
                     p.screen().soft_reset();
                 }
             }
+            if clear {
+                self.tmux_clear_history(t);
+            }
         }
         self.redraw();
     }

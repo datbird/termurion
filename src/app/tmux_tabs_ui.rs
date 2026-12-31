@@ -1638,6 +1638,16 @@ impl App {
         }
     }
 
+    /// Clear Buffer and Clear Scrollback Buffer in a tmux pane clear tmux's history too, or the
+    /// old lines come back on the next attach.
+    pub(super) fn tmux_clear_history(&mut self, pane: PaneId) {
+        let Some(p) = self.panes.get(&pane) else { return };
+        let tmux = &mut self.tmux;
+        if let Some(gw) = send_clear_history(p, |g| tmux.get_mut(&g).map(|t| (&mut t.ctl, &mut t.gw))) {
+            self.tmux_flush(gw);
+        }
+    }
+
     pub(super) fn tmux_swap(&mut self, a: PaneId, b: PaneId) -> bool {
         let (Some((gw, pa, _)), Some((gb, pb, _))) = (self.tmux_of(a), self.tmux_of(b)) else { return false };
         if gw != gb {
@@ -2237,6 +2247,15 @@ pub(super) fn maximize_checked(tab: &Tab) -> bool {
     tab.floats.get(tab.focused()).map_or(tab.zoomed.is_some(), |f| f.is_maximized())
 }
 
+/// Clears tmux's history of the pane `p` shows, through its gateway's session. The gateway,
+/// whose writes want flushing; None for a pane that is not a tmux pane.
+pub(super) fn send_clear_history<'a>(p: &crate::pane::Pane, session: impl FnOnce(PaneId) -> Option<(&'a mut crate::tmux_controller::Controller, &'a mut crate::tmux_gateway::Gateway)>) -> Option<PaneId> {
+    let io = p.tmux_io()?;
+    let (ctl, gw) = session(io.gateway)?;
+    ctl.clear_history(io.pane, gw);
+    Some(io.gateway)
+}
+
 /// A tab's group as tmux keeps it (`@tab_groups`).
 fn group_member(g: &TabGroup) -> crate::tmux_persist::GroupMember {
     crate::tmux_persist::GroupMember { id: g.id.clone(), name: (!g.name.is_empty()).then(|| g.name.clone()), color: Some((g.color.r, g.color.g, g.color.b)), collapsed: g.collapsed }
@@ -2388,6 +2407,39 @@ mod tests {
 
     fn shown(list: &[Float]) -> Vec<PaneId> {
         list.iter().filter(|f| !f.hidden_by_tmux).map(|f| f.pane).collect()
+    }
+
+    fn ready() -> (crate::tmux_controller::Controller, crate::tmux_gateway::Gateway) {
+        let mut gw = crate::tmux_gateway::Gateway::new("\r");
+        for l in ["%begin 1 1 0", "%end 1 1 0"] {
+            gw.line(l.as_bytes());
+        }
+        gw.enable_writes();
+        gw.take_writes();
+        (crate::tmux_controller::Controller::new(100), gw)
+    }
+
+    #[test]
+    fn clear_buffer_in_a_tmux_pane_sends_clear_history() {
+        let (mut ctl, mut gw) = ready();
+        let p = crate::pane::Pane::tmux(105, 1, 5, 80, 24);
+        let flushed = send_clear_history(&p, |g| (g == 1).then_some((&mut ctl, &mut gw)));
+        assert_eq!(flushed, Some(1));
+        assert_eq!(String::from_utf8(gw.take_writes()).unwrap(), "clear-history -t \"%5\"\r");
+        // Both menu items, each after our own copy is cleared (iTerm2 clearHistoryForWindowPane).
+        for (src, start, first) in [(include_str!("broadcast_ui.rs"), "fn clear_or_reset_answered", "clear_then_jiggle"), (include_str!("menu.rs"), "\"clearScrollbackBuffer:\" =>", "clear(true)")] {
+            let body = &src[src.find(start).expect(start)..];
+            let body = &body[..body.find("tmux_clear_history").expect("tmux's history is cleared too") + 1];
+            assert!(body.contains(first) && body.len() < 1500, "{start}");
+        }
+    }
+
+    #[test]
+    fn clear_buffer_in_a_pane_that_is_not_tmux_sends_nothing() {
+        let (mut ctl, mut gw) = ready();
+        let p = crate::pane::Pane::for_test(105, 80, 24);
+        assert_eq!(send_clear_history(&p, |_| Some((&mut ctl, &mut gw))), None);
+        assert!(gw.take_writes().is_empty());
     }
 
     /// tmux shows the zoomed float without a z-index: it is not among the visible floats. It is

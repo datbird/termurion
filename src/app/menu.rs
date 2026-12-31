@@ -1773,7 +1773,14 @@ impl App {
                     self.ir_advance(-1, event_loop);
                 }
             }
-            "clearScrollbackBuffer:" => self.focused_pane().map_or((), |p| p.screen().clear(true)),
+            "clearScrollbackBuffer:" => {
+                if let Some(id) = self.focused_id()
+                    && let Some(p) = self.panes.get_mut(&id)
+                {
+                    p.screen().clear(true);
+                    self.tmux_clear_history(id);
+                }
+            }
             "reset:" => self.clear_or_reset(false),
             "terminalStateReset:" => self.focused_pane().map_or((), |p| p.screen().soft_reset()),
             "resetCharset:" => {

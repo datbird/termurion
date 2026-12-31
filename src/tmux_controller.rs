@@ -1120,6 +1120,11 @@ impl Controller {
         }
     }
 
+    /// The person cleared `pane` here: tmux forgets its history too (clearHistoryForWindowPane).
+    pub fn clear_history(&mut self, pane: u32, gw: &mut Gateway) {
+        gw.send(&format!("clear-history -t \"%{pane}\""), None, Flags { tolerate: true, ..Default::default() });
+    }
+
     /// A tmux pane took focus in Termurion. This does not move tmux's current window
     /// (`select_window` does).
     pub fn select_pane(&mut self, command: Option<String>, gw: &mut Gateway) {
