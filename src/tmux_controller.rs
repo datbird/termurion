@@ -32,6 +32,8 @@ enum Req {
     ListWindows,
     /// `list-windows -F "#{window_id}"` for a tab reorder: the wanted order.
     Reorder(Vec<u32>),
+    /// The command after a reorder's swaps and select.
+    Reordered,
     /// `new-window -PF` from Termurion: the tmux window whose Termurion window it joins.
     NewWindow(Option<u32>, Option<usize>),
     /// `refresh-client -A '%P:pause'` for these panes.
@@ -408,6 +410,8 @@ pub struct Controller {
     opening_initial: bool,
     /// tmux's current window as the attach found it, until its tab is selected.
     pub current_window_at_attach: Option<u32>,
+    /// Reorders whose swaps have not been answered: the windows they make current are not acted on.
+    reordering: u32,
     /// The window a tab reorder selects again (iTerm2's _currentWindowID): the last one selected
     /// here, or the one tmux made current since.
     selected_window: Option<u32>,
@@ -568,6 +572,7 @@ impl Controller {
             opening_initial: false,
             current_window_at_attach: None,
             selected_window: None,
+            reordering: 0,
             initial_pending: 0,
             monitors: HashMap::new(),
             subscriptions: HashMap::new(),
@@ -1949,6 +1954,7 @@ impl Controller {
         self.initial_pending = 0;
         self.current_window_at_attach = None;
         self.selected_window = None;
+        self.reordering = 0;
         self.killed_window = false;
         self.attach_read = false;
         self.ignore_window_changes = 0;
@@ -2223,12 +2229,17 @@ impl Controller {
                         (c, (i == 0).then_some(t), flags)
                     });
                     self.send_list_or_each(list.collect(), gw);
-                    // A swap moves tmux's current window: ask for ours again, as iTerm2 does.
+                    // A swap moves tmux's current window: ours is selected again, as iTerm2 does.
+                    // The command after it says when the swaps' own window changes have passed.
                     if let Some(w) = self.selected_window {
-                        self.select_window(w, gw);
+                        self.reordering += 1;
+                        let done = self.tag(Req::Reordered);
+                        let tolerate = Flags { tolerate: true, ..Default::default() };
+                        self.send_list_or_each(vec![(format!("select-window -t @{w}"), None, tolerate), ("display -p \"\"".to_string(), Some(done), tolerate)], gw);
                     }
                 }
             }
+            Req::Reordered => self.reordering = self.reordering.saturating_sub(1),
             Req::MovedDivider(window) => {
                 // The window still shows the divider where it was dropped.
                 if !ok {
@@ -2865,6 +2876,9 @@ impl Controller {
                     if self.opening_initial {
                         self.current_window_at_attach = Some(window);
                     }
+                    if self.reordering > 0 {
+                        return Vec::new();
+                    }
                     // The echo of a select we sent: the UI has moved on since, so it is not acted on.
                     if self.ignore_window_changes > 0 {
                         self.ignore_window_changes -= 1;
@@ -3334,7 +3348,7 @@ mod tests {
         assert_eq!(r.sent(), "list-windows -F \"#{window_id}\"\r");
         r.answer(Some("@0\n@2"));
         // The swap can move tmux's current window: the attach's is selected again.
-        assert_eq!(r.sent(), "swap-window -s @0 -t @2\rdisplay -p \"#{window_id}\"; select-window -t @0\r");
+        assert_eq!(r.sent(), "swap-window -s @0 -t @2\rselect-window -t @0; display -p \"\"\r");
     }
 
     #[test]
@@ -4543,7 +4557,7 @@ mod tests {
         r.ctl.reorder(vec![1, 0], &mut r.gw);
         r.sent();
         r.answer(Some("@0\n@1"));
-        assert_eq!(r.sent(), "swap-window -s @0 -t @1\rdisplay -p \"#{window_id}\"; select-window -t @1\r");
+        assert_eq!(r.sent(), "swap-window -s @0 -t @1\rselect-window -t @1; display -p \"\"\r");
     }
 
     #[test]
@@ -4596,7 +4610,7 @@ mod tests {
         r.ctl.tags.clear();
         r.sent();
         let sent = reorder_sent(&mut r);
-        assert!(sent.ends_with("select-window -t @0\r"), "{sent}");
+        assert!(sent.ends_with("select-window -t @0; display -p \"\"\r"), "{sent}");
     }
 
     #[test]
@@ -4608,7 +4622,26 @@ mod tests {
         assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
         r.sent();
         let sent = reorder_sent(&mut r);
-        assert!(sent.ends_with("select-window -t @0\r"), "{sent}");
+        assert!(sent.ends_with("select-window -t @0; display -p \"\"\r"), "{sent}");
+    }
+
+    /// psmux reports each swap as it makes it (tmux reports once, afterwards): a window named
+    /// while our reorder runs is not somebody's choice, and the app keeps its tab.
+    #[test]
+    fn a_reorder_ignores_the_window_changes_of_its_own_swaps() {
+        let mut r = two_open();
+        r.ctl.select_window(1, &mut r.gw);
+        r.answer(Some("@1"));
+        r.answer(Some(""));
+        r.sent();
+        reorder_sent(&mut r);
+        r.answer(Some(""));
+        assert!(r.lines(&["%session-window-changed $0 @0"]).is_empty(), "the first swap's");
+        r.answer(Some(""));
+        assert!(r.lines(&["%session-window-changed $0 @1"]).is_empty(), "our select's");
+        r.answer(Some(""));
+        assert_eq!(r.ctl.ignore_window_changes, 0, "no echo is left counted");
+        assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)], "another client's, afterwards");
     }
 
     /// iTerm2's didSelectWindow: a window that could not be selected is not selected again.
