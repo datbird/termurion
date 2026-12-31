@@ -4,6 +4,8 @@ use super::super::Unsupported;
 
 pub use super::web_popover::{WebPopover, default_browser_name};
 pub use crate::svg_raster_win::Rasterizer;
+/// A web view is a child window that takes the keyboard from the terminal's.
+pub const CHILD_TAKES_FOCUS: bool = true;
 pub use crate::webhost_win::{Env, WebView, cleanup_files, close_all, fixed_runtime_check, focus_window, foreground_root, local_appdata, prepare_folder, runtime_version};
 
 /// The controller's GotFocus is posted as `Event::Focus(view, true)`.

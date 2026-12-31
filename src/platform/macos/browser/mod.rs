@@ -189,6 +189,9 @@ pub fn close_all() -> usize {
     closed
 }
 
+/// winit's focus is the key window's: a web view in it takes nothing from it.
+pub const CHILD_TAKES_FOCUS: bool = false;
+
 /// Native `NSView` handle of the key window's content view, matching `platform::window::view_of`.
 pub fn foreground_root() -> Option<isize> {
     let mtm = MainThreadMarker::new()?;

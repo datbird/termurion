@@ -11209,6 +11209,7 @@ pub(super) fn focus_actions(step: crate::webhost::FocusStep, gained: bool) -> Fo
         // The loss was never reported, so neither is this gain; only UI Automation follows.
         // The window is key again, so a hotkey window counts it as focus (`hotkey_focus`).
         (ReturnFromChild, _) => FocusActions { access: true, hotkey_focus: true, ..FocusActions::default() },
+        (Stale, _) => FocusActions::default(),
         (Normal, false) => FocusActions {
             flag: Some(false),
             save: true,
@@ -11259,12 +11260,13 @@ impl App {
         }
         let held = self.web_focus_held == Some(id);
         let step = match win_view {
-            Some(view) => crate::webhost::focus_step(f, view, crate::platform::browser::foreground_root(), held),
+            Some(view) => crate::webhost::focus_step(f, view, crate::platform::browser::foreground_root(), held, crate::platform::browser::CHILD_TAKES_FOCUS),
             None => crate::webhost::FocusStep::Normal,
         };
         match step {
             crate::webhost::FocusStep::IntoOwnChild => self.web_focus_held = Some(id),
             // A real event (either way) ends the hold: the loss or gain it carries is reported now.
+            crate::webhost::FocusStep::Stale => return,
             crate::webhost::FocusStep::ReturnFromChild | crate::webhost::FocusStep::Normal => {
                 if held {
                     self.web_focus_held = None;
@@ -12206,6 +12208,28 @@ mod tests {
                 assert!(body.contains(&format!("a.{field}")), "apply_focus never reads a.{field}");
             }
         }
+    }
+
+    /// winit on macOS queues a `Focused(false)` as it makes a window, read once that window is
+    /// key already: taken for a move into a web view, the gain after it never set the focus.
+    #[test]
+    fn a_new_key_window_has_the_focus_after_winits_first_loss() {
+        use crate::webhost::{focus_step, FocusStep::*};
+        let (mut focused, mut held) = (false, false);
+        for gained in [false, true] {
+            let step = focus_step(gained, 100, Some(100), held, false);
+            match step {
+                IntoOwnChild => held = true,
+                ReturnFromChild | Normal => held = false,
+                Stale => {}
+            }
+            if let Some(f) = super::focus_actions(step, gained).flag {
+                focused = f;
+            }
+        }
+        assert!(focused && !held);
+        // Where a child does take the focus (a click into a web view on Windows), as before.
+        assert_eq!(focus_step(false, 100, Some(100), false, true), IntoOwnChild);
     }
 
     /// 13x Task 1a fix: the DECSET 1004 report runs BEFORE the password manager's hold is released
