@@ -102,6 +102,9 @@ pub fn close_all() -> usize {
     0
 }
 
+/// A web view's window takes the keyboard from the terminal's.
+pub const CHILD_TAKES_FOCUS: bool = true;
+
 pub fn foreground_root() -> Option<isize> {
     let h = FOREGROUND_WIN.load(Ordering::Relaxed);
     (h != 0).then_some(h)

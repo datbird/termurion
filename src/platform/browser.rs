@@ -17,7 +17,7 @@ pub const STREAM_IMAGE_TAG: u64 = 1u64 << 63;
 
 pub use crate::webhost::WebEngine;
 pub use imp::{
-    Env, Rasterizer, WebPopover, WebView, cleanup_files, close_all, default_browser_name, fixed_runtime_check, focus_window, foreground_root,
+    CHILD_TAKES_FOCUS, Env, Rasterizer, WebPopover, WebView, cleanup_files, close_all, default_browser_name, fixed_runtime_check, focus_window, foreground_root,
     forward_winit_focus, forward_winit_key, forward_winit_mouse_button, forward_winit_mouse_move, forward_winit_text, forward_winit_wheel,
     frame_quad, handles_winit_input, local_appdata, missing_runtime_text, note_foreground_window, note_monitor_scale, prepare_folder,
     runtime_version, take_frame_dirty, web_tick,

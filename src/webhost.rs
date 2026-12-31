@@ -1853,13 +1853,18 @@ pub enum FocusStep {
     IntoOwnChild,
     /// A gain while a child held the focus: the loss was never reported, so no gain is either.
     ReturnFromChild,
+    /// A loss read for a window that is key, where no child can take the focus from it: not a loss.
+    Stale,
 }
 
 /// The step for one focus event of the window `window_hwnd`. `foreground_root` is
-/// `GetAncestor(GetForegroundWindow(), GA_ROOT)`.
-pub fn focus_step(gained: bool, window_hwnd: isize, foreground_root: Option<isize>, held: bool) -> FocusStep {
+/// `GetAncestor(GetForegroundWindow(), GA_ROOT)`; `child_takes_focus`: whether a child of a
+/// window can have the keyboard while winit calls the window unfocused (not on macOS, where
+/// winit's focus is the key window's).
+pub fn focus_step(gained: bool, window_hwnd: isize, foreground_root: Option<isize>, held: bool, child_takes_focus: bool) -> FocusStep {
     match (gained, foreground_root) {
-        (false, Some(root)) if root == window_hwnd => FocusStep::IntoOwnChild,
+        (false, Some(root)) if root == window_hwnd && child_takes_focus => FocusStep::IntoOwnChild,
+        (false, Some(root)) if root == window_hwnd => FocusStep::Stale,
         (true, _) if held => FocusStep::ReturnFromChild,
         _ => FocusStep::Normal,
     }
@@ -2756,11 +2761,11 @@ mod tests {
     /// Review Focus 11: a focus loss into this window's own child is not a window focus loss.
     #[test]
     fn focus_into_web_view_follows_iterm2() {
-        assert_eq!(focus_step(false, 100, Some(100), false), FocusStep::IntoOwnChild);
-        assert_eq!(focus_step(false, 100, Some(200), false), FocusStep::Normal);
-        assert_eq!(focus_step(false, 100, None, false), FocusStep::Normal);
-        assert_eq!(focus_step(true, 100, Some(100), true), FocusStep::ReturnFromChild);
-        assert_eq!(focus_step(true, 100, Some(100), false), FocusStep::Normal);
+        assert_eq!(focus_step(false, 100, Some(100), false, true), FocusStep::IntoOwnChild);
+        assert_eq!(focus_step(false, 100, Some(200), false, true), FocusStep::Normal);
+        assert_eq!(focus_step(false, 100, None, false, true), FocusStep::Normal);
+        assert_eq!(focus_step(true, 100, Some(100), true, true), FocusStep::ReturnFromChild);
+        assert_eq!(focus_step(true, 100, Some(100), false, true), FocusStep::Normal);
         assert!(held_focus_lost(100, Some(300)));
         assert!(!held_focus_lost(100, Some(100)));
         // No foreground window is a transition, not a loss.
