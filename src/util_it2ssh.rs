@@ -108,27 +108,19 @@ pub struct Parsed {
     pub command: Vec<String>,
 }
 
-/// Sorts `args` as `IS:80-124` does, with `boolean` the options that take no value: `-t` is
-/// appended when not given, and a second one when `force_tty` (standard input is not a
-/// console, so ssh would not allocate a remote pty for one). Err is `not_interactive`'s text.
-/// Kept quirks: `--` is matched as an option (its own case is dead), and an option's whole
-/// text after its dash is looked for in `boolean` as a literal substring, so `--`, `-vvv` and
-/// `-tt` take the next word as their value.
 /// Whether an option word (like `-t`, `-tv`, or `-p`) leaves its value to the next word:
 /// getopt reads letters until one that takes a value, which takes the rest of the word, or the
 /// next word if nothing is left (`IS:115-126`).
 fn option_wants_next_word(word: &str, boolean: &str) -> bool {
-    let mut chars = word.chars();
-    let Some('-') = chars.next() else { return false };
-    for ch in chars {
-        if !boolean.contains(ch) {
-            return word.ends_with(ch);
-        }
-    }
-    false
+    let Some(letters) = word.strip_prefix('-') else { return false };
+    // The first letter that takes a value: the rest of the word, if any, is that value.
+    letters.char_indices().find(|&(_, c)| !boolean.contains(c)).is_some_and(|(i, c)| i + c.len_utf8() == letters.len())
 }
 
-/// it2ssh's arguments sorted as its loop sorts them (`IS:128-187`).
+/// Sorts `args` as `IS:128-187` does, with `boolean` the options that take no value: `-t` is
+/// appended when not given, and a second one when `force_tty` (standard input is not a
+/// console, so ssh would not allocate a remote pty for one). Err is `not_interactive`'s text.
+/// Kept quirk: `--` is matched before the other options.
 pub fn parse(args: &[String], boolean: &str, force_tty: bool) -> Result<Parsed, String> {
     let mut p = Parsed { user_args: Vec::new(), host: String::new(), command: Vec::new() };
     let (mut args_allowed, mut expect_value, mut has_t) = (true, false, false);
@@ -171,7 +163,7 @@ pub fn parse(args: &[String], boolean: &str, force_tty: bool) -> Result<Parsed, 
                     p.user_args.push(a.clone());
                 }
                 _ if a.starts_with('-') => {
-                    expect_value = !boolean.contains(&a[1..]);
+                    expect_value = option_wants_next_word(a, boolean);
                     p.user_args.push(a.clone());
                 }
                 _ => {
@@ -473,8 +465,8 @@ mod tests {
         assert_eq!(p(&["host", "-t", "echo", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["-t", "echo", "--no-shell-integration"])));
         assert_eq!(p(&["host", "-p", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["-p", "--no-shell-integration"])));
         assert_eq!(p(&["host", "-2", "echo", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["-2", "echo", "--no-shell-integration"])));
-        assert_eq!(p(&["-vvv", "host"]), Ok(parsed(&["-vvv", "host", "-t"], "", &[])));
-        assert_eq!(p(&["-tt", "host"]), Ok(parsed(&["-tt", "host", "-t"], "", &[])));
+        assert_eq!(p(&["-vvv", "host"]), Ok(parsed(&["-vvv", "-t"], "host", &[])));
+        assert_eq!(p(&["-tt", "host"]), Ok(parsed(&["-tt", "-t"], "host", &[])));
         assert_eq!(p(&["-v", "host"]), Ok(parsed(&["-v", "-t"], "host", &[])));
         assert_eq!(p(&["-", "h"]), Ok(parsed(&["-", "-t"], "h", &[])));
         assert_eq!(p(&["host", "-p", "22"]), Ok(parsed(&["-t"], "host", &["-p", "22"])));
@@ -484,6 +476,73 @@ mod tests {
         }
         assert_eq!(parse(&strings(&["host"]), B, true), Ok(parsed(&["-t", "-t"], "host", &[])));
         assert_eq!(parse(&strings(&["-t", "host"]), B, true), Ok(parsed(&["-t", "-t"], "host", &[])));
+    }
+
+    /// Before the host, as after it, getopt reads flags until one that takes a value: -AX is two
+    /// flags and -p2222 carries its own value. (argv, ssh's options, host)
+    const COMBINED: [(&[&str], &[&str]); 7] = [
+        (&["-AX", "host"], &["-AX"]),
+        (&["-p2222", "host"], &["-p2222"]),
+        (&["-vp2222", "host"], &["-vp2222"]),
+        // A value that ends in the option's own letter.
+        (&["-lroll", "host"], &["-lroll"]),
+        (&["-Ap", "2222", "host"], &["-Ap", "2222"]),
+        (&["-p", "2222", "host"], &["-p", "2222"]),
+        (&["-p", "2222", "-A", "host"], &["-p", "2222", "-A"]),
+    ];
+
+    #[test]
+    fn it2ssh_reads_combined_flags_before_the_host() {
+        for (argv, options) in COMBINED {
+            let want: Vec<&str> = options.iter().copied().chain(["-t"]).collect();
+            assert_eq!(parse(&strings(argv), &format!("{B}12"), false), Ok(parsed(&want, "host", &[])), "{argv:?}");
+        }
+    }
+
+    /// The same through the bash script, with an ssh that records its options and host only: the
+    /// rest of its command line holds the environment.
+    #[test]
+    fn it2ssh_reads_combined_flags_before_the_host_in_bash() {
+        if crate::platform::IS_WINDOWS {
+            return; // the script runs on Unix hosts
+        }
+        let td = crate::test_tmp::TempDir::new("it2ssh");
+        let (ssh, record) = (td.path().join("ssh"), td.path().join("record"));
+        let stub = format!(
+            "#!/bin/sh\nif [ \"$#\" -eq 0 ]; then echo 'usage: ssh [-{B}] [-p port]' >&2; exit 255; fi\n: > \"$RECORD\"\nfor a; do printf '%s\\n' \"$a\" >> \"$RECORD\"; [ -n \"$d\" ] && exit 0; [ \"$a\" = -- ] && d=1; done\n"
+        );
+        // A child writes the stub, so no other test's fork holds it open for writing.
+        let mut write = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&ssh)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        write.stdin.take().unwrap().write_all(stub.as_bytes()).unwrap();
+        assert!(write.wait().unwrap().success());
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/ssh/it2ssh");
+        for (argv, options) in COMBINED {
+            let _ = std::fs::remove_file(&record);
+            let mut child = std::process::Command::new("bash")
+                .arg(script)
+                .args(argv)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", td.path())
+                .env("TERM", "dumb")
+                .env("SSH", &ssh)
+                .env("RECORD", &record)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            // The answer to EndSSH.
+            child.stdin.take().unwrap().write_all(b"\n").unwrap();
+            child.wait().unwrap();
+            let want: String = options.iter().chain(&["-t", "--", "host"]).map(|a| format!("{a}\n")).collect();
+            assert_eq!(std::fs::read_to_string(&record).unwrap_or_default(), want, "{argv:?}");
+        }
     }
 
     #[test]

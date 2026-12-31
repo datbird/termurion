@@ -497,7 +497,9 @@ pub fn command_line(p: &Profile, default_shell: &str, it2ssh: Option<&std::path:
         "SSH" if !p.string("Command").trim().is_empty() => {
             let integrated = ssh_integrated(p, it2ssh);
             let program = match it2ssh.filter(|_| integrated) {
-                Some(exe) => format!("\"{}\"", exe.display()),
+                // Windows runs the line itself, with no login shell.
+                Some(exe) if crate::platform::IS_WINDOWS => format!("\"{}\"", exe.display()),
+                Some(exe) => program_word_for_login_shell(&exe.display().to_string()),
                 None => "ssh".to_string(),
             };
             let no_si = if integrated && !p.bool("Load Shell Integration Automatically") {
@@ -509,6 +511,14 @@ pub fn command_line(p: &Profile, default_shell: &str, it2ssh: Option<&std::path:
         }
         _ => default_shell.to_string(),
     }
+}
+
+/// `path` as the program word of a line the login shell runs with `-c`: bare when nothing in it
+/// needs quoting, as nushell and xonsh take a quoted first word as a value, not a program
+/// (iTerm2 6ced1cb28). Otherwise single-quoted.
+pub fn program_word_for_login_shell(path: &str) -> String {
+    let plain = !path.is_empty() && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b));
+    if plain { path.to_string() } else { crate::codecierge::sh_quote(path) }
 }
 
 /// Whether the profile's custom Command goes through the login shell ("Run Command In Login Shell").
@@ -632,7 +642,7 @@ mod tests {
         let exe = std::path::Path::new("/opt/t/it2ssh");
         let shell = "/bin/zsh -l";
         let line = command_line(&p, shell, Some(exe));
-        assert!(line.starts_with("\"/opt/t/it2ssh\" ") && line.ends_with(" user@host"), "{line}");
+        assert!(line.ends_with(" user@host"), "{line}");
         let got = in_login_shell(&p, line.clone(), shell, Some(exe));
         if crate::platform::IS_WINDOWS {
             assert_eq!(got, line);
@@ -642,6 +652,48 @@ mod tests {
         // Plain ssh (no it2ssh to run) is not wrapped, as iTerm2's `ssh <command>`.
         let plain = command_line(&p, shell, None);
         assert_eq!(in_login_shell(&p, plain.clone(), shell, None), plain);
+    }
+
+    /// An SSH profile's command line for the it2ssh at `exe`.
+    fn it2ssh_line(exe: &str) -> String {
+        let mut p = Profile::default();
+        p.set("Custom Command", toml::Value::String("SSH".into()));
+        p.set("Command", toml::Value::String("user@host".into()));
+        p.set("Load Shell Integration Automatically", toml::Value::Boolean(true));
+        command_line(&p, "/bin/zsh -l", Some(std::path::Path::new(exe)))
+    }
+
+    /// nushell and xonsh take a quoted string at the start of a line as a value (iTerm2 6ced1cb28).
+    #[test]
+    fn it2ssh_path_is_bare_when_plain() {
+        let exe = "/Applications/Termurion.app/Contents/Resources/utilities/it2ssh";
+        assert_eq!(program_word_for_login_shell(exe), exe);
+        assert_eq!(program_word_for_login_shell("/a.b/c_d-e+f/it2ssh"), "/a.b/c_d-e+f/it2ssh");
+        if !crate::platform::IS_WINDOWS {
+            assert_eq!(it2ssh_line(exe), format!("{exe} user@host"));
+            let got = crate::platform::pty::in_login_shell("/bin/zsh -l", &it2ssh_line(exe));
+            assert_eq!(crate::posix_words::split(&got).unwrap().last(), Some(&format!("{exe} user@host")));
+        }
+    }
+
+    #[test]
+    fn it2ssh_path_is_quoted_when_it_has_a_space() {
+        assert_eq!(program_word_for_login_shell("/Apps/Termurion 2.app/it2ssh"), "'/Apps/Termurion 2.app/it2ssh'");
+        assert_eq!(program_word_for_login_shell("/o'k/it2ssh"), "'/o'\\''k/it2ssh'");
+        assert_eq!(program_word_for_login_shell(""), "''");
+        if !crate::platform::IS_WINDOWS {
+            let line = it2ssh_line("/o t/it2ssh");
+            assert_eq!(line, "'/o t/it2ssh' user@host");
+            assert_eq!(crate::posix_words::split(&line).unwrap(), ["/o t/it2ssh", "user@host"]);
+        }
+    }
+
+    #[test]
+    fn windows_it2ssh_path_keeps_its_quotes() {
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(it2ssh_line(r"C:\T\it2ssh.exe"), r#""C:\T\it2ssh.exe" user@host"#);
+            assert_eq!(it2ssh_line(r"C:\Program Files\T\it2ssh.exe"), r#""C:\Program Files\T\it2ssh.exe" user@host"#);
+        }
     }
 
     #[test]
@@ -756,10 +808,11 @@ mod tests {
         p.set("Custom Command", s("SSH"));
         p.set("Command", s("user@host -p 2222"));
         assert!(is_ssh(&p));
+        let exe = if crate::platform::IS_WINDOWS { "\"C:\\T\\utilities\\it2ssh.exe\"" } else { "'C:\\T\\utilities\\it2ssh.exe'" };
         // "Load Shell Integration Automatically" defaults to false: SSH profile passes --no-shell-integration.
-        assert_eq!(command_line(&p, "pwsh.exe", Some(u)), "\"C:\\T\\utilities\\it2ssh.exe\" --no-shell-integration user@host -p 2222");
+        assert_eq!(command_line(&p, "pwsh.exe", Some(u)), format!("{exe} --no-shell-integration user@host -p 2222"));
         p.set("Load Shell Integration Automatically", toml::Value::Boolean(true));
-        assert_eq!(command_line(&p, "pwsh.exe", Some(u)), "\"C:\\T\\utilities\\it2ssh.exe\" user@host -p 2222");
+        assert_eq!(command_line(&p, "pwsh.exe", Some(u)), format!("{exe} user@host -p 2222"));
         assert!(ssh_integrated(&p, Some(u)));
         assert!(!ssh_integrated(&p, None));
         assert_eq!(command_line(&p, "pwsh.exe", None), "ssh user@host -p 2222");

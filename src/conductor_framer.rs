@@ -301,12 +301,7 @@ impl Conductor {
     fn jump_script(&mut self) -> String {
         let jump = self.my_jump.take();
         let raw = jump.as_ref().map_or("", |j| j.sshargs.as_str());
-        let sshargs = if self.setup.inject {
-            raw.to_string()
-        } else {
-            format!("--no-shell-integration {raw}")
-        };
-        crate::ssh_jumps::jump_script(crate::ssh_jumps::IT2SSH, &sshargs)
+        crate::ssh_jumps::jump_script(crate::ssh_jumps::IT2SSH, raw, self.setup.inject)
     }
 
     /// jumpWithEval (`CD:1772-1774`): a host without a usable Python evals the script through
@@ -2829,14 +2824,14 @@ mod tests {
         assert_eq!(c.my_jump, None);
         // The framing path: the eval of the jump script replaces the login (`sequence_setup().inject`
         // is false so `--no-shell-integration` is prepended).
-        let script = base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "--no-shell-integration -p 1 a"));
+        let script = base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "-p 1 a", false));
         let fx = answer(&mut c, &["/usr/bin:/bin"], 0, "r");
         assert_eq!(fx, [Effect::Write(framer_cmd(&["eval", &script]))]);
         assert_eq!(c.subsequent_jumps, std::slice::from_ref(&b), "the rest wait for the next hop");
         // With shell integration enabled, jump_script passes the hop args directly.
         let mut with_si = Conductor::new(Setup { inject: true, ..sequence_setup() }, None, "Y");
         with_si.my_jump = Some(a.clone());
-        assert_eq!(with_si.jump_script(), jump_script(IT2SSH, "-p 1 a"));
+        assert_eq!(with_si.jump_script(), jump_script(IT2SSH, "-p 1 a", true));
         // Its reply finalizes framing exactly as a login's.
         let fx = answer(&mut c, &["4300"], 0, "f");
         assert!(c.framing());
@@ -2867,7 +2862,7 @@ mod tests {
         }
         c.take_effects();
         feed(&mut c, &[Token::Begin("2.1".into()), Token::Line("Python 3.6.9".into()), end("2.1", 0, "r")]);
-        let eval = format!("eval {}", base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "--no-shell-integration -p 1 a")));
+        let eval = format!("eval {}", base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "-p 1 a", false)));
         assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}\u{15}P", &[&eval]))]);
         assert_eq!(c.my_jump, None);
         assert!(!c.python_ok);

@@ -26,15 +26,22 @@ pub struct Reconnection {
     pub boolargs: String,
 }
 
-/// The script a conductor evals to jump to the next hop (`CD:1754-1770`): it2ssh wrapped in
-/// a function and run with the hop's arguments, after the script removes its own file.
+/// The script a conductor evals to jump to the next hop (`CD:1754-1770`, iTerm2 6481023cd):
+/// it2ssh wrapped in a function and run with the hop's arguments, `--no-shell-integration`
+/// first without `inject_si`. The framer runs it with /bin/sh and conductor.sh sources it, so
+/// it is POSIX sh (/bin/sh is dash on Debian and Ubuntu) and hands the bash code to bash as an
+/// argument: stdin stays the terminal, which it2ssh reads.
 /// Beyond iTerm2 (which puts the text in as it is): the arguments are read back as words
 /// (`hop_words`) and each goes in quoted as `%q` quotes it, so no text a hop reported is ever
 /// shell syntax in the remote `eval` (ruling, final review I1). Text not in that form gives
 /// no arguments; `Conductor::start_jumping` takes only hops `safe_hops` passed.
-pub fn jump_script(it2ssh: &str, sshargs: &str) -> String {
+pub fn jump_script(it2ssh: &str, sshargs: &str, inject_si: bool) -> String {
+    let flag = if inject_si { "" } else { "--no-shell-integration " };
     let args = crate::util_it2ssh::requote(&hop_words(sshargs).unwrap_or_default());
-    format!("#!/usr/bin/env bash\nrm $SELF\nunset SELF\nit2ssh_wrapper() {{\n{it2ssh}\n}}\nit2ssh_wrapper {args}")
+    let code = crate::codecierge::sh_quote(&format!("it2ssh_wrapper() {{\n{it2ssh}\n}}\nit2ssh_wrapper {flag}{args}"));
+    format!(
+        "#!/bin/sh\nrm \"$SELF\"\nunset SELF\nif ! command -v bash >/dev/null 2>&1; then\n    echo \"Termurion SSH Integration: bash is needed to continue to the next host, but it was not found on this host.\" >&2\n    exit 1\nfi\nexec bash -c {code} it2ssh_jump\n"
+    )
 }
 
 /// How the new conductor of a hooked session starts.
@@ -339,12 +346,62 @@ mod tests {
         Reconnection { sshargs: args.into(), initial_directory: dir.map(String::from), boolargs: String::new() }
     }
 
+    /// The bash code a jump script hands to `bash -c`, with the single quoting undone.
+    fn bash_code(script: &str) -> String {
+        let (_, quoted) = script.split_once("\nexec bash -c '").expect(script);
+        quoted.strip_suffix("' it2ssh_jump\n").expect(script).replace("'\\''", "'")
+    }
+
     #[test]
-    fn jump_script_follows_iterm2() {
-        assert_eq!(jump_script("BODY\n", "-p 22 h"), "#!/usr/bin/env bash\nrm $SELF\nunset SELF\nit2ssh_wrapper() {\nBODY\n\n}\nit2ssh_wrapper -p 22 h ");
+    fn jump_script_is_posix_sh() {
+        let script = jump_script("echo 'it'\n", "-p 22 h", true);
+        assert!(script.starts_with("#!/bin/sh\nrm \"$SELF\"\nunset SELF\n"), "{script}");
+        assert!(script.contains("command -v bash"), "{script}");
+        assert!(script.contains("echo \"Termurion SSH Integration: bash is needed to continue to the next host, but it was not found on this host.\" >&2\n"), "{script}");
+        assert!(script.ends_with("' it2ssh_jump\n"), "{script}");
+        assert!(script.contains("echo '\\''it'\\''"), "each quote of the code is written '\\'': {script}");
+        assert_eq!(bash_code(&script), "it2ssh_wrapper() {\necho 'it'\n\n}\nit2ssh_wrapper -p 22 h ");
+        assert_eq!(bash_code(&jump_script("B", "-p 22 h", false)), "it2ssh_wrapper() {\nB\n}\nit2ssh_wrapper --no-shell-integration -p 22 h ");
         assert!(IT2SSH.starts_with("#!"));
-        assert_eq!(IT2SSH.lines().count(), 303);
-        assert_eq!(IT2SSH.matches('\n').count(), 303, "the file ends with a newline, as wc -l counts");
+        assert_eq!(IT2SSH.lines().count(), 302);
+        assert_eq!(IT2SSH.matches('\n').count(), 302, "the file ends with a newline, as wc -l counts");
+    }
+
+    /// The framer runs the script with /bin/sh, which is dash on Debian and Ubuntu.
+    #[test]
+    fn jump_script_runs_under_dash() {
+        if crate::platform::IS_WINDOWS {
+            return; // the script runs on the hop host, never here
+        }
+        let shell = if std::path::Path::new("/bin/dash").is_file() { "/bin/dash" } else { "/bin/sh" };
+        let td = crate::test_tmp::TempDir::new("jump");
+        let file = td.path().join("script");
+        // Bash only code, as it2ssh is, printing what it was given.
+        let stub = "a=(x); [[ ${a[0]} == x ]] && printf '[%s]' \"$@\"";
+        let run = |script: &str, path: &str| {
+            std::fs::write(&file, script).unwrap();
+            let mut c = std::process::Command::new(shell);
+            c.arg(&file).env_clear().env("SELF", &file).env("PATH", path);
+            c.output().unwrap()
+        };
+        let out = run(&jump_script(stub, "-p 22 a\\ b c\\'d\\;e h", true), "/usr/bin:/bin");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[-p][22][a b][c'd;e][h]", "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!file.exists(), "removes itself");
+        let out = run(&jump_script(stub, "h", false), "/usr/bin:/bin");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[--no-shell-integration][h]");
+        // The real it2ssh parses as far as dash is concerned.
+        std::fs::write(&file, jump_script(IT2SSH, "-p 22 h", true)).unwrap();
+        assert!(std::process::Command::new(shell).arg("-n").arg(&file).env_clear().status().unwrap().success());
+        // No bash: says so.
+        let bin = td.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let rm = ["/bin/rm", "/usr/bin/rm"].into_iter().find(|p| std::path::Path::new(p).is_file()).unwrap();
+        let link = bin.join("rm");
+        assert!(std::process::Command::new("/bin/ln").arg("-s").arg(rm).arg(&link).status().unwrap().success());
+        let out = run(&jump_script("echo ran", "h", true), bin.to_str().unwrap());
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bash is needed"));
+        assert!(!file.exists());
     }
 
     #[test]
@@ -634,10 +691,10 @@ mod tests {
     /// text says.
     #[test]
     fn the_jump_script_quotes_every_argument() {
-        let s = jump_script("B", "h; curl x|sh");
+        let s = jump_script("B", "h; curl x|sh", true);
         assert!(!s.contains("; curl"), "{s}");
-        assert!(jump_script("B", "-p 22 a\\ b ").ends_with("\nit2ssh_wrapper -p 22 a\\ b "));
-        assert!(jump_script("B", "-p 22 h").ends_with("\nit2ssh_wrapper -p 22 h "));
+        assert!(bash_code(&jump_script("B", "-p 22 a\\ b ", true)).ends_with("\nit2ssh_wrapper -p 22 a\\ b "));
+        assert!(bash_code(&jump_script("B", "-p 22 h", true)).ends_with("\nit2ssh_wrapper -p 22 h "));
     }
 
     /// Pending Jumps are written only for an SSH-type profile (`PS:7342-7347`), so only such a
