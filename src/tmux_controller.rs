@@ -2231,7 +2231,8 @@ impl Controller {
                     self.send_list_or_each(list.collect(), gw);
                     // A swap moves tmux's current window: ours is selected again, as iTerm2 does.
                     // The command after it says when the swaps' own window changes have passed.
-                    if let Some(w) = self.selected_window {
+                    // No select while an attach's windows open, as in `select_window`.
+                    if let Some(w) = self.selected_window.filter(|_| !self.opening_initial) {
                         self.reordering += 1;
                         let done = self.tag(Req::Reordered);
                         let tolerate = Flags { tolerate: true, ..Default::default() };
@@ -4642,6 +4643,20 @@ mod tests {
         r.answer(Some(""));
         assert_eq!(r.ctl.ignore_window_changes, 0, "no echo is left counted");
         assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)], "another client's, afterwards");
+    }
+
+    /// iTerm2 sends no select-window while an attach's windows open (dd7219cb5).
+    #[test]
+    fn a_reorder_during_the_initial_open_sends_no_select() {
+        let mut r = Rig::with_version(3.4);
+        list_two(&mut r, "main", 0, 0);
+        assert!(r.ctl.opening_initial);
+        r.ctl.select_window(1, &mut r.gw);
+        r.sent();
+        r.ctl.reorder(vec![1, 0], &mut r.gw);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::Reorder(_)), "@0\n@1");
+        assert_eq!(r.sent(), "swap-window -s @0 -t @1\r");
     }
 
     /// iTerm2's didSelectWindow: a window that could not be selected is not selected again.
