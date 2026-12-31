@@ -2729,7 +2729,8 @@ mod tests {
         assert!(app.contains("cc::decide(cc::ClaudeInvocation::Undetermined, self.claude_tty_mode(*pane), Some(true), elapsed)"));
         let tick = &app[app.find("pub(super) fn agent_resume_tick").unwrap()..app.find("fn apply_resume_effects").unwrap()];
         assert!(!tick.contains("at_prompt"), "{tick}");
-        assert!(include_str!("app/mod.rs").contains("progress_due, sleep_due, claude_due];"), "the one wake is the loop's");
+        let wake = include_str!("app/mod.rs").split("let other_dues = [").nth(1).and_then(|r| r.split("];").next()).unwrap();
+        assert!(wake.split(',').any(|d| d.trim() == "claude_due"), "the one wake is the loop's");
 
         // The announcement counts only runs that are not one-off.
         let app = include_str!("app/claude_code_app.rs").split("#[cfg(test)]").next().unwrap();
